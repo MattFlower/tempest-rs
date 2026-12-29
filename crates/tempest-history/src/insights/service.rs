@@ -63,7 +63,7 @@ pub struct ContextUsage {
     pub compactions: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Machine {
     pub hostname: String,
     pub user: String,
@@ -549,7 +549,7 @@ fn ingest_messages(acc: &mut Accumulator, aggregator: &Aggregator, path: &str) {
     }
 }
 
-pub(super) fn ingest_message(acc: &mut Accumulator, message: &SessionMessage) {
+pub(crate) fn ingest_message(acc: &mut Accumulator, message: &SessionMessage) {
     match message.kind.as_str() {
         "user" => {
             acc.turns += 1;
@@ -639,7 +639,7 @@ pub fn context_usage(kind: Option<AgentKind>, acc: &Accumulator) -> Option<Conte
     })
 }
 
-pub(super) const MAX_PLAN_TITLE_BYTES: usize = 4096;
+pub(crate) const MAX_PLAN_TITLE_BYTES: usize = 4096;
 
 /// Plan files written for this session: session-edited plan markdown files,
 /// Claude's `<claude_dir>/plans/<slug>.md`, and Antigravity's conversation
@@ -724,7 +724,12 @@ fn resolve_dir_for_match(dir: &Path) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir))
 }
 
-pub(super) fn normalize_path(path: &Path) -> PathBuf {
+/// The name Claude files a folder's transcripts under.
+pub(crate) fn claude_project(folder: &str) -> String {
+    claude_project_dir_name(folder)
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -743,7 +748,7 @@ pub(super) fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-pub(super) fn is_session_plan_file(claude_plans: &Path, codex_plans: &Path, path: &Path) -> bool {
+pub(crate) fn is_session_plan_file(claude_plans: &Path, codex_plans: &Path, path: &Path) -> bool {
     if !is_markdown_path(path) {
         return false;
     }
@@ -766,13 +771,13 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-pub(super) fn is_markdown_path(path: &Path) -> bool {
+pub(crate) fn is_markdown_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
-pub(super) fn is_plan_stem(stem: &str) -> bool {
+pub(crate) fn is_plan_stem(stem: &str) -> bool {
     stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("plan"))
 }
 
@@ -897,7 +902,7 @@ fn read_plan_title(path: &Path) -> String {
 
 /// [`read_plan_title`], given the first [`MAX_PLAN_TITLE_BYTES`] of the file
 /// and one more if it has it.
-pub(super) fn plan_title(mut bytes: Vec<u8>, fallback: String) -> String {
+pub(crate) fn plan_title(mut bytes: Vec<u8>, fallback: String) -> String {
     if bytes.len() > MAX_PLAN_TITLE_BYTES {
         bytes.truncate(MAX_PLAN_TITLE_BYTES);
         match bytes.iter().rposition(|&b| b == b'\n') {
@@ -997,7 +1002,7 @@ pub(super) fn plan_title(mut bytes: Vec<u8>, fallback: String) -> String {
     first_heading.or(frontmatter_title).unwrap_or(fallback)
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     request: &Request,
     transcript_path: Option<String>,
     acc: Option<&Accumulator>,

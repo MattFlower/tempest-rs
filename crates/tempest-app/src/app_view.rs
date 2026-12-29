@@ -6915,6 +6915,19 @@ impl AppView {
 }
 
 impl AppCore {
+    /// What an editor needs to mark a session's changes.
+    fn session_baseline(
+        &self,
+        request: tempest_history::insights::service::Request,
+    ) -> crate::editor_view::SessionBaselineContext {
+        crate::editor_view::SessionBaselineContext {
+            host: self.host_session(&request.workspace_path),
+            history: self.history.clone(),
+            service: self.insights_service.clone(),
+            request,
+        }
+    }
+
     pub(super) fn terminal_for(
         &mut self,
         tab: &PaneTab,

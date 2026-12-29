@@ -3851,9 +3851,21 @@ impl RemoteGit {
         let branch =
             Some(head.stdout.trim().to_owned()).filter(|b| head.code == 0 && !b.is_empty());
         let changes = || {
-            let (base, _) = GitChanges::on_host(self).trunk_merge_base().ok()?;
-            let args =
-                ["diff", "--numstat", "-z", "--no-ext-diff", "--submodule=short", "-M", &base];
+            // A repository without a trunk by one of the usual names: from the
+            // last commit, as for a worktree here.
+            let base = GitChanges::on_host(self)
+                .trunk_merge_base()
+                .map_or_else(|_| "HEAD".to_owned(), |(base, _)| base);
+            let args = [
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-relative",
+                "--submodule=short",
+                "-M",
+                &base,
+            ];
             let (code, raw, _) = self.run_git_raw_bounded(&args, MAX_REMOTE_BYTES as u64).ok()?;
             (code == 0).then(|| {
                 vcs::diff_filter::parse_numstat_z(&raw, |path| {
@@ -4829,6 +4841,33 @@ mod tests {
         assert_eq!(GitChanges::on_host(&git).status().unwrap_err().0, why);
         assert_eq!(std::fs::read_to_string(folder.join("a.txt")).unwrap(), "one\n");
         assert!(!folder.join("new.txt").exists());
+    }
+
+    #[test]
+    fn a_folders_changes_are_from_the_trunk_or_without_one_from_the_last_commit() {
+        let Some(host) = test_support::ScratchHost::start("hostwork") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "more"];
+        git(&repo, &["init", "-q", "-b", "production"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &commit);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        let there = RemoteGit::new(host.client.clone(), &host.machine, repo.to_string_lossy());
+        let ask = || {
+            let (branch, diff) = there.branch_and_changes().unwrap();
+            let diff = diff.expect("counted");
+            (branch.unwrap(), diff.additions, diff.deletions, diff.files_changed)
+        };
+        assert_eq!(ask(), ("production".to_owned(), 1, 0, 1));
+        git(&repo, &["branch", "main"]);
+        git(&repo, &commit);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(ask(), ("production".to_owned(), 2, 0, 1));
     }
 
     #[test]

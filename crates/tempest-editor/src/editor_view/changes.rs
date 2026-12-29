@@ -23,7 +23,7 @@ use tempest_core::line_changes::{
 };
 use tempest_core::vcs::committed_content;
 use tempest_core::vcs::git_changes::FileDiff;
-use tempest_history::insights::remote::HostSession;
+use tempest_history::HostSession;
 use tempest_history::insights::service::{Baseline, Request, Service};
 
 use super::{Content, EditorView, FileStore};
@@ -37,7 +37,8 @@ pub struct SessionBaselineContext {
     pub request: Request,
     pub history: History,
     pub service: Arc<Mutex<Service>>,
-    /// Reads the session when the file is on an SSH host.
+    /// The session when the file is on an SSH host; it is read through the
+    /// connection the file is, which is replaced when herdr-core restarts.
     pub host: Option<HostSession>,
 }
 
@@ -226,6 +227,13 @@ impl EditorView {
                             let found = match &store {
                                 FileStore::Remote { host, remote_path } => {
                                     let of_session = session.host.as_ref().and_then(|reader| {
+                                        let files = host.clone();
+                                        let reader = HostSession {
+                                            run: Arc::new(move |script, args| {
+                                                files.run_script(script, args)
+                                            }),
+                                            ..reader.clone()
+                                        };
                                         reader.session_start(&session.request, remote_path, || {
                                             Some(host.read_file(remote_path).ok()?.0)
                                         })

@@ -1,7 +1,5 @@
 //! Chat History tabs, tabs of which one is enough, and the Session panel.
 
-use std::sync::Arc;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,12 +11,8 @@ use tempest_core::types::PaneTabKind;
 use tempest_history::ProviderId;
 
 use super::AppView;
-use super::core::AppCore;
-use crate::editor_view::SessionBaselineContext;
 use crate::history_view::{HistoryView, HistoryViewEvent};
-use crate::host_fs::{HostFs, RemoteGit};
 use crate::session_panel::{SessionPanel, SessionPanelEvent, Target};
-use tempest_history::insights::remote::{HostSession, HostWork};
 use tempest_history::insights::service::{AgentKind, Request};
 
 /// A path in a session's transcript as this app names it: one of a session
@@ -27,35 +21,6 @@ fn session_path(worktree: &str, path: &str) -> Option<String> {
     match hosts::parse_host_path(worktree) {
         Some((machine, _)) => hosts::host_path(machine, path),
         None => Some(path.to_owned()),
-    }
-}
-
-impl AppCore {
-    /// Reads the sessions of the host a worktree is on.
-    pub(super) fn host_session(&self, worktree: &str) -> Option<HostSession> {
-        let (machine, folder) = hosts::parse_host_path(worktree)?;
-        let client = self.host.as_ref()?.client().clone();
-        let files = HostFs::new(client.clone(), machine);
-        let git = RemoteGit::new(client, machine, folder);
-        Some(HostSession {
-            machine: machine.to_owned(),
-            service: self.remote_insights.clone(),
-            run: Arc::new(move |script, args| files.run_script(script, args)),
-            work: Arc::new(move || {
-                let (branch, diff) = git.branch_and_changes()?;
-                Ok(HostWork { branch, diff })
-            }),
-        })
-    }
-
-    /// What an editor needs to mark a session's changes.
-    pub(super) fn session_baseline(&self, request: Request) -> SessionBaselineContext {
-        SessionBaselineContext {
-            host: self.host_session(&request.workspace_path),
-            history: self.history.clone(),
-            service: self.insights_service.clone(),
-            request,
-        }
     }
 }
 
@@ -304,6 +269,7 @@ impl AppView {
                 agent_kind: tab.and_then(|tab| agent_kind(tab.kind)),
                 session_id: tab.and_then(|tab| tab.session_id.clone()),
             },
+            on_host: hosts::is_host_path(&path),
             label: match tab {
                 Some(tab) => tab.label.clone(),
                 None => path.rsplit('/').next().unwrap_or(&path).to_owned(),
@@ -428,7 +394,7 @@ impl AppView {
         };
         let host = target
             .as_ref()
-            .and_then(|target| self.core.read(cx).host_session(&target.request.workspace_path));
+            .and_then(|target| self.core.read(cx).panel_host(&target.request.workspace_path));
         panel.update(cx, |panel, cx| {
             panel.set_host(host);
             panel.set_target(target, cx)

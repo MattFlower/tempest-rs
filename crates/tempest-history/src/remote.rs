@@ -14,18 +14,15 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::Value;
-use tempest_core::agents::claude_project_dir_name;
-use tempest_core::host_helpers::validate_remote_session_id;
-use tempest_core::hosts;
-use tempest_core::vcs::DiffStats;
 
-use super::baseline::undo_edits;
-use super::service::{
-    AgentKind, Insights, MAX_PLAN_TITLE_BYTES, Machine, Request, build, ingest_message,
-    is_markdown_path, is_plan_stem, is_session_plan_file, normalize_path, plan_title,
+use crate::codex::{is_compressed_rollout, open_compressed};
+use crate::insights::baseline::undo_edits;
+use crate::insights::service::{
+    AgentKind, Insights, MAX_PLAN_TITLE_BYTES, Machine, Request, build, claude_project,
+    ingest_message, is_markdown_path, is_plan_stem, is_session_plan_file, normalize_path,
+    plan_title,
 };
-use super::{Accumulator, PlanFile, SourceKind, claude, codex};
-use crate::codex::{is_compressed_rollout, open_rollout};
+use crate::insights::{Accumulator, PlanFile, SourceKind, claude, codex};
 use crate::lru::Lru;
 use crate::provider::SessionMessage;
 use crate::stream::{self, Budget};
@@ -37,7 +34,6 @@ const CHUNK: usize = 4 << 20;
 const CHUNKS_PER_LOOK: usize = 4;
 /// Largest compressed rollout, or set of a Vibe session's files, read.
 const MAX_WHOLE: usize = 64 << 20;
-const MAX_VIBE: usize = 7 << 20;
 const MAX_CACHED: usize = 24;
 const MAX_PLANS: usize = 40;
 /// How long plan files are taken to be as they were last seen.
@@ -79,7 +75,7 @@ else
     for root in "$home/sessions" "$home/archived_sessions"; do
       [ -d "$root" ] || continue
       for end in jsonl jsonl.zst; do
-        file=$(find "$root" -maxdepth 5 -type f -name "rollout-*$id*.$end" -print 2>/dev/null | sort -r | head -n 1)
+        file=$(find "$root" -maxdepth 5 -type f -name "rollout-????-??-??T??-??-??-$id.$end" -print 2>/dev/null | sort -r | head -n 1)
         [ -n "$file" ] && break 2
       done
     done ;;
@@ -104,62 +100,76 @@ fi
 exit 0
 "#;
 
-/// `$1` session id, `$2` the stamp seen before, `$3` most to send. After
-/// [`WHO`]: the session's folder (empty if there is none), its stamp, and
-/// if that is another one its files, each as `size name` and its bytes.
+/// `$1` session id, `$2` the folder found before, `$3` the stamp seen before,
+/// `$4` where to go on, `$5` most to send now, `$6` most to send in all. After
+/// [`WHO`]: the session's folder, its stamp and, if that is another one, the
+/// size of its files and a part of them, each as `size name` and its bytes.
+/// Without a folder: an empty line, and the `meta.json` of those that may be it
+/// in the same form, for [`pick_vibe`].
 const VIBE: &str = r#"
-id=$1 seen=$2 left=$3
+id=$1 dir=$2 seen=$3 from=$4 cap=$5 most=$6
 root="${VIBE_HOME:-$HOME/.vibe}/logs/session"
-dir=
-if [ -d "$root/unified/$id" ]; then
-  dir="$root/unified/$id"
-else
+if [ -d "$root/unified/$id" ]; then dir="$root/unified/$id"; fi
+if [ -z "$dir" ] || ! cd -- "$dir" 2>/dev/null; then
+  printf '\n'
   short=$(printf '%s' "$id" | cut -c1-8)
   for d in "$root"/session_*; do
     [ -d "$d" ] || continue
-    if [ -f "$d/meta.json" ] && grep -q '"session_id"' "$d/meta.json"; then
-      if tr '\n\r' '  ' < "$d/meta.json" | grep -Eq '"session_id"[[:space:]]*:[[:space:]]*"'"$id"'"'; then
-        dir=$d; break
-      fi
-      continue
-    fi
-    case "$d" in *"_$id"|*"_$short") dir=$d; break ;; esac
+    size=0
+    if [ -f "$d/meta.json" ]; then size=$(($(wc -c < "$d/meta.json"))); fi
+    case "$d" in
+    *"_$id"|*"_$short") ;;
+    *) grep -Eqs -e "$id" -e '"session_id"[[:space:]]*:[[:space:]]*"[^"]*\\' "$d/meta.json" || continue ;;
+    esac
+    [ "$size" -le "$cap" ] || continue
+    cap=$((cap - size))
+    printf '%s %s\n' "$size" "$d"
+    [ "$size" -eq 0 ] || head -c "$size" "$d/meta.json"
   done
+  exit 0
 fi
-if [ -z "$dir" ] || ! cd -- "$dir" 2>/dev/null; then printf '\n'; exit 0; fi
 set --
 for f in meta.json listing-summary.json CURRENT messages.jsonl journal/*.jsonl; do
   [ -f "$f" ] && set -- "$@" "$f"
 done
-# The newest one that can be read is the one used.
-last=
-for f in generations/*/checkpoint.json; do [ -f "$f" ] && last=$f; done
-[ -n "$last" ] && set -- "$last" "$@"
+# The newest that can be read is the one used: one may be half written.
+a= b= c=
+for f in generations/*/checkpoint.json; do
+  if [ -f "$f" ]; then a=$b b=$c c=$f; fi
+done
+for f in "$a" "$b" "$c"; do [ -n "$f" ] && set -- "$@" "$f"; done
 stamp=
 if [ "$#" -gt 0 ]; then
-  stamp=$( (stat -L -c '%n %i %s %Y' "$@" 2>/dev/null || stat -L -f '%N %i %z %m' "$@") | cksum)
+  stamp=$( (stat -L -c '%n %i %s %y %z' "$@" 2>/dev/null || stat -L -f '%N %i %z %Fm %Fc' "$@") | cksum)
 fi
 one "$dir"
 one "$stamp"
 [ "$stamp" = "$seen" ] && exit 0
+total=0
+for f do total=$((total + $(wc -c < "$f"))); done
+printf '%s\n' "$total"
+[ "$total" -le "$most" ] || exit 0
 for f do
   size=$(($(wc -c < "$f")))
-  [ "$size" -le "$left" ] || continue
-  left=$((left - size))
   printf '%s %s\n' "$size" "$f"
   head -c "$size" "$f"
+done | tail -c "+$((from + 1))" | head -c "$cap"
+exit 0
+"#;
+
+/// `$1` an Antigravity conversation. The Markdown files in its folder.
+const BRAIN: &str = r#"
+for f in "$HOME/.gemini/antigravity-cli/brain/$1"/*.[mM]*; do
+  [ -f "$f" ] && printf '%s\n' "$f"
 done
 exit 0
 "#;
 
-/// `$1` most bytes of each, `$2` an Antigravity conversation or nothing, then
-/// files. Prints those that are there as `size path` and their first bytes.
+/// `$1` most bytes of each, then files. Prints those that are there as
+/// `size path` and their first bytes.
 const PLANS: &str = r#"
-cap=$1 brain=$2
-shift 2
-if [ -n "$brain" ]; then
-  for f in "$HOME/.gemini/antigravity-cli/brain/$brain"/*.[mM]*; do set -- "$@" "$f"; done
-fi
+cap=$1
+shift
 for f do
   [ -f "$f" ] && [ -r "$f" ] || continue
   size=$(($(head -c "$cap" "$f" | wc -c)))
@@ -181,22 +191,18 @@ cat "$f"
 /// Runs a `/bin/sh` script with arguments on a host and gives what it
 /// printed; an error is for the user to read.
 pub type RunScript = Arc<dyn Fn(&str, &[&str]) -> Result<Vec<u8>, String> + Send + Sync>;
-/// The branch of the folder there and its changes from the trunk.
-pub type AskWork = Arc<dyn Fn() -> Result<HostWork, String> + Send + Sync>;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HostWork {
-    pub branch: Option<String>,
-    pub diff: Option<DiffStats>,
-}
-
-/// The sessions of one host, as those who show them ask for them.
+/// A folder on a host, and how to ask that host about the sessions in it.
 #[derive(Clone)]
 pub struct HostSession {
     pub machine: String,
+    /// The folder as the host names it.
+    pub folder: String,
     pub service: Arc<RemoteService>,
+    /// A session id (after the agent it is of) as it may be given to a script
+    /// there, or none.
+    pub check_id: fn(&str, &str) -> Option<String>,
     pub run: RunScript,
-    pub work: AskWork,
 }
 
 /// What has been read of the sessions on hosts.
@@ -228,13 +234,6 @@ struct Session {
     plans_at: Option<(Instant, u64)>,
 }
 
-/// An id as it may be used on a host, or none.
-fn checked(request: &Request) -> Option<(AgentKind, String)> {
-    let kind = request.agent_kind?;
-    let id = validate_remote_session_id(name(kind), request.session_id.as_deref()?)?;
-    Some((kind, id))
-}
-
 fn name(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "claude",
@@ -243,13 +242,6 @@ fn name(kind: AgentKind) -> &'static str {
         AgentKind::Antigravity => "antigravity",
         AgentKind::Vibe => "vibe",
     }
-}
-
-/// The request with its folder as the host names it.
-fn there(request: &Request) -> Request {
-    let folder = hosts::parse_host_path(&request.workspace_path)
-        .map_or(request.workspace_path.as_str(), |(_, folder)| folder);
-    Request { workspace_path: folder.to_owned(), ..request.clone() }
 }
 
 fn take_line(bytes: &mut &[u8]) -> Option<String> {
@@ -279,12 +271,34 @@ fn garbled() -> String {
     "The host's answer about the session could not be read.".to_owned()
 }
 
+fn too_large() -> String {
+    "The session is too large to read from here.".to_owned()
+}
+
 impl HostSession {
+    /// The request with its folder as the host names it.
+    fn there(&self, request: &Request) -> Request {
+        Request { workspace_path: self.folder.clone(), ..request.clone() }
+    }
+
+    /// An id as it may be used on the host, or none.
+    fn checked(&self, request: &Request) -> Option<(AgentKind, String)> {
+        let kind = request.agent_kind?;
+        let id = (self.check_id)(name(kind), request.session_id.as_deref()?)?;
+        Some((kind, id))
+    }
+
+    /// What there is to say without asking the host.
+    pub fn basics(&self, request: &Request) -> Insights {
+        let machine = Machine { hostname: self.machine.clone(), ..Machine::default() };
+        build(&self.there(request), None, None, Vec::new(), None, machine)
+    }
+
     /// What a session there has done, as far as it has been read; the basics
     /// without one. An error if the host could not be asked.
     pub fn insights(&self, request: &Request) -> Result<Insights, String> {
-        let request = there(request);
-        let Some((kind, id)) = checked(&request) else {
+        let request = self.there(request);
+        let Some((kind, id)) = self.checked(&request) else {
             let answer = (self.run)(WHO, &[])?;
             let machine = take_machine(&mut answer.as_slice()).ok_or_else(garbled)?;
             return Ok(build(&request, None, None, Vec::new(), None, machine));
@@ -292,7 +306,8 @@ impl HostSession {
         let session = self.service.session(&self.machine, kind, &id);
         let mut session = session.lock();
         session.read(&self.run, kind, &id, &request, CHUNKS_PER_LOOK)?;
-        session.find_plans(&self.run, kind, &id, &request)?;
+        // Without an answer they are those of the last look, and asked for in the next.
+        let _ = session.find_plans(&self.run, kind, &id, &request);
         let found = !session.path.is_empty();
         let insights = build(
             &request,
@@ -305,7 +320,7 @@ impl HostSession {
         Ok(distrust(insights))
     }
 
-    /// A file there as it was before the session touched it, if the session
+    /// A file there (as the host names it) as it was before the session touched it, if the session
     /// can tell: from Claude's own backup, else by undoing its edits.
     /// `current` reads the file as it is now.
     pub fn session_start(
@@ -314,9 +329,8 @@ impl HostSession {
         file_path: &str,
         current: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        let request = there(request);
-        let file_path = hosts::parse_host_path(file_path).map_or(file_path, |(_, path)| path);
-        let (kind, id) = checked(&request)?;
+        let request = self.there(request);
+        let (kind, id) = self.checked(&request)?;
         let session = self.service.session(&self.machine, kind, &id);
         let mut session = session.lock();
         // Undoing the session's edits needs all of them.
@@ -375,9 +389,9 @@ impl Session {
         chunks: usize,
     ) -> Result<(), String> {
         if kind == AgentKind::Vibe {
-            return self.read_vibe(run, id);
+            return self.read_vibe(run, id, &request.workspace_path);
         }
-        let project = claude_project_dir_name(&request.workspace_path);
+        let project = claude_project(&request.workspace_path);
         let script = format!("{WHO}{TRANSCRIPT}");
         for _ in 0..chunks {
             let (from, cap) = (self.offset.to_string(), CHUNK.to_string());
@@ -388,7 +402,7 @@ impl Session {
             self.machine = Some(machine);
             let path = take_line(&mut rest).ok_or_else(garbled)?;
             if path.is_empty() {
-                self.no_transcript();
+                self.no_transcript(&request.workspace_path);
                 return Ok(());
             }
             let facts = take_line(&mut rest).ok_or_else(garbled)?;
@@ -398,11 +412,24 @@ impl Session {
             let (Some(size), Some(from)) = (number(), number()) else {
                 return Err(garbled());
             };
-            if path != self.path || inode != self.inode || from != self.offset {
+            if from == 0 || inode != self.inode || from != self.offset {
                 if from != 0 {
                     return Err(garbled());
                 }
-                self.restart(path, inode);
+                self.restart(path, inode, &request.workspace_path);
+            } else if path != self.path {
+                // Moved, as Codex does with one it archives.
+                if is_compressed_rollout(&path) != is_compressed_rollout(&self.path) {
+                    self.no_transcript(&request.workspace_path);
+                    continue;
+                }
+                self.path = path;
+            }
+            // It can only be read whole. Nothing more of it is asked for.
+            if is_compressed_rollout(&self.path) && size > MAX_WHOLE as u64 {
+                self.pending = Vec::new();
+                self.offset = size;
+                return Err(too_large());
             }
             self.offset += rest.len() as u64;
             self.pending.extend_from_slice(rest);
@@ -416,15 +443,17 @@ impl Session {
     }
 
     /// Start over: the transcript is another one.
-    fn restart(&mut self, path: String, inode: String) {
+    fn restart(&mut self, path: String, inode: String, folder: &str) {
         let machine = self.machine.take();
         let home = machine.as_ref().map(|machine| PathBuf::from(&machine.home));
-        let acc = Accumulator { home, ..Accumulator::default() };
+        // Relative names are below the folder until the session says where it runs.
+        let mut acc = Accumulator::default();
+        (acc.home, acc.cwd) = (home, Some(folder.to_owned()));
         *self = Session { machine, path, inode, acc, ..Session::default() };
     }
 
-    fn no_transcript(&mut self) {
-        self.restart(String::new(), String::new());
+    fn no_transcript(&mut self, folder: &str) {
+        self.restart(String::new(), String::new(), folder);
         self.caught_up = true;
     }
 
@@ -450,10 +479,6 @@ impl Session {
 
     /// A compressed rollout can only be read whole.
     fn take_in_compressed(&mut self) -> Result<(), String> {
-        if self.pending.len() > MAX_WHOLE {
-            self.pending = Vec::new();
-            return Err("The session's transcript is too large to read here.".to_owned());
-        }
         if !self.caught_up {
             return Ok(());
         }
@@ -462,33 +487,70 @@ impl Session {
             return Ok(());
         }
         let acc = &mut self.acc;
-        (|| {
-            let dir = tempfile::tempdir()?;
-            let file = dir.path().join("rollout.jsonl.zst");
-            std::fs::write(&file, bytes)?;
-            stream::for_each_line(open_rollout(&file)?, Budget::WHOLE, true, |line| {
-                take_record(acc, AgentKind::Codex, line)
+        open_compressed(bytes)
+            .and_then(|text| {
+                stream::for_each_line(text, Budget::WHOLE, true, |line| {
+                    take_record(acc, AgentKind::Codex, line)
+                })
             })
-        })()
-        .map(drop)
-        .map_err(|error: std::io::Error| error.to_string())
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// Vibe rewrites its files, so a changed session is read again whole.
-    fn read_vibe(&mut self, run: &RunScript, id: &str) -> Result<(), String> {
-        let answer = run(&format!("{WHO}{VIBE}"), &[id, &self.inode, &MAX_VIBE.to_string()])?;
-        let mut rest = answer.as_slice();
-        self.machine = Some(take_machine(&mut rest).ok_or_else(garbled)?);
-        let path = take_line(&mut rest).ok_or_else(garbled)?;
-        if path.is_empty() {
-            self.no_transcript();
-            return Ok(());
+    fn read_vibe(&mut self, run: &RunScript, id: &str, folder: &str) -> Result<(), String> {
+        let script = format!("{WHO}{VIBE}");
+        let (cap, most) = (CHUNK.to_string(), MAX_WHOLE.to_string());
+        let mut path = self.path.clone();
+        let mut stamp = None;
+        let mut files: Vec<u8> = Vec::new();
+        loop {
+            let from = files.len().to_string();
+            let answer = run(&script, &[id, &path, &self.inode, &from, &cap, &most])?;
+            let mut rest = answer.as_slice();
+            self.machine = Some(take_machine(&mut rest).ok_or_else(garbled)?);
+            let found = take_line(&mut rest).ok_or_else(garbled)?;
+            if found.is_empty() {
+                match pick_vibe(rest, id) {
+                    // Not twice: it was there a moment ago.
+                    Some(dir) if dir != path => path = dir,
+                    Some(_) => return Err(garbled()),
+                    None => {
+                        self.no_transcript(folder);
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            let seen = take_line(&mut rest).ok_or_else(garbled)?;
+            if stamp.is_none() && found == self.path && seen == self.inode {
+                self.caught_up = true;
+                return Ok(());
+            }
+            if stamp.as_ref().is_some_and(|stamp| *stamp != seen) {
+                // Written to meanwhile: from its start in the next look.
+                self.caught_up = false;
+                return Ok(());
+            }
+            let total = take_line(&mut rest).and_then(|size| size.parse::<usize>().ok());
+            if total.ok_or_else(garbled)? > MAX_WHOLE {
+                return Err(too_large());
+            }
+            (path, stamp) = (found, Some(seen));
+            files.extend_from_slice(rest);
+            if rest.len() < CHUNK {
+                break;
+            }
+            if files.len() > 2 * MAX_WHOLE {
+                return Err(garbled());
+            }
         }
-        let stamp = take_line(&mut rest).ok_or_else(garbled)?;
-        if path == self.path && stamp == self.inode {
-            return Ok(());
-        }
-        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        // For this user alone, whatever the temporary folder and umask are.
+        let mut private = tempfile::Builder::new();
+        #[cfg(unix)]
+        private.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = private.tempdir().map_err(|error| error.to_string())?;
+        let mut rest = files.as_slice();
         while !rest.is_empty() {
             let (name, content) = take_file(&mut rest).ok_or_else(garbled)?;
             let Some(file) = vibe_file(dir.path(), &name) else {
@@ -500,13 +562,16 @@ impl Session {
                 .and_then(|()| std::fs::write(&file, content));
             written.map_err(|error| error.to_string())?;
         }
-        self.restart(path, stamp);
+        self.restart(path, stamp.unwrap_or_default(), folder);
+        if let Some(cwd) = vibe::read_session_meta(dir.path()).cwd.filter(|c| c.starts_with('/')) {
+            self.acc.cwd = Some(cwd);
+        }
         for message in vibe::parse_session_path(dir.path()) {
             ingest_message(&mut self.acc, &SessionMessage::from(&message));
         }
         self.caught_up = true;
         // Counts as read on, for the plans.
-        self.offset = answer.len() as u64;
+        self.offset = files.len() as u64;
         Ok(())
     }
 
@@ -529,38 +594,32 @@ impl Session {
         }
         let home = PathBuf::from(self.machine.as_ref().map_or("/", |m| m.home.as_str()));
         let mut wanted = plan_candidates(&self.acc, kind, &home, &request.workspace_path);
-        // Those named last are the ones being worked on.
-        while wanted.len() > MAX_PLANS {
-            wanted.shift_remove_index(0);
+        if kind == AgentKind::Antigravity && antigravity::is_conversation_id(id) {
+            for path in String::from_utf8_lossy(&run(BRAIN, &[id])?).lines() {
+                let file = Path::new(path);
+                if is_markdown_path(file)
+                    && file.file_stem().and_then(|stem| stem.to_str()).is_some_and(is_plan_stem)
+                {
+                    wanted.entry(path.to_owned()).or_insert(None);
+                }
+            }
         }
-        let brain = if kind == AgentKind::Antigravity && antigravity::is_conversation_id(id) {
-            id
-        } else {
-            ""
-        };
+        // The ones written last; when one without a time was is not known.
+        wanted.sort_by(|_, a, _, b| (b.is_none(), b).cmp(&(a.is_none(), a)));
+        wanted.truncate(MAX_PLANS);
         let mut plans = Vec::new();
-        if !wanted.is_empty() || !brain.is_empty() {
+        if !wanted.is_empty() {
             let cap = (MAX_PLAN_TITLE_BYTES + 1).to_string();
-            let mut args = vec![cap.as_str(), brain];
+            let mut args = vec![cap.as_str()];
             args.extend(wanted.keys().map(String::as_str));
             let answer = run(PLANS, &args)?;
             let mut rest = answer.as_slice();
             while let Some((path, head)) = take_file(&mut rest) {
-                let file = Path::new(&path);
-                let known = wanted.get(&path);
-                let is_plan = is_markdown_path(file)
-                    && file.file_stem().and_then(|stem| stem.to_str()).is_some_and(is_plan_stem);
-                if known.is_none() && !is_plan
-                    || plans.iter().any(|plan: &PlanFile| plan.path == path)
-                {
+                let Some(last_at) = wanted.get(&path).cloned() else {
                     continue;
-                }
+                };
                 let fallback = path.rsplit('/').next().unwrap_or("Plan").to_owned();
-                plans.push(PlanFile {
-                    title: plan_title(head.to_vec(), fallback),
-                    last_at: known.cloned().flatten(),
-                    path,
-                });
+                plans.push(PlanFile { title: plan_title(head.to_vec(), fallback), last_at, path });
             }
         }
         plans.sort_by(|a, b| b.last_at.cmp(&a.last_at));
@@ -568,6 +627,24 @@ impl Session {
         self.plans_at = Some((Instant::now(), self.offset));
         Ok(())
     }
+}
+
+/// Which of the folders a host names is the session's, as
+/// [`vibe::resolve_session_dir`] decides it: by the id its `meta.json` has at
+/// the top, or by its name if that has none.
+fn pick_vibe(mut answer: &[u8], id: &str) -> Option<String> {
+    let short = id.get(..8).unwrap_or(id);
+    while let Some((dir, meta)) = take_file(&mut answer) {
+        let meta = serde_json::from_slice::<Value>(meta).unwrap_or_default();
+        let is_it = match meta.get("session_id").and_then(Value::as_str) {
+            Some(found) => found == id,
+            None => dir.ends_with(&format!("_{id}")) || dir.ends_with(&format!("_{short}")),
+        };
+        if is_it {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 /// Where a session's file named by a host goes below `dir`: only the few
@@ -600,7 +677,13 @@ fn take_record(acc: &mut Accumulator, kind: AgentKind, line: &str) {
         }
         AgentKind::Pi => match pi::parse_line(line) {
             Some(pi::Parsed::Message(message)) => Some(message),
-            _ => None,
+            Some(pi::Parsed::Header(header)) => {
+                if let Some(cwd) = header.cwd.filter(|cwd| cwd.starts_with('/')) {
+                    acc.cwd = Some(cwd);
+                }
+                None
+            }
+            None => None,
         },
         AgentKind::Antigravity => antigravity::parse_line(line),
         AgentKind::Vibe => None,
@@ -631,7 +714,10 @@ fn plan_candidates(
         };
         let path = normalize_path(&path);
         if path.is_absolute() && is_session_plan_file(&claude_plans, &codex_plans, &path) {
-            wanted.entry(path.to_string_lossy().into_owned()).or_insert_with(|| last_at.clone());
+            let known = wanted.entry(path.to_string_lossy().into_owned()).or_insert(None);
+            if *last_at > *known {
+                known.clone_from(last_at);
+            }
         }
     }
     if kind == AgentKind::Claude {
@@ -652,11 +738,18 @@ fn distrust(mut insights: Insights) -> Insights {
     for artifact in &mut insights.artifacts {
         artifact.file_path = None;
     }
-    insights.sources.retain(|source| {
-        source.kind == SourceKind::Search
-            || tempest_core::pr::checks::safe_http_url(&source.target).is_some()
-    });
     insights
+        .sources
+        .retain(|source| source.kind == SourceKind::Search || is_web_address(&source.target));
+    insights
+}
+
+fn is_web_address(address: &str) -> bool {
+    let rest = address.split_once("://").filter(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+    });
+    rest.is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with(['/', '?', '#']))
+        && !address.contains(|c: char| c.is_control())
 }
 
 #[cfg(all(test, unix))]
@@ -697,9 +790,10 @@ mod tests {
             });
             let session = HostSession {
                 machine: "box".into(),
+                folder: "/srv/app".into(),
                 service: Arc::default(),
+                check_id: tempest_core::host_helpers::validate_remote_session_id,
                 run,
-                work: Arc::new(|| Ok(HostWork::default())),
             };
             Self { home, session, sent }
         }
@@ -731,7 +825,7 @@ mod tests {
     }
 
     fn claude_file() -> String {
-        format!(".claude/projects/{}/{ID}.jsonl", claude_project_dir_name("/srv/app"))
+        format!(".claude/projects/{}/{ID}.jsonl", claude_project("/srv/app"))
     }
 
     #[test]
@@ -831,9 +925,9 @@ mod tests {
             let request = request(AgentKind::Claude, ID);
             host.session.session_start(&request, file, || Some("say two\n".into()))
         };
-        assert_eq!(ask("ssh://box/srv/app/a.rs").as_deref(), Some("say one\n"));
-        assert_eq!(ask("ssh://box/srv/app/b.rs").as_deref(), Some("ok\nas it was\n"));
-        assert_eq!(ask("ssh://box/srv/app/c.rs"), None);
+        assert_eq!(ask("/srv/app/a.rs").as_deref(), Some("say one\n"));
+        assert_eq!(ask("/srv/app/b.rs").as_deref(), Some("ok\nas it was\n"));
+        assert_eq!(ask("/srv/app/c.rs"), None);
     }
 
     #[test]
@@ -879,5 +973,124 @@ mod tests {
         for name in ["../a", "/etc/passwd", "journal/../../a", "journal/..", "other.json"] {
             assert_eq!(vibe_file(dir, name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn a_codex_rollout_is_found_by_its_whole_id_and_followed_into_the_archive() {
+        let host = Host::new();
+        let meta = json!({"type": "session_meta", "payload": {"cwd": "/srv/codex"}});
+        let name = format!("rollout-2026-12-01T10-00-00-{ID}.jsonl");
+        let path = host.write(&format!(".codex/sessions/2026/12/01/{name}"), &format!("{meta}\n"));
+        for part in ["2026", "bbbbbbbbbbbb"] {
+            assert_eq!(host.insights(AgentKind::Codex, part).transcript_path, None, "{part}");
+        }
+        assert_eq!(host.insights(AgentKind::Codex, ID).cwd, "/srv/codex");
+        let archive = host.home.path().join(".codex/archived_sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::rename(path, archive.join(&name)).unwrap();
+        let seen = host.insights(AgentKind::Codex, ID);
+        assert_eq!(seen.cwd, "/srv/codex");
+        assert!(seen.transcript_path.unwrap().contains("archived_sessions"));
+    }
+
+    #[test]
+    fn a_compressed_rollout_that_is_too_large_says_so_every_time() {
+        let host = Host::new();
+        let dir = ".codex/sessions/2026/12/01";
+        let path = host.write(&format!("{dir}/rollout-2026-12-01T10-00-00-{ID}.jsonl.zst"), "");
+        std::fs::File::create(path).unwrap().set_len(MAX_WHOLE as u64 + 1).unwrap();
+        let request = request(AgentKind::Codex, ID);
+        for _ in 0..3 {
+            assert_eq!(host.session.insights(&request), Err(too_large()));
+        }
+        assert!(host.sent.load(Ordering::Relaxed) < 2_000, "not sent again");
+    }
+
+    #[test]
+    fn relative_names_are_below_the_folder_the_session_ran_in() {
+        let host = Host::new();
+        let edit = json!({"type": "message", "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "1", "name": "edit",
+             "arguments": {"path": "src/main.rs", "oldText": "a", "newText": "b"}}]}});
+        let pi = host.write("pi/a.jsonl", &format!("{edit}\n"));
+        let files = host.insights(AgentKind::Pi, pi.to_str().unwrap()).files;
+        assert_eq!(files[0].path, "/srv/app/src/main.rs");
+        let header = json!({"type": "session", "cwd": "/srv/pi"});
+        let pi = host.write("pi/b.jsonl", &format!("{header}\n{edit}\n"));
+        let files = host.insights(AgentKind::Pi, pi.to_str().unwrap()).files;
+        assert_eq!(files[0].path, "/srv/pi/src/main.rs");
+    }
+
+    #[test]
+    fn a_vibe_session_is_the_one_whose_own_id_it_is() {
+        let host = Host::new();
+        let line = json!({"role": "user", "content": "hi"});
+        let root = ".vibe/logs/session";
+        let other = json!({"session_id": "other", "related": {"session_id": ID}});
+        host.write(&format!("{root}/session_1_x/meta.json"), &other.to_string());
+        host.write(&format!("{root}/session_1_x/messages.jsonl"), &format!("{line}\n{line}\n"));
+        assert_eq!(host.insights(AgentKind::Vibe, ID).transcript_path, None);
+        let escaped = format!(r#"{{"session_id": "\u0061{}"}}"#, &ID[1..]);
+        host.write(&format!("{root}/session_2_y/meta.json"), &escaped);
+        host.write(&format!("{root}/session_2_y/messages.jsonl"), &format!("{line}\n"));
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+    }
+
+    #[test]
+    fn a_vibe_checkpoint_that_is_no_use_leaves_the_one_before_it() {
+        let host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        let good = json!({"context": {"messages": [{"role": "user", "content": "hello"}]}});
+        host.write(&format!("{root}/generations/0001/checkpoint.json"), &good.to_string());
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        host.write(&format!("{root}/generations/0002/checkpoint.json"), "{}");
+        host.write(&format!("{root}/generations/0003/checkpoint.json"), r#"{"context": {"me"#);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+    }
+
+    #[test]
+    fn a_vibe_session_larger_than_one_answer_is_read_whole_and_a_quick_rewrite_is_seen() {
+        let host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        let long = json!({"role": "user", "content": "x".repeat(CHUNK / 2)}).to_string();
+        let path = host.write(&format!("{root}/messages.jsonl"), &format!("{long}\n").repeat(5));
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 5);
+        let (user, none) = (r#"{"role":"user","content":"a"}"#, r#"{"role":"none","content":"a"}"#);
+        for (text, turns) in [(user, 1), (none, 0), (user, 1)] {
+            std::fs::write(&path, format!("{text}\n")).unwrap();
+            assert_eq!(host.insights(AgentKind::Vibe, ID).turns, turns);
+        }
+    }
+
+    #[test]
+    fn the_plans_worked_on_last_are_kept_and_only_plans_are_sent() {
+        let host = Host::new();
+        let write = |path: &Path, minute: usize| {
+            let at = format!("2026-12-01T10:{minute:02}:00Z");
+            let input = json!({"file_path": path, "content": "x"});
+            let record = json!({"type": "assistant", "timestamp": at, "message": {"content": [
+                {"type": "tool_use", "id": at, "name": "Write", "input": input}]}});
+            format!("{record}\n")
+        };
+        let plans: Vec<PathBuf> = (1..=MAX_PLANS + 1)
+            .map(|n| host.write(&format!("work/docs/plans/plan-{n:02}.md"), "# P\n"))
+            .collect();
+        let mut text: String = plans.iter().enumerate().map(|(n, p)| write(p, n)).collect();
+        text += &write(&plans[0], 59);
+        host.write(&claude_file(), &text);
+        let seen = host.insights(AgentKind::Claude, ID).plans;
+        assert_eq!(seen.len(), MAX_PLANS);
+        assert_eq!(Path::new(&seen[0].path), plans[0]);
+        assert!(!seen.iter().any(|plan| Path::new(&plan.path) == plans[1]));
+
+        let brain = format!(".gemini/antigravity-cli/brain/{ID}");
+        host.write(
+            &format!("{brain}/.system_generated/logs/transcript.jsonl"),
+            &format!("{}\n", json!({"type": "USER_INPUT", "content": "hi"})),
+        );
+        host.write(&format!("{brain}/implementation_plan.md"), "# Do it\n");
+        host.write(&format!("{brain}/plan.m4a"), &"secret".repeat(500));
+        assert_eq!(host.insights(AgentKind::Antigravity, ID).plans.len(), 1);
+        assert!(host.sent.load(Ordering::Relaxed) < 1_000);
     }
 }

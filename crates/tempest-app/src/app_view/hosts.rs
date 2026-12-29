@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ use tempest_core::agents::{
 use tempest_core::config::{McpToolConfig, PathResolver};
 use tempest_core::host_helpers::{
     HostHelpersStatus, describe_install_source, helpers_cache_dir, resolve_helper_binaries,
+    validate_remote_session_id,
 };
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees;
@@ -39,6 +41,7 @@ use tempest_core::placement::{
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
+use tempest_history::HostSession;
 use tempest_term::hosted::{OpenSpec, SessionHost};
 use tempest_term::{TermSize, TerminalEvent};
 
@@ -48,6 +51,7 @@ use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::host_repos::{BoundHcRunner, HcRunner};
 use super::{AppView, TerminalView, TerminalViewEvent};
+use crate::session_panel::{HostWork, PanelHost};
 use crate::{host_fs, theme};
 
 /// UI state of `tempest` and `tempest-hook` helper binaries on one SSH host.
@@ -201,6 +205,31 @@ fn add_failure(error: &tempest_hc::HcError, target: &str) -> (String, bool) {
 }
 
 impl AppCore {
+    /// The sessions in a worktree on a host, and how to ask that host.
+    pub(super) fn host_session(&self, worktree: &str) -> Option<HostSession> {
+        let (machine, folder) = hosts::parse_host_path(worktree)?;
+        let files = host_fs::HostFs::new(self.host.as_ref()?.client().clone(), machine);
+        Some(HostSession {
+            machine: machine.to_owned(),
+            folder: folder.to_owned(),
+            service: self.remote_insights.clone(),
+            check_id: validate_remote_session_id,
+            run: Arc::new(move |script, args| files.run_script(script, args)),
+        })
+    }
+
+    /// What the Session panel asks about a worktree on a host.
+    pub(super) fn panel_host(&self, worktree: &str) -> Option<PanelHost> {
+        let session = self.host_session(worktree)?;
+        let client = self.host.as_ref()?.client().clone();
+        let git = host_fs::RemoteGit::new(client, &session.machine, &session.folder);
+        let work = move || {
+            let (branch, diff) = git.branch_and_changes()?;
+            Ok(HostWork { branch, diff })
+        };
+        Some(PanelHost { session, work: Arc::new(work) })
+    }
+
     /// Take a host for one that said it runs Linux, whatever it does run.
     #[cfg(test)]
     pub(super) fn pretend_linux(&mut self, machine: &str, home: &str) {

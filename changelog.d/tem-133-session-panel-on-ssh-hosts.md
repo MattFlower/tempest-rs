@@ -6,4 +6,5 @@
   its context window is, its ticket and plans, the files it changed, what it
   looked up, the folder's branch and changes, and its pull requests with their
   checks and watch options. Clicking a changed file opens it from the host with
-  the session's changes marked. Nothing needs to be installed on the host.
+  the session's changes marked. Nothing needs to be installed on the host. Hosts
+  that run Windows are not supported yet.

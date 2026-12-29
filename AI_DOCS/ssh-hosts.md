@@ -891,23 +891,27 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
 
 ## The Session panel for a host folder
 
-`tempest_history::insights::remote` reads a session where it is; the panel
+`tempest-history/src/remote.rs` reads a session where it is; the panel
 (`tempest-panels/src/session_panel.rs`) and the editor's session change marks
-get it as a `HostSession` from `AppCore::host_session`.
+get it as a `HostSession` from `AppCore::host_session` (`app_view/hosts.rs`).
 
 - **The transcript stays on the host.** One `/bin/sh` script per look
   (`TRANSCRIPT`; `VIBE` for Mistral Vibe's folder of files) finds it, and sends
   the bytes from the offset already read. They are taken in as they come and
   only what was gathered is kept, in memory: nothing is written to this Mac
-  but a temporary copy of a compressed Codex rollout or a Vibe session while
-  it is parsed. Another inode, or a shorter file, is read from its start. A
+  but a copy of a Vibe session, in a temporary folder for this user alone,
+  while it is parsed. Another inode, or a shorter file, is read from its start. A
   look reads 16 MB at most (`CHUNKS_PER_LOOK`), a long transcript over several.
+  A compressed rollout and a Vibe session are read whole, up to 64 MB.
   No helpers are needed there.
 - **One question at a time** (`host_asked`): a host slower than the 3 s polling
   would otherwise have every answer thrown away as out of date. Nothing is
   asked while the panel is hidden or covered (`SessionPanel::hide`).
 - **Branch and changes** are asked for every 15 s (`RemoteGit::branch_and_changes`),
-  since the sidebar has only times for a host's worktrees.
+  since the sidebar has only times for a host's worktrees. They and the
+  transcript are read apart: one failing takes nothing from the other, nor
+  from what was read before. `linguist-generated` in a `.gitattributes` is not
+  looked at, so the totals can differ from a worktree's here.
 - **Out of reach**: the reason is shown above what was last read, which stays.
 - **Not trusted with this Mac**: session ids are validated again before they
   are given to a script; a path in a transcript becomes `ssh://<machine>/…`
@@ -916,7 +920,8 @@ get it as a `HostSession` from `AppCore::host_session`.
   they are `http(s)` (`distrust`).
 - **Change marks** of a file the session changed come from Claude's backup on
   the host or from undoing the session's edits, else from the last commit.
-- Not there: the change reviews run on the host, plans in the Markdown viewer
+- Not there: hosts that run Windows (the panel says so: `HostFs` and
+  `RemoteGit` are POSIX only), the change reviews run on the host, plans in the Markdown viewer
   (they open in the editor), and finding pull requests in transcripts of
   sessions that are not in front (`discover_session_prs`; the branch is still
   matched).

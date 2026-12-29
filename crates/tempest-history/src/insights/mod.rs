@@ -6,7 +6,6 @@
 pub mod baseline;
 pub mod claude;
 pub mod codex;
-pub mod remote;
 pub mod service;
 
 use std::path::{Component, Path, PathBuf};

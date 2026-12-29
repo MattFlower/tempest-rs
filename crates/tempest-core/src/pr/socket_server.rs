@@ -20,6 +20,9 @@ const MAX_ACTIVE_HANDSHAKES: usize = 32;
 const MAX_SSE_CLIENTS_PER_WORKSPACE: usize = 16;
 const MAX_TOTAL_SSE_CLIENTS: usize = 128;
 const MAX_PENDING_EVENTS_PER_WORKSPACE: usize = 256;
+/// What waited for a client when it connected, and as many again that come
+/// while it is sent those.
+const MAX_QUEUED_EVENTS_PER_CLIENT: usize = 2 * MAX_PENDING_EVENTS_PER_WORKSPACE;
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -295,19 +298,62 @@ fn read_http_request<R: Read>(mut reader: R) -> Option<HttpRequest> {
 /// monitor, or `false` if the workspace is not actively monitored.
 type DraftCallback = Arc<dyn Fn(String, DraftPostBody) -> bool + Send + Sync>;
 
+/// An event for a workspace's clients, shared by those it is queued for.
+#[cfg(unix)]
+struct SseEvent {
+    /// Its place in the order the events were sent in.
+    seq: u64,
+    frame: String,
+    /// Whether a client has got it. Read and written under the registry's lock.
+    delivered: AtomicBool,
+}
+
+#[cfg(unix)]
+type SseQueue = VecDeque<Arc<SseEvent>>;
+
+/// Add `events` to `queue` in the order they were sent in, and keep the newest
+/// `limit`.
+#[cfg(unix)]
+fn enqueue(queue: &mut SseQueue, events: impl IntoIterator<Item = Arc<SseEvent>>, limit: usize) {
+    queue.extend(events);
+    queue.make_contiguous().sort_by_key(|event| event.seq);
+    queue.drain(..queue.len().saturating_sub(limit));
+}
+
+/// A subscriber, registered from before it is sent anything until it is gone.
 #[cfg(unix)]
 struct SseClient {
     id: u64,
-    stream: std::os::unix::net::UnixStream,
+    stream: Arc<std::os::unix::net::UnixStream>,
+    /// Whether a thread is writing to `stream`. No other thread may, and that
+    /// one goes on until it finds `queue` empty.
+    has_writer: bool,
+    /// The event being written.
+    sending: Option<Arc<SseEvent>>,
+    /// The events to write after it.
+    queue: SseQueue,
+}
+
+#[cfg(unix)]
+impl SseClient {
+    fn is_idle(&self) -> bool {
+        !self.has_writer && self.queue.is_empty()
+    }
+
+    fn is_yet_to_get(&self, event: &SseEvent) -> bool {
+        self.sending.iter().chain(&self.queue).any(|own| own.seq == event.seq)
+    }
 }
 
 #[cfg(unix)]
 #[derive(Default)]
 struct SseRegistry {
     clients: HashMap<String, Vec<SseClient>>,
-    /// Events queued for workspaces that had no live SSE subscriber at poll time,
-    /// replayed as soon as a subscriber connects.
-    pending: HashMap<String, VecDeque<(String, String)>>,
+    /// Events for workspaces that have no client, for the next one to connect.
+    /// A workspace that has clients has none here: what one of them was not
+    /// sent goes to another.
+    pending: HashMap<String, SseQueue>,
+    last_seq: u64,
 }
 
 #[cfg(unix)]
@@ -316,50 +362,112 @@ impl SseRegistry {
         self.clients.values().map(Vec::len).sum()
     }
 
+    /// Forget clients whose other end has closed. One that has events left is
+    /// for the thread that writes them to remove, which passes them on.
     fn reap_closed(&mut self) {
         self.clients.retain(|_, list| {
             list.retain(|client| {
-                let alive = is_stream_alive(&client.stream);
-                if !alive {
-                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
-                }
-                alive
-            });
-            !list.is_empty()
-        });
-    }
-
-    fn push_pending(&mut self, workspace: &str, event: String, data: String) {
-        let queue = self.pending.entry(workspace.to_owned()).or_default();
-        while queue.len() >= MAX_PENDING_EVENTS_PER_WORKSPACE {
-            queue.pop_front();
-        }
-        queue.push_back((event, data));
-    }
-
-    /// Put events that a subscriber did not get back in front of those that
-    /// were queued since.
-    fn requeue_unsent(&mut self, workspace: &str, mut unsent: VecDeque<(String, String)>) {
-        let queue = self.pending.entry(workspace.to_owned()).or_default();
-        unsent.append(queue);
-        while unsent.len() > MAX_PENDING_EVENTS_PER_WORKSPACE {
-            unsent.pop_front();
-        }
-        *queue = unsent;
-    }
-
-    fn remove_clients(&mut self, workspace: &str, ids: &[u64]) {
-        if let Some(list) = self.clients.get_mut(workspace) {
-            list.retain(|client| {
-                let keep = !ids.contains(&client.id);
+                let keep = !client.is_idle() || is_stream_alive(&client.stream);
                 if !keep {
                     let _ = client.stream.shutdown(std::net::Shutdown::Both);
                 }
                 keep
             });
-            if list.is_empty() {
-                self.clients.remove(workspace);
+            !list.is_empty()
+        });
+    }
+
+    /// Register a client along with the events that waited for one, unless
+    /// there are too many. The caller is its writer, see [`write_queued`].
+    fn add_client(
+        &mut self,
+        workspace: &str,
+        id: u64,
+        stream: &Arc<std::os::unix::net::UnixStream>,
+    ) -> bool {
+        self.reap_closed();
+        if self.clients.get(workspace).map_or(0, Vec::len) >= MAX_SSE_CLIENTS_PER_WORKSPACE
+            || self.total_clients() >= MAX_TOTAL_SSE_CLIENTS
+        {
+            return false;
+        }
+        let queue = self.pending.remove(workspace).unwrap_or_default();
+        self.clients.entry(workspace.to_owned()).or_default().push(SseClient {
+            id,
+            stream: stream.clone(),
+            has_writer: true,
+            sending: None,
+            queue,
+        });
+        true
+    }
+
+    /// Queue an event for every client of `workspace`, or for the next one to
+    /// connect. [`deliver_queued`] then sends it.
+    fn queue_event(&mut self, workspace: &str, frame: String) {
+        self.reap_closed();
+        self.last_seq += 1;
+        let event =
+            Arc::new(SseEvent { seq: self.last_seq, frame, delivered: AtomicBool::new(false) });
+        match self.clients.get_mut(workspace) {
+            Some(list) => {
+                for client in list {
+                    enqueue(&mut client.queue, [event.clone()], MAX_QUEUED_EVENTS_PER_CLIENT);
+                }
             }
+            None => self.add_pending(workspace, [event]),
+        }
+    }
+
+    fn add_pending(&mut self, workspace: &str, events: impl IntoIterator<Item = Arc<SseEvent>>) {
+        let queue = self.pending.entry(workspace.to_owned()).or_default();
+        enqueue(queue, events, MAX_PENDING_EVENTS_PER_WORKSPACE);
+    }
+
+    /// A client that has events queued and no thread writing them. The caller
+    /// becomes its writer, see [`write_queued`].
+    fn claim_client(
+        &mut self,
+        workspace: &str,
+    ) -> Option<(u64, Arc<std::os::unix::net::UnixStream>)> {
+        let list = self.clients.get_mut(workspace)?;
+        let client = list.iter_mut().find(|c| !c.has_writer && !c.queue.is_empty())?;
+        client.has_writer = true;
+        Some((client.id, client.stream.clone()))
+    }
+
+    /// For a client's writer, once it has written the event it had: the next
+    /// one. With none left the client has no writer any more. Also `None` when
+    /// the client was removed meanwhile.
+    fn next_event(&mut self, workspace: &str, id: u64) -> Option<Arc<SseEvent>> {
+        let client = self.clients.get_mut(workspace)?.iter_mut().find(|c| c.id == id)?;
+        if let Some(sent) = client.sending.take() {
+            sent.delivered.store(true, Ordering::Relaxed);
+        }
+        client.sending = client.queue.pop_front();
+        client.has_writer = client.sending.is_some();
+        client.sending.clone()
+    }
+
+    /// Remove a client that could not be written to. Events that nobody else
+    /// got or is about to get go to another client of the workspace, which
+    /// [`deliver_queued`] then sends them, or wait for the next to connect.
+    fn remove_client(&mut self, workspace: &str, id: u64) {
+        let Some(list) = self.clients.get_mut(workspace) else { return };
+        let Some(index) = list.iter().position(|c| c.id == id) else { return };
+        let gone = list.remove(index);
+        let _ = gone.stream.shutdown(std::net::Shutdown::Both);
+        let mut unsent: Vec<_> = gone.sending.into_iter().chain(gone.queue).collect();
+        unsent.retain(|event| {
+            !event.delivered.load(Ordering::Relaxed) && !list.iter().any(|c| c.is_yet_to_get(event))
+        });
+        if let Some(other) = list.first_mut() {
+            enqueue(&mut other.queue, unsent, MAX_QUEUED_EVENTS_PER_CLIENT);
+            return;
+        }
+        self.clients.remove(workspace);
+        if !unsent.is_empty() {
+            self.add_pending(workspace, unsent);
         }
     }
 }
@@ -508,57 +616,16 @@ impl PrSocketServer {
     }
 
     /// Push a Server-Sent Event to all connected clients for `workspace`.
-    /// Never holds the SSE registry mutex across socket writes. If no live
-    /// client receives the event, buffers it for replay to the next client that
-    /// subscribes for `workspace`, or to one that is subscribing just now.
+    /// Never holds the SSE registry mutex across socket writes. A client that
+    /// another thread is writing to, such as one still being sent what waited
+    /// for it, gets the event from that thread. If no client receives it, it is
+    /// buffered for the next one that subscribes for `workspace`.
     pub fn send_event(&self, workspace: &str, event: &str, data: &str) {
         #[cfg(unix)]
         {
-            let message = format_sse(event, data);
-            let bytes = message.as_bytes();
-
-            let mut failed_ids: Vec<u64> = Vec::new();
-            loop {
-                // Clone streams under the lock so no lock is held during blocking writes.
-                let targets: Vec<(u64, std::os::unix::net::UnixStream)> = {
-                    let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.remove_clients(workspace, &failed_ids);
-                    guard.reap_closed();
-                    let targets: Vec<_> = guard
-                        .clients
-                        .get(workspace)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| c.stream.try_clone().ok().map(|s| (c.id, s)))
-                        .collect();
-                    if targets.is_empty() {
-                        // Under the lock that found no client: one that registers
-                        // after this looks at what is queued first.
-                        guard.push_pending(workspace, event.to_owned(), data.to_owned());
-                        return;
-                    }
-                    targets
-                };
-
-                failed_ids.clear();
-                let mut delivered = false;
-                for (id, mut stream) in targets {
-                    if stream.write_all(bytes).is_ok() && stream.flush().is_ok() {
-                        delivered = true;
-                    } else {
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                        failed_ids.push(id);
-                    }
-                }
-                if delivered {
-                    if !failed_ids.is_empty() {
-                        let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.remove_clients(workspace, &failed_ids);
-                    }
-                    return;
-                }
-                // Nobody got it. Look again, for a client that registered meanwhile.
-            }
+            let frame = format_sse(event, data);
+            self.sse.lock().unwrap_or_else(|e| e.into_inner()).queue_event(workspace, frame);
+            deliver_queued(&self.sse, workspace);
         }
         #[cfg(not(unix))]
         let _ = (workspace, event, data);
@@ -582,7 +649,8 @@ impl PrSocketServer {
         let _ = workspace;
     }
 
-    /// True if at least one live SSE client is registered for `workspace`.
+    /// True if at least one SSE client is connected for `workspace`, also when it
+    /// is still being sent what waited for it.
     pub fn has_clients(&self, workspace: &str) -> bool {
         #[cfg(unix)]
         {
@@ -644,6 +712,38 @@ fn close_all_sse_clients(sse: &SseState) {
     };
     for client in drained {
         let _ = client.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Write a client what is queued for it, until nothing is left or it is gone.
+/// For the thread that is its writer: see [`SseClient::has_writer`]. Follow with
+/// [`deliver_queued`], for events that a client that is gone leaves to another.
+#[cfg(unix)]
+fn write_queued(
+    sse: &SseState,
+    workspace: &str,
+    id: u64,
+    mut stream: &std::os::unix::net::UnixStream,
+) {
+    loop {
+        // The lock is let go of at the end of this statement, before the write.
+        let next = sse.lock().unwrap_or_else(|e| e.into_inner()).next_event(workspace, id);
+        let Some(event) = next else { return };
+        if stream.write_all(event.frame.as_bytes()).is_err() || stream.flush().is_err() {
+            sse.lock().unwrap_or_else(|e| e.into_inner()).remove_client(workspace, id);
+            return;
+        }
+    }
+}
+
+/// Write the clients of `workspace` what is queued for them, but for those that
+/// another thread is writing to: that one goes on until nothing is queued.
+#[cfg(unix)]
+fn deliver_queued(sse: &SseState, workspace: &str) {
+    loop {
+        let claimed = sse.lock().unwrap_or_else(|e| e.into_inner()).claim_client(workspace);
+        let Some((id, stream)) = claimed else { return };
+        write_queued(sse, workspace, id, &stream);
     }
 }
 
@@ -786,50 +886,27 @@ fn handle_connection(
 
     match req.method.as_str() {
         "GET" if route_action(&req.path).is_none_or(|a| a == "events") => {
-            // Reap dead descriptors and enforce subscriber caps before registering.
-            let has_room = {
-                let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
-                guard.reap_closed();
-                let ws_count = guard.clients.get(&workspace).map_or(0, Vec::len);
-                ws_count < MAX_SSE_CLIENTS_PER_WORKSPACE
-                    && guard.total_clients() < MAX_TOTAL_SSE_CLIENTS
-            };
-            if !has_room {
-                let _ = stream.write_all(&service_unavailable_response());
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            // Registered before anything is written to it, so that it counts
+            // towards the caps and is queued what is sent from here on.
+            let stream = Arc::new(stream);
+            let added = sse
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .add_client(&workspace, client_id, &stream);
+            let mut writer = &*stream;
+            if !added {
+                let _ = writer.write_all(&service_unavailable_response());
+                let _ = writer.shutdown(std::net::Shutdown::Both);
                 return;
             }
 
-            if stream.write_all(&sse_headers_response()).is_err() || stream.flush().is_err() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                return;
+            if writer.write_all(&sse_headers_response()).is_ok() && writer.flush().is_ok() {
+                // Any review comments that arrived before it connected come first.
+                write_queued(sse, &workspace, client_id, writer);
+            } else {
+                sse.lock().unwrap_or_else(|e| e.into_inner()).remove_client(&workspace, client_id);
             }
-
-            // Replay any review comments that arrived before this subscriber
-            // connected. More may be queued during the replay, so it is
-            // registered only under a lock that finds none left.
-            loop {
-                let mut queued = {
-                    let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(queued) = guard.pending.remove(&workspace) else {
-                        let client = SseClient { id: client_id, stream };
-                        guard.clients.entry(workspace).or_default().push(client);
-                        return;
-                    };
-                    queued
-                };
-                while let Some((ev, data)) = queued.pop_front() {
-                    let frame = format_sse(&ev, &data);
-                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                        // Put the unsent event and remaining ones back for the next subscriber.
-                        queued.push_front((ev, data));
-                        let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.requeue_unsent(&workspace, queued);
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                        return;
-                    }
-                }
-            }
+            deliver_queued(sse, &workspace);
         }
         "POST" if route_action(&req.path).is_none_or(|a| a == "draft") => {
             let Some(body) = req.body else {
@@ -1190,7 +1267,6 @@ mod tests {
         wait_until("the queued event is taken", || {
             !server.sse.lock().unwrap().pending.contains_key(workspace)
         });
-        assert!(!server.has_clients(workspace));
         server.send_event(workspace, "new_comment", "second");
         server.send_event(workspace, "new_comment", "third");
 
@@ -1200,7 +1276,9 @@ mod tests {
         assert_eq!(next_event(&mut reader).unwrap(), "third");
 
         // From here on it is sent events as they come.
-        wait_until("the subscriber is registered", || server.has_clients(workspace));
+        wait_until("nothing is queued for the subscriber", || {
+            server.sse.lock().unwrap().clients[workspace][0].is_idle()
+        });
         server.send_event(workspace, "new_comment", "fourth");
         assert_eq!(next_event(&mut reader).unwrap(), "fourth");
         server.stop_and_wait();
@@ -1265,6 +1343,155 @@ mod tests {
         assert!(next_event(&mut reader).unwrap() == first);
         assert_eq!(next_event(&mut reader).unwrap(), "second");
         assert_eq!(next_event(&mut reader).unwrap(), "third");
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn events_a_subscriber_did_not_stay_for_reach_one_that_is_connected_already() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        let first = "1".repeat(TOO_LARGE_TO_BUFFER);
+        server.send_event(workspace, "new_comment", &first);
+        server.send_event(workspace, "new_comment", "second");
+        let leaving = subscribe(&sock_path, workspace);
+        wait_until("the queued events are taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        let mut staying = subscribe(&sock_path, workspace);
+        read_headers(&mut staying);
+        server.send_event(workspace, "new_comment", "third");
+        assert_eq!(next_event(&mut staying).unwrap(), "third");
+        drop(leaving);
+
+        // Not the third again, though the one that left was not sent it.
+        assert!(next_event(&mut staying).unwrap() == first);
+        assert_eq!(next_event(&mut staying).unwrap(), "second");
+        server.send_event(workspace, "new_comment", "fourth");
+        assert_eq!(next_event(&mut staying).unwrap(), "fourth");
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn an_event_reaches_every_subscriber_once_also_one_still_being_sent_queued_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        let first = "1".repeat(TOO_LARGE_TO_BUFFER);
+        server.send_event(workspace, "new_comment", &first);
+        let mut replaying = subscribe(&sock_path, workspace);
+        wait_until("the queued event is taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        let mut other = subscribe(&sock_path, workspace);
+        read_headers(&mut other);
+
+        // The one that does not read yet holds up neither this nor the other.
+        server.send_event(workspace, "new_comment", "second");
+        assert_eq!(next_event(&mut other).unwrap(), "second");
+
+        read_headers(&mut replaying);
+        assert!(next_event(&mut replaying).unwrap() == first);
+        assert_eq!(next_event(&mut replaying).unwrap(), "second");
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn a_subscriber_still_being_sent_queued_events_counts_towards_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        server.send_event(workspace, "new_comment", &"1".repeat(TOO_LARGE_TO_BUFFER));
+        let _replaying = subscribe(&sock_path, workspace);
+        wait_until("the queued event is taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+
+        let mut others = Vec::new();
+        let statuses: Vec<String> = (0..MAX_SSE_CLIENTS_PER_WORKSPACE)
+            .map(|_| {
+                let mut reader = subscribe(&sock_path, workspace);
+                let mut status = String::new();
+                reader.read_line(&mut status).unwrap();
+                others.push(reader);
+                status
+            })
+            .collect();
+        let (refused, accepted) = statuses.split_last().unwrap();
+        assert!(accepted.iter().all(|s| s == "HTTP/1.1 200 OK\r\n"), "{statuses:?}");
+        assert!(refused.starts_with("HTTP/1.1 503 "), "{statuses:?}");
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn the_newest_events_are_kept_in_order_when_two_subscribers_go_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        // One more than is kept, the first and the last too large to buffer.
+        let last = MAX_PENDING_EVENTS_PER_WORKSPACE + 1;
+        let data = |n: usize| {
+            let padding = if n == 1 || n == last { TOO_LARGE_TO_BUFFER } else { 0 };
+            format!("{n}{}", " ".repeat(padding))
+        };
+        (1..last).for_each(|n| server.send_event(workspace, "new_comment", &data(n)));
+        let first_leaving = subscribe(&sock_path, workspace);
+        wait_until("the queued events are taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        server.send_event(workspace, "new_comment", &data(last));
+        let mut second_leaving = subscribe(&sock_path, workspace);
+        read_headers(&mut second_leaving);
+
+        drop(first_leaving);
+        // It is being sent an event, and does not read the rest of it.
+        let mut line = String::new();
+        second_leaving.read_line(&mut line).unwrap();
+        assert_eq!(line, "event: new_comment\n");
+        std::thread::sleep(Duration::from_millis(500));
+        drop(second_leaving);
+        wait_until("the unsent events are queued again", || {
+            server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        std::thread::sleep(Duration::from_millis(500));
+
+        let mut reader = subscribe(&sock_path, workspace);
+        read_headers(&mut reader);
+        for n in 2..=last {
+            assert!(next_event(&mut reader).unwrap() == data(n), "event {n} is missing");
+        }
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn events_being_sent_when_the_workspace_is_cleared_are_not_queued_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        server.send_event(workspace, "new_comment", &"1".repeat(TOO_LARGE_TO_BUFFER));
+        server.send_event(workspace, "new_comment", "second");
+        let leaving = subscribe(&sock_path, workspace);
+        wait_until("the queued events are taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        server.clear_workspace(workspace);
+        assert!(!server.has_clients(workspace));
+        drop(leaving);
+        // Each connection's thread holds the registry. Without one there are
+        // the server's own and the two of its accept thread.
+        wait_until("the connection is done with", || Arc::strong_count(&server.sse) == 3);
+
+        assert!(server.sse.lock().unwrap().pending.is_empty());
         server.stop_and_wait();
     }
 

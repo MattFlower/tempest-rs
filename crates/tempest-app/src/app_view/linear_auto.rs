@@ -8406,6 +8406,18 @@ mod tests {
         assert!(path.starts_with("ssh://box/"), "{path}");
     }
 
+    /// Have the host whose home folder is `home` not answer when it is asked what
+    /// it runs, until the file returned is removed.
+    fn keep_from_saying_what_it_runs(home: &str) -> std::path::PathBuf {
+        // Asked for its version, it ends the shell that asks what the host runs.
+        let helper = Path::new(home).join(".local/share/tempest/bin/tempest");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "#!/bin/sh\nkill -9 $(ps -o ppid= -p $PPID)\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&helper, mode).unwrap();
+        helper
+    }
+
     #[gpui_kit::test]
     fn a_waiting_ticket_names_the_hosts_that_did_not_say_what_they_run(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
@@ -8414,12 +8426,7 @@ mod tests {
         };
         let _vps = host.add_machine("vps");
         let (fake, repo) = connect(&view, cx);
-        // Asked for its version, it ends the shell that asks what the host runs.
-        let helper = Path::new(&home).join(".local/share/tempest/bin/tempest");
-        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        std::fs::write(&helper, "#!/bin/sh\nkill -9 $(ps -o ppid= -p $PPID)\n").unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&helper, mode).unwrap();
+        let helper = keep_from_saying_what_it_runs(&home);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.machines = host.client.machines().unwrap();
@@ -8466,9 +8473,10 @@ mod tests {
         use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
 
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, _home)) = linux_host("nl", &scratch, &view, cx) else {
+        let Some((host, home)) = linux_host("nl", &scratch, &view, cx) else {
             return;
         };
+        keep_from_saying_what_it_runs(&home);
         let (_fake, repo) = connect(&view, cx);
         // The hosts, where herdr-core's first and second answer to which there are
         // are these, and how often it was asked.
@@ -8531,6 +8539,7 @@ mod tests {
         );
         let not_said = "herdr-core did not say which hosts are connected";
         let none_will_do = "no connected Linux host takes new worktrees (Settings → SSH Hosts)";
+        let no_system = "box did not say which operating system it runs";
         let mac = (("me@mac".to_owned(), "m1".to_owned()), HostOs::MacOs);
         // Asked for once to see which hosts there are, and again to see which
         // machine the name of each leads to.
@@ -8554,6 +8563,13 @@ mod tests {
             // It is said that this one is not connected.
             ([Some(BOX_UNREACHABLE), None], none_will_do),
             ([Some(NOBODY), None], none_will_do),
+            // The second answer is read as the first is. The host is asked what it
+            // runs only if it is still said to be connected.
+            ([None, None], no_system),
+            ([None, Some(BOX_STATELESS)], not_said),
+            ([None, Some(BOX_IN_A_NEW_STATE)], not_said),
+            ([None, Some(BOX_UNREACHABLE)], none_will_do),
+            ([None, Some(NOBODY)], none_will_do),
         ] {
             let (hosts, asked) = hosts_told(answers, &mac, cx);
             asked.store(0, Ordering::Relaxed);

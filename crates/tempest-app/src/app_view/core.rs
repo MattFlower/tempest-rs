@@ -7,7 +7,7 @@
 //! duplicating background timers, watchers, sockets, or file writers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -95,8 +95,40 @@ pub(super) enum SidebarInfoUpdate {
         created_at_ms: Option<i64>,
         last_modified_at_ms: Option<i64>,
     },
-    /// Where the worktree's branch is pushed to.
-    PushTarget(PushTarget),
+    /// The worktree's branch and where it is pushed to.
+    PushedBranch(PushedBranch),
+}
+
+/// The branch a worktree's work is on, and where it is pushed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PushedBranch {
+    /// In Jujutsu the bookmark of the change before when the current one is empty
+    /// and has none, as after `jj new`: a pull request is opened from that one.
+    pub(super) name: Option<String>,
+    pub(super) to: PushTarget,
+}
+
+impl PushedBranch {
+    const UNREAD: Self = Self { name: None, to: PushTarget::Unread };
+
+    pub(super) fn read(
+        tools: &tempest_core::pr::Tools,
+        folder: &Path,
+        shown: Option<&str>,
+    ) -> Self {
+        let name = shown.map(str::to_owned).or_else(|| {
+            let is_jj = folder.join(".jj").is_dir();
+            is_jj
+                .then(|| {
+                    tempest_core::pr::current_head(tools, folder, tempest_core::types::VcsType::Jj)
+                })
+                .flatten()
+        });
+        let to = name.as_deref().map_or(PushTarget::Unread, |branch| {
+            tempest_core::pr::review::push_target(tools, folder, branch)
+        });
+        Self { name, to }
+    }
 }
 
 /// What `targets` have to say of each worktree, and of the repositories its
@@ -113,15 +145,12 @@ fn read_sidebar_targets(
             let (created_at_ms, last_modified_at_ms) = target.timestamps();
             let entry = SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms };
             infos.push((path.clone(), entry));
-            infos.push((path, SidebarInfoUpdate::PushTarget(PushTarget::Unread)));
+            infos.push((path, SidebarInfoUpdate::PushedBranch(PushedBranch::UNREAD)));
             continue;
         };
-        let folder = std::path::Path::new(&path);
-        let target = info.bookmark_name.as_deref().map_or(PushTarget::Unread, |branch| {
-            tempest_core::pr::review::push_target(tools, folder, branch)
-        });
+        let branch = PushedBranch::read(tools, Path::new(&path), info.bookmark_name.as_deref());
         infos.push((path.clone(), SidebarInfoUpdate::Full(info)));
-        infos.push((path, SidebarInfoUpdate::PushTarget(target)));
+        infos.push((path, SidebarInfoUpdate::PushedBranch(branch)));
     }
     infos
 }
@@ -502,9 +531,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
-    /// Where each worktree's branch is pushed to, by the worktree's path: read
-    /// with the branches in `sidebar_info`.
-    pub(super) push_targets: HashMap<String, PushTarget>,
+    /// Each worktree's branch and where it is pushed to, by the worktree's path:
+    /// read with `sidebar_info`.
+    pub(super) pushed_branches: HashMap<String, PushedBranch>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -1240,7 +1269,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
-            push_targets: HashMap::new(),
+            pushed_branches: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -4565,8 +4594,8 @@ impl AppCore {
         };
         for (path, entry) in infos {
             let entry = match entry {
-                SidebarInfoUpdate::PushTarget(target) => {
-                    self.push_targets.insert(path, target);
+                SidebarInfoUpdate::PushedBranch(branch) => {
+                    self.pushed_branches.insert(path, branch);
                     continue;
                 }
                 entry => entry,
@@ -4588,7 +4617,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
-                SidebarInfoUpdate::PushTarget(_) => {}
+                SidebarInfoUpdate::PushedBranch(_) => {}
             }
         }
     }

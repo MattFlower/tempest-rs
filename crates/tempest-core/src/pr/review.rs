@@ -1297,7 +1297,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
                 parse_github_remote(remote).map(|slug| slug.to_lowercase()).into_iter().collect()
             }
         };
-        if slugs.is_empty() && !is_on_another_server(&listed, remote) {
+        if slugs.is_empty() && !is_on_another_server(&listed, remote, &ssh_host_name) {
             return PushTarget::Unknown;
         }
         PushTarget::Known(slugs)
@@ -1317,16 +1317,23 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
 }
 
 /// Whether `remote`, by its name in `listed` or its address, is plainly on another
-/// server than GitHub. A name from the SSH settings may stand for GitHub.
-fn is_on_another_server(listed: &str, remote: &str) -> bool {
+/// server than GitHub. A name from the SSH settings may stand for GitHub, so
+/// `ssh_host` is asked which server one is.
+fn is_on_another_server(
+    listed: &str,
+    remote: &str,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> bool {
     let is_other = |address: &str| {
-        let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+        let (scheme, rest) = address.split_once("://").unwrap_or(("ssh", address));
         let authority = rest.split('/').next().unwrap_or_default();
+        if !address.contains("://") && !authority.contains(':') {
+            return false;
+        }
         let host = authority.rsplit('@').next().unwrap_or_default();
-        let host = host.split(':').next().unwrap_or_default().to_lowercase();
-        (address.contains("://") || authority.contains(':'))
-            && host.contains('.')
-            && !host.contains("github")
+        let host = host.split(':').next().unwrap_or_default();
+        let host = if scheme.contains("ssh") { ssh_host(host) } else { Some(host.to_owned()) };
+        host.is_some_and(|host| host.contains('.') && !host.to_lowercase().contains("github"))
     };
     let mut addresses = listed
         .lines()
@@ -1337,6 +1344,19 @@ fn is_on_another_server(listed: &str, remote: &str) -> bool {
         return is_other(remote);
     }
     addresses.all(|address| is_other(address.trim_end_matches(')')))
+}
+
+/// The server that `name` stands for in the user's SSH settings, or `name` itself.
+/// Nothing is connected to.
+fn ssh_host_name(name: &str) -> Option<String> {
+    let output = std::process::Command::new("ssh")
+        .args(["-G", "--", name])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let settings = String::from_utf8_lossy(&output.stdout).into_owned();
+    settings.lines().find_map(|line| line.strip_prefix("hostname ")).map(str::to_owned)
 }
 
 /// Whether the branch checked out in `worktree` is not the one of that name in
@@ -3870,6 +3890,26 @@ mod tests {
             find_local(&tools, std::slice::from_ref(&repo), &detail).unwrap().worktree_path
         };
         assert_eq!((found("me"), found("acme")), (Some(path), None));
+    }
+
+    #[test]
+    fn a_name_from_the_ssh_settings_may_stand_for_github() {
+        let is_other = |address: &str| {
+            let listed = format!("origin\t{address} (fetch)\norigin\t{address} (push)\n");
+            is_on_another_server(&listed, "origin", &|host| match host {
+                "work.example" => Some("github.com".to_owned()),
+                "unreadable.example" => None,
+                _ => Some(host.to_owned()),
+            })
+        };
+        assert!(!is_other("git@work.example:acme/app.git"));
+        assert!(!is_other("ssh://git@work.example:22/acme/app.git"));
+        assert!(!is_other("git@unreadable.example:acme/app.git"));
+        assert!(!is_other("/srv/git/app.git"));
+        assert!(is_other("git@git.example.com:acme/app.git"));
+        assert!(is_other("https://git.example.com/acme/app"));
+        // The settings are SSH's alone.
+        assert!(is_other("https://work.example/acme/app"));
     }
 
     #[test]

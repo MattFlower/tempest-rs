@@ -706,13 +706,11 @@ impl AppCore {
         if self.live && self.sidebar_info_applied_gen == 0 {
             return PrStanding::NotYetKnown;
         }
-        let has_its_name = self
-            .sidebar_info
-            .get(worktree_path)
-            .and_then(|info| info.bookmark_name.as_deref())
+        let branch = self.pushed_branches.get(worktree_path);
+        let has_its_name = branch
+            .and_then(|branch| branch.name.as_deref())
             .is_some_and(|name| name.trim_end_matches(['*', '?']) == detail.head_ref_name);
-        let is_ruled_out =
-            self.push_targets.get(worktree_path).is_some_and(|target| target.rules_out(detail));
+        let is_ruled_out = branch.is_some_and(|branch| branch.to.rules_out(detail));
         let is_chosen = self
             .worktree_pr_state(worktree_path)
             .is_some_and(|saved| saved.linked && pr_key(&saved.pr_url) == key);
@@ -743,9 +741,9 @@ impl AppCore {
             return;
         }
         let known: Vec<String> = self
-            .push_targets
+            .pushed_branches
             .iter()
-            .filter(|(_, target)| matches!(target, PushTarget::Known(_)))
+            .filter(|(_, branch)| matches!(branch.to, PushTarget::Known(_)))
             .map(|(path, _)| path.clone())
             .collect();
         let mut unbound = Vec::new();
@@ -766,6 +764,13 @@ impl AppCore {
                 })
                 .map(|(url, _)| url.clone())
                 .collect();
+            let listed: Vec<String> = self
+                .discovered_branch_prs
+                .get(&path)
+                .filter(|discovered| !discovered.is_review_checkout)
+                .map(|discovered| discovered.prs.iter().map(|pr| pr.url.clone()).collect())
+                .unwrap_or_default();
+            let listed: Vec<String> = listed.into_iter().filter(|url| is_anothers(url)).collect();
             let saved = self.worktree_pr_state(&path).filter(|saved| !saved.linked);
             let saved = saved.map(|saved| pr_key(&saved.pr_url));
             if let Some(key) = saved {
@@ -777,16 +782,28 @@ impl AppCore {
                     self.pr_details.remove(&path);
                     self.schedule_save(cx);
                     cx.notify();
-                } else if !self.pr_statuses.contains_key(&key)
+                } else if !self.pr_work.is_polling(&key)
+                    && self.pr_statuses.get(&key).is_none_or(|(asked, detail)| {
+                        detail.is_none() && asked.elapsed() >= UNREADABLE_EVERY
+                    })
                     && let Some((owner, repo, _)) = review::parse_pr_reference(&key)
                     && !self
-                        .push_targets
+                        .pushed_branches
                         .get(&path)
-                        .is_some_and(|to| to.includes(&format!("{owner}/{repo}").to_lowercase()))
+                        .is_some_and(|it| it.to.includes(&format!("{owner}/{repo}").to_lowercase()))
                 {
                     // Also one left out of the list, which is not asked about.
                     self.poll_pr(key, cx);
                 }
+            }
+            if !listed.is_empty()
+                && let Some(discovered) = self.discovered_branch_prs.get_mut(&path)
+            {
+                discovered.prs.retain(|pr| !listed.contains(&pr.url));
+                if discovered.prs.is_empty() {
+                    self.discovered_branch_prs.remove(&path);
+                }
+                cx.notify();
             }
             for url in watched {
                 if let Some(watch) = self.pr_watch.prs.get_mut(&url)
@@ -1149,7 +1166,9 @@ impl AppCore {
         }
 
         if targets.is_empty() {
-            self.pr_work.transcripts_behind.get_or_insert_default();
+            // Nor is one left that could not be read, such as of a closed tab.
+            self.pr_work.transcripts_behind = Some(HashSet::new());
+            self.let_go_of_others_prs(cx);
             return;
         }
 
@@ -2621,7 +2640,7 @@ impl AppCore {
         {
             let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
             let is_of_repository = |path: &str| {
-                self.push_targets.get(path).is_some_and(|target| target.includes(&slug))
+                self.pushed_branches.get(path).is_some_and(|branch| branch.to.includes(&slug))
             };
             let mut branch_matches: Vec<&str> = self
                 .sidebar_info
@@ -4573,7 +4592,7 @@ esac
             core.read_with(cx, |core, _| {
                 let info = core.sidebar_info.get(&scratch.worktree);
                 info.is_some_and(|info| info.bookmark_name.as_deref() == Some(branch))
-                    && core.push_targets.values().any(|to| matches!(to, PushTarget::Known(_)))
+                    && core.pushed_branches.values().any(|it| matches!(it.to, PushTarget::Known(_)))
             })
         });
         core.update(cx, |core, cx| {
@@ -4587,9 +4606,9 @@ esac
             assert_eq!(found(core, "acme", "server"), None);
             assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
             // Not known yet: no reason to take it for that one.
-            let repos = std::mem::take(&mut core.push_targets);
+            let repos = std::mem::take(&mut core.pushed_branches);
             assert_eq!(found(core, "acme", "mobile"), None);
-            core.push_targets = repos;
+            core.pushed_branches = repos;
 
             // Nor does the branch make one just mentioned the session's own.
             core.pr_viewer = Some("me".into());
@@ -4641,7 +4660,7 @@ esac
         core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
         eventually(cx, "the remotes are forgotten", |cx| {
             core.read_with(cx, |core, _| {
-                core.push_targets.values().all(|to| *to == PushTarget::Unread)
+                core.pushed_branches.values().all(|it| it.to == PushTarget::Unread)
             })
         });
     }
@@ -4650,11 +4669,13 @@ esac
     /// go of, with its feedback, unless the user chose it or a session opened it.
     #[gpui_kit::test]
     fn a_pull_request_of_another_repository_is_let_go_of(cx: &mut TestAppContext) {
+        use crate::app_view::core::PushedBranch;
+        use tempest_core::pr::detail::{BranchPr, PrState};
         use tempest_core::session_state::OpenPrState;
-        use tempest_core::worktree::SidebarInfo;
 
         let (scratch, view, cx) = app_on_repo(cx);
         let core = view.read_with(cx, |app, _| app.core.clone());
+        let topic_to = |to| PushedBranch { name: Some("topic".into()), to };
         eventually(cx, "pr-watch.json read", |cx| {
             core.read_with(cx, |core, _| core.pr_work.loaded)
         });
@@ -4664,8 +4685,19 @@ esac
         let set_up = |core: &mut super::AppCore,
                       linked: bool,
                       cx: &mut gpui_kit::Context<super::AppCore>| {
-            let info = SidebarInfo { bookmark_name: Some("topic".into()), ..Default::default() };
-            core.sidebar_info.insert(wt.clone(), info);
+            let found = |number| BranchPr {
+                number,
+                url: url(number),
+                title: "Topic".into(),
+                state: PrState::Open,
+            };
+            let listed = super::DiscoveredBranchPrs {
+                head: Some("topic".into()),
+                scanned_at: std::time::Instant::now(),
+                prs: vec![found(1), found(2)],
+                is_review_checkout: false,
+            };
+            core.discovered_branch_prs.insert(wt.clone(), listed);
             core.pr_work.transcripts_behind = Some(Default::default());
             core.panel_prs.clear();
             let saved = OpenPrState { bookmark_name: None, pr_url: url(1), linked };
@@ -4683,17 +4715,20 @@ esac
         };
         let state = |core: &super::AppCore| {
             let is_told = |number| core.pr_watch.get(&url(number)).agent_id.is_some();
+            let listed = core.discovered_branch_prs.get(&wt).map_or(0, |found| found.prs.len());
+            let told = usize::from(is_told(1)) + usize::from(is_told(2));
+            assert_eq!(listed, told, "shown as long as it is told of");
             (core.worktree_pr_state(&wt).is_some(), is_told(1), is_told(2))
         };
         core.update(cx, |core, cx| {
             let kept = [goes_to("acme/demo"), PushTarget::Unknown, PushTarget::Unread];
             for target in kept {
                 set_up(core, false, cx);
-                core.push_targets.insert(wt.clone(), target);
+                core.pushed_branches.insert(wt.clone(), topic_to(target));
                 core.let_go_of_others_prs(cx);
                 assert_eq!(state(core), (true, true, true));
             }
-            core.push_targets.insert(wt.clone(), goes_to("me/demo"));
+            core.pushed_branches.insert(wt.clone(), topic_to(goes_to("me/demo")));
             // Until it is known what the sessions opened, it is kept, but nothing
             // is said of it.
             for behind in [None, Some([wt.clone()].into())] {
@@ -4715,11 +4750,58 @@ esac
             assert_eq!(state(core), (true, true, false), "a session opened it");
             for target in [goes_to("me/demo"), PushTarget::Known(Vec::new())] {
                 set_up(core, false, cx);
-                core.push_targets.insert(wt.clone(), target);
+                core.pushed_branches.insert(wt.clone(), topic_to(target));
                 core.let_go_of_others_prs(cx);
                 assert_eq!(state(core), (false, false, false));
             }
+            // With the session whose transcript could not be read closed, there is
+            // nothing left to wait for.
+            set_up(core, false, cx);
+            core.pr_work.transcripts_behind = Some([wt.clone()].into());
+            core.discover_session_prs(cx);
+            assert_eq!(state(core), (false, false, false));
+            // One left out of the list that could not be read is asked about again.
+            set_up(core, false, cx);
+            core.pr_watch.entry(&url(1)).dismissed = true;
+            for (ago, is_asked) in [(0, false), (200, true)] {
+                let asked = std::time::Instant::now() - std::time::Duration::from_secs(ago);
+                core.pr_statuses.insert(url(1), (asked, None));
+                core.let_go_of_others_prs(cx);
+                assert_eq!(core.pr_work.is_polling(&url(1)), is_asked);
+            }
         });
+    }
+
+    /// After `jj new` the bookmark is on the change before, which is where its
+    /// pull request is looked for.
+    #[test]
+    fn an_empty_jj_change_goes_by_the_bookmark_before_it() {
+        use crate::app_view::core::PushedBranch;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::vcs::Tool;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".jj")).unwrap();
+        let jj = dir.path().join("jj-fake");
+        let script = r#"#!/bin/sh
+case "$*" in
+*"-r @ "*empty) echo true ;;
+*"-r @- "*bookmarks) echo 'topic*' ;;
+*"-r @- "*description) echo Topic ;;
+*"remote list") echo 'origin https://github.com/me/demo' ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&jj, script).unwrap();
+        std::fs::set_permissions(&jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tools = tempest_core::pr::Tools::new(&Default::default(), &Default::default());
+        tools.jj = Tool::new("jj", Some(jj.to_string_lossy().into_owned()), Default::default());
+        let expected = PushedBranch {
+            name: Some("topic".into()),
+            to: PushTarget::Known(vec!["me/demo".into()]),
+        };
+        assert_eq!(PushedBranch::read(&tools, dir.path(), None), expected);
+        assert_eq!(PushedBranch::read(&tools, dir.path(), Some("topic")), expected);
     }
 
     /// A session that mentions a pull request is not the one that opened it:

@@ -49,16 +49,17 @@ const PUSHED_ELSEWHERE: &str =
     "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
 /// Whether `found`, a pull request into `origin` from a branch of this one's name,
-/// is from this one, which is pushed to `pushed_to` if that is known. Pushed to a
-/// fork, it can only be one from there.
+/// is from this one, which is pushed to `pushed_to` if that is known. One from
+/// a fork is only when that is where it goes.
 fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
     pushed_to.is_none_or(|slugs| {
-        slugs.contains(&origin.to_lowercase())
-            || (found.is_cross_repository
-                && slugs
-                    .iter()
-                    .filter_map(|slug| slug.split_once('/'))
-                    .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner)))
+        if !found.is_cross_repository {
+            return slugs.contains(&origin.to_lowercase());
+        }
+        slugs
+            .iter()
+            .filter_map(|slug| slug.split_once('/'))
+            .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
     })
 }
 
@@ -3455,6 +3456,25 @@ mod tests {
 
     use super::super::test_support::{app_on_repo, eventually, git};
     use super::*;
+
+    #[test]
+    fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
+        let found = |is_cross_repository: bool, owner: &str| {
+            let raw = serde_json::json!({
+                "headRepositoryOwner": { "login": owner },
+                "isCrossRepository": is_cross_repository,
+            });
+            pr::detail::transform(&raw, Default::default())
+        };
+        let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
+        assert!(is_its(found(false, "Acme"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme"), "me/demo"));
+        assert!(is_its(found(true, "Me"), "me/demo"));
+        assert!(!is_its(found(true, "Alice"), "me/demo"));
+        assert!(!is_its(found(true, "Alice"), "acme/demo"), "into it, not from it");
+        assert!(!is_of_branch(&found(true, "Me"), "acme/demo", Some(&[])), "not known");
+        assert!(is_of_branch(&found(true, "Me"), "acme/demo", None), "could not be read");
+    }
 
     #[test]
     fn a_pull_request_found_for_a_branch_left_meanwhile_is_dropped() {

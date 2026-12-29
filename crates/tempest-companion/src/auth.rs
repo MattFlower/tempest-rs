@@ -340,15 +340,18 @@ impl Auth {
             return;
         };
         run.outcome = Some(outcome);
-        if let Some(waiting) = run.waiting.take() {
-            let _ = waiting.verdict.send(Some(verdict));
-        }
+        let waiting = run.waiting.take();
         let id = run.offer.id.clone();
         // Only this code's file: the app may already have shown another.
+        // Spend and remove the offer before waking the waiter so the code is
+        // already gone on disk by the time the HTTP response is sent.
         if self.files.read_offer().is_none_or(|offer| offer.id == id) {
             self.files.remove_offer();
         }
         inner.spent.insert(id);
+        if let Some(waiting) = waiting {
+            let _ = waiting.verdict.send(Some(verdict));
+        }
     }
 
     /// Follow `pairing.json`: a new code starts a run, a deleted one

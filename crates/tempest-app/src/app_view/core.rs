@@ -37,7 +37,7 @@ use super::issue_links::IssueLinksOnDisk;
 #[cfg(test)]
 use super::load;
 use super::ticket_hosts::{
-    KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
+    AdoptedClone, KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
 };
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
@@ -833,6 +833,24 @@ pub(crate) struct AppCore {
 
 /// Tickets worked on on hosts ([`super::ticket_hosts`]).
 impl AppCore {
+    /// Build an `HcClient` and host runner factory when herdr-core is running,
+    /// keeping `host_repos::HcRunner` behind `core.rs`.
+    pub(super) fn host_runner_pair(
+        &self,
+    ) -> Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)> {
+        self.host.clone().map(|host| {
+            let client = host.client().clone();
+            let runner_on =
+                move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
+                    Box::new(super::host_repos::HcRunner {
+                        host: host.clone(),
+                        machine: machine.to_owned(),
+                    })
+                };
+            (client, Box::new(runner_on) as _)
+        })
+    }
+
     /// The hosts as a poll of `repo` is to see them.
     pub(super) fn ticket_hosts(
         &self,
@@ -845,17 +863,7 @@ impl AppCore {
             Some((machine.name.clone(), ((machine.target.clone(), machine.id.clone()), os)))
         });
         TicketHosts::new(TicketHostsParts {
-            core: self.host.clone().map(|host| {
-                let client = host.client().clone();
-                let runner_on =
-                    move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
-                        Box::new(super::host_repos::HcRunner {
-                            host: host.clone(),
-                            machine: machine.to_owned(),
-                        })
-                    };
-                (client, Box::new(runner_on) as _)
-            }),
+            core: self.host_runner_pair(),
             manager,
             paths: self.paths.clone(),
             config: self.config.placement.clone().unwrap_or_default(),
@@ -910,6 +918,57 @@ impl AppCore {
         self.host_folders.add_repo(clone);
         self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
+        cx.notify();
+    }
+
+    /// Save a clone finished on a host before an earlier Tempest run quit,
+    /// listing its worktrees when available, and drop it from the pending
+    /// claim record only once `hosts.json` is saved.
+    pub(super) fn keep_adopted_clone(&mut self, adopted: AdoptedClone, cx: &mut Context<Self>) {
+        let AdoptedClone {
+            made: MadeClone { repo: mut clone, on: (target, id) },
+            listed,
+            claim_id,
+            clone_path,
+        } = adopted;
+        let replaced = self.machines.iter().any(|machine| {
+            machine.name == clone.machine && (machine.target != target || machine.id != id)
+        });
+        if replaced {
+            let paths = self.paths.clone();
+            let machine = clone.machine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    super::linear_auto::forget_pending_claim_clone(
+                        &paths,
+                        &claim_id,
+                        &machine,
+                        &clone_path,
+                    );
+                })
+                .detach();
+            return;
+        }
+        clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
+        let (machine, path) = (clone.machine.clone(), clone.path.clone());
+        self.host_folders.add_repo(clone);
+        self.host_folders.prefer_repo(&machine, &path);
+        if let Some(listed) = &listed {
+            self.settle_linked_worktrees(&machine, &path, listed, None);
+            self.host_folders.add_listed(&machine, &path, listed);
+        }
+        let paths = self.paths.clone();
+        self.save_host_folders_then(
+            move || {
+                super::linear_auto::forget_pending_claim_clone(
+                    &paths,
+                    &claim_id,
+                    &machine,
+                    &clone_path,
+                );
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1020,14 +1079,31 @@ impl AppCore {
     /// and passes the result to [`Self::finish_loading`]). Performs zero disk I/O
     /// on the main thread.
     pub(crate) fn new_unloaded(paths: Paths, live: bool, cx: &mut Context<Self>) -> Self {
-        let history = crate::ai_context_view::open_history(&paths);
-        let home = tempest_core::config::home_dir();
-        let insights_service =
-            Arc::new(parking_lot::Mutex::new(tempest_history::insights::service::Service::new(
-                home.join(".claude"),
-                home.join(".codex"),
-                home.join(".gemini/antigravity-cli/brain"),
-            )));
+        let (history, insights_service) = if live {
+            let home = tempest_core::config::home_dir();
+            (
+                crate::ai_context_view::open_history(&paths),
+                Arc::new(parking_lot::Mutex::new(
+                    tempest_history::insights::service::Service::new(
+                        home.join(".claude"),
+                        home.join(".codex"),
+                        home.join(".gemini/antigravity-cli/brain"),
+                    ),
+                )),
+            )
+        } else {
+            let scratch_home = paths.root();
+            (
+                crate::ai_context_view::History::default(),
+                Arc::new(parking_lot::Mutex::new(
+                    tempest_history::insights::service::Service::new(
+                        scratch_home.join(".claude"),
+                        scratch_home.join(".codex"),
+                        scratch_home.join(".gemini/antigravity-cli/brain"),
+                    ),
+                )),
+            )
+        };
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
@@ -2503,6 +2579,11 @@ impl AppCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_gh_path_for_test(&mut self, path: &str) {
+        self.config.gh_path = Some(path.to_owned());
+    }
+
+    #[cfg(test)]
     pub(crate) fn console_log_window_handle(&self) -> Option<AnyWindowHandle> {
         self.console_log_window
     }
@@ -3375,16 +3456,16 @@ impl AppCore {
             self.watch_for_updates(cx);
             self.watch_phone(cx);
             self.watch_computer(cx);
+            cx.spawn(async move |this, cx| {
+                let apps = cx
+                    .background_executor()
+                    .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
+                    .await;
+                let _ = this.update(cx, |this, _| this.installed_apps = apps);
+            })
+            .detach();
+            self.refresh_omlx_availability(cx);
         }
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
-                .await;
-            let _ = this.update(cx, |this, _| this.installed_apps = apps);
-        })
-        .detach();
-        self.refresh_omlx_availability(cx);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();

@@ -103,13 +103,33 @@ fn server_config(key: &[u8], certificate: &[u8]) -> Result<Arc<ServerConfig>, ru
 fn keep_out_of_backups(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/tmutil")
-            .arg("addexclusion")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        // Binary plist encoding `"com.apple.backupd"`, matching what
+        // `tmutil addexclusion <path>` sets without spawning `tmutil` (~1s).
+        const ATTR: &[u8] = b"com.apple.metadata:com_apple_backup_excludeItem\0";
+        const VALUE: &[u8] = &[
+            0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0x5f, 0x10, 0x11, 0x63, 0x6f, 0x6d,
+            0x2e, 0x61, 0x70, 0x70, 0x6c, 0x65, 0x2e, 0x62, 0x61, 0x63, 0x6b, 0x75, 0x70, 0x64,
+            0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x1c,
+        ];
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        // SAFETY: `c_path` and `ATTR` are valid NUL-terminated C strings and
+        // `VALUE` is a valid buffer of length `VALUE.len()`.
+        unsafe {
+            let _ = libc::setxattr(
+                c_path.as_ptr(),
+                ATTR.as_ptr().cast(),
+                VALUE.as_ptr().cast(),
+                VALUE.len(),
+                0,
+                0,
+            );
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = path;
@@ -131,6 +151,18 @@ mod tests {
         assert_eq!(first.fingerprint.len(), 64);
         assert_eq!(files.read_fingerprint().as_deref(), Some(first.fingerprint.as_str()));
         assert!(is_private(&files.tls_key()).unwrap());
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = CString::new(files.tls_key().as_os_str().as_bytes()).unwrap();
+            let attr = c"com.apple.metadata:com_apple_backup_excludeItem";
+            // SAFETY: valid C strings; passing null/0 queries the attribute size.
+            let size = unsafe {
+                libc::getxattr(c_path.as_ptr(), attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0)
+            };
+            assert!(size > 0, "expected Time Machine backup exclusion xattr on TLS key");
+        }
         // The same one next time: phones have pinned it.
         assert_eq!(load_or_make(&files).unwrap().fingerprint, first.fingerprint);
         // Nothing about this Mac or its user is in it.

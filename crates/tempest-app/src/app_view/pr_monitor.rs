@@ -814,9 +814,12 @@ esac
 
         // Submit two drafts via the Unix socket, just like `tempest pr-channel` does.
         // Run `post_draft` on a background thread while the GPUI executor pumps `draft_rx_task`
-        // so the synchronous draft acknowledgement round-trip completes cleanly.
+        // so every synchronous draft acknowledgement round-trip (including the rejected
+        // unmonitored workspace) completes without waiting for `DRAFT_ACK_TIMEOUT`.
         let sock_for_post = sock_path.clone();
         let wt_for_post = worktree.clone();
+        let post_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_done_bg = post_done.clone();
         let post_handle = std::thread::spawn(move || {
             post_draft(
                 &sock_for_post,
@@ -857,10 +860,12 @@ esac
                 )
                 .is_err()
             );
+            post_done_bg.store(true, std::sync::atomic::Ordering::Release);
         });
 
-        eventually(cx, "both drafts received by AppCore and synced to PrReviewView", |cx| {
-            core.read_with(cx, |c, _| c.pr_monitor.store.get_drafts(&worktree).len() == 2)
+        eventually(cx, "both drafts received by AppCore and unmonitored draft rejected", |cx| {
+            post_done.load(std::sync::atomic::Ordering::Acquire)
+                && core.read_with(cx, |c, _| c.pr_monitor.store.get_drafts(&worktree).len() == 2)
         });
         post_handle.join().unwrap();
         cx.run_until_parked();

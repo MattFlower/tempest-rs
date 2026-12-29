@@ -819,48 +819,38 @@ impl<'a> LogEntry<'a> {
     }
 
     fn parse(line: &'a str) -> Option<Self> {
-        let mut parts = line.splitn(3, ' ');
-        let (from, to, rest) = (parts.next()?, parts.next()?, parts.next()?);
-        // First, as this is asked of each word of a message, which can be long.
-        if !is_id(from) || !is_id(to) || from.len() != to.len() {
-            return None;
-        }
         // There can be a tab in the name, but neither `<` nor `>`.
-        let (name, when) = rest.split_once('>')?;
-        // Another entry can go on in the name: after its first commit, or with both.
-        // One alone is a name, as of a program that has the commit it was built from.
-        let ends_in_id = |word: &str| {
-            let at = word.len().checked_sub(from.len());
-            at.and_then(|at| word.get(at..)).is_some_and(is_id)
-        };
-        let words: Vec<&str> = name.split(' ').collect();
-        let has_another =
-            is_id(words[0]) || words.windows(2).any(|it| ends_in_id(it[0]) && is_id(it[1]));
+        let (who, when) = line.split_once('>')?;
+        let mut parts = who.splitn(3, ' ');
+        let (from, to, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let are_ids = is_id(from) && is_id(to) && from.len() == to.len();
+        // Another entry can go on in the name.
         let is_name = name.matches('<').count() == 1
             && (name.starts_with('<') || name.contains(" <"))
-            && !has_another;
+            && !has_id(name, from.len());
         let message = Self::message(when)?;
-        is_name.then_some(Self { from, to, message })
+        (are_ids && is_name).then_some(Self { from, to, message })
     }
 
-    /// Whether another entry goes on in the message. The subject of a commit can look
-    /// like the end of one, `Parse Jo <j@e> 1 +0000`, but git writes no tab in it. So it
-    /// is one if a tab and a message follow, or if both its commits are there.
+    /// Whether another entry goes on in the message, which can have lost its start. The
+    /// subject of a commit can look like the end of one, `Parse Jo <j@e> 1 +0000`. That
+    /// is let pass only if nothing else is like one: no commit is in it, and no tab
+    /// follows, which git does not write in a subject.
     fn has_another(&self) -> bool {
+        let is_end = |part: &str| {
+            part.rsplit_once('>').is_some_and(|(_, when)| Self::message(when).is_some())
+        };
         let mut parts = self.message.split('\t');
-        parts.next_back();
-        let mut ends = parts.filter_map(|it| it.rsplit_once('>'));
-        // Its first commit ends at a space, and can come right after anything.
-        let mut starts = self
-            .message
-            .match_indices(' ')
-            .filter_map(|(at, _)| self.message.get(at.checked_sub(self.from.len())?..));
-        ends.any(|(_, when)| Self::message(when).is_some())
-            || starts.any(|rest| Self::parse(rest).is_some())
+        let last = parts.next_back().unwrap_or_default();
+        // The action can be cut off too.
+        let has_subject = self.message.split_once(": ").is_some_and(|(action, _)| {
+            !matches!(action.split(' ').next(), Some("checkout" | "clone" | "reset"))
+        });
+        parts.any(is_end) || is_end(last) && (!has_subject || has_id(self.message, self.from.len()))
     }
 
     /// What follows ` <time> <zone>`.
-    fn message(when: &'a str) -> Option<&'a str> {
+    fn message(when: &str) -> Option<&str> {
         let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         let (when, message) = when.split_once('\t').unwrap_or((when, ""));
         let (time, zone) = when.strip_prefix(' ')?.split_once(' ')?;
@@ -872,6 +862,11 @@ impl<'a> LogEntry<'a> {
 /// Whether it is the full ID of a commit, as git writes it.
 fn is_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a word ends with an ID that is this long. What was cut off can be before it.
+fn has_id(text: &str, len: usize) -> bool {
+    text.split([' ', '\t']).filter_map(|word| word.get(word.len().checked_sub(len)?..)).any(is_id)
 }
 
 fn is_zero(id: &str) -> bool {
@@ -1828,11 +1823,6 @@ mod tests {
                 format!("{a} {b} Jo <j@e> 1 +0000\tcommit: K <k@e> 2 +0000"),
                 "commit: K <k@e> 2 +0000",
             ),
-            (
-                format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é {b} K <k@e> 2 +0000"),
-                &format!("commit: é {b} K <k@e> 2 +0000"),
-            ),
-            (format!("{a} {b} Build {a} <j@e> 1 +0000\tx"), "x"),
             (format!("{a} {b} <> 0 +0000\t"), ""),
             (format!("{a} {b} Jo <j@e> 1 +0000"), ""),
             (
@@ -1857,8 +1847,14 @@ mod tests {
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}"),
             format!("{a} {b} Jo <j@e> 1 +0000\t{next}"),
-            // The same, and its commits are not all there, or its name is like one.
+            // Not all of its commits are there, or its message is not.
+            format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é{b} K <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov K <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheck K <k@e> 2 +0000"),
+            format!("{a} {b} Jo {a} K <k@e> 2 +0000\tcommit: own"),
+            format!("{a} {b} Jo{a} K <k@e> 2 +0000\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{a} Jo <j@e> 2 +0000\tcommit: own"),
+            // Its name is like a commit.
             format!("{a} {b} Jo <j@e> 1 +0000\tx{b} {a} {a} <j@e> 2 +0000\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é{a} {b} J{next}\tcommit: own"),
             // Otherwise not as it was.

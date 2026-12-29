@@ -26,7 +26,7 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::redact::{without_secrets_in_output, without_sign_ins};
+use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
@@ -1951,7 +1951,7 @@ impl WorktreeManager {
         // or with a line break.
         let shown = |path: &PathBuf| {
             let name = path.display().to_string();
-            let hidden = without_secrets_in_output(&name);
+            let hidden = without_secrets_in_path(&name);
             if hidden == name { format!("{path:?}") } else { format!("{hidden:?}") }
         };
         let inside: Vec<String> = inside.iter().map(shown).collect();

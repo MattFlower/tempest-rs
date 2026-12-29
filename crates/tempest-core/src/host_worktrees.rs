@@ -24,10 +24,15 @@ use crate::hosts::{
     fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
-use crate::redact::{
-    has_only_a_path, is_over_ssh, looks_like_token, mixed_runs, percent_decode, without_sign_ins,
+#[cfg(test)]
+use crate::redact::without_sign_ins;
+pub use crate::redact::{
+    first_address_prefix_end, without_secrets, without_secrets_in_output, without_secrets_in_path,
 };
-pub use crate::redact::{without_secrets, without_secrets_in_output};
+use crate::redact::{
+    has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
+    percent_decode,
+};
 use crate::types::VcsType;
 use crate::vcs::{GITLINK_HISTORY, Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
@@ -1648,8 +1653,7 @@ fn without_sign_in_parts(repo_path: &str) -> String {
 
 /// Whether a folder is called as an address starts, unlike the drive in `C:/app@2`.
 fn is_scheme(part: &str) -> bool {
-    let scheme = part.strip_suffix(':').unwrap_or_default().to_ascii_lowercase();
-    matches!(scheme.as_str(), "http" | "https" | "ssh" | "git" | "git+ssh" | "ftp" | "ftps")
+    part.strip_suffix(':').is_some_and(is_single_slash_scheme)
 }
 
 /// What an address asks for (`?access_token=…`), at the end of a folder's name.
@@ -1808,7 +1812,7 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
         Some(0) => {}
         Some(_) => return Err(out.reason()),
         None => {
-            let dir = without_sign_ins(dir);
+            let dir = without_secrets_in_path(dir);
             return Err(format!("Finding out where {dir} leads took too long"));
         }
     }
@@ -4545,6 +4549,69 @@ mod tests {
                 "'file:///srv/app','https://forge.test/app?token=s3cret'",
                 "'file:///srv/app','https://forge.test/app?…'",
             ),
+            // An address inside an `ssh://` or `file://` path is still redacted.
+            (
+                "ssh:///srv/https://example.test/app?token=t0k3n",
+                "ssh:///srv/https://example.test/app?…",
+            ),
+            (
+                "ssh:///srv/https://alice:s3cret@example.test/app?token=t0k3n",
+                "ssh://…@example.test/app?…",
+            ),
+            (
+                "ssh:///srv/https://example.test/a1b2c3d4@e5f6a7b8/app?token=t0k3n",
+                "ssh://…@…/app?…",
+            ),
+            (
+                "ssh:///srv/https://example.test/a1b2c3d4@e5f6a7b8/b1c2d3e4f5a6b7c8d9e0/app",
+                "ssh://…@…/…/app",
+            ),
+            ("ssh://box/srv/https://example.test/ssh:/a1b2c3d4@e5f6a7b8/app", "ssh://…@…/app"),
+            (
+                "ssh://box/srv/https://example.test/ssh:/me@other.test/app?token=t0k3n",
+                "ssh://…@other.test/app?…",
+            ),
+            (
+                "file:///srv/https://example.test/app?token=t0k3n",
+                "file:///srv/https://example.test/app?…",
+            ),
+            // Single-slash addresses for known schemes (as POSIX path normalisation leaves).
+            ("/srv/https:/alice:s3cret@example.test/app", "/srv/https:/…@example.test/app"),
+            ("/srv/https:/example.test/app?token=t0k3n", "/srv/https:/example.test/app?…"),
+            ("/srv/https:/example.test/a1b2c3d4e5f6a7b8c9d0/app", "/srv/https:/example.test/…/app"),
+            (
+                "/srv/HTTPS:/alice:s3cret@example.test/app?token=t0k3n",
+                "/srv/HTTPS:/…@example.test/app?…",
+            ),
+            ("/srv/https:/example.test/app?user=a@s3cret", "/srv/https:/…@…"),
+            ("/srv/https:/example.test/a1b2c3d4@e5f6a7b8/app", "/srv/https:/…@…/app"),
+            (
+                "ssh:///srv/https:/alice:s3cret@example.test/app?token=t0k3n",
+                "ssh://…@example.test/app?…",
+            ),
+            (
+                "ssh:///srv/https:/example.test/app?token=t0k3n",
+                "ssh:///srv/https:/example.test/app?…",
+            ),
+            (
+                "/srv/ssh:/alice:s3cret@example.test/a1b2c3d4e5f6a7b8c9d0/app",
+                "/srv/ssh:/…@example.test/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            // Drive letters, PATH entries, SCP hosts and arbitrary names before `:/` stay intact.
+            (
+                "C:/Users/me/a1b2c3d4e5f6a7b8c9d0/app?keep=1",
+                "C:/Users/me/a1b2c3d4e5f6a7b8c9d0/app?keep=1",
+            ),
+            (
+                "PATH=/usr/bin:/opt/a1b2c3d4e5f6a7b8c9d0/bin",
+                "PATH=/usr/bin:/opt/a1b2c3d4e5f6a7b8c9d0/bin",
+            ),
+            (
+                "git@forge.test:/a1b2c3d4e5f6a7b8c9d0/app",
+                "git@forge.test:/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            ("/srv/releases:/app@v2/web", "/srv/releases:/app@v2/web"),
+            ("file:/srv/a1b2c3d4e5f6a7b8c9d0/app.git", "file:/srv/a1b2c3d4e5f6a7b8c9d0/app.git"),
             // A name, and a path over ssh or on the machine, are left as they are.
             (
                 "fatal: repository 'https://forge.test/team/tempest-rs.git/' not found",
@@ -5396,8 +5463,52 @@ mod tests {
             (r"https://a.test https:\/\/b.test/?pin=@……", "https://…@…"),
             ("https://a.test/?b=\"x://c@s3cret", "https://…@…"),
             ("https://a.test/?b=<ssh://c@s3cret", "https://…@…"),
+            // Single-slash addresses with JSON-escaped slashes.
+            (r"/srv/https:\/alice:s3cret@example.test\/app", "/srv/https:/…@example.test/app"),
+            (r"/srv/https:\/example.test\/app?token=t0k3n", "/srv/https:/example.test/app?…"),
+            (r"/srv/https:\/a.test\/b", r"/srv/https:\/a.test\/b"),
+            (r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app", r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app"),
         ] {
             assert_eq!(without_secrets_in_output(said), shown, "{said}");
+        }
+
+        // Standalone paths: addresses do not stop at spaces, quotes, brackets or line breaks.
+        for (path, shown) in [
+            (
+                "/srv/https://example.test/my team/repo?token=t0k3n",
+                "/srv/https://example.test/my team/repo?…",
+            ),
+            (
+                "/srv/https:/alice:s3cret@example.test/my team/repo?token=t0k3n",
+                "/srv/https:/…@example.test/my team/repo?…",
+            ),
+            (
+                "/srv/https://example.test/my \"team\"/repo?token=t0k3n",
+                "/srv/https://example.test/my \"team\"/repo?…",
+            ),
+            ("/srv/https://example.test/my team/app?user=a@s3 cret", "/srv/https://…@…"),
+            ("/srv/https://example.test/my team/a1b2c3d4@e5f6a7b8/app", "/srv/https://…@…/app"),
+            ("/srv/https://example.test/app\n?token=t0k3n", "/srv/https://example.test/app\n?…"),
+            ("/srv/https://alice:s3cret\n@example.test/app", "/srv/https://…@example.test/app"),
+            (
+                r"/srv/https:\/example.test\/my team\/app?token=t0k3n",
+                "/srv/https:/example.test/my team/app?…",
+            ),
+            (
+                "ssh:///srv/https://example.test/my team/repo?token=t0k3n",
+                "ssh:///srv/https://example.test/my team/repo?…",
+            ),
+            (
+                "ssh://box/srv/my team/a1b2c3d4e5f6a7b8c9d0/app",
+                "ssh://box/srv/my team/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            (
+                "C:/Users/my name/a1b2c3d4e5f6a7b8c9d0/app",
+                "C:/Users/my name/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            (r"C:\srv\app", r"C:\srv\app"),
+        ] {
+            assert_eq!(without_secrets_in_path(path), shown, "{path}");
         }
 
         /// A machine that kept only the start of what the script wrote.
@@ -5792,6 +5903,18 @@ mod tests {
         let error = physical(&said(None, "", false), "/mnt/https://me:s3cret@example.test/app");
         let error = error.unwrap_err();
         assert!(error.contains("too long") && !error.contains("s3cret"), "{error}");
+        let error = physical(
+            &said(None, "", false),
+            "/srv/ssh:/box/https://alice:pw@example.test/app?token=t0k3n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("too long")
+                && !error.contains("alice")
+                && !error.contains("pw")
+                && !error.contains("t0k3n"),
+            "{error}"
+        );
     }
 
     #[test]

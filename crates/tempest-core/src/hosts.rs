@@ -2216,12 +2216,17 @@ impl HostFolders {
 
     /// The paths of the folders kept on `machine` that may be the one at `path`
     /// written in other capitals, `path` itself first. Which of them are is for
-    /// the machine to say, so this rather takes one too many.
+    /// the machine to say, so this rather takes one too many. Empty for paths
+    /// that are neither on a drive nor on a share, whose capitals are not
+    /// looked up on the host.
     pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
+        let Some(same_kind) = [is_drive_path, is_share_path].into_iter().find(|is| is(path)) else {
+            return Vec::new();
+        };
         let (given, wanted) = (without_last_slash(path), names_in_capitals(path));
         let mut alike: Vec<String> = self
             .of(machine)
-            .filter(|folder| names_in_capitals(&folder.path) == wanted)
+            .filter(|folder| same_kind(&folder.path) && names_in_capitals(&folder.path) == wanted)
             .map(|folder| folder.path.clone())
             .collect();
         alike.sort_by_key(|kept| kept != given);
@@ -5410,8 +5415,12 @@ mod tests {
         }
         assert!(folders.alike("box", "C:/src").is_empty());
         folders.add("box", "//server/share/App").unwrap();
+        folders.add("box", "/server/share/App").unwrap();
+        folders.add("box", "/srv/App").unwrap();
         assert_eq!(folders.alike("box", "//SERVER/Share/app/"), ["//server/share/App"]);
         assert!(folders.alike("box", "//server/other/App").is_empty());
+        assert!(folders.alike("box", "/srv/app").is_empty());
+        assert!(folders.alike("box", "/srv/App").is_empty());
     }
 
     #[test]

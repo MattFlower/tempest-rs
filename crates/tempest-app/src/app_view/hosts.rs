@@ -2609,6 +2609,9 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
+                    if !alike.is_empty() {
+                        bound.as_ref().map_err(Clone::clone)?.verify()?;
+                    }
                     let line = hosts::find_folder_line(&looked, &alike);
                     let client = host.client();
                     let ran = client
@@ -4060,6 +4063,130 @@ mod tests {
             assert_eq!(listed, [old, app, &shared], "{typed}");
             assert_eq!(gone_to, shared, "{typed}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn add_host_folder_checks_machine_before_sending_alike_paths(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("alike-bound") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let there = tempfile::tempdir().unwrap();
+        for folder in ["C:/Users/Me/Old", "C:/Users/Me/New", "Shared/App", "posix/App", "git/bin"] {
+            std::fs::create_dir_all(there.path().join(folder)).unwrap();
+        }
+        let ran_log = there.path().join("ran.log");
+        let shell = there.path().join("git/bin/sh.exe");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$TEMPEST_SH\" >> '{}'\nuname() {{ echo MINGW64_NT-10.0; }}\ncd '{}'\neval \"$2\"\n",
+            ran_log.display(),
+            there.path().display()
+        );
+        std::fs::write(&shell, script).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let windows = tempest_hc::WindowsMachine {
+            arch: "x86_64".into(),
+            home: "C:/Users/Me".into(),
+            git_root: Some(there.path().join("git").to_string_lossy().into_owned()),
+        };
+
+        let share = format!("/{}", there.path().display());
+        let saved_share = format!("{share}/shared/app");
+        let posix_app = there.path().join("posix/App").to_string_lossy().into_owned();
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines.clone();
+                core.host_folders.add(&host.machine, "C:/users/me/old").unwrap();
+                core.host_folders.add(&host.machine, &saved_share).unwrap();
+                core.host_folders.add(&host.machine, &posix_app).unwrap();
+            });
+        });
+
+        let submit = |typed: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let _ = std::fs::remove_file(&ran_log);
+            view.update_in(cx, |app, window, cx| {
+                app.open_add_host_folder(&host.machine, window, cx);
+                app.submit_add_host_folder(host.machine.clone(), typed.to_owned(), window, cx);
+            });
+            eventually(cx, "add folder finished", |cx| {
+                view.read_with(cx, |app, _| app.dialog.as_ref().is_none_or(|state| !state.busy))
+            });
+            view.read_with(cx, |app, _| app.dialog.as_ref().and_then(|state| state.error.clone()))
+        };
+        let sent = || std::fs::read_to_string(&ran_log).unwrap_or_default();
+
+        // POSIX paths do not send alike paths, so unknown machine id still works
+        // even when a POSIX folder matching in capitals is already saved.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines =
+                    vec![tempest_hc::Machine { id: String::new(), ..machines[0].clone() }];
+            });
+        });
+        assert_eq!(submit(&posix_app, cx), None);
+
+        // Another machine under the same name (by id or target) is never sent
+        // saved drive or share paths.
+        for changed in [
+            vec![tempest_hc::Machine { id: "another".into(), ..machines[0].clone() }],
+            vec![tempest_hc::Machine { target: "other@host".into(), ..machines[0].clone() }],
+        ] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| core.machines = changed);
+            });
+            for typed in ["C:\\Users\\Me\\Old".to_owned(), format!("{share}/Shared/App")] {
+                host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+                let error = submit(&typed, cx).expect("rebound machine should fail");
+                assert!(error.contains("another machine"), "{typed}: {error}");
+                let log = sent();
+                assert!(
+                    !log.contains("C:/users/me/old")
+                        && !log.contains(&saved_share)
+                        && !log.contains("look_up"),
+                    "{typed}: saved path or lookup script was sent to rebound machine:\n{log}"
+                );
+                view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+            }
+        }
+
+        // Unknown machine id refuses paths that have saved alike entries, but
+        // still allows adding a new folder with nothing alike.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines =
+                    vec![tempest_hc::Machine { id: String::new(), ..machines[0].clone() }];
+            });
+        });
+        host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+        let error = submit("C:\\Users\\Me\\Old", cx).expect("unknown id with alike should fail");
+        assert!(error.contains("did not say which machine"), "{error}");
+        let log = sent();
+        assert!(
+            !log.contains("C:/users/me/old") && !log.contains("look_up"),
+            "saved path or lookup script was sent with unknown id:\n{log}"
+        );
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+        assert_eq!(submit("C:\\Users\\Me\\New", cx), None);
+        let log = sent();
+        assert!(log.contains("C:/Users/Me/New"), "{log}");
+        assert!(!log.contains("C:/users/me/old"), "{log}");
+        view.read_with(cx, |app, cx| {
+            let paths: Vec<_> =
+                app.core.read(cx).host_folders.of(&host.machine).map(|f| f.path.as_str()).collect();
+            assert!(paths.contains(&"C:/Users/Me/New"), "{paths:?}");
+        });
     }
 
     #[gpui_kit::test]

@@ -676,7 +676,10 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   asks the host (`find_folder_line`), which prints the path in the capitals the
   folders really have. The path is the folder's identity, so one kept in other
   capitals is not renamed: `HostFolders::alike` finds those, and the host says
-  whether one of them is the same folder. The same goes for a network share
+  whether one of them is the same folder. When `alike` has paths to send, Add a
+  Folder checks the machine with `BoundHcRunner` first, as those paths are for
+  that machine alone; when it is empty, adding a folder still works without a
+  known machine id. The same goes for a network share
   (`//server/share/…`), but for the names of the server and the share, which stay
   as typed: git prints those as they were first connected to. Do not go by `-ef`
   alone there: on WSL's share (`//wsl$/…`), and others without Windows

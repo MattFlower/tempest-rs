@@ -4997,9 +4997,8 @@ mod tests {
         let none = super::DownloadedImages::default();
         launch.prompt_without_images(&issue, &none, &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &trackers, &issue, none, &settings, |_| {
-            panic!("nothing to save")
-        });
+        launch
+            .save_images(&paths, &trackers, &issue, none, &settings, |_| panic!("nothing to save"));
         assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
         assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
 
@@ -13525,9 +13524,7 @@ mod tests {
         prepared.record_new(&paths).unwrap();
         let err = prepared
             .prepare(&paths, &connected, || {
-                Err(format!(
-                    "setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"
-                ))
+                Err(format!("setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"))
             })
             .unwrap_err();
         assert!(!err.contains(PTRACK_KEY), "{err}");

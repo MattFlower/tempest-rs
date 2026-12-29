@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 pub enum Spoilt {
     /// The connection ends in its place.
     Lost,
+    /// It says that the call failed. The connection stays.
+    Refused,
     /// It has nothing in it.
     Unreadable,
     /// It has this in it, as JSON, and not what the core said.
@@ -84,12 +86,17 @@ fn pass_on(
             if let Ok(answer) = serde_json::from_slice::<Value>(&payload)
                 && let Some(how) = how(&answer)
             {
-                let result = match how {
+                let id = &answer["id"];
+                let said = match how {
                     Spoilt::Lost => break,
-                    Spoilt::Unreadable => json!({}),
-                    Spoilt::Replaced(result) => serde_json::from_str(result).unwrap(),
+                    Spoilt::Refused => json!({ "id": id, "error": { "message": "spoilt" } }),
+                    Spoilt::Unreadable => json!({ "id": id, "result": {} }),
+                    Spoilt::Replaced(result) => {
+                        let result: Value = serde_json::from_str(result).unwrap();
+                        json!({ "id": id, "result": result })
+                    }
                 };
-                payload = json!({ "id": answer["id"], "result": result }).to_string().into_bytes();
+                payload = said.to_string().into_bytes();
                 header[5..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
             }
             if caller.write_all(&[&header[..], &payload].concat()).is_err() {

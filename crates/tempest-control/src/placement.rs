@@ -133,9 +133,24 @@ pub fn snapshot(
     host_folders: &HostFolders,
     hosts: &[String],
 ) -> Snapshot {
-    let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
-    let terminals = client.list(&ours).unwrap_or_default();
-    let (counts, occupied) = count_agents(&terminals);
+    let terminals = our_terminals(client).unwrap_or_default();
+    snapshot_with(&terminals, client, config, host_folders, hosts)
+}
+
+/// Tempest's terminals, whose agents a [`snapshot`] counts.
+fn our_terminals(client: &HcClient) -> Result<Vec<HcTerminal>, HcError> {
+    client.list(&BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]))
+}
+
+/// A [`snapshot`] in which the agents in `terminals` count.
+fn snapshot_with(
+    terminals: &[HcTerminal],
+    client: &HcClient,
+    config: &PlacementConfig,
+    host_folders: &HostFolders,
+    hosts: &[String],
+) -> Snapshot {
+    let (counts, occupied) = count_agents(terminals);
     let with_counts = |load: MachineLoad, machine: Option<&str>| {
         let count = counts.get(&machine.map(str::to_owned)).copied().unwrap_or_default();
         MachineLoad { working_agents: count.working, live_agents: count.live, ..load }
@@ -186,7 +201,8 @@ pub fn place_new_worktree(
     }
     // Looked at and reserved in one step: another worktree made at the same
     // time may take the last room here, and the hosts must be measured then too.
-    let here = snapshot(client, config, host_folders, &[]);
+    let terminals = our_terminals(client).unwrap_or_default();
+    let here = snapshot_with(&terminals, client, config, host_folders, &[]);
     if let Some(placed) = placement::place_here_if_free(paths, &here) {
         return placed;
     }
@@ -194,7 +210,11 @@ pub fn place_new_worktree(
         Ok(listed) => {
             let (hosts, more) = candidates_in(&listed, host_folders, allowed, eligible);
             let unlisted = more.then_some("not every host could be listed");
-            (snapshot(client, config, host_folders, &hosts), unlisted)
+            // Asking the hosts for their clones can take a while, so the agents
+            // are listed again. If they cannot be, they count as they did: with
+            // none, this Mac and the hosts would seem to have room.
+            let terminals = our_terminals(client).unwrap_or(terminals);
+            (snapshot_with(&terminals, client, config, host_folders, &hosts), unlisted)
         }
         // Not measured again: herdr-core may not tell of the agents either now,
         // and this Mac would seem to have room.

@@ -3576,28 +3576,6 @@ mod tests {
         submitted_it_is_made_here(&view, cx);
     }
 
-    /// A herdr-core that hung up: whatever it is asked fails at once.
-    fn core_that_hung_up() -> SessionHost {
-        use std::io::{BufRead as _, BufReader, Write as _};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("hc.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let greeted = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut hello = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut hello).unwrap();
-            stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
-            stream
-        });
-        let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
-        drop(greeted.join().unwrap());
-        while client.is_connected() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        SessionHost::from_client(client)
-    }
-
     /// While herdr-core does not say which hosts are connected, Automatic goes by
     /// its last answer for a few seconds, and then chooses none.
     #[gpui_kit::test]
@@ -3605,7 +3583,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::super::AppCore;
-        use super::super::test_support::app_on_repo_in_root;
+        use super::super::test_support::{app_on_repo_in_root, core_that_hung_up};
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);
@@ -3670,7 +3648,7 @@ mod tests {
     /// not go by its last answer, however recent, nor by one handled after that.
     #[gpui_kit::test]
     fn automatic_chooses_no_host_once_herdr_core_is_lost(cx: &mut gpui_kit::TestAppContext) {
-        use super::super::test_support::app_on_repo_in_root;
+        use super::super::test_support::{app_on_repo_in_root, core_that_hung_up, core_that_is_up};
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);
@@ -3681,6 +3659,11 @@ mod tests {
         // No time passes in this test: the last answer stays a recent one.
         core.update(cx, |core, cx| {
             core.host = Some(core_that_hung_up());
+            // What it had still said is too late before Tempest has heard that
+            // the connection ended.
+            assert!(!core.reconnecting && core.machines_verified);
+            core.take_polled_machines(core.host_generation, Ok(core.machines.clone()), cx);
+            assert!(!core.machines_verified);
             core.watch_session_host(cx);
         });
         cx.run_until_parked();
@@ -3690,8 +3673,10 @@ mod tests {
         assert_eq!(machine, None);
         assert!(hint.contains(unknown), "{hint}");
 
-        // What it had still said before it was given up is too late, also when
+        // So it is once that one was given up, even if it is open, also when
         // another connection has taken its place.
+        let (up, _open) = core_that_is_up();
+        core.update(cx, |core, _| core.host = Some(up));
         let answered = |generation: u64, cx: &mut gpui_kit::VisualTestContext| {
             core.update(cx, |core, cx| {
                 core.take_machines_answer(generation, Ok(core.machines.clone()), cx)
@@ -3963,7 +3948,7 @@ mod tests {
     fn a_failure_after_the_dialog_was_closed_leaves_no_reservation(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use super::super::test_support::{app_on_repo_in_root, eventually};
+        use super::super::test_support::{app_on_repo_in_root, core_that_hung_up, eventually};
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);

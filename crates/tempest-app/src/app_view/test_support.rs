@@ -1,5 +1,7 @@
 //! The app on a scratch repository, for tests that drive it.
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -341,4 +343,31 @@ pub(super) fn linux_host(
         })
     });
     Some((host, home))
+}
+
+/// A herdr-core that says nothing, connected to for as long as the stream is
+/// kept.
+pub(super) fn core_that_is_up() -> (SessionHost, UnixStream) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("hc.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let greeted = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut hello = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut hello).unwrap();
+        stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+        stream
+    });
+    let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+    (SessionHost::from_client(client), greeted.join().unwrap())
+}
+
+/// A herdr-core that hung up: whatever it is asked fails at once.
+pub(super) fn core_that_hung_up() -> SessionHost {
+    let (host, stream) = core_that_is_up();
+    drop(stream);
+    while host.is_connected() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    host
 }

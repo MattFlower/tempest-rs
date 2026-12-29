@@ -419,7 +419,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   changes nothing, but a call that hangs may wait for longer than that. Once
   the connection to herdr-core is seen to end (`session_host_lost`), its word
   is dropped at once, and an answer from that connection handled later is not
-  taken (`take_machines_answer`). Without its word the hint says that Tempest cannot tell (`Takers::Unknown`), and the
+  taken (`take_machines_answer`, which also refuses one whose connection has
+  closed before `session_host_lost` heard of it). Without its word the hint says that Tempest cannot tell (`Takers::Unknown`), and the
   worktree is made here. A host asked for by name does not go by this. If
   Automatic may no longer choose the host it chose by the time `place` answers
   (`AppView::still_stands`: it disconnected meanwhile, or herdr-core has not
@@ -1079,7 +1080,7 @@ SSH Hosts lets git there use this Mac's agent instead.
 | --- | --- | --- |
 | `tempest-core::hosts` | `HostSettings::{forward_agent, forward_agent_target, forward_agent_socket}`, `forward_agent_socket_for`, `set_forward_agent_for`, `revoke_forward_agent_if_target_changed` | The grant: off by default, bound to the exact SSH target like `forwardKeys`, revoked when the target changes, gone with the host; with the path programs there are given. |
 | `tempest-core::port_forward::agent` | `AGENT_LINK_SCRIPT`, `socket_name`, `socket_path`, `build_agent_forward_args`, `AgentTunnel` | The forwarding session and the link it keeps there. |
-| `tempest-app/src/app_view/agent_forwards.rs` | `AppCore::supervise_agent_forwards`, `resolve_agent_socket`, `allow_agent_forward`, `disallow_agent_forward` | One session per allowed, connected, ssh-reached (not `via`) host, checked on every machine-list tick (3 s), started again when it ends (at once, then backing off to 5 min), stopped when turned off, when the host goes, and whenever herdr-core cannot be asked for its machines (`machines_verified`). The `ssh` processes are in `port_forward_tracker`, so quitting ends them. |
+| `tempest-app/src/app_view/agent_forwards.rs` | `AppCore::supervise_agent_forwards`, `resolve_agent_socket`, `allow_agent_forward`, `disallow_agent_forward` | One session per allowed, connected, ssh-reached (not `via`) host, checked on every machine-list tick (3 s), started again when it ends (at once, then backing off to 5 min), stopped when turned off, when the host goes, and whenever herdr-core cannot be asked for its machines, or its connection closed before what it said was handled (`machines_verified`). The `ssh` processes are in `port_forward_tracker`, so quitting ends them. |
 | `tempest-app/src/host_fs.rs` | `set_agent_socket`, `agent_socket`, `agent_env` | Process-wide map of machine → path there, kept in step with the settings by the supervisor, read where git or a terminal starts on a host. |
 
 - **OpenSSH's own forwarding, not a socket tunnel.** The session is

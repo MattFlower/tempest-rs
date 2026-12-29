@@ -1955,6 +1955,7 @@ impl AppView {
             let _ =
                 this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
             // The issue it was for, and the repository here whose it was.
+            let asked_at = Instant::now();
             let Ok((linked, local_repo, settings, trackers, paths)) =
                 this.update_in(cx, |this, _, cx| {
                     let core = this.core.read(cx);
@@ -1987,15 +1988,15 @@ impl AppView {
                         removal,
                         delete_branch.as_deref(),
                     );
-                    if removed.is_ok() {
-                        placement::release_worktree(&paths, &gone);
-                        if let Some(linked) = &linked {
-                            forget_links(&paths, &[(gone, linked.clone())]);
-                        }
-                    }
-                    // The tracker can take its time to answer.
-                    let unlinked_at = Instant::now();
+                    // If another issue is there by now, only what was known before goes.
+                    let mut unlinked_at = asked_at;
                     let finished = if removed.is_ok() {
+                        placement::release_worktree(&paths, &gone);
+                        if let Some(linked) = &linked
+                            && !forget_links(&paths, &[(gone, linked.clone())]).is_empty()
+                        {
+                            unlinked_at = Instant::now();
+                        }
                         tempest_linear::finish_issue(&trackers, &settings, linked, &name)
                     } else {
                         (None, None)

@@ -957,6 +957,8 @@ struct PickedUpTicket {
     /// Where it is when it is on a host.
     on_host: Option<KeptOnHost>,
     detail: IssueDetail,
+    /// When the ticket was saved as its worktree's, unless that failed.
+    linked_at: Option<Instant>,
     tab: PaneTab,
     first_prompt: Option<String>,
     warning: Option<String>,
@@ -2639,6 +2641,10 @@ impl AppCore {
 
                         picked.push(PickedUpTicket {
                             worktree_path,
+                            linked_at: match &created {
+                                TicketWorktree::Here(made) => made.linked_at,
+                                TicketWorktree::OnHost(made) => made.linked_at,
+                            },
                             on_host: match created {
                                 TicketWorktree::Here(_) => None,
                                 TicketWorktree::OnHost(made) => Some(made.kept),
@@ -2739,7 +2745,10 @@ impl AppCore {
                         this.keep_on_host(&item.worktree_path, kept, cx);
                         whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
-                    this.issue_links.insert(item.worktree_path.clone(), item.detail.to_linked());
+                    if let Some(at) = item.linked_at {
+                        let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
+                        this.issue_links.insert_as_of(path, issue, at);
+                    }
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
@@ -6154,6 +6163,50 @@ mod tests {
             assert_eq!(active.into_iter().collect::<Vec<_>>(), ["TEM-2"]);
         });
         assert_eq!(state(&fake, "TEM-3"), "Todo");
+
+        // 4. While the next is deleted, another process links its path to another
+        //    ticket, which a refresh reads. That link is not the deleted one's.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = core.read_with(cx, |core, _| core.issue_links.keys().next().unwrap().clone());
+        let another = ticket("TEM-5", "me/task").to_linked();
+        let [made, read] = ["made", "read"].map(|name| Path::new(&home).join(name));
+        let links = serde_json::to_string(&json!({ &path: another })).unwrap();
+        std::fs::write(Path::new(&home).join("links.json"), links).unwrap();
+        let hook = format!(
+            "#!/bin/sh\n[ \"$1\" = prepared ] && grep -q refs/heads/ || exit 0\n\
+             cp '{home}/links.json' '{}' && touch '{}'\n\
+             for i in $(seq 500); do [ -e '{}' ] && exit 0; sleep 0.02; done\n",
+            paths.issue_links_file().display(),
+            made.display(),
+            read.display(),
+        );
+        let hooks = Path::new(&home).join("tempest/repos/app/.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let file = hooks.join("reference-transaction");
+        std::fs::write(&file, hook).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&file, mode).unwrap();
+        let refresh = std::thread::spawn(move || {
+            while !made.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let late = IssueLinksOnDisk::read(&paths);
+            std::fs::write(read, "").unwrap();
+            late
+        });
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        let branch = core.read_with(cx, |core, _| {
+            core.host_folders.find(&path).unwrap().branch.clone().unwrap()
+        });
+        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        eventually(cx, "the ticket is done", |_| state(&fake, "TEM-2") == "Done");
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            assert_eq!(core.issue_links.get(&path), None);
+            core.issue_links.show(refresh.join().unwrap());
+            assert_eq!(core.issue_links.get(&path), Some(&another));
+        });
     }
 
     /// A Jujutsu repository with a `.git` folder is cloned with git for a
@@ -7008,6 +7061,15 @@ mod tests {
             core.issue_links.show(read_later.try_recv().expect("the tracker was asked"));
             assert_eq!(core.issue_links.get(&path), Some(&issue));
         });
+
+        //    One that could not be saved as a worktree's is not shown as that.
+        add_issue(&fake, "TEM-9", "Fix it", &[]);
+        core.update(cx, |core, _| core.issue_links = Default::default());
+        std::fs::write(paths.issue_links_file(), "{corrupt").unwrap();
+        poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(state(&fake, "TEM-9"), "In Progress");
+        core.read_with(cx, |core, _| assert!(core.issue_links.is_empty()));
+        std::fs::remove_file(paths.issue_links_file()).unwrap();
 
         // 3. Nor that of a worktree that is gone from its host, also when it was
         //    back before the link was off the disk.

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName;
@@ -1486,8 +1487,13 @@ impl AppView {
                                 this.core.update(cx, |core, cx| {
                                     core.worktrees.insert(repo_id, worktrees);
                                     core.refresh_sidebar_info(cx);
-                                    core.issue_links
-                                        .insert(created.worktree.path.clone(), detail.to_linked());
+                                    if let Some(at) = created.linked_at {
+                                        core.issue_links.insert_as_of(
+                                            created.worktree.path.clone(),
+                                            detail.to_linked(),
+                                            at,
+                                        );
+                                    }
                                     if start_agent {
                                         let tab = tempest_core::pane::default_worktree_tab(Some(
                                             agent_kind,
@@ -1616,7 +1622,12 @@ impl AppView {
                         Ok((renamed, worktrees)) => {
                             this.core.update(cx, |core, cx| {
                                 core.worktrees.insert(renamed.repo_id.clone(), worktrees);
-                                core.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
+                                core.worktree_moved(
+                                    &renamed.old_path,
+                                    &renamed.new_path,
+                                    renamed.link_moved_at,
+                                    cx,
+                                );
                             });
                             let mut notices = Vec::new();
                             if let Some(warning) = renamed.title_error {
@@ -6466,11 +6477,13 @@ impl AppCore {
         }
     }
 
-    /// Carry a renamed worktree's layout, selection and saved state to its new path.
+    /// Carry a renamed worktree's layout, selection and saved state to its new
+    /// path, and its issue if that was moved on disk (`link_moved_at`).
     pub(super) fn worktree_moved(
         &mut self,
         old_path: &str,
         new_path: &str,
+        link_moved_at: Option<Instant>,
         cx: &mut Context<Self>,
     ) {
         // Scripts started in the old directory cannot follow a rename; end
@@ -6483,8 +6496,8 @@ impl AppCore {
         if let Some(info) = self.sidebar_info.remove(old_path) {
             self.sidebar_info.insert(new_path.to_owned(), info);
         }
-        if let Some(issue) = self.issue_links.remove(old_path) {
-            self.issue_links.insert(new_path.to_owned(), issue);
+        if let Some(at) = link_moved_at {
+            self.issue_links.move_as_of(old_path, new_path, at);
         }
         self.rename_pr_watch_worktree(old_path, new_path, cx);
         if self.moved_worktrees.rename_local(old_path, new_path) {

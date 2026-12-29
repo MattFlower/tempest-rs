@@ -572,6 +572,9 @@ pub struct CreatedWorktree {
     /// Non-fatal setup warnings (for example a bookmark creation or link
     /// persistence error).
     pub warnings: Vec<String>,
+    /// When the issue it was made from was saved in `issue-links.json`; `None`
+    /// for one made without, or when that failed.
+    pub linked_at: Option<Instant>,
 }
 
 impl CreatedWorktree {
@@ -730,6 +733,9 @@ pub struct RenamedWorktree {
     pub new_path: String,
     /// Updating `issue-links.json` failed. The worktree is renamed all the same.
     pub issue_link_error: Option<String>,
+    /// When its issue was at the new path in `issue-links.json`, if it has one;
+    /// `None` when that failed.
+    pub link_moved_at: Option<Instant>,
     /// The title could not be moved with it. The worktree is renamed all
     /// the same.
     pub title_error: Option<String>,
@@ -1571,7 +1577,14 @@ impl WorktreeManager {
                 }
             }
         };
-        CreatedWorktree { worktree, include_report, prepare_error, prepare_skipped, warnings }
+        CreatedWorktree {
+            worktree,
+            include_report,
+            prepare_error,
+            prepare_skipped,
+            warnings,
+            linked_at: None,
+        }
     }
 
     /// Create a worktree for a tracked issue on a new branch named from the
@@ -1618,10 +1631,12 @@ impl WorktreeManager {
                 }
             }
         }
-        if let Err(error) = crate::issue::IssueLinkStore::update(&self.paths, |links| {
+        let linked = crate::issue::IssueLinkStore::update(&self.paths, |links| {
             links.set(&created.worktree.path, issue.to_linked());
-        }) {
-            created.warnings.push(format!("Could not save issue link: {error}"));
+        });
+        match linked {
+            Ok(()) => created.linked_at = Some(Instant::now()),
+            Err(error) => created.warnings.push(format!("Could not save issue link: {error}")),
         }
         Ok(created)
     }
@@ -1777,6 +1792,7 @@ impl WorktreeManager {
                     new_path, worktree.path
                 )
             });
+        let link_moved_at = issue_link_error.is_none().then(Instant::now);
         let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| {
             links.migrate(&worktree.path, &new_path)
         });
@@ -1789,6 +1805,7 @@ impl WorktreeManager {
             old_path: worktree.path,
             new_path,
             issue_link_error,
+            link_moved_at,
             title_error,
         })
     }
@@ -3618,12 +3635,14 @@ mod tests {
         );
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&created.worktree.path), Some(&detail.to_linked()));
+        assert!(created.linked_at.is_some());
 
         // Renaming moves the issue link with the worktree.
         let renamed = manager.rename_worktree(&created.worktree.id, "issue-42-renamed").unwrap();
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&created.worktree.path), None);
         assert_eq!(links.get(&renamed.new_path), Some(&detail.to_linked()));
+        assert!(renamed.link_moved_at > created.linked_at);
 
         // Archiving removes the issue link, and tells when: before the branch is
         // deleted, which takes a while here.
@@ -3651,6 +3670,7 @@ mod tests {
             "rename must surface issue-link persistence failure: {:?}",
             renamed2.issue_link_error
         );
+        assert_eq!(renamed2.link_moved_at, None);
         let archived2 = manager.archive_worktree(&renamed2.worktree.id, true).unwrap();
         assert!(
             archived2.issue_link_error.as_deref().is_some_and(|e| e.contains("corrupt")),

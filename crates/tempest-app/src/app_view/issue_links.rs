@@ -29,14 +29,14 @@ impl IssueLinksOnDisk {
 }
 
 /// The issues of worktrees by path, as they are shown. Read it as the map it is.
-/// Changes go through the methods here, which note when they were made. Make one
-/// once it is on disk: a reading begun after it is taken at its word.
+/// A change made on disk is made here as of when it was there: neither what was
+/// read before it nor word of it that comes in late undoes anything newer.
 #[derive(Default)]
 pub(super) struct IssueLinks {
     links: BTreeMap<String, LinkedIssue>,
     /// When what is shown was read; none before the first time.
     as_of: Option<Instant>,
-    /// The paths whose issue was set or removed here since then, and when.
+    /// The paths whose issue was set or removed on disk since then, and when.
     changed: HashMap<String, Instant>,
 }
 
@@ -49,28 +49,47 @@ impl Deref for IssueLinks {
 }
 
 impl IssueLinks {
-    pub fn insert(&mut self, path: String, issue: LinkedIssue) {
-        self.changed.insert(path.clone(), Instant::now());
-        self.links.insert(path, issue);
+    /// Whether what is known of a path is from later than `at`.
+    fn is_newer(&self, path: &str, at: Instant) -> bool {
+        self.as_of.max(self.changed.get(path).copied()).is_some_and(|known| known > at)
     }
 
-    pub fn remove(&mut self, path: &str) -> Option<LinkedIssue> {
-        // Also when it has none here: a reading on its way can have one.
-        self.changed.insert(path.to_owned(), Instant::now());
-        self.links.remove(path)
+    /// A worktree's issue was on disk at `at`.
+    pub fn insert_as_of(&mut self, path: String, issue: LinkedIssue, at: Instant) {
+        if !self.is_newer(&path, at) {
+            self.changed.insert(path.clone(), at);
+            self.links.insert(path, issue);
+        }
     }
 
-    /// Remove a worktree's issue that was off the disk at `at`: a reading begun
-    /// before that has it still, even if it went from here earlier. What was read
-    /// or changed here later is of a worktree made at the path since, and stays.
-    /// Returns whether there was one.
+    /// A worktree's issue was off the disk at `at`. Returns whether it was shown.
     pub fn remove_as_of(&mut self, path: &str, at: Instant) -> bool {
-        let known = self.as_of.max(self.changed.get(path).copied());
-        if known.is_some_and(|known| known > at) {
+        if self.is_newer(path, at) {
             return false;
         }
         self.changed.insert(path.to_owned(), at);
         self.links.remove(path).is_some()
+    }
+
+    /// A worktree's issue, if it has one, was at another path on disk at `at`.
+    pub fn move_as_of(&mut self, old: &str, new: &str, at: Instant) {
+        let issue = self.links.get(old).cloned();
+        if self.remove_as_of(old, at)
+            && let Some(issue) = issue
+        {
+            self.insert_as_of(new.to_owned(), issue, at);
+        }
+    }
+
+    /// Stop showing an issue that has yet to go from the disk. Until it has
+    /// ([`Self::remove_as_of`]), it is back once that is read again.
+    pub fn remove(&mut self, path: &str) -> Option<LinkedIssue> {
+        self.links.remove(path)
+    }
+
+    #[cfg(test)]
+    pub fn insert(&mut self, path: String, issue: LinkedIssue) {
+        self.insert_as_of(path, issue, Instant::now());
     }
 
     /// Show what was read, except for the paths changed here since it was, and
@@ -104,6 +123,8 @@ impl From<BTreeMap<String, LinkedIssue>> for IssueLinks {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tempest_core::issue::IssueSource;
 
     use super::*;
@@ -147,10 +168,10 @@ mod tests {
             disk.remove("/archived");
             disk.migrate("/old-name", "/new-name");
         });
-        links.insert("/new".into(), issue(4));
-        links.remove("/archived");
-        let renamed = links.remove("/old-name").unwrap();
-        links.insert("/new-name".into(), renamed);
+        let at = Instant::now();
+        links.insert_as_of("/new".into(), issue(4), at);
+        links.remove_as_of("/archived", at);
+        links.move_as_of("/old-name", "/new-name", at);
 
         assert!(links.show(late), "what else it has is shown");
         let all = [("/new", 4), ("/new-name", 2), ("/theirs", 3)];
@@ -223,7 +244,7 @@ mod tests {
         };
         // Set here since.
         let (mut links, at) = unlinked();
-        links.insert("/task".into(), issue(1));
+        links.insert_as_of("/task".into(), issue(1), Instant::now());
         assert!(!links.remove_as_of("/task", at));
         assert_eq!(shown(&links), [("/task", 1)]);
         // Read since, and shown before this or after.
@@ -236,5 +257,44 @@ mod tests {
         assert!(!links.remove_as_of("/task", at));
         assert!(links.show(late));
         assert_eq!(shown(&links), [("/task", 1)]);
+    }
+
+    /// The app can hear of a change after another that was made later.
+    #[test]
+    fn a_change_that_is_heard_of_late_undoes_nothing_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        // A ticket was picked up, and its worktree archived before word of it.
+        let mut links = IssueLinks::default();
+        let (linked, unlinked) = (Instant::now(), Instant::now());
+        links.remove_as_of("/task", unlinked + Duration::from_nanos(1));
+        links.insert_as_of("/task".into(), issue(1), linked);
+        assert!(links.is_empty());
+
+        // The worktree that was renamed had been made again for another issue,
+        // which is read before the app hears that it was renamed, or after.
+        for comes_in_before in [true, false] {
+            on_disk(&paths, |disk| {
+                disk.remove("/new");
+                disk.set("/old", issue(1));
+            });
+            let mut links = IssueLinks::default();
+            links.show(IssueLinksOnDisk::read(&paths));
+            on_disk(&paths, |disk| {
+                disk.set("/old", issue(2));
+                disk.migrate("/old", "/new");
+            });
+            let moved = Instant::now();
+            let mut read = Some(IssueLinksOnDisk::read(&paths));
+            if comes_in_before {
+                links.show(read.take().unwrap());
+            }
+            links.move_as_of("/old", "/new", moved);
+            if let Some(late) = read {
+                assert_eq!(shown(&links), [("/new", 1)], "all that is known yet");
+                links.show(late);
+            }
+            assert_eq!(shown(&links), [("/new", 2)], "{comes_in_before}");
+        }
     }
 }

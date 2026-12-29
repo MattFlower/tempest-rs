@@ -16,6 +16,7 @@
 //! worktrees made back to back therefore see each other.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -337,7 +338,7 @@ pub const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 const RESERVATIONS_FILE: &str = "placement-reservations.json";
 const RESERVATIONS_LOCK: &str = ".placement-reservations.lock";
 /// How often letting a reservation go is tried again while the lock is held.
-const RELEASE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+const RELEASE_RETRY: Duration = Duration::from_millis(100);
 const MAX_RESERVATIONS_BYTES: usize = 1024 * 1024;
 
 /// One placement not yet seen through.
@@ -527,35 +528,36 @@ pub fn attach(paths: &Paths, reservation: &str, worktree: &str) {
 
 /// Let a reservation go: its worktree was not made after all.
 pub fn release(paths: &Paths, reservation: &str) {
-    let reservation = reservation.to_owned();
-    release_those(paths, move |entry| entry.id == reservation);
+    release_those(paths, vec![reservation.to_owned()]);
 }
 
 /// Let go what a worktree that was deleted still held, as one no agent was
 /// seen in does.
 pub fn release_worktree(paths: &Paths, worktree: &str) {
-    let worktree = worktree.to_owned();
-    release_those(paths, move |entry| entry.worktree.as_ref() == Some(&worktree));
+    // Which they are is read now: by the time the lock is free, a worktree can
+    // have been made again there, whose reservation is not to be let go.
+    let mut held = load_ledger(paths).entries;
+    held.retain(|entry| entry.worktree.as_deref() == Some(worktree));
+    if !held.is_empty() {
+        release_those(paths, held.into_iter().map(|entry| entry.id).collect());
+    }
 }
 
-/// Let go of the reservations that `let_go` picks. When another process holds
-/// the lock for longer than is waited here, a thread goes on trying, so that
-/// they are not counted until they run out. It ends with this process.
-fn release_those(paths: &Paths, let_go: impl Fn(&Reservation) -> bool + Send + 'static) {
-    // By the time that thread has the lock, a worktree can have been made again
-    // where one was deleted. Its reservation is not the one to let go.
-    let asked_ms = crate::time::now_ms();
-    let let_go = move |entry: &Reservation| entry.at_ms <= asked_ms && let_go(entry);
+/// Let go of the reservations with these ids. When another process holds the
+/// lock for longer than is waited here, a thread goes on trying, so that they
+/// are not counted until they run out. It ends with this process.
+fn release_those(paths: &Paths, ids: Vec<String>) {
     match crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) {
-        Ok(_lock) => remove_entries(paths, &let_go),
+        Ok(_lock) => remove_entries(paths, &ids),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             let paths = paths.clone();
             std::thread::spawn(move || {
                 // After that they have run out.
-                while crate::time::now_ms().saturating_sub(asked_ms) < RESERVATION_TTL_MS {
+                let until = Instant::now() + Duration::from_millis(RESERVATION_TTL_MS);
+                while Instant::now() < until {
                     std::thread::sleep(RELEASE_RETRY);
                     match crate::fan_out::try_acquire_private_lock(&paths, RESERVATIONS_LOCK) {
-                        Ok(_lock) => return remove_entries(&paths, &let_go),
+                        Ok(_lock) => return remove_entries(&paths, &ids),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => return,
                     }
@@ -567,10 +569,10 @@ fn release_those(paths: &Paths, let_go: impl Fn(&Reservation) -> bool + Send + '
 }
 
 /// Take entries out of the ledger, whose lock the caller holds.
-fn remove_entries(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
+fn remove_entries(paths: &Paths, ids: &[String]) {
     let mut ledger = load_ledger(paths);
     let before = ledger.entries.len();
-    ledger.entries.retain(|entry| !let_go(entry));
+    ledger.entries.retain(|entry| !ids.contains(&entry.id));
     if ledger.entries.len() != before {
         let _ = save_ledger(paths, &ledger);
     }
@@ -882,29 +884,31 @@ mod tests {
         let by_id = reserve("ssh://a/one");
         let by_worktree = reserve("ssh://a/two");
         let kept = reserve("ssh://a/three");
+        // For a worktree that is made where the second one was, once that is gone.
+        let again = place(&paths, &Snapshot::default(), &Want::Host("a".into()));
+        let again = again.reservation.unwrap();
+        // The clock was set back since the first was made.
+        let mut ledger = load_ledger(&paths);
+        ledger.entries[0].at_ms += 60_000;
+        save_ledger(&paths, &ledger).unwrap();
 
         let lock = crate::fan_out::acquire_private_lock(&paths, RESERVATIONS_LOCK).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| release(&paths, &by_id));
             scope.spawn(|| release_worktree(&paths, "ssh://a/two"));
         });
-        assert_eq!(left(), [by_id, by_worktree, kept.clone()], "both gave up waiting");
+        let all = [by_id, by_worktree, kept.clone(), again.clone()];
+        assert_eq!(left(), all, "both gave up waiting");
 
-        // One made again meanwhile where the deleted worktree was.
         let mut ledger = load_ledger(&paths);
-        ledger.entries.push(Reservation {
-            id: "again".into(),
-            machine: Some("a".into()),
-            worktree: Some("ssh://a/two".into()),
-            at_ms: crate::time::now_ms(),
-        });
+        ledger.entries[3].worktree = Some("ssh://a/two".into());
         save_ledger(&paths, &ledger).unwrap();
         drop(lock);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while left() != [kept.as_str(), "again"] {
-            assert!(std::time::Instant::now() < deadline, "left: {:?}", left());
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while left() != [kept.as_str(), again.as_str()] {
+            assert!(Instant::now() < deadline, "left: {:?}", left());
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

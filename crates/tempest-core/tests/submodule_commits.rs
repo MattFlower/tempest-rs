@@ -193,6 +193,24 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
             false,
         ),
         ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
+        (
+            "a worktree of the submodule without any, once git has looked for old entries",
+            "cd tagged; git worktree add -q --detach ../../looked-at
+             git reflog expire --expire=90.days --all",
+            false,
+        ),
+        (
+            "a worktree of another repository, which has a tag that is on no branch",
+            "git clone -q ../lib ../beside-$$; git rm -q --cached tagged; rm -rf tagged
+             git -C ../beside-$$ worktree add -q --detach $PWD/tagged v1; git add tagged",
+            false,
+        ),
+        (
+            "a worktree of the submodule that git no longer knows the place of",
+            "cd tagged; git worktree add -q --detach ../../lost
+             rm $(git rev-parse --absolute-git-dir)/worktrees/*/gitdir",
+            false,
+        ),
         ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
         (
             "in a worktree of the submodule that is damaged",
@@ -231,18 +249,6 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              sed '$s/commit: .*//' $log | tr -d '\\t' > ../bare
              sed '$d' $log > ../all; tail -1 ../bare >> ../all; mv ../all $log; git checkout -q v1",
             true,
-        ),
-        (
-            "a worktree of another repository, which has a tag that is on no branch",
-            "git clone -q ../lib ../beside-$$; git rm -q --cached tagged; rm -rf tagged
-             git -C ../beside-$$ worktree add -q --detach $PWD/tagged v1; git add tagged",
-            false,
-        ),
-        (
-            "a worktree of the submodule that git no longer knows the place of",
-            "cd tagged; git worktree add -q --detach ../../lost
-             rm $(git rev-parse --absolute-git-dir)/worktrees/*/gitdir",
-            false,
         ),
         // From here on the remote has a branch with the tagged commit.
         (

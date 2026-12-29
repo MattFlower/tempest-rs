@@ -7,3 +7,6 @@
   the submodule's log was damaged. Where damage keeps Tempest from telling what a
   submodule has, it now says so, and automatic archiving keeps the worktree. This also
   goes for worktrees on SSH hosts.
+- **Archiving no longer asks about commits in a submodule that has none of its own only
+  because Git has cleaned up its logs.** This happened when the submodule had a worktree at
+  a tag that is on no remote branch.

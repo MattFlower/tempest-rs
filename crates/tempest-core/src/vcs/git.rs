@@ -893,14 +893,17 @@ impl<'a> HeadLog<'a> {
         };
         let lines = logs.iter().flat_map(|(_, log)| log.lines().enumerate());
         for (number, line) in lines {
-            let Some((ids, entry)) = line.split_once('\t') else {
+            // Without a message there is no tab, until git drops others and writes
+            // it anew.
+            let (ids, entry) = line.split_once('\t').unwrap_or((line, ""));
+            if entry.is_empty() {
                 // As when a worktree is made. Of a later one it is not known what
                 // made it.
                 if number > 0 {
-                    found.made_here.extend(line.split(' ').nth(1));
+                    found.made_here.extend(ids.split(' ').nth(1));
                 }
                 continue;
-            };
+            }
             let mut ids = ids.split(' ');
             let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
             // What follows can be the subject of a commit, which can say anything.

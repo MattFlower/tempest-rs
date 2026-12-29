@@ -471,6 +471,7 @@ fn base_fixture() -> SyntheticFixture {
         ],
         focused: None,
         checker: Some("Claude".to_owned()),
+        stages: None,
         request: Some(
             "CANARY_REQUEST Restore mergeability polling and clear stale warnings. Keep repeated poll threshold at 3."
                 .to_owned(),
@@ -815,6 +816,7 @@ fn zero_pair_captures_both_skipped_and_model_are_extractable() {
             ],
             focused: None,
             checker: Some("Claude".to_owned()),
+            stages: None,
             request: Some("Clean check".to_owned()),
             invoked_by: Some("cli".to_owned()),
             reviewed_tree: None,

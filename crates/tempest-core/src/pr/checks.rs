@@ -1376,6 +1376,7 @@ mod tests {
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 10,
             deletions: 2,
             changed_files: 1,

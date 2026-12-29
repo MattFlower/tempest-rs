@@ -1244,3 +1244,200 @@ fn fetching_a_saved_link_does_not_show_the_trackers_key_in_errors() {
          to [REDACTED], where TEM-85 is another issue."
     );
 }
+
+#[test]
+fn releasing_an_interrupted_claim_only_undoes_our_own_active_claim() {
+    use tempest_linear::ReleaseClaimOutcome;
+
+    let fake = FakeLinear::start();
+    fake.accept_api_key("lin_api_rel");
+    for id in ["TEM-1", "TEM-2", "TEM-3", "TEM-4", "TEM-5"] {
+        fake.add_issue(issue_json(id, "Task", "Desc", &format!("me/{id}")));
+    }
+    let store = MemoryStore::with(Saved {
+        credentials: Credentials::ApiKey { key: "lin_api_rel".into() },
+        account: None,
+    });
+    let client = LinearClient::new(Auth::new(Arc::new(store), fake.endpoints.clone()));
+
+    // 1. Normal interrupted claim: restored to Todo and attachment deleted.
+    let ClaimOutcome::Claimed { issue, moved, previous_state_id, claim_attachment_id, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-1",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-1",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-1 claimed");
+    };
+    assert!(moved);
+    assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("In Progress"));
+    let released = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-1",
+            true,
+            moved,
+            "In Progress",
+            "Todo",
+            previous_state_id.as_deref(),
+            claim_attachment_id.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(
+        released,
+        ReleaseClaimOutcome::Released {
+            restored: true,
+            restored_to: Some("Todo".into()),
+            warnings: vec![],
+        }
+    );
+    assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+
+    // 2. User manually moved the issue to Done while Tempest was closed:
+    //    do NOT revert status, only remove our stale claim attachment.
+    let ClaimOutcome::Claimed { issue, moved, previous_state_id, claim_attachment_id, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-2",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-2",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-2 claimed");
+    };
+    client.update_issue_state_by_name("TEM-2", "Done").unwrap();
+    let released = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-2",
+            true,
+            moved,
+            "In Progress",
+            "Todo",
+            previous_state_id.as_deref(),
+            claim_attachment_id.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(
+        released,
+        ReleaseClaimOutcome::Released { restored: false, restored_to: None, warnings: vec![] }
+    );
+    assert_eq!(fake.issue_state("TEM-2").as_deref(), Some("Done"));
+    assert_eq!(fake.attachment_claim_id("TEM-2"), None);
+
+    // 3. Another Tempest overwrote the claim attachment: leave untouched.
+    let ClaimOutcome::Claimed { issue, moved, previous_state_id, claim_attachment_id, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-3",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-3",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-3 claimed");
+    };
+    // Simulate a competing claim ID.
+    let released = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-other",
+            true,
+            moved,
+            "In Progress",
+            "Todo",
+            previous_state_id.as_deref(),
+            claim_attachment_id.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(released, ReleaseClaimOutcome::AlreadySettled);
+    assert_eq!(fake.issue_state("TEM-3").as_deref(), Some("In Progress"));
+    assert_eq!(fake.attachment_claim_id("TEM-3").as_deref(), Some("claim-3"));
+
+    // 4. Quit mid-claim (`confirmed = false`):
+    //    - Before any mutation (no attachment): untouched (`AlreadySettled`).
+    let unmutated = client
+        .release_interrupted_claim(
+            "TEM-4",
+            "https://linear.app/acme/issue/TEM-4",
+            "claim-4",
+            false,
+            false,
+            "In Progress",
+            "Todo",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(unmutated, ReleaseClaimOutcome::AlreadySettled);
+    assert_eq!(fake.issue_state("TEM-4").as_deref(), Some("Todo"));
+    //    - After attachment and move were written (e.g. quit during verify delay):
+    //      resolves fallback available status and restores it.
+    let ClaimOutcome::Claimed { issue, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-5",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-5",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-5 claimed");
+    };
+    let mid_claim = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-5",
+            false,
+            false,
+            "In Progress",
+            "Todo",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        mid_claim,
+        ReleaseClaimOutcome::Released {
+            restored: true,
+            restored_to: Some("Todo".into()),
+            warnings: vec![],
+        }
+    );
+    assert_eq!(fake.issue_state("TEM-5").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-5"), None);
+
+    // 5. Different workspace URL is refused without mutating.
+    let err = client
+        .release_interrupted_claim(
+            "TEM-3",
+            "https://linear.app/other-org/issue/TEM-3",
+            "claim-3",
+            true,
+            true,
+            "In Progress",
+            "Todo",
+            Some("todo"),
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("different issue"), "{err}");
+    assert_eq!(fake.issue_state("TEM-3").as_deref(), Some("In Progress"));
+}

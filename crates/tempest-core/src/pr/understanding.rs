@@ -1909,22 +1909,34 @@ fn run_agent_process(
         return Err(format!("{name} did not finish within {} minutes.", timeout.as_secs() / 60));
     }
     if ran.exit_code != Some(0) {
-        // Claude reports errors in its JSON envelope on stdout.
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ran.stdout.trim())
-            && let Err(error) = envelope_text(&map)
-        {
-            return Err(invocation.without_keys(&error));
-        }
-        let said = if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr };
-        let said = head_and_tail_chars(&invocation.without_keys(said.trim()), 600);
-        let code = ran.exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
-        return Err(if said.is_empty() {
-            format!("{name} exited with {code}.")
-        } else {
-            format!("{name} exited with {code}: {said}")
-        });
+        return Err(format_agent_exit_error(invocation, &ran.stdout, &ran.stderr, ran.exit_code));
     }
     Ok(ran.stdout)
+}
+
+/// Format a non-zero agent exit using the same JSON-envelope, secret-redaction,
+/// and length-truncation rules as [`ProcessRunner`].
+pub(crate) fn format_agent_exit_error(
+    invocation: &AgentInvocation,
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> String {
+    let name = invocation.agent.display_name();
+    // Claude reports errors in its JSON envelope on stdout.
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(stdout.trim())
+        && let Err(error) = envelope_text(&map)
+    {
+        return invocation.without_keys(&error);
+    }
+    let said = if stderr.trim().is_empty() { stdout } else { stderr };
+    let said = head_and_tail_chars(&invocation.without_keys(said.trim()), 600);
+    let code = exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
+    if said.is_empty() {
+        format!("{name} exited with {code}.")
+    } else {
+        format!("{name} exited with {code}: {said}")
+    }
 }
 
 impl CommandRunner for ProcessRunner {
@@ -3002,6 +3014,7 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
             base_ref_name: "main".into(),
             head_ref_oid: "abc123def456".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 4,
             deletions: 3,
             changed_files: 4,
@@ -4030,6 +4043,7 @@ diff --git a/src/b.rs b/src/b.rs
             base_ref_name: "main".into(),
             head_ref_oid: "head-v2".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 2,
             deletions: 0,
             changed_files: 2,

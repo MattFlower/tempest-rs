@@ -1,0 +1,2482 @@
+//! Direct loopback oMLX client for Change Review's empirically replaceable
+//! stages (`Stage::Check` and `Stage::Harm`).
+//!
+//! Kept as a self-contained leaf module inside `arch-core` (no imports from
+//! sibling `change_review` modules, `crate::diff`, or `crate::pr`) so it does
+//! not enlarge dependency cycles or cross module boundaries.
+//!
+//! Calls `/v1/models/status` (preflight) and `/v1/chat/completions` directly
+//! over loopback HTTP without wrapping `pi` or `omlx-cli launch claude`,
+//! refusing HTTP 3xx redirects and non-loopback endpoints.
+//!
+//! Key protocol invariants established in dev benchmarks (TEM-225):
+//! - `Stage::Check` runs with `reasoning_effort = "low"`, `tool_thinking_budget = 2048`,
+//!   `final_thinking_budget = 4096`, `max_tool_turns = 4`, `max_calls_per_turn = 8`,
+//!   bounded read-only `base/`, `head/` (and `reviewed/` on re-reviews) tools,
+//!   fixed-key JSON Schema (`minItems = maxItems = expected_keys.len()`,
+//!   `"key": {"enum": expected_keys}`), and an explicit `role: "user"` synthesis
+//!   message after the final `role: "tool"` turn before requesting JSON.
+//! - `Stage::Harm` runs as a direct single-turn call with `reasoning_effort = "off"`,
+//!   `temperature = 0.0`, and fixed-key JSON Schema.
+//! - Both stages validate returned keys, enums, and coverage independently of
+//!   schema enforcement and execute sequentially (`concurrency = 1`).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{Read, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub const CHECK_REASONING_EFFORT: &str = "low";
+pub const CHECK_TOOL_THINKING_BUDGET: u32 = 2048;
+pub const CHECK_FINAL_THINKING_BUDGET: u32 = 4096;
+pub const CHECK_MAX_TOOL_TURNS: usize = 4;
+pub const CHECK_MAX_CALLS_PER_TURN: usize = 8;
+pub const CHECK_PER_CALL_OUTPUT_CHARS: usize = 8_000;
+pub const CHECK_PER_ROUND_OUTPUT_CHARS: usize = 24_000;
+
+pub const HARM_REASONING_EFFORT: &str = "off";
+pub const HARM_TEMPERATURE: f64 = 0.0;
+
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HTTP_BODY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GREP_FILE_BYTES: u64 = MAX_FILE_READ_BYTES;
+const MAX_WALK_ENTRIES: usize = 5_000;
+const DEFAULT_READ_LINES: usize = 200;
+const MAX_READ_LINES: usize = 400;
+const CAT_FILE_BATCH_CHUNK: usize = 64;
+
+/// Strictly validated `Stage::Check` answer returned by local oMLX.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCheckAnswer {
+    pub holds: String,
+    pub cause: String,
+    pub intent: String,
+    pub quote: String,
+    pub source: String,
+    pub why: String,
+    pub since_review: Option<String>,
+    pub reviewed_quote: String,
+    pub reviewed_source: String,
+}
+
+/// Strictly validated `Stage::Harm` answer returned by local oMLX.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalHarmAnswer {
+    pub key: String,
+    pub harm: String,
+    pub because: String,
+}
+
+/// Resolved loopback oMLX client for local Change Review stages.
+#[derive(Clone, Debug)]
+pub struct LocalOmlxClient {
+    endpoint: String,
+    model: String,
+    api_key: Option<String>,
+}
+
+impl LocalOmlxClient {
+    pub fn new(endpoint: &str, model: String, api_key: Option<String>) -> Result<Self, String> {
+        let endpoint = normalize_loopback_endpoint(endpoint).ok_or_else(|| {
+            "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989)."
+                .to_owned()
+        })?;
+        let model = model.trim().to_owned();
+        if model.is_empty() || model.starts_with('-') || model.chars().any(char::is_control) {
+            return Err("Invalid local oMLX model ID.".to_owned());
+        }
+        let api_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
+        Ok(Self { endpoint, model, api_key })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Redact the bearer key from raw and JSON-unicode-escaped text BEFORE any
+    /// truncation so neither partial prefixes nor `\uXXXX`-escaped forms leak.
+    fn redact(&self, text: &str) -> String {
+        let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) else {
+            return text.to_owned();
+        };
+        let decoded = unescape_json_unicode_and_slashes(text);
+        let redacted_decoded = decoded.replace(key, "[REDACTED]");
+        if redacted_decoded != decoded {
+            return redacted_decoded;
+        }
+        text.replace(key, "[REDACTED]")
+    }
+
+    fn http_agent(&self, timeout: Duration) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(timeout))
+            .user_agent(concat!("Tempest/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .new_agent()
+    }
+
+    fn get_json(&self, path: &str, timeout: Duration) -> Result<Value, String> {
+        let url = format!("{}{path}", self.endpoint);
+        let agent = self.http_agent(timeout);
+        let mut req = agent.get(&url).header("Accept", "application/json");
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        let mut response =
+            req.call().map_err(|err| self.redact(&format!("could not reach {url}: {err}")))?;
+        self.read_json_response(&url, &mut response)
+    }
+
+    fn post_json(&self, path: &str, payload: &Value, timeout: Duration) -> Result<Value, String> {
+        let url = format!("{}{path}", self.endpoint);
+        let agent = self.http_agent(timeout);
+        let mut req = agent
+            .post(&url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        let mut response = req
+            .send_json(payload)
+            .map_err(|err| self.redact(&format!("request to {url} failed: {err}")))?;
+        self.read_json_response(&url, &mut response)
+    }
+
+    fn read_json_response(
+        &self,
+        url: &str,
+        response: &mut ureq::http::Response<ureq::Body>,
+    ) -> Result<Value, String> {
+        let status = response.status().as_u16();
+        if (300..=399).contains(&status) {
+            return Err(format!("refused HTTP {status} redirect from {url}"));
+        }
+        let body =
+            response.body_mut().with_config().limit(MAX_HTTP_BODY_BYTES).read_to_string().map_err(
+                |err| self.redact(&format!("failed to read response from {url}: {err}")),
+            )?;
+        if status == 401 || status == 403 {
+            return Err(format!("authentication rejected (HTTP {status}) by {url}"));
+        }
+        if !(200..300).contains(&status) {
+            // Redact the full body (including JSON-unescaped error strings) BEFORE
+            // truncating so a key can never straddle the truncation boundary.
+            let redacted_body = self.redact(body.trim());
+            let snippet = truncate_chars(&redacted_body, 240);
+            return Err(format!("HTTP {status} from {url}: {snippet}"));
+        }
+        serde_json::from_str(&body)
+            .map_err(|err| self.redact(&format!("invalid JSON from {url}: {err}")))
+    }
+
+    /// Preflight `GET /v1/models/status` to verify oMLX is reachable and can
+    /// serve the configured model (including `model_alias` / `additional_aliases`).
+    pub fn preflight(&self) -> Result<(), String> {
+        let value = self.get_json("/v1/models/status", PREFLIGHT_TIMEOUT)?;
+        validate_model_status(&value, &self.model, &self.endpoint).map_err(|e| self.redact(&e))
+    }
+
+    /// Run one `Stage::Check` batch sequentially on local oMLX using the
+    /// caller-built `route` prompt, bounded read-only `base/`/`head/` (and
+    /// optional `reviewed/`) tools, fixed-key JSON Schema, and post-tool
+    /// `role: "user"` synthesis message.
+    pub fn run_check_batch(
+        &self,
+        tools_exec: &LocalSnapshotTools,
+        initial_prompt: &str,
+        expected_keys: &[String],
+        is_rereview: bool,
+    ) -> Result<HashMap<String, LocalCheckAnswer>, String> {
+        self.run_check_batch_inner(tools_exec, initial_prompt, expected_keys, is_rereview)
+            .map_err(|e| self.redact(&e))
+    }
+
+    fn run_check_batch_inner(
+        &self,
+        tools_exec: &LocalSnapshotTools,
+        initial_prompt: &str,
+        expected_keys: &[String],
+        is_rereview: bool,
+    ) -> Result<HashMap<String, LocalCheckAnswer>, String> {
+        if expected_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let tool_defs = check_tool_definitions(tools_exec.has_reviewed());
+
+        let mut messages = vec![json!({
+            "role": "user",
+            "content": initial_prompt,
+        })];
+
+        let mut used_tools = false;
+        for _turn in 0..CHECK_MAX_TOOL_TURNS {
+            let payload = json!({
+                "model": self.model,
+                "messages": messages,
+                "tools": tool_defs,
+                "tool_choice": "auto",
+                "temperature": 0.0,
+                "reasoning_effort": CHECK_REASONING_EFFORT,
+                "thinking_budget": CHECK_TOOL_THINKING_BUDGET,
+                "max_tokens": 4096,
+            });
+            let reply = self.post_json("/v1/chat/completions", &payload, COMPLETION_TIMEOUT)?;
+            let assistant = extract_assistant_turn(&reply)?;
+
+            if !assistant.tool_calls.is_empty() {
+                used_tools = true;
+                messages.push(assistant.raw_message);
+                const SKIP_BUDGET_MSG: &str = "Tool call skipped: per-round output budget reached.";
+                const SKIP_MAX_CALLS_MSG: &str =
+                    "Tool call skipped: exceeded max_calls_per_turn (8).";
+                let skip_reserve_each = SKIP_BUDGET_MSG.len().max(SKIP_MAX_CALLS_MSG.len());
+                let total_calls = assistant.tool_calls.len();
+                let mut round_chars = 0usize;
+                for (idx, call) in assistant.tool_calls.iter().enumerate() {
+                    let remaining = CHECK_PER_ROUND_OUTPUT_CHARS.saturating_sub(round_chars);
+                    let future_calls = total_calls.saturating_sub(idx + 1);
+                    let reserve_for_future = future_calls.saturating_mul(skip_reserve_each);
+                    let usable = remaining.saturating_sub(reserve_for_future);
+                    let bounded = if idx >= CHECK_MAX_CALLS_PER_TURN {
+                        truncate_chars(SKIP_MAX_CALLS_MSG, remaining)
+                    } else if usable <= skip_reserve_each {
+                        truncate_chars(SKIP_BUDGET_MSG, remaining)
+                    } else {
+                        let raw_output = tools_exec.execute(&call.name, &call.arguments);
+                        let limit = CHECK_PER_CALL_OUTPUT_CHARS.min(usable);
+                        truncate_chars(&raw_output, limit)
+                    };
+                    round_chars += bounded.chars().count();
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": bounded,
+                    }));
+                }
+                continue;
+            }
+
+            // No tool calls emitted. If no tools were called yet or the model
+            // already produced a complete, strictly valid JSON answer, accept it.
+            if !used_tools
+                && let Some(content) = assistant.content.as_deref()
+                && let Ok(parsed) = validate_check_response(content, expected_keys, is_rereview)
+            {
+                return Ok(parsed);
+            }
+            if assistant.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                messages.push(assistant.raw_message);
+            }
+            break;
+        }
+
+        // Always append an explicit `role: "user"` synthesis message before
+        // requesting fixed-key JSON (critical after `role: "tool"` turns so
+        // Splash does not collapse to `{"findings":[]}`).
+        messages.push(json!({
+            "role": "user",
+            "content": synthesis_user_message(expected_keys, is_rereview),
+        }));
+
+        let final_payload = json!({
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.0,
+            "reasoning_effort": CHECK_REASONING_EFFORT,
+            "thinking_budget": CHECK_FINAL_THINKING_BUDGET,
+            "response_format": check_response_format(expected_keys, is_rereview),
+            "max_tokens": 4096,
+        });
+        let final_reply =
+            self.post_json("/v1/chat/completions", &final_payload, COMPLETION_TIMEOUT)?;
+        let final_turn = extract_assistant_turn(&final_reply)?;
+        let content = final_turn
+            .content
+            .as_deref()
+            .ok_or_else(|| "Local oMLX returned an empty Stage::Check reply.".to_owned())?;
+        validate_check_response(content, expected_keys, is_rereview)
+    }
+
+    /// Run one `Stage::Harm` batch directly on local oMLX with
+    /// `reasoning_effort = "off"`, `temperature = 0.0`, and fixed-key JSON
+    /// Schema, followed by independent validation.
+    pub fn run_harm_batch(
+        &self,
+        prompt_text: &str,
+        expected_keys: &[String],
+    ) -> Result<Vec<LocalHarmAnswer>, String> {
+        self.run_harm_batch_inner(prompt_text, expected_keys).map_err(|e| self.redact(&e))
+    }
+
+    fn run_harm_batch_inner(
+        &self,
+        prompt_text: &str,
+        expected_keys: &[String],
+    ) -> Result<Vec<LocalHarmAnswer>, String> {
+        if expected_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload = json!({
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt_text,
+                }
+            ],
+            "temperature": HARM_TEMPERATURE,
+            "reasoning_effort": HARM_REASONING_EFFORT,
+            "response_format": harm_response_format(expected_keys),
+            "max_tokens": 2048,
+        });
+        let reply = self.post_json("/v1/chat/completions", &payload, COMPLETION_TIMEOUT)?;
+        let assistant = extract_assistant_turn(&reply)?;
+        let content = assistant
+            .content
+            .as_deref()
+            .ok_or_else(|| "Local oMLX returned an empty Stage::Harm reply.".to_owned())?;
+        validate_harm_response(content, expected_keys)
+    }
+}
+
+/// Decode `\uXXXX` and `\/` JSON escape sequences in a string so secret
+/// redaction catches keys encoded with unicode escapes (e.g. `test\u002dkey`).
+fn unescape_json_unicode_and_slashes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                out.push('/');
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'u'
+                && i + 6 <= bytes.len()
+                && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                && let Ok(code) = u16::from_str_radix(hex_str, 16)
+                && let Some(ch) = char::from_u32(u32::from(code))
+            {
+                out.push(ch);
+                i += 6;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Standalone loopback HTTP URL validator (keeps `local_omlx` a pure leaf
+/// module with no edges into `crate::config`).
+fn normalize_loopback_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let authority = rest.trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_str, tail) = after_open.split_once(']')?;
+        let addr: std::net::Ipv6Addr = ipv6_str.parse().ok()?;
+        if !addr.is_loopback() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p: u16 = tail.strip_prefix(':')?.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        let (host_str, port) = match authority.split_once(':') {
+            Some((h, p_str)) => {
+                let p: u16 = p_str.parse().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        let host = if host_str.eq_ignore_ascii_case("localhost") {
+            "localhost".to_owned()
+        } else {
+            let addr: std::net::Ipv4Addr = host_str.parse().ok()?;
+            if !addr.is_loopback() {
+                return None;
+            }
+            addr.to_string()
+        };
+        (host, port)
+    };
+    Some(match port {
+        Some(p) => format!("http://{host}:{p}"),
+        None => format!("http://{host}"),
+    })
+}
+
+/// Resolve the optional oMLX bearer auth key from explicit Tempest config,
+/// `OMLX_API_KEY`, or `~/.omlx/{settings,config}.json`.
+pub fn resolve_api_key(
+    configured: Option<&str>,
+    env_key: Option<&str>,
+    home: &Path,
+) -> Option<String> {
+    let clean = |raw: Option<&str>| {
+        raw.map(str::trim)
+            .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    if let Some(key) = clean(configured) {
+        return Some(key);
+    }
+    if let Some(key) = clean(env_key) {
+        return Some(key);
+    }
+    for rel in [".omlx/settings.json", ".omlx/config.json"] {
+        let path = home.join(rel);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let found = val
+            .get("auth")
+            .and_then(|a| a.get("api_key").or_else(|| a.get("apiKey")))
+            .and_then(Value::as_str)
+            .or_else(|| val.get("api_key").or_else(|| val.get("apiKey")).and_then(Value::as_str));
+        if let Some(key) = clean(found) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// Check whether a model entry from `/v1/models/status` matches `model` via its
+/// primary identifier (`id`, `model`, `name`) or oMLX alias fields
+/// (`model_alias`, `modelAlias`, `additional_aliases`, `additionalAliases`, `aliases`).
+fn entry_matches_model(entry: &Value, model: &str) -> bool {
+    if entry.as_str() == Some(model) {
+        return true;
+    }
+    for field in ["id", "model", "name", "model_alias", "modelAlias"] {
+        if entry.get(field).and_then(Value::as_str) == Some(model) {
+            return true;
+        }
+    }
+    for array_field in ["additional_aliases", "additionalAliases", "aliases"] {
+        if let Some(items) = entry.get(array_field).and_then(Value::as_array)
+            && items.iter().any(|item| item.as_str() == Some(model))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate the JSON payload returned by `GET /v1/models/status`.
+pub fn validate_model_status(
+    status_json: &Value,
+    model: &str,
+    endpoint: &str,
+) -> Result<(), String> {
+    let mut matched_entry: Option<&Value> = None;
+
+    if let Some(arr) = status_json
+        .get("models")
+        .or_else(|| status_json.get("data"))
+        .and_then(Value::as_array)
+        .or_else(|| status_json.as_array())
+    {
+        for entry in arr {
+            if entry_matches_model(entry, model) {
+                matched_entry = Some(entry);
+                break;
+            }
+        }
+    } else if let Some(obj) = status_json.as_object() {
+        if let Some(entry) = obj.get(model).filter(|v| v.is_object()) {
+            matched_entry = Some(entry);
+        } else if let Some(models_obj) = obj.get("models").and_then(Value::as_object) {
+            if let Some(entry) = models_obj.get(model).filter(|v| v.is_object()) {
+                matched_entry = Some(entry);
+            } else {
+                for entry in models_obj.values() {
+                    if entry.is_object() && entry_matches_model(entry, model) {
+                        matched_entry = Some(entry);
+                        break;
+                    }
+                }
+            }
+        } else if entry_matches_model(status_json, model) {
+            matched_entry = Some(status_json);
+        } else {
+            for entry in obj.values() {
+                if entry.is_object() && entry_matches_model(entry, model) {
+                    matched_entry = Some(entry);
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(entry) = matched_entry else {
+        return Err(format!("model '{model}' is not available on oMLX at {endpoint}"));
+    };
+
+    if entry.get("available").and_then(Value::as_bool) == Some(false) {
+        return Err(format!("model '{model}' is marked unavailable on oMLX at {endpoint}"));
+    }
+    if let Some(err) = entry.get("error").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        return Err(format!(
+            "model '{model}' reported error on oMLX: {}",
+            truncate_chars(err, 120)
+        ));
+    }
+    if let Some(state) = entry
+        .get("status")
+        .or_else(|| entry.get("state"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        && matches!(
+            state.as_str(),
+            "error"
+                | "failed"
+                | "unavailable"
+                | "missing"
+                | "incompatible"
+                | "not_found"
+                | "corrupt"
+        )
+    {
+        return Err(format!("model '{model}' has status '{state}' on oMLX at {endpoint}"));
+    }
+
+    Ok(())
+}
+
+/// Explicit `role: "user"` synthesis message appended after tool turns before
+/// requesting fixed-key JSON output.
+pub fn synthesis_user_message(expected_keys: &[String], is_rereview: bool) -> String {
+    let extra = if is_rereview {
+        " Include `since_review`, `reviewed_quote`, and `reviewed_source` for every finding."
+    } else {
+        ""
+    };
+    format!(
+        "You now have all the tool results you need. Do not call any more tools. Synthesize your final verdict and return one JSON object matching the required schema with exactly one entry for each expected finding key: [{}].{extra}",
+        expected_keys.join(", ")
+    )
+}
+
+/// Fixed-key JSON Schema for `Stage::Check` (`minItems = maxItems = expected_keys.len()`,
+/// `"key": {"enum": expected_keys}`).
+pub fn check_response_format(expected_keys: &[String], is_rereview: bool) -> Value {
+    let count = expected_keys.len();
+    let mut required =
+        vec!["key", "holds", "cause", "intent", "quote", "source", "hand_off", "why"];
+    let mut properties = json!({
+        "key": { "type": "string", "enum": expected_keys },
+        "holds": { "type": "string", "enum": ["yes", "no", "unsure"] },
+        "cause": { "type": "string", "enum": ["change", "new_path", "before", "unclear"] },
+        "intent": { "type": "string", "enum": ["stated", "none", "required_otherwise"] },
+        "quote": { "type": "string" },
+        "source": { "type": "string" },
+        "hand_off": { "type": "string", "enum": ["fix", "ask", "drop"] },
+        "why": { "type": "string" }
+    });
+    if is_rereview {
+        required.extend(["since_review", "reviewed_quote", "reviewed_source"]);
+        if let Some(obj) = properties.as_object_mut() {
+            obj.insert(
+                "since_review".to_owned(),
+                json!({ "type": "string", "enum": ["edit", "there_before"] }),
+            );
+            obj.insert("reviewed_quote".to_owned(), json!({ "type": "string" }));
+            obj.insert("reviewed_source".to_owned(), json!({ "type": "string" }));
+        }
+    }
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "change_review_check",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["findings"],
+                "properties": {
+                    "findings": {
+                        "type": "array",
+                        "minItems": count,
+                        "maxItems": count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": required,
+                            "properties": properties
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Fixed-key JSON Schema for `Stage::Harm` (`minItems = maxItems = expected_keys.len()`,
+/// `"key": {"enum": expected_keys}`).
+pub fn harm_response_format(expected_keys: &[String]) -> Value {
+    let count = expected_keys.len();
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "change_review_harm",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["findings"],
+                "properties": {
+                    "findings": {
+                        "type": "array",
+                        "minItems": count,
+                        "maxItems": count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["key", "harm", "reach", "because"],
+                            "properties": {
+                                "key": { "type": "string", "enum": expected_keys },
+                                "harm": { "type": "string", "enum": ["serious", "limited"] },
+                                "reach": { "type": "string", "enum": ["ordinary", "unusual", "deliberate"] },
+                                "because": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Extract the JSON verdict object from `raw`: checks whole reply first, then
+/// markdown fenced code blocks (preferring blocks containing `"findings"`),
+/// before scanning raw balanced braces in surrounding prose.
+fn extract_json_object(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    let mut fenced_fallback: Option<String> = None;
+    let mut rest = raw;
+    while let Some(fence_start) = rest.find("```") {
+        let after_ticks = &rest[fence_start + 3..];
+        let Some(nl) = after_ticks.find('\n') else { break };
+        let body = &after_ticks[nl + 1..];
+        let Some(fence_end) = body.find("```") else { break };
+        let candidate = body[..fence_end].trim();
+        if candidate.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Value>(candidate)
+        {
+            if parsed.get("findings").is_some() {
+                return Ok(candidate.to_owned());
+            }
+            fenced_fallback = Some(candidate.to_owned());
+        }
+        rest = &body[fence_end + 3..];
+    }
+    if let Some(found) = fenced_fallback {
+        return Ok(found);
+    }
+
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    let mut prose_fallback: Option<String> = None;
+    while let Some(rel) = raw[start..].find('{') {
+        let open = start + rel;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        for (offset, &b) in bytes[open..].iter().enumerate() {
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            let candidate = &raw[open..=open + offset];
+                            if let Ok(parsed) = serde_json::from_str::<Value>(candidate) {
+                                if parsed.get("findings").is_some() {
+                                    return Ok(candidate.to_owned());
+                                }
+                                if prose_fallback.is_none() {
+                                    prose_fallback = Some(candidate.to_owned());
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        start = open + 1;
+    }
+    prose_fallback.ok_or_else(|| "Reply does not contain a valid JSON object.".to_owned())
+}
+
+/// Validate a local `Stage::Check` JSON reply independently of schema
+/// enforcement: exact key coverage, no duplicate/unknown keys, strict enums.
+pub fn validate_check_response(
+    raw: &str,
+    expected_keys: &[String],
+    is_rereview: bool,
+) -> Result<HashMap<String, LocalCheckAnswer>, String> {
+    let json_text = extract_json_object(raw)?;
+    let value: Value = serde_json::from_str(&json_text)
+        .map_err(|e| format!("Local Stage::Check reply is not valid JSON: {e}"))?;
+    let findings = value
+        .get("findings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Local Stage::Check reply has no 'findings' array.".to_owned())?;
+
+    let expected: HashSet<String> = expected_keys.iter().map(|k| k.trim().to_uppercase()).collect();
+    let mut out = HashMap::with_capacity(expected.len());
+
+    for item in findings {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "Local Stage::Check finding entry is not an object.".to_owned())?;
+        let key = require_str(obj, "key")?.trim().to_uppercase();
+        if !expected.contains(&key) {
+            return Err(format!("Local Stage::Check returned unexpected key '{key}'."));
+        }
+        if out.contains_key(&key) {
+            return Err(format!("Local Stage::Check returned duplicate key '{key}'."));
+        }
+        let holds = match require_str(obj, "holds")?.trim() {
+            v @ ("yes" | "no" | "unsure") => v.to_owned(),
+            other => return Err(format!("Invalid holds enum '{other}' for {key}.")),
+        };
+        let cause = match require_str(obj, "cause")?.trim() {
+            v @ ("change" | "new_path" | "before" | "unclear") => v.to_owned(),
+            other => return Err(format!("Invalid cause enum '{other}' for {key}.")),
+        };
+        let intent = match require_str(obj, "intent")?.trim() {
+            v @ ("stated" | "none" | "required_otherwise") => v.to_owned(),
+            other => return Err(format!("Invalid intent enum '{other}' for {key}.")),
+        };
+        let quote = require_str(obj, "quote")?.to_owned();
+        let source = require_str(obj, "source")?.to_owned();
+        let why = require_str(obj, "why")?.to_owned();
+
+        // Validate hand_off enum if present (even though `decide::settle` ignores it).
+        if let Some(hand_off) = obj.get("hand_off") {
+            let hand_off = hand_off
+                .as_str()
+                .ok_or_else(|| format!("Field 'hand_off' must be a string for {key}."))?;
+            if !matches!(hand_off.trim(), "fix" | "ask" | "drop") {
+                return Err(format!("Invalid hand_off enum '{hand_off}' for {key}."));
+            }
+        }
+
+        let (since_review, reviewed_quote, reviewed_source) = if is_rereview {
+            let since = match require_str(obj, "since_review")?.trim() {
+                v @ ("edit" | "there_before") => Some(v.to_owned()),
+                other => return Err(format!("Invalid since_review enum '{other}' for {key}.")),
+            };
+            (
+                since,
+                require_str(obj, "reviewed_quote")?.to_owned(),
+                require_str(obj, "reviewed_source")?.to_owned(),
+            )
+        } else {
+            (None, String::new(), String::new())
+        };
+
+        out.insert(
+            key,
+            LocalCheckAnswer {
+                holds,
+                cause,
+                intent,
+                quote,
+                source,
+                why,
+                since_review,
+                reviewed_quote,
+                reviewed_source,
+            },
+        );
+    }
+
+    if out.len() != expected.len() {
+        let mut missing: Vec<&str> =
+            expected.iter().filter(|k| !out.contains_key(k.as_str())).map(String::as_str).collect();
+        missing.sort_unstable();
+        return Err(format!(
+            "Local Stage::Check omitted expected finding key(s): {}.",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(out)
+}
+
+/// Validate a local `Stage::Harm` JSON reply independently of schema
+/// enforcement: exact key coverage, no duplicate/unknown keys, strict enums.
+pub fn validate_harm_response(
+    raw: &str,
+    expected_keys: &[String],
+) -> Result<Vec<LocalHarmAnswer>, String> {
+    let json_text = extract_json_object(raw)?;
+    let value: Value = serde_json::from_str(&json_text)
+        .map_err(|e| format!("Local Stage::Harm reply is not valid JSON: {e}"))?;
+    let findings = value
+        .get("findings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Local Stage::Harm reply has no 'findings' array.".to_owned())?;
+
+    let expected: HashSet<String> = expected_keys.iter().map(|k| k.trim().to_uppercase()).collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(expected.len());
+    let mut out = Vec::with_capacity(expected.len());
+
+    for item in findings {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "Local Stage::Harm finding entry is not an object.".to_owned())?;
+        let raw_key = require_str(obj, "key")?.trim();
+        let upper = raw_key.to_uppercase();
+        if !expected.contains(&upper) {
+            return Err(format!("Local Stage::Harm returned unexpected key '{raw_key}'."));
+        }
+        if !seen.insert(upper) {
+            return Err(format!("Local Stage::Harm returned duplicate key '{raw_key}'."));
+        }
+        let harm = match require_str(obj, "harm")?.trim() {
+            v @ ("serious" | "limited") => v.to_owned(),
+            other => return Err(format!("Invalid harm enum '{other}' for {raw_key}.")),
+        };
+        let reach = require_str(obj, "reach")?.trim();
+        if !matches!(reach, "ordinary" | "unusual" | "deliberate") {
+            return Err(format!("Invalid reach enum '{reach}' for {raw_key}."));
+        }
+        let because = require_str(obj, "because")?.to_owned();
+        out.push(LocalHarmAnswer { key: raw_key.to_owned(), harm, because });
+    }
+
+    if seen.len() != expected.len() {
+        let mut missing: Vec<&str> =
+            expected.iter().filter(|k| !seen.contains(k.as_str())).map(String::as_str).collect();
+        missing.sort_unstable();
+        return Err(format!(
+            "Local Stage::Harm omitted expected finding key(s): {}.",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(out)
+}
+
+fn require_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<&'a str, String> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Missing or non-string field '{field}'."))
+}
+
+struct AssistantToolCall {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+struct AssistantTurn {
+    content: Option<String>,
+    tool_calls: Vec<AssistantToolCall>,
+    raw_message: Value,
+}
+
+fn extract_assistant_turn(reply: &Value) -> Result<AssistantTurn, String> {
+    let message = reply
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| "oMLX chat completion reply has no choices[0].message.".to_owned())?;
+
+    let content = match message.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => {
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    };
+
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (idx, call) in calls.iter().enumerate() {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("call_{idx}"));
+            let func = call.get("function").unwrap_or(call);
+            let name = func.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let arguments = match func.get("arguments") {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                    .unwrap_or_else(|_| json!({ "__parse_error": s })),
+                Some(other) => other.clone(),
+                None => json!({}),
+            };
+            tool_calls.push(AssistantToolCall { id, name, arguments });
+        }
+    }
+
+    Ok(AssistantTurn { content, tool_calls, raw_message: message.clone() })
+}
+
+/// Tool schema definitions exposed to local `Stage::Check`.
+pub fn check_tool_definitions(has_reviewed: bool) -> Value {
+    let side_enum =
+        if has_reviewed { json!(["base", "reviewed", "head"]) } else { json!(["base", "head"]) };
+    let sides_note = if has_reviewed {
+        "base/ (before the whole change), reviewed/ (at the earlier review), or head/ (the current worktree)"
+    } else {
+        "base/ (before the change) or head/ (the current worktree)"
+    };
+    let diff_props = if has_reviewed {
+        json!({
+            "path": {
+                "type": "string",
+                "description": "Relative repository path (optional base/, reviewed/, or head/ prefix is stripped)."
+            },
+            "from": {
+                "type": "string",
+                "enum": ["base", "reviewed"],
+                "description": "Which snapshot to diff against head (default: base)."
+            }
+        })
+    } else {
+        json!({
+            "path": {
+                "type": "string",
+                "description": "Relative repository path (optional base/ or head/ prefix is stripped)."
+            }
+        })
+    };
+
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": format!("Read numbered lines from a file in {sides_note}."),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path, optionally prefixed with base/, reviewed/, or head/."
+                        },
+                        "side": {
+                            "type": "string",
+                            "enum": side_enum,
+                            "description": "Optional snapshot side when path omits the prefix (defaults to head)."
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "1-based first line to read (default 1)."
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "1-based last line to read inclusive (default start_line + 199, max 400 lines)."
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "grep_code",
+                "description": format!("Search for text or a regex pattern across files in {sides_note}."),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "Text or regular expression to search for."
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional relative file or directory scope, optionally prefixed with base/, reviewed/, or head/."
+                        },
+                        "side": {
+                            "type": "string",
+                            "enum": side_enum,
+                            "description": "Optional snapshot side when path omits the prefix (defaults to head)."
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "description": "Maximum matching lines to return (default 40)."
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": format!("List files under {sides_note}, optionally filtered by directory path or pattern."),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Optional relative directory prefix, optionally prefixed with base/, reviewed/, or head/."
+                        },
+                        "side": {
+                            "type": "string",
+                            "enum": side_enum,
+                            "description": "Optional snapshot side when path omits the prefix (defaults to head)."
+                        },
+                        "pattern": {
+                            "type": "string",
+                            "description": "Optional case-insensitive substring filter on file paths."
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": "Maximum paths to return (default 100)."
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "diff_file",
+                "description": "Return the unified diff against head for one file path.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": diff_props
+                }
+            }
+        }
+    ])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotSide {
+    Base,
+    Reviewed,
+    Head,
+}
+
+impl SnapshotSide {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Reviewed => "reviewed",
+            Self::Head => "head",
+        }
+    }
+}
+
+/// Bounded, read-only tool executor over `base/` (git commit), optional
+/// `reviewed/` (prior review git tree on re-reviews), and `head/` (worktree)
+/// with strict path canonicalization blocking `..`, `.git`, and escaping symlinks.
+pub struct LocalSnapshotTools {
+    worktree: PathBuf,
+    canonical_root: PathBuf,
+    base: String,
+    reviewed_tree: Option<String>,
+    git: PathBuf,
+}
+
+impl LocalSnapshotTools {
+    pub fn new(
+        worktree: &Path,
+        base: &str,
+        reviewed_tree: Option<&str>,
+        git: &Path,
+    ) -> Result<Self, String> {
+        let canonical_root = std::fs::canonicalize(worktree)
+            .map_err(|e| format!("Could not resolve worktree root: {e}"))?;
+        Ok(Self {
+            worktree: worktree.to_path_buf(),
+            canonical_root,
+            base: base.to_owned(),
+            reviewed_tree: reviewed_tree.map(str::to_owned),
+            git: git.to_path_buf(),
+        })
+    }
+
+    pub fn has_reviewed(&self) -> bool {
+        self.reviewed_tree.is_some()
+    }
+
+    fn git_rev_for_side(&self, side: SnapshotSide) -> Result<&str, String> {
+        match side {
+            SnapshotSide::Base => Ok(&self.base),
+            SnapshotSide::Reviewed => self.reviewed_tree.as_deref().ok_or_else(|| {
+                "No earlier reviewed tree is available (this is not a re-review).".to_owned()
+            }),
+            SnapshotSide::Head => Err("head is read from the worktree.".to_owned()),
+        }
+    }
+
+    pub fn execute(&self, name: &str, args: &Value) -> String {
+        if args.get("__parse_error").is_some() {
+            return "Error: tool arguments were not valid JSON.".to_owned();
+        }
+        let result = match name {
+            "read_file" => self.tool_read_file(args),
+            "grep_code" => self.tool_grep_code(args),
+            "list_files" => self.tool_list_files(args),
+            "diff_file" => self.tool_diff_file(args),
+            other => Err(format!("Unknown tool '{other}'.")),
+        };
+        match result {
+            Ok(text) => truncate_chars(&text, CHECK_PER_CALL_OUTPUT_CHARS),
+            Err(err) => truncate_chars(&format!("Error: {err}"), CHECK_PER_CALL_OUTPUT_CHARS),
+        }
+    }
+
+    /// Parse `(side, safe_relative_path)` from `path` and optional `side`.
+    /// Rejects `..`, absolute paths, backslashes, control chars, `.git`, and
+    /// Windows prefixes.
+    pub fn parse_side_and_path(
+        raw_path: Option<&str>,
+        raw_side: Option<&str>,
+        allow_empty: bool,
+    ) -> Result<(SnapshotSide, String), String> {
+        let mut side = match raw_side.map(str::trim) {
+            None | Some("") => None,
+            Some("base") => Some(SnapshotSide::Base),
+            Some("reviewed") => Some(SnapshotSide::Reviewed),
+            Some("head") => Some(SnapshotSide::Head),
+            Some(other) => {
+                return Err(format!(
+                    "Invalid side '{other}': expected 'base', 'reviewed', or 'head'."
+                ));
+            }
+        };
+
+        let mut path = raw_path.unwrap_or("").trim().trim_matches('`');
+        if path.contains('\0') || path.chars().any(char::is_control) {
+            return Err("Path contains invalid control characters.".to_owned());
+        }
+        if path.contains('\\') {
+            return Err("Backslashes are not permitted in paths.".to_owned());
+        }
+
+        while let Some(stripped) = path.strip_prefix("./") {
+            path = stripped;
+        }
+        if path == "base" {
+            side.get_or_insert(SnapshotSide::Base);
+            path = "";
+        } else if path == "reviewed" {
+            side.get_or_insert(SnapshotSide::Reviewed);
+            path = "";
+        } else if path == "head" {
+            side.get_or_insert(SnapshotSide::Head);
+            path = "";
+        } else if let Some(rest) = path.strip_prefix("base/") {
+            side.get_or_insert(SnapshotSide::Base);
+            path = rest;
+        } else if let Some(rest) = path.strip_prefix("reviewed/") {
+            side.get_or_insert(SnapshotSide::Reviewed);
+            path = rest;
+        } else if let Some(rest) = path.strip_prefix("head/") {
+            side.get_or_insert(SnapshotSide::Head);
+            path = rest;
+        }
+
+        let resolved_side = side.unwrap_or(SnapshotSide::Head);
+        let rel = validate_relative_path(path, allow_empty)?;
+        Ok((resolved_side, rel))
+    }
+
+    fn resolve_head_path(&self, rel: &str) -> Result<PathBuf, String> {
+        let candidate = if rel.is_empty() {
+            self.canonical_root.clone()
+        } else {
+            self.canonical_root.join(rel)
+        };
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|_| format!("Path not found in head/: '{rel}'."))?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(format!("Access denied: '{rel}' escapes the snapshot root."));
+        }
+        if let Ok(stripped) = canonical.strip_prefix(&self.canonical_root) {
+            for comp in stripped.components() {
+                if let Component::Normal(part) = comp
+                    && part.to_string_lossy().eq_ignore_ascii_case(".git")
+                {
+                    return Err("Access denied: '.git' paths are not readable.".to_owned());
+                }
+            }
+        }
+        Ok(canonical)
+    }
+
+    fn run_git_bytes(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new(&self.git);
+        cmd.args(args).current_dir(&self.worktree).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("git could not be started: {e}"))?;
+        if let Some(input) = stdin_data
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let input_owned = input.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input_owned);
+            });
+        }
+        let mut stdout = child.stdout.take().ok_or_else(|| "git stdout unavailable".to_owned())?;
+        let mut stderr = child.stderr.take().ok_or_else(|| "git stderr unavailable".to_owned())?;
+        let out_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + GIT_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return Err("git timed out.".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("git wait failed: {e}")),
+            }
+        };
+        let out_bytes = out_handle.join().unwrap_or_default();
+        let err_bytes = err_handle.join().unwrap_or_default();
+        if !status.success() {
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!("git failed: {}", err_text.trim()));
+        }
+        Ok(out_bytes)
+    }
+
+    fn git_ls_tree_entries(
+        &self,
+        rev: &str,
+        rel: &str,
+        recursive: bool,
+    ) -> Result<Vec<GitTreeEntry>, String> {
+        let mut args = vec!["--literal-pathspecs", "ls-tree"];
+        if recursive {
+            args.push("-r");
+        }
+        args.extend(["-l", "-z", rev]);
+        if !rel.is_empty() {
+            args.push("--");
+            args.push(rel);
+        }
+        let raw = self.run_git_bytes(&args, None)?;
+        let mut entries = Vec::new();
+        for record in raw.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else { continue };
+            let meta = std::str::from_utf8(&record[..tab_pos]).unwrap_or_default();
+            let path = String::from_utf8_lossy(&record[tab_pos + 1..]).into_owned();
+            let mut parts = meta.split_whitespace();
+            let Some(mode) = parts.next() else { continue };
+            let Some(_kind) = parts.next() else { continue };
+            let Some(oid) = parts.next() else { continue };
+            let Some(size_str) = parts.next() else { continue };
+            let size = size_str.parse::<u64>().unwrap_or(u64::MAX);
+            entries.push(GitTreeEntry { mode: mode.to_owned(), oid: oid.to_owned(), size, path });
+        }
+        Ok(entries)
+    }
+
+    pub fn read_file(
+        &self,
+        side: SnapshotSide,
+        rel: &str,
+        start_line: usize,
+        end_line: Option<usize>,
+    ) -> Result<String, String> {
+        let rel = validate_relative_path(rel, false)?;
+        let start = start_line.max(1);
+        let end = end_line
+            .unwrap_or_else(|| start.saturating_add(DEFAULT_READ_LINES - 1))
+            .max(start)
+            .min(start.saturating_add(MAX_READ_LINES - 1));
+
+        let text = match side {
+            SnapshotSide::Head => {
+                let target = self.resolve_head_path(&rel)?;
+                let meta = std::fs::metadata(&target)
+                    .map_err(|e| format!("Could not stat '{rel}': {e}"))?;
+                if !meta.is_file() {
+                    return Err(format!("'{rel}' is not a regular file."));
+                }
+                if meta.len() > MAX_FILE_READ_BYTES {
+                    return Err(format!(
+                        "'{rel}' exceeds maximum readable size ({MAX_FILE_READ_BYTES} bytes)."
+                    ));
+                }
+                let bytes =
+                    std::fs::read(&target).map_err(|e| format!("Could not read '{rel}': {e}"))?;
+                if bytes.contains(&0) {
+                    return Err(format!("'{rel}' is a binary file."));
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            SnapshotSide::Base | SnapshotSide::Reviewed => {
+                let rev = self.git_rev_for_side(side)?;
+                // Non-recursive lookup avoids walking an entire subtree when a
+                // directory path is passed to `read_file`.
+                let entries = self.git_ls_tree_entries(rev, &rel, false)?;
+                let entry = entries
+                    .into_iter()
+                    .find(|e| e.path == rel)
+                    .ok_or_else(|| format!("Path not found in {}/: '{rel}'.", side.label()))?;
+                if entry.mode != "100644" && entry.mode != "100755" {
+                    return Err(format!(
+                        "Path '{rel}' in {}/ is not a regular file (mode {}).",
+                        side.label(),
+                        entry.mode
+                    ));
+                }
+                if entry.size > MAX_FILE_READ_BYTES {
+                    return Err(format!(
+                        "'{rel}' in {}/ exceeds maximum readable size ({MAX_FILE_READ_BYTES} bytes).",
+                        side.label()
+                    ));
+                }
+                let bytes = self.run_git_bytes(&["cat-file", "blob", &entry.oid], None)?;
+                if bytes.contains(&0) {
+                    return Err(format!("'{rel}' in {}/ is a binary file.", side.label()));
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+
+        let all_lines: Vec<&str> = text.lines().collect();
+        let total = all_lines.len();
+        let side_label = side.label();
+        if total == 0 {
+            return Ok(format!("{side_label}/{rel} (0 lines, empty file)"));
+        }
+        if start > total {
+            return Ok(format!(
+                "{side_label}/{rel} has {total} lines (requested start_line={start})."
+            ));
+        }
+        let actual_end = end.min(total);
+        let mut out = format!("{side_label}/{rel} (lines {start}..={actual_end} of {total}):\n");
+        for (idx, line) in all_lines[start - 1..actual_end].iter().enumerate() {
+            let line_no = start + idx;
+            let _ = writeln!(out, "{line_no:>5}: {line}");
+        }
+        Ok(out)
+    }
+
+    pub fn list_files(
+        &self,
+        side: SnapshotSide,
+        rel: &str,
+        pattern: Option<&str>,
+        max_results: usize,
+    ) -> Result<String, String> {
+        let rel = validate_relative_path(rel, true)?;
+        let cap = max_results.clamp(1, 200);
+        let filter = pattern.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty());
+
+        let (mut files, walk_truncated) = match side {
+            SnapshotSide::Base | SnapshotSide::Reviewed => {
+                let rev = self.git_rev_for_side(side)?;
+                let mut args =
+                    vec!["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", rev];
+                if !rel.is_empty() {
+                    args.push("--");
+                    args.push(&rel);
+                }
+                let raw = self.run_git_bytes(&args, None)?;
+                let paths: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| String::from_utf8_lossy(seg).into_owned())
+                    .collect();
+                (paths, false)
+            }
+            SnapshotSide::Head => {
+                let root = self.resolve_head_path(&rel)?;
+                let mut found = Vec::new();
+                let truncated = self.walk_head_files(&root, &rel, &mut found);
+                (found, truncated)
+            }
+        };
+
+        if let Some(pat) = &filter {
+            files.retain(|path| path.to_ascii_lowercase().contains(pat));
+        }
+        files.sort();
+        let total = files.len();
+        files.truncate(cap);
+        let side_label = side.label();
+        let scope_label = if rel.is_empty() { "." } else { &rel };
+        if files.is_empty() {
+            if walk_truncated {
+                return Ok(format!(
+                    "No files matched under {side_label}/{scope_label} within the first {MAX_WALK_ENTRIES} entries (walk truncated; narrow 'path' to inspect further)."
+                ));
+            }
+            return Ok(format!("No files matched under {side_label}/{scope_label}."));
+        }
+        let header = if walk_truncated {
+            format!(
+                "Files in {side_label}/{scope_label} (showing {} matches; directory walk truncated at {MAX_WALK_ENTRIES} entries — narrow 'path' to inspect further):\n",
+                files.len()
+            )
+        } else {
+            format!("Files in {side_label}/{scope_label} (showing {} of {total}):\n", files.len())
+        };
+        let mut out = header;
+        for f in files {
+            let _ = writeln!(out, "{f}");
+        }
+        Ok(out)
+    }
+
+    pub fn grep_code(
+        &self,
+        side: SnapshotSide,
+        pattern: &str,
+        rel: &str,
+        max_results: usize,
+    ) -> Result<String, String> {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return Err("grep_code requires a non-empty pattern.".to_owned());
+        }
+        let rel = validate_relative_path(rel, true)?;
+        let cap = max_results.clamp(1, 100);
+        let regex = regex::RegexBuilder::new(pattern).size_limit(1 << 20).build().ok();
+        let side_label = side.label();
+
+        let (matches, truncated, skipped_oversized, scanned) = match side {
+            SnapshotSide::Base | SnapshotSide::Reviewed => {
+                let rev = self.git_rev_for_side(side)?;
+                let all_entries = self.git_ls_tree_entries(rev, &rel, true)?;
+                let mut skipped_oversized = 0usize;
+                let mut entries: Vec<GitTreeEntry> = Vec::new();
+                for entry in all_entries {
+                    if entry.mode != "100644" && entry.mode != "100755" {
+                        continue;
+                    }
+                    if entry.size > MAX_GREP_FILE_BYTES {
+                        skipped_oversized += 1;
+                        continue;
+                    }
+                    entries.push(entry);
+                }
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                let truncated = entries.len() > MAX_WALK_ENTRIES;
+                entries.truncate(MAX_WALK_ENTRIES);
+                let mut matches = Vec::new();
+                let mut scanned = 0usize;
+                for chunk in entries.chunks(CAT_FILE_BATCH_CHUNK) {
+                    if matches.len() >= cap {
+                        break;
+                    }
+                    let mut stdin_buf = String::new();
+                    for entry in chunk {
+                        let _ = writeln!(stdin_buf, "{}", entry.oid);
+                    }
+                    let raw =
+                        self.run_git_bytes(&["cat-file", "--batch"], Some(stdin_buf.as_bytes()))?;
+                    let blobs = parse_cat_file_batch(&raw, chunk.len());
+                    for (entry, blob) in chunk.iter().zip(blobs) {
+                        if matches.len() >= cap {
+                            break;
+                        }
+                        scanned += 1;
+                        let Some(bytes) = blob else { continue };
+                        if bytes.contains(&0) {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(bytes);
+                        collect_line_matches(
+                            &entry.path,
+                            &text,
+                            pattern,
+                            regex.as_ref(),
+                            cap,
+                            &mut matches,
+                        );
+                    }
+                }
+                (matches, truncated, skipped_oversized, scanned)
+            }
+            SnapshotSide::Head => {
+                let root = self.resolve_head_path(&rel)?;
+                let mut files = Vec::new();
+                let truncated = if root.is_file() {
+                    if let Ok(r) = root.strip_prefix(&self.canonical_root) {
+                        files.push(r.to_string_lossy().into_owned());
+                    }
+                    false
+                } else {
+                    self.walk_head_files(&root, &rel, &mut files)
+                };
+                files.sort();
+                let mut matches = Vec::new();
+                let mut skipped_oversized = 0usize;
+                let mut scanned = 0usize;
+                for rel_file in files {
+                    if matches.len() >= cap {
+                        break;
+                    }
+                    let Ok(abs) = self.resolve_head_path(&rel_file) else { continue };
+                    let Ok(meta) = std::fs::metadata(&abs) else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    if meta.len() > MAX_GREP_FILE_BYTES {
+                        skipped_oversized += 1;
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&abs) else { continue };
+                    scanned += 1;
+                    // Check the entire buffer for NUL bytes, matching `read_file`.
+                    if bytes.contains(&0) {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    collect_line_matches(
+                        &rel_file,
+                        &text,
+                        pattern,
+                        regex.as_ref(),
+                        cap,
+                        &mut matches,
+                    );
+                }
+                (matches, truncated, skipped_oversized, scanned)
+            }
+        };
+
+        let incomplete_note = match (truncated, skipped_oversized) {
+            (true, 0) => Some(format!(
+                "search truncated after {scanned} files; narrow 'path' to inspect remaining files"
+            )),
+            (false, n @ 1..) => {
+                Some(format!("skipped {n} file(s) larger than {MAX_GREP_FILE_BYTES} bytes"))
+            }
+            (true, n) => Some(format!(
+                "search truncated after {scanned} files and skipped {n} file(s) larger than {MAX_GREP_FILE_BYTES} bytes; narrow 'path' to inspect remaining files"
+            )),
+            (false, 0) => None,
+        };
+
+        if matches.is_empty() {
+            match incomplete_note {
+                Some(note) => {
+                    Ok(format!("No matches for '{pattern}' in {side_label}/{rel} ({note})."))
+                }
+                None => Ok(format!("No matches for '{pattern}' in {side_label}/{rel}.")),
+            }
+        } else {
+            let mut out = matches.join("\n");
+            if let Some(note) = incomplete_note
+                && matches.len() < cap
+            {
+                let _ = write!(out, "\n... ({note})");
+            }
+            Ok(out)
+        }
+    }
+
+    pub fn diff_file(&self, raw_path: &str, from: SnapshotSide) -> Result<String, String> {
+        let (_, rel) = Self::parse_side_and_path(Some(raw_path), None, false)?;
+        let rev = match from {
+            SnapshotSide::Reviewed => self.git_rev_for_side(SnapshotSide::Reviewed)?,
+            SnapshotSide::Base | SnapshotSide::Head => &self.base,
+        };
+        let raw = self.run_git_bytes(
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                rev,
+                "--",
+                &rel,
+            ],
+            None,
+        )?;
+        let diff = String::from_utf8_lossy(&raw).into_owned();
+        if diff.trim().is_empty() {
+            Ok(format!("No diff between {} and head for '{rel}'.", from.label()))
+        } else {
+            Ok(diff)
+        }
+    }
+
+    /// Walk files under `start` inside `head/`, respecting `.gitignore` while
+    /// also including Git-tracked files that match an ignore rule (`git add -f`),
+    /// skipping `.git` and symlinks escaping `canonical_root`. Returns `true`
+    /// when the walk stopped early due to `MAX_WALK_ENTRIES`.
+    fn walk_head_files(&self, start: &Path, rel_scope: &str, out: &mut Vec<String>) -> bool {
+        let mut seen = HashSet::new();
+        let mut truncated = false;
+
+        // First include Git-tracked files in scope (so force-tracked ignored
+        // files are never hidden from `list_files` or `grep_code`).
+        let mut ls_args = vec!["--literal-pathspecs", "ls-files", "-z"];
+        if !rel_scope.is_empty() {
+            ls_args.push("--");
+            ls_args.push(rel_scope);
+        }
+        if let Ok(raw) = self.run_git_bytes(&ls_args, None) {
+            for seg in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                let rel = String::from_utf8_lossy(seg).into_owned();
+                if seen.len() >= MAX_WALK_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                if let Ok(abs) = self.resolve_head_path(&rel)
+                    && abs.is_file()
+                    && seen.insert(rel.clone())
+                {
+                    out.push(rel);
+                }
+            }
+        }
+
+        let walker = ignore::WalkBuilder::new(start)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .follow_links(false)
+            .filter_entry(|entry| !entry.file_name().to_string_lossy().eq_ignore_ascii_case(".git"))
+            .build();
+
+        for (visited, entry) in walker.flatten().enumerate() {
+            if visited >= MAX_WALK_ENTRIES {
+                return true;
+            }
+            let path = entry.path();
+            if path == start && path.is_dir() {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+            if meta.file_type().is_symlink() {
+                let Ok(canon) = std::fs::canonicalize(path) else { continue };
+                if !canon.starts_with(&self.canonical_root) {
+                    continue;
+                }
+                if let Ok(rel) = canon.strip_prefix(&self.canonical_root)
+                    && rel.components().any(|c| {
+                        matches!(c, Component::Normal(p) if p.to_string_lossy().eq_ignore_ascii_case(".git"))
+                    })
+                {
+                    continue;
+                }
+                if canon.is_file()
+                    && let Ok(rel) = path.strip_prefix(&self.canonical_root)
+                {
+                    let rel_str = rel.to_string_lossy().into_owned();
+                    if seen.insert(rel_str.clone()) {
+                        out.push(rel_str);
+                    }
+                }
+                continue;
+            }
+            if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(&self.canonical_root)
+            {
+                let rel_str = rel.to_string_lossy().into_owned();
+                if seen.insert(rel_str.clone()) {
+                    out.push(rel_str);
+                }
+            }
+        }
+        truncated
+    }
+
+    fn tool_read_file(&self, args: &Value) -> Result<String, String> {
+        let raw_path = args.get("path").and_then(Value::as_str);
+        let raw_side = args.get("side").and_then(Value::as_str);
+        let (side, rel) = Self::parse_side_and_path(raw_path, raw_side, false)?;
+        let start_line = args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(1);
+        let end_line =
+            args.get("end_line").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        self.read_file(side, &rel, start_line, end_line)
+    }
+
+    fn tool_grep_code(&self, args: &Value) -> Result<String, String> {
+        let pattern = args
+            .get("pattern")
+            .or_else(|| args.get("query"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "grep_code requires 'pattern'.".to_owned())?;
+        let raw_path = args.get("path").and_then(Value::as_str);
+        let raw_side = args.get("side").and_then(Value::as_str);
+        let (side, rel) = Self::parse_side_and_path(raw_path, raw_side, true)?;
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(40);
+        self.grep_code(side, pattern, &rel, max_results)
+    }
+
+    fn tool_list_files(&self, args: &Value) -> Result<String, String> {
+        let raw_path = args.get("path").and_then(Value::as_str);
+        let raw_side = args.get("side").and_then(Value::as_str);
+        let (side, rel) = Self::parse_side_and_path(raw_path, raw_side, true)?;
+        let pattern = args.get("pattern").and_then(Value::as_str);
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(100);
+        self.list_files(side, &rel, pattern, max_results)
+    }
+
+    fn tool_diff_file(&self, args: &Value) -> Result<String, String> {
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "diff_file requires 'path'.".to_owned())?;
+        let from = match args.get("from").and_then(Value::as_str).map(str::trim) {
+            None | Some("") | Some("base") => SnapshotSide::Base,
+            Some("reviewed") => SnapshotSide::Reviewed,
+            Some(other) => {
+                return Err(format!(
+                    "Invalid 'from' side '{other}': expected 'base' or 'reviewed'."
+                ));
+            }
+        };
+        self.diff_file(raw_path, from)
+    }
+}
+
+struct GitTreeEntry {
+    mode: String,
+    oid: String,
+    size: u64,
+    path: String,
+}
+
+fn parse_cat_file_batch(raw: &[u8], expected: usize) -> Vec<Option<&[u8]>> {
+    let mut out = Vec::with_capacity(expected);
+    let mut pos = 0usize;
+    while out.len() < expected && pos < raw.len() {
+        let Some(nl_rel) = raw[pos..].iter().position(|&b| b == b'\n') else { break };
+        let header = std::str::from_utf8(&raw[pos..pos + nl_rel]).unwrap_or_default();
+        pos += nl_rel + 1;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 3
+            && parts[1] == "blob"
+            && let Ok(size) = parts[2].parse::<usize>()
+            && pos + size <= raw.len()
+        {
+            out.push(Some(&raw[pos..pos + size]));
+            pos += size;
+            if pos < raw.len() && raw[pos] == b'\n' {
+                pos += 1;
+            }
+        } else {
+            out.push(None);
+        }
+    }
+    while out.len() < expected {
+        out.push(None);
+    }
+    out
+}
+
+fn collect_line_matches(
+    rel_file: &str,
+    text: &str,
+    pattern: &str,
+    regex: Option<&regex::Regex>,
+    cap: usize,
+    matches: &mut Vec<String>,
+) {
+    for (idx, line) in text.lines().enumerate() {
+        let hit = match regex {
+            Some(re) => re.is_match(line),
+            None => line.contains(pattern),
+        };
+        if hit {
+            matches.push(format!("{rel_file}:{}:{}", idx + 1, truncate_chars(line, 240)));
+            if matches.len() >= cap {
+                break;
+            }
+        }
+    }
+}
+
+/// Strictly validate a relative snapshot path, blocking `..`, absolute paths,
+/// Windows prefixes, control chars, backslashes, and `.git` components.
+pub fn validate_relative_path(path: &str, allow_empty: bool) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return if allow_empty {
+            Ok(String::new())
+        } else {
+            Err("Path must not be empty.".to_owned())
+        };
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err("Path contains control characters.".to_owned());
+    }
+    if trimmed.contains('\\') {
+        return Err("Backslashes are not permitted in paths.".to_owned());
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.eq_ignore_ascii_case(".git") {
+                    return Err("Access denied: '.git' paths are not readable.".to_owned());
+                }
+                parts.push(s.into_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Access denied: path '{trimmed}' escapes the snapshot root."));
+            }
+        }
+    }
+    if parts.is_empty() {
+        if allow_empty { Ok(String::new()) } else { Err("Path must not be empty.".to_owned()) }
+    } else {
+        Ok(parts.join("/"))
+    }
+}
+
+/// Truncate `text` so the returned string is at most `max_chars` characters
+/// INCLUDING any truncation marker.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    const SUFFIX: &str = "\n... (truncated)";
+    let suffix_len = SUFFIX.chars().count();
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= suffix_len {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - suffix_len).collect();
+    out.push_str(SUFFIX);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    type RecordedRequests = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn sh(dir: &Path, script: &str) {
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn test_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), &lines).unwrap();
+        sh(dir.path(), "git init -q -b main && git add -A && git commit -q -m base");
+        let base = git_out(dir.path(), &["rev-parse", "HEAD"]);
+        sh(dir.path(), "git checkout -q -b work");
+        std::fs::write(dir.path().join("src/lib.rs"), lines.replace("line 20\n", "line twenty\n"))
+            .unwrap();
+        std::fs::write(dir.path().join("src/new.rs"), "fn new() {}\n").unwrap();
+        sh(dir.path(), "git add -A && git commit -q -m change");
+        let edited = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), edited.replace("line 3\n", "line three\n"))
+            .unwrap();
+        (dir, base)
+    }
+
+    fn start_fake_server(responses: Vec<(u16, String)>) -> (String, RecordedRequests) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded: RecordedRequests = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = recorded.clone();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+                let first_line = head_str.lines().next().unwrap_or("").to_owned();
+                let req_body = header_end
+                    .and_then(|end| serde_json::from_slice::<Value>(&buf[end..]).ok())
+                    .unwrap_or(Value::Null);
+                recorded_bg.lock().unwrap().push((first_line, req_body));
+                let status_line = match status {
+                    200 => "200 OK",
+                    302 => "302 Found",
+                    401 => "401 Unauthorized",
+                    500 => "500 Internal Server Error",
+                    _ => "200 OK",
+                };
+                let extra = if status == 302 { "Location: http://127.0.0.1:9999/\r\n" } else { "" };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    #[test]
+    fn fixed_key_schema_enforces_exact_item_count_and_key_enum() {
+        let keys = vec!["F1".to_owned(), "F2".to_owned()];
+        let check_schema = check_response_format(&keys, false);
+        let findings = &check_schema["json_schema"]["schema"]["properties"]["findings"];
+        assert_eq!(findings["minItems"], 2);
+        assert_eq!(findings["maxItems"], 2);
+        assert_eq!(findings["items"]["properties"]["key"]["enum"], json!(["F1", "F2"]));
+        assert_eq!(check_schema["json_schema"]["strict"], true);
+        assert!(findings["items"]["properties"].get("since_review").is_none());
+
+        let rereview_schema = check_response_format(&keys, true);
+        assert!(
+            rereview_schema["json_schema"]["schema"]["properties"]["findings"]["items"]["properties"]
+                .get("since_review")
+                .is_some()
+        );
+
+        let harm_schema = harm_response_format(&keys);
+        let harm_findings = &harm_schema["json_schema"]["schema"]["properties"]["findings"];
+        assert_eq!(harm_findings["minItems"], 2);
+        assert_eq!(harm_findings["maxItems"], 2);
+        assert_eq!(harm_findings["items"]["properties"]["key"]["enum"], json!(["F1", "F2"]));
+        assert_eq!(
+            harm_findings["items"]["properties"]["harm"]["enum"],
+            json!(["serious", "limited"])
+        );
+    }
+
+    #[test]
+    fn validate_model_status_accepts_model_alias_and_additional_aliases() {
+        let status = json!({
+            "models": [{
+                "id": "mlx-community/Qwen4-35B-A3B-8bit",
+                "model_alias": "Qwen4-35B-A3B-8bit",
+                "additional_aliases": ["qwen4-local", "q4"],
+                "status": "loaded"
+            }]
+        });
+        assert!(
+            validate_model_status(
+                &status,
+                "mlx-community/Qwen4-35B-A3B-8bit",
+                "http://127.0.0.1:8989"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_model_status(&status, "Qwen4-35B-A3B-8bit", "http://127.0.0.1:8989").is_ok()
+        );
+        assert!(validate_model_status(&status, "qwen4-local", "http://127.0.0.1:8989").is_ok());
+        assert!(validate_model_status(&status, "missing", "http://127.0.0.1:8989").is_err());
+
+        // F11: scalar metadata string matching model name must not pass preflight.
+        let failed_meta = json!({
+            "requested_model": "Qwen4",
+            "status": "failed",
+            "error": "load failed"
+        });
+        assert!(validate_model_status(&failed_meta, "Qwen4", "http://127.0.0.1:8989").is_err());
+
+        // F12: fenced verdict takes precedence over an example `{}` in prose.
+        let prose_then_fence = "The empty example is {}. Final answer:\n```json\n{\"findings\":[{\"key\":\"F1\",\"harm\":\"limited\",\"reach\":\"ordinary\",\"because\":\"One view is affected.\"}]}\n```";
+        let extracted = validate_harm_response(prose_then_fence, &["F1".to_owned()]).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].harm, "limited");
+    }
+
+    #[test]
+    fn response_validation_enforces_keys_enums_and_coverage_independently() {
+        let keys = vec!["F1".to_owned(), "F2".to_owned()];
+        let valid = json!({
+            "findings": [
+                {
+                    "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+                    "quote": "", "source": "", "hand_off": "fix", "why": "traced"
+                },
+                {
+                    "key": "F2", "holds": "no", "cause": "before", "intent": "stated",
+                    "quote": "meant", "source": "src/lib.rs:1", "hand_off": "drop", "why": "traced"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = validate_check_response(&valid, &keys, false).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["F1"].holds, "yes");
+        assert_eq!(parsed["F2"].cause, "before");
+
+        let missing = json!({
+            "findings": [{
+                "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+                "quote": "", "source": "", "hand_off": "fix", "why": "traced"
+            }]
+        })
+        .to_string();
+        assert!(validate_check_response(&missing, &keys, false).unwrap_err().contains("F2"));
+
+        let dup = json!({
+            "findings": [
+                {"key": "F1", "holds": "yes", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": ""},
+                {"key": "F1", "holds": "yes", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_check_response(&dup, &keys, false).unwrap_err().contains("duplicate"));
+
+        let bad_enum = json!({
+            "findings": [
+                {"key": "F1", "holds": "maybe", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": ""},
+                {"key": "F2", "holds": "no", "cause": "before", "intent": "none", "quote": "", "source": "", "hand_off": "drop", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_check_response(&bad_enum, &keys, false).unwrap_err().contains("holds"));
+
+        let valid_harm = json!({
+            "findings": [
+                {"key": "F1", "harm": "serious", "reach": "ordinary", "because": "Leaks token."},
+                {"key": "F2", "harm": "limited", "reach": "unusual", "because": "Message typo."}
+            ]
+        })
+        .to_string();
+        let harms = validate_harm_response(&valid_harm, &keys).unwrap();
+        assert_eq!(harms.len(), 2);
+        assert_eq!(harms[0].harm, "serious");
+
+        let bad_harm = json!({
+            "findings": [
+                {"key": "F1", "harm": "unrated", "reach": "ordinary", "because": "x"},
+                {"key": "F2", "harm": "limited", "reach": "ordinary", "because": "y"}
+            ]
+        })
+        .to_string();
+        assert!(validate_harm_response(&bad_harm, &keys).unwrap_err().contains("harm"));
+    }
+
+    #[test]
+    fn snapshot_tools_enforce_traversal_symlink_regex_unicode_binary_literal_and_size_guards() {
+        let (dir, base) = test_repo();
+        // Add non-ASCII filename, literal-pathspec brackets, regex target, late-NUL binary, and oversized base file.
+        std::fs::write(dir.path().join("café.rs"), "fn  run() {}\n").unwrap();
+        std::fs::write(dir.path().join("a[1].rs"), "const BRACKET: u8 = 1;\n").unwrap();
+        std::fs::write(dir.path().join("a1.rs"), "const PLAIN: u8 = 1;\n").unwrap();
+        let huge = vec![b'x'; (MAX_FILE_READ_BYTES as usize) + 64];
+        std::fs::write(dir.path().join("huge.txt"), &huge).unwrap();
+        sh(dir.path(), "git add café.rs 'a[1].rs' a1.rs huge.txt && git commit -q -m extras");
+        let base2 = git_out(dir.path(), &["rev-parse", "HEAD"]);
+        // Modify both a[1].rs and a1.rs in head.
+        std::fs::write(dir.path().join("a[1].rs"), "const BRACKET: u8 = 2;\n").unwrap();
+        std::fs::write(dir.path().join("a1.rs"), "const PLAIN: u8 = 2;\n").unwrap();
+        // Late NUL byte past 8192 bytes.
+        let mut late_nul = vec![b'a'; 8192];
+        late_nul.extend_from_slice(b"\n\0\nmarker=secret_late_nul\n");
+        std::fs::write(dir.path().join("late_nul.bin"), &late_nul).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "TOP_SECRET_PAYLOAD_999").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("escape_link.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                dir.path().join(".git/HEAD"),
+                dir.path().join("git_link.txt"),
+            )
+            .unwrap();
+        }
+        let tools =
+            LocalSnapshotTools::new(dir.path(), &base2, Some(&base), Path::new("git")).unwrap();
+
+        // Legitimate reads from head/, base/, and reviewed/ succeed.
+        let head_read = tools.read_file(SnapshotSide::Head, "src/lib.rs", 1, Some(5)).unwrap();
+        assert!(head_read.contains("line three"), "{head_read}");
+        let rev_read = tools.read_file(SnapshotSide::Reviewed, "src/lib.rs", 1, Some(5)).unwrap();
+        assert!(rev_read.contains("line 3"), "{rev_read}");
+        assert!(!rev_read.contains("line three"), "{rev_read}");
+
+        // F16: base read_file enforces MAX_FILE_READ_BYTES before loading blob, and
+        // F6: directory passed to base read_file is rejected non-recursively.
+        let huge_err = tools.read_file(SnapshotSide::Base, "huge.txt", 1, Some(5)).unwrap_err();
+        assert!(huge_err.contains("exceeds maximum readable size"), "{huge_err}");
+        let dir_err = tools.read_file(SnapshotSide::Base, "src", 1, Some(5)).unwrap_err();
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        // F7/F13: grep_code on oversized file reports skipped files rather than definitive absence.
+        let huge_grep = tools.grep_code(SnapshotSide::Base, "x", "huge.txt", 10).unwrap();
+        assert!(huge_grep.contains("skipped 1 file(s)"), "{huge_grep}");
+
+        // F2: force-tracked ignored files remain visible in head list_files and grep_code.
+        std::fs::write(dir.path().join(".gitignore"), "generated.rs\n").unwrap();
+        std::fs::write(dir.path().join("generated.rs"), "const FORCED_TRACKED: u8 = 7;\n").unwrap();
+        sh(dir.path(), "git add -f generated.rs");
+        let forced_list = tools.list_files(SnapshotSide::Head, "", Some("generated"), 20).unwrap();
+        assert!(forced_list.contains("generated.rs"), "{forced_list}");
+        let forced_grep = tools.grep_code(SnapshotSide::Head, "FORCED_TRACKED", "", 20).unwrap();
+        assert!(forced_grep.contains("generated.rs:1:"), "{forced_grep}");
+
+        // F17: non-ASCII filenames in base list_files are unquoted and match filters.
+        let base_list = tools.list_files(SnapshotSide::Base, "", Some("café"), 50).unwrap();
+        assert!(base_list.contains("café.rs"), "{base_list}");
+
+        // F8/F18: regex search behaves identically on base and head (`fn\s+run`).
+        let base_grep = tools.grep_code(SnapshotSide::Base, r"fn\s+run", "", 20).unwrap();
+        let head_grep = tools.grep_code(SnapshotSide::Head, r"fn\s+run", "", 20).unwrap();
+        assert!(base_grep.contains("café.rs:1:fn  run() {}"), "{base_grep}");
+        assert!(head_grep.contains("café.rs:1:fn  run() {}"), "{head_grep}");
+
+        // F19: head grep skips files with a NUL byte past offset 8192 (consistent with read_file).
+        let bin_grep = tools.grep_code(SnapshotSide::Head, "secret_late_nul", "", 20).unwrap();
+        assert!(bin_grep.starts_with("No matches"), "{bin_grep}");
+        assert!(!bin_grep.contains("marker=secret_late_nul"), "{bin_grep}");
+
+        // F20: diff_file uses literal pathspecs so `a[1].rs` never returns `a1.rs`.
+        let bracket_diff = tools.diff_file("a[1].rs", SnapshotSide::Base).unwrap();
+        assert!(bracket_diff.contains("BRACKET"), "{bracket_diff}");
+        assert!(!bracket_diff.contains("PLAIN"), "{bracket_diff}");
+
+        // Path traversal, absolute paths, backslashes, and .git are blocked.
+        for bad in [
+            "../secret.txt",
+            "head/../../etc/passwd",
+            "/etc/passwd",
+            ".git/HEAD",
+            ".GIT/config",
+            "src\\lib.rs",
+        ] {
+            let err = tools.execute("read_file", &json!({ "path": bad }));
+            assert!(err.starts_with("Error:"), "expected rejection for {bad}: {err}");
+        }
+
+        // Symlinks escaping snapshot root or targeting .git are blocked.
+        #[cfg(unix)]
+        {
+            let err = tools.execute("read_file", &json!({ "path": "head/escape_link.txt" }));
+            assert!(err.contains("Access denied"), "{err}");
+            assert!(!err.contains("TOP_SECRET_PAYLOAD_999"), "{err}");
+
+            let err = tools.execute("read_file", &json!({ "path": "head/git_link.txt" }));
+            assert!(err.contains("Access denied"), "{err}");
+
+            let grep_out = tools.execute("grep_code", &json!({ "pattern": "TOP_SECRET" }));
+            assert!(grep_out.starts_with("No matches"), "{grep_out}");
+            assert!(!grep_out.contains("TOP_SECRET_PAYLOAD_999"), "{grep_out}");
+
+            let listed = tools.execute("list_files", &json!({ "side": "head" }));
+            assert!(!listed.contains("escape_link.txt"), "{listed}");
+            assert!(!listed.contains("git_link.txt"), "{listed}");
+        }
+    }
+
+    #[test]
+    fn truncate_chars_and_redaction_never_exceed_budget_or_leak_keys() {
+        // F21: truncate_chars never exceeds max_chars, including its marker.
+        for max in [0, 5, 16, 17, 40, CHECK_PER_CALL_OUTPUT_CHARS] {
+            let big = "a".repeat(max + 500);
+            let out = truncate_chars(&big, max);
+            assert!(out.chars().count() <= max, "len {} exceeded max {max}", out.chars().count());
+        }
+
+        // F13: redaction catches keys straddling 240-char boundary and JSON \u002d escapes.
+        let key = "test-private-key-99";
+        let client = LocalOmlxClient::new(
+            "http://127.0.0.1:8989",
+            "Qwen4-35B-A3B-8bit".to_owned(),
+            Some(key.to_owned()),
+        )
+        .unwrap();
+        let straddle = format!("{}{key}", "x".repeat(235));
+        let red_straddle = truncate_chars(&client.redact(&straddle), 240);
+        assert!(!red_straddle.contains("test-"), "{red_straddle}");
+        let escaped = r#"{"error":"test\u002dprivate\u002dkey-99"}"#;
+        let red_escaped = client.redact(escaped);
+        assert!(!red_escaped.contains("private"), "{red_escaped}");
+        assert!(red_escaped.contains("[REDACTED]"), "{red_escaped}");
+    }
+
+    #[test]
+    fn client_refuses_redirects_redacts_200_errors_and_appends_synthesis_user_message() {
+        // 1. 302 redirect is refused on preflight.
+        let (redir_url, _) = start_fake_server(vec![(302, "{}".to_owned())]);
+        let redir_client =
+            LocalOmlxClient::new(&redir_url, "Qwen4-35B-A3B-8bit".to_owned(), None).unwrap();
+        let err = redir_client.preflight().unwrap_err();
+        assert!(err.contains("302") && err.contains("redirect"), "{err}");
+
+        // 2. F15: 200 status payload echoing the bearer key in `error` is redacted.
+        let secret_key = "sk-local-secret-888";
+        let (leak_url, _) = start_fake_server(vec![(
+            200,
+            format!(
+                r#"{{"models":[{{"id":"Qwen4-35B-A3B-8bit","error":"bad Bearer {secret_key}"}}]}}"#
+            ),
+        )]);
+        let leak_client = LocalOmlxClient::new(
+            &leak_url,
+            "Qwen4-35B-A3B-8bit".to_owned(),
+            Some(secret_key.to_owned()),
+        )
+        .unwrap();
+        let leak_err = leak_client.preflight().unwrap_err();
+        assert!(!leak_err.contains(secret_key), "{leak_err}");
+        assert!(leak_err.contains("[REDACTED]"), "{leak_err}");
+
+        // 3. Multi-turn Stage::Check: tool call turn -> tool result -> explicit user synthesis turn -> fixed-key JSON.
+        let (dir, base) = test_repo();
+        let tools = LocalSnapshotTools::new(dir.path(), &base, None, Path::new("git")).unwrap();
+        let turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"base/src/lib.rs\",\"start_line\":18,\"end_line\":22}"
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let turn2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Done inspecting."
+                }
+            }]
+        })
+        .to_string();
+        let final_turn = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"findings\":[{\"key\":\"F1\",\"holds\":\"yes\",\"cause\":\"change\",\"intent\":\"none\",\"quote\":\"\",\"source\":\"\",\"hand_off\":\"fix\",\"why\":\"Base had line 20, head changed it.\"}]}"
+                }
+            }]
+        })
+        .to_string();
+
+        let (url, recorded) =
+            start_fake_server(vec![(200, turn1), (200, turn2), (200, final_turn)]);
+        let client = LocalOmlxClient::new(&url, "Qwen4-35B-A3B-8bit".to_owned(), None).unwrap();
+        let result = client.run_check_batch(&tools, "Check F1", &["F1".to_owned()], false).unwrap();
+        assert_eq!(result["F1"].holds, "yes");
+        assert_eq!(result["F1"].cause, "change");
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].1["reasoning_effort"], "low");
+        assert_eq!(reqs[0].1["thinking_budget"], CHECK_TOOL_THINKING_BUDGET);
+        assert!(reqs[0].1["tools"].is_array());
+        let t2_msgs = reqs[1].1["messages"].as_array().unwrap();
+        assert_eq!(t2_msgs.last().unwrap()["role"], "tool");
+        assert!(t2_msgs.last().unwrap()["content"].as_str().unwrap().contains("line 20"));
+        let final_req = &reqs[2].1;
+        let final_msgs = final_req["messages"].as_array().unwrap();
+        assert_eq!(final_msgs.last().unwrap()["role"], "user");
+        assert!(final_msgs.last().unwrap()["content"].as_str().unwrap().contains("F1"));
+        assert_eq!(final_req["thinking_budget"], CHECK_FINAL_THINKING_BUDGET);
+        assert_eq!(final_req["reasoning_effort"], "low");
+        assert_eq!(
+            final_req["response_format"]["json_schema"]["schema"]["properties"]["findings"]["minItems"],
+            1
+        );
+        assert_eq!(
+            final_req["response_format"]["json_schema"]["schema"]["properties"]["findings"]["items"]
+                ["properties"]["key"]["enum"],
+            json!(["F1"])
+        );
+        assert!(final_req.get("tools").is_none());
+    }
+
+    #[test]
+    fn resolve_api_key_checks_config_then_env_then_omlx_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".omlx")).unwrap();
+        std::fs::write(
+            dir.path().join(".omlx/settings.json"),
+            r#"{"auth":{"api_key":"from-file"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_api_key(Some("from-cfg"), Some("from-env"), dir.path()).as_deref(),
+            Some("from-cfg")
+        );
+        assert_eq!(
+            resolve_api_key(None, Some("from-env"), dir.path()).as_deref(),
+            Some("from-env")
+        );
+        assert_eq!(resolve_api_key(None, None, dir.path()).as_deref(), Some("from-file"));
+    }
+}

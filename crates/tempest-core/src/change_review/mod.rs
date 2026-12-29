@@ -22,6 +22,7 @@ pub mod eval;
 pub mod eval_capture;
 pub mod eval_repairs;
 pub mod follow_ups;
+pub mod local_omlx;
 pub mod page;
 pub mod progress;
 pub mod prompt;
@@ -40,7 +41,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::config::{Paths, write_atomic_private_under};
+use crate::config::{AppConfig, ChangeReviewBackend, Paths, home_dir, write_atomic_private_under};
 use crate::pr::understanding::{
     AgentContext, AgentInvocation, CommandRunner, ReviewAgentKind, extract_json_object,
     lenient_enum, lenient_usize, loose_key, strip_nulls,
@@ -429,6 +430,76 @@ pub struct Check {
     pub harm: Harm,
     #[serde(deserialize_with = "lenient_text")]
     pub harm_why: String,
+}
+
+/// Build a loopback oMLX client from Tempest config, refusing to silently fall
+/// back to default port 8989 when `config.json` specified an invalid endpoint.
+fn local_omlx_client_from_config(
+    config: &AppConfig,
+) -> Result<local_omlx::LocalOmlxClient, String> {
+    if config.change_review_local_omlx_endpoint_invalid() {
+        return Err(
+            "configured local oMLX endpoint is invalid (must be a loopback http:// URL with no path or credentials); refusing to contact default port 8989"
+                .to_owned(),
+        );
+    }
+    let endpoint = config.change_review_local_omlx_endpoint();
+    let model = config.change_review_local_omlx_model();
+    let configured_key = config.change_review_local_omlx.as_ref().and_then(|c| c.api_key.clone());
+    let api_key = local_omlx::resolve_api_key(
+        configured_key.as_deref(),
+        std::env::var("OMLX_API_KEY").ok().as_deref(),
+        &home_dir(),
+    );
+    local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)
+}
+
+/// Strip `base/`, `head/`, or `reviewed/` prefixes that local snapshot tools
+/// print in their output headers so downstream citation verifiers look up real
+/// repository paths (while leaving `request` labels untouched).
+fn normalize_local_source_citation(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_request_source(trimmed) {
+        return trimmed.to_owned();
+    }
+    let stripped = trimmed
+        .strip_prefix("reviewed/")
+        .or_else(|| trimmed.strip_prefix("head/"))
+        .or_else(|| trimmed.strip_prefix("base/"))
+        .unwrap_or(trimmed);
+    stripped.to_owned()
+}
+
+fn check_from_local_answer(ans: local_omlx::LocalCheckAnswer) -> Check {
+    Check {
+        holds: match ans.holds.as_str() {
+            "yes" => Holds::Yes,
+            "no" => Holds::No,
+            _ => Holds::Unsure,
+        },
+        cause: match ans.cause.as_str() {
+            "change" => Cause::Change,
+            "new_path" => Cause::NewPath,
+            "before" => Cause::Before,
+            _ => Cause::Unclear,
+        },
+        intent: match ans.intent.as_str() {
+            "stated" => Intent::Stated,
+            "required_otherwise" => Intent::RequiredOtherwise,
+            _ => Intent::None,
+        },
+        quote: ans.quote,
+        source: normalize_local_source_citation(&ans.source),
+        why: ans.why,
+        since_review: match ans.since_review.as_deref() {
+            Some("edit") => Since::Edit,
+            Some("there_before") => Since::ThereBefore,
+            _ => Since::Unasked,
+        },
+        reviewed_quote: ans.reviewed_quote,
+        reviewed_source: normalize_local_source_citation(&ans.reviewed_source),
+        ..Default::default()
+    }
 }
 
 /// How bad one finding is if left, as the checker answers it.
@@ -926,6 +997,38 @@ pub struct ReviewerRun {
     pub effort: Option<String>,
 }
 
+/// Which backend and model executed a Change Review stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageExecution {
+    /// `"paid"` or `"local_omlx"`.
+    pub backend: String,
+    /// Agent or server name (e.g. `"Claude"`, `"Codex"`, `"oMLX"`).
+    pub provider: String,
+    /// Model ID used, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    /// Reasoning effort used, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub effort: Option<String>,
+    /// Loopback endpoint URL for local backends (never includes credentials).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub endpoint: Option<String>,
+    /// Set when local oMLX was configured but fell back to paid models.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// Per-stage backend/model provenance recorded in [`ReviewReport`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageProvenance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<StageExecution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harm: Option<StageExecution>,
+}
+
 /// A finished review.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -951,6 +1054,10 @@ pub struct ReviewReport {
     /// Who checked the findings, when anything was checked.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub checker: Option<String>,
+    /// Which backend and model executed `Stage::Check` and `Stage::Harm`.
+    /// Older reports omit it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stages: Option<StageProvenance>,
     /// What the change was requested to do, when supplied.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub request: Option<String>,
@@ -1029,6 +1136,9 @@ pub struct ReviewRequest<'a> {
     /// evaluation directory. Disabled by default (`None`); never enabled by
     /// live review entry points.
     pub eval_capture: Option<EvalCaptureConfig>,
+    /// Optional per-run override for the Change Review backend (`None` reads
+    /// `context.config.change_review_backend()`).
+    pub backend_override: Option<ChangeReviewBackend>,
 }
 
 impl std::fmt::Debug for ReviewRequest<'_> {
@@ -1045,6 +1155,7 @@ impl std::fmt::Debug for ReviewRequest<'_> {
             .field("has_cancel", &self.cancel.is_some())
             .field("skip_report_save", &self.skip_report_save)
             .field("has_eval_capture", &self.eval_capture.is_some())
+            .field("backend_override", &self.backend_override)
             .finish()
     }
 }
@@ -1653,9 +1764,12 @@ fn run_review_inner(
     let asked_about: Vec<&Finding> = to_check.iter().chain(&to_follow).copied().collect();
     let mut checks: HashMap<String, Check> = HashMap::new();
     let mut checker = None;
+    let mut stage_check_exec: Option<StageExecution> = None;
+    let mut stage_harm_exec: Option<StageExecution> = None;
     let mut check_duration_ms = 0u64;
     let mut check_batches = 0usize;
     let mut check_batch_failures = 0usize;
+    let mut final_check_batch_failures = 0usize;
     let mut reading_duration_ms = 0u64;
     let mut reading_checked_count = 0usize;
     let mut reading_answered_count = 0usize;
@@ -1664,67 +1778,210 @@ fn run_review_inner(
     let mut harm_inputs: Vec<(String, usize)> = Vec::new();
     let mut harm_answered_keys: HashSet<String> = HashSet::new();
     let mut harm_failed_batches: Vec<usize> = Vec::new();
+    let effective_backend =
+        request.backend_override.unwrap_or_else(|| context.config.change_review_backend());
     if !asked_about.is_empty() {
         check_cancelled()?;
         let mut agent = checker_agent;
-        let verifying = |agent: ReviewAgentKind| {
+        let verifying = |who: &str| {
             format!(
-                "{} verifying {} candidate {}",
-                agent.display_name(),
+                "{who} verifying {} candidate {}",
                 asked_about.len(),
                 if asked_about.len() == 1 { "finding" } else { "findings" }
             )
         };
         let batches: Vec<&[&Finding]> =
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
-        let prompts: Vec<String> = batches
-            .iter()
-            .map(|batch| prompt::check_prompt(&scope, fix, request.request, batch))
-            .collect();
+
+        // Preflight local oMLX when enabled; if unreachable or the configured
+        // model cannot be served, fall back cleanly to paid frontier models
+        // with an explicit note in `review.notes`.
+        let mut local_client: Option<local_omlx::LocalOmlxClient> = None;
+        let mut local_fallback_reason: Option<String> = None;
+        if effective_backend == ChangeReviewBackend::LocalOmlx {
+            match local_omlx_client_from_config(context.config)
+                .and_then(|client| client.preflight().map(|()| client))
+            {
+                Ok(client) => local_client = Some(client),
+                Err(reason) => {
+                    notes.push(format!(
+                        "Local oMLX ({} at {}) was unavailable ({reason}); fell back to paid frontier models for Stage::Check and Stage::Harm.",
+                        context.config.change_review_local_omlx_model(),
+                        context.config.change_review_local_omlx_endpoint(),
+                    ));
+                    local_fallback_reason = Some(reason);
+                }
+            }
+        }
+
+        let paid_prompts = || -> Vec<String> {
+            batches
+                .iter()
+                .map(|batch| prompt::check_prompt(&scope, fix, request.request, batch))
+                .collect()
+        };
+
+        let check_label = match &local_client {
+            Some(client) => format!("oMLX ({})", client.model()),
+            None => agent.display_name().to_owned(),
+        };
         update_tracker(&|p| {
             p.stage = progress::ReviewStage::Checking;
             p.findings_so_far = asked_about.len();
-            p.check_total = prompts.len();
+            p.check_total = batches.len();
             p.check_completed = 0;
-            p.detail = Some(verifying(agent));
+            p.detail = Some(verifying(&check_label));
         });
         report_stage(&format!(
             "Verifying {} candidate {}",
             asked_about.len(),
             if asked_about.len() == 1 { "finding" } else { "findings" }
         ));
-        check_batches = prompts.len();
+        check_batches = batches.len();
         let check_started = Instant::now();
         let bump_check = || {
             if let Some(t) = &tracker {
                 t.update(|p| p.check_completed += 1);
             }
         };
-        let ask = |agent| {
-            let stage = settings::Stage::Check;
-            ask_checker(context, agent, stage, worktree, &prompts, parse_checks, &bump_check)
-        };
-        let mut answers = ask(agent);
-        // A checker that did not review (only another agent was named) may
-        // turn out only here not to be signed in.
-        if let Some(other) = stand_in
-            && !agents.contains(&agent)
-            && answers.iter().all(Result::is_err)
-        {
-            check_cancelled()?;
-            other_checker_because = Some(checked_instead(other, agent, false));
-            (agent, checker_agent) = (other, other);
-            update_tracker(&|p| {
-                p.check_completed = 0;
-                p.detail = Some(verifying(agent));
-            });
-            // Both attempts count: the time taken is that of both.
-            check_batches += prompts.len();
-            check_batch_failures += answers.len();
+
+        let mut used_local_check = false;
+        let mut answers: Vec<Result<HashMap<String, Check>, String>> = Vec::new();
+        if let Some(client) = local_client.as_ref() {
+            // Sequential execution (concurrency = 1) to avoid unified-memory
+            // contention and maximize Splash KV cache reuse.
+            let mut local_answers = Vec::with_capacity(batches.len());
+            let reviewed_tree_ref = fix.and_then(|f| f.since.as_deref());
+            let tools_res = local_omlx::LocalSnapshotTools::new(
+                &scope.worktree,
+                &scope.base,
+                reviewed_tree_ref,
+                &git,
+            );
+            for batch in &batches {
+                check_cancelled()?;
+                let res = match &tools_res {
+                    Ok(tools_exec) => {
+                        let expected_keys: Vec<String> =
+                            batch.iter().map(|f| f.id.clone()).collect();
+                        let context_bundle = prompt::local_check_context_bundle(
+                            &scope,
+                            fix,
+                            &git,
+                            |rel, start, end| {
+                                tools_exec
+                                    .read_file(
+                                        local_omlx::SnapshotSide::Head,
+                                        rel,
+                                        start,
+                                        Some(end),
+                                    )
+                                    .ok()
+                            },
+                            batch,
+                        );
+                        let initial_prompt = prompt::local_route_check_prompt(
+                            &scope,
+                            fix,
+                            request.request,
+                            batch,
+                            &context_bundle,
+                        );
+                        client
+                            .run_check_batch(
+                                tools_exec,
+                                &initial_prompt,
+                                &expected_keys,
+                                fix.is_some(),
+                            )
+                            .map(|map| {
+                                map.into_iter()
+                                    .map(|(k, ans)| (k, check_from_local_answer(ans)))
+                                    .collect()
+                            })
+                    }
+                    Err(err) => Err(err.clone()),
+                };
+                bump_check();
+                local_answers.push(res);
+            }
+            if local_answers.iter().all(Result::is_err) {
+                let first_err = local_answers
+                    .iter()
+                    .find_map(|r| r.as_ref().err())
+                    .cloned()
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                notes.push(format!(
+                    "Local oMLX ({} at {}) failed during Stage::Check ({first_err}); fell back to paid frontier models for Stage::Check and Stage::Harm.",
+                    client.model(),
+                    client.endpoint(),
+                ));
+                local_fallback_reason = Some(first_err);
+                local_client = None;
+                check_batches += batches.len();
+                check_batch_failures += local_answers.len();
+                update_tracker(&|p| {
+                    p.check_completed = 0;
+                    p.detail = Some(verifying(agent.display_name()));
+                });
+            } else {
+                used_local_check = true;
+                answers = local_answers;
+            }
+        }
+
+        if !used_local_check {
+            let prompts = paid_prompts();
+            let ask = |agent| {
+                let stage = settings::Stage::Check;
+                ask_checker(context, agent, stage, worktree, &prompts, parse_checks, &bump_check)
+            };
             answers = ask(agent);
+            // A checker that did not review (only another agent was named) may
+            // turn out only here not to be signed in.
+            if let Some(other) = stand_in
+                && !agents.contains(&agent)
+                && answers.iter().all(Result::is_err)
+            {
+                check_cancelled()?;
+                other_checker_because = Some(checked_instead(other, agent, false));
+                (agent, checker_agent) = (other, other);
+                update_tracker(&|p| {
+                    p.check_completed = 0;
+                    p.detail = Some(verifying(agent.display_name()));
+                });
+                // Both attempts count: the time taken is that of both.
+                check_batches += prompts.len();
+                check_batch_failures += answers.len();
+                answers = ask(agent);
+            }
         }
         check_duration_ms = check_started.elapsed().as_millis() as u64;
-        check_batch_failures += answers.iter().filter(|a| a.is_err()).count();
+        final_check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
+        check_batch_failures += final_check_batch_failures;
+
+        if used_local_check {
+            if let Some(client) = local_client.as_ref() {
+                stage_check_exec = Some(StageExecution {
+                    backend: "local_omlx".to_owned(),
+                    provider: "oMLX".to_owned(),
+                    model: Some(client.model().to_owned()),
+                    effort: Some(local_omlx::CHECK_REASONING_EFFORT.to_owned()),
+                    endpoint: Some(client.endpoint().to_owned()),
+                    fallback_reason: None,
+                });
+            }
+        } else {
+            let run_settings = settings::for_agent(agent, settings::Stage::Check);
+            stage_check_exec = Some(StageExecution {
+                backend: "paid".to_owned(),
+                provider: agent.display_name().to_owned(),
+                model: run_settings.model,
+                effort: run_settings.effort,
+                endpoint: None,
+                fallback_reason: local_fallback_reason.clone(),
+            });
+        }
         // What may be a follow-up is offered only once checked: say so when
         // that check did not finish, rather than let the report look complete.
         if answers.iter().skip(to_check.chunks(CHECK_BATCH).len()).any(|a| a.is_err()) {
@@ -1797,11 +2054,19 @@ fn run_review_inner(
             checks.insert(id, check);
         }
         if !checks.is_empty() {
-            checker = Some(agent.display_name().to_owned());
+            checker = Some(if used_local_check {
+                local_client
+                    .as_ref()
+                    .map(|c| format!("oMLX ({})", c.model()))
+                    .unwrap_or_else(|| "oMLX".to_owned())
+            } else {
+                agent.display_name().to_owned()
+            });
         }
 
         // What would be fixed is asked one thing more: whether it is a
         // defect only under one reading of what was asked for.
+        // Always runs on paid frontier models (Stage::Reading).
         let to_read: Vec<&Finding> = to_check
             .iter()
             .copied()
@@ -1827,7 +2092,7 @@ fn run_review_inner(
             report_stage("Checking findings against PR intent");
         }
         let reading_started = Instant::now();
-        let answers = ask_checker(
+        let mut answers = ask_checker(
             context,
             agent,
             settings::Stage::Reading,
@@ -1836,6 +2101,27 @@ fn run_review_inner(
             parse_readings,
             &bump_check,
         );
+        if used_local_check
+            && !prompts.is_empty()
+            && let Some(other) = stand_in
+            && !agents.contains(&agent)
+            && answers.iter().all(Result::is_err)
+        {
+            check_cancelled()?;
+            (agent, checker_agent) = (other, other);
+            update_tracker(&|p| {
+                p.check_completed = 0;
+            });
+            answers = ask_checker(
+                context,
+                agent,
+                settings::Stage::Reading,
+                worktree,
+                &prompts,
+                parse_readings,
+                &bump_check,
+            );
+        }
         if !prompts.is_empty() {
             reading_duration_ms = reading_started.elapsed().as_millis() as u64;
         }
@@ -1918,8 +2204,9 @@ fn run_review_inner(
                 Some((*finding, check.why.as_str()))
             })
             .collect();
-        let weigh_batches: Vec<Vec<String>> = to_weigh
-            .chunks(CHECK_BATCH)
+        let weigh_chunks: Vec<&[(&Finding, &str)]> = to_weigh.chunks(CHECK_BATCH).collect();
+        let weigh_batches: Vec<Vec<String>> = weigh_chunks
+            .iter()
             .map(|batch| batch.iter().map(|(finding, _)| finding.id.clone()).collect())
             .collect();
         harm_inputs = to_weigh
@@ -1927,13 +2214,11 @@ fn run_review_inner(
             .enumerate()
             .map(|(index, (finding, _))| (finding.id.clone(), index / CHECK_BATCH))
             .collect();
-        let prompts: Vec<String> =
-            to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
         check_cancelled()?;
-        if !prompts.is_empty() {
+        if !weigh_chunks.is_empty() {
             update_tracker(&|p| {
                 p.stage = progress::ReviewStage::WeighingHarm;
-                p.check_total = prompts.len();
+                p.check_total = weigh_chunks.len();
                 p.check_completed = 0;
                 p.detail = Some(format!(
                     "Ordering {} {} for you to decide",
@@ -1944,17 +2229,91 @@ fn run_review_inner(
             report_stage("Ordering findings");
         }
         let harm_started = Instant::now();
-        let answers = ask_checker(
-            context,
-            agent,
-            settings::Stage::Harm,
-            worktree,
-            &prompts,
-            parse_harms,
-            &bump_check,
-        );
-        if !prompts.is_empty() {
+        let mut used_local_harm = false;
+        let mut harm_fallback_reason = local_fallback_reason.clone();
+        let mut answers: Vec<Result<Vec<HarmAnswer>, String>> = Vec::new();
+        if !weigh_chunks.is_empty() {
+            if let Some(client) = local_client.as_ref() {
+                // Sequential execution (concurrency = 1).
+                let mut local_answers = Vec::with_capacity(weigh_chunks.len());
+                for batch in &weigh_chunks {
+                    check_cancelled()?;
+                    let expected_keys: Vec<String> =
+                        batch.iter().map(|(f, _)| f.id.clone()).collect();
+                    let prompt_text = prompt::harm_prompt(&scope, batch);
+                    let res = client.run_harm_batch(&prompt_text, &expected_keys).map(|items| {
+                        items
+                            .into_iter()
+                            .map(|item| HarmAnswer {
+                                key: item.key,
+                                harm: match item.harm.as_str() {
+                                    "serious" => Harm::Serious,
+                                    "limited" => Harm::Limited,
+                                    _ => Harm::Unrated,
+                                },
+                                because: item.because,
+                            })
+                            .collect()
+                    });
+                    bump_check();
+                    local_answers.push(res);
+                }
+                if local_answers.iter().all(Result::is_err) {
+                    let first_err = local_answers
+                        .iter()
+                        .find_map(|r| r.as_ref().err())
+                        .cloned()
+                        .unwrap_or_else(|| "unknown error".to_owned());
+                    notes.push(format!(
+                        "Local oMLX ({} at {}) failed during Stage::Harm ({first_err}); fell back to paid frontier model for Stage::Harm.",
+                        client.model(),
+                        client.endpoint(),
+                    ));
+                    harm_fallback_reason = Some(first_err);
+                    update_tracker(&|p| {
+                        p.check_completed = 0;
+                    });
+                } else {
+                    used_local_harm = true;
+                    answers = local_answers;
+                }
+            }
+            if !used_local_harm {
+                let prompts: Vec<String> =
+                    weigh_chunks.iter().map(|batch| prompt::harm_prompt(&scope, batch)).collect();
+                answers = ask_checker(
+                    context,
+                    agent,
+                    settings::Stage::Harm,
+                    worktree,
+                    &prompts,
+                    parse_harms,
+                    &bump_check,
+                );
+            }
             harm_duration_ms = harm_started.elapsed().as_millis() as u64;
+            if used_local_harm {
+                if let Some(client) = local_client.as_ref() {
+                    stage_harm_exec = Some(StageExecution {
+                        backend: "local_omlx".to_owned(),
+                        provider: "oMLX".to_owned(),
+                        model: Some(client.model().to_owned()),
+                        effort: Some(local_omlx::HARM_REASONING_EFFORT.to_owned()),
+                        endpoint: Some(client.endpoint().to_owned()),
+                        fallback_reason: None,
+                    });
+                }
+            } else {
+                let run_settings = settings::for_agent(agent, settings::Stage::Harm);
+                stage_harm_exec = Some(StageExecution {
+                    backend: "paid".to_owned(),
+                    provider: agent.display_name().to_owned(),
+                    model: run_settings.model,
+                    effort: run_settings.effort,
+                    endpoint: None,
+                    fallback_reason: harm_fallback_reason,
+                });
+            }
         }
         for (batch_idx, (batch, batch_result)) in weigh_batches.iter().zip(answers).enumerate() {
             match batch_result {
@@ -2071,6 +2430,9 @@ fn run_review_inner(
         failed_batches: harm_failed_batches,
     });
 
+    let stages = (stage_check_exec.is_some() || stage_harm_exec.is_some())
+        .then_some(StageProvenance { check: stage_check_exec, harm: stage_harm_exec });
+
     let report = ReviewReport {
         schema_version: REPORT_SCHEMA_VERSION,
         id: review_id,
@@ -2086,6 +2448,7 @@ fn run_review_inner(
         reviewers: runs,
         focused,
         checker,
+        stages,
         request: saved_request,
         invoked_by: invoked_by.map(str::to_owned),
         reviewed_tree,
@@ -2380,7 +2743,7 @@ fn run_review_inner(
         && !report.reviewers.iter().any(|run| run.error.is_some())
         && !report.focused.as_ref().is_some_and(|run| run.error.is_some())
         && pairing_mode != "text_fallback_error"
-        && check_batch_failures == 0
+        && final_check_batch_failures == 0
         && checked_count == asked_about_count
         && unchecked == 0
         && reading_batch_failures == 0

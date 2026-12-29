@@ -1033,6 +1033,7 @@ mod tests {
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 0,
             deletions: 0,
             changed_files: 0,

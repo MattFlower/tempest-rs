@@ -5,6 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempest_core::change_review::decide::{
@@ -17,7 +19,7 @@ use tempest_core::change_review::{
     prompt, run_review, save_report,
 };
 use tempest_core::config::{AppConfig, PathResolver, Paths};
-use tempest_core::pr::understanding::{AgentContext, ProcessRunner};
+use tempest_core::pr::understanding::{AgentContext, AgentInvocation, CommandRunner};
 
 fn sh(dir: &Path, script: &str) {
     let status = std::process::Command::new("sh")
@@ -33,23 +35,71 @@ fn sh(dir: &Path, script: &str) {
     assert!(status.success(), "{script}");
 }
 
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let kind = match entry.file_type() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            kind => kind.unwrap(),
+        };
+        let target = dst.join(entry.file_name());
+        if kind.is_symlink() {
+            if let Ok(link) = std::fs::read_link(entry.path()) {
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(link, &target);
+            }
+        } else if kind.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            match std::fs::copy(entry.path(), target) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                copied => {
+                    copied.unwrap();
+                }
+            }
+        }
+    }
+}
+
 /// Scratch repository mirroring `scope::tests::repository`: branch `work` edits
 /// `src/lib.rs`, adds `src/new.rs`, and leaves an uncommitted edit on line 3.
 fn repository() -> tempfile::TempDir {
+    static TEMPLATE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let src = TEMPLATE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), &lines).unwrap();
+            std::fs::write(
+                dir.path().join("CLAUDE.md"),
+                "Every change adds a changelog entry.\n",
+            )
+            .unwrap();
+            sh(
+                dir.path(),
+                "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git add -A && git commit -q -m base",
+            );
+            sh(dir.path(), "git checkout -q -b work");
+            std::fs::write(
+                dir.path().join("src/lib.rs"),
+                lines.replace("line 20\n", "line twenty\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("src/new.rs"), "fn new() {}\n").unwrap();
+            sh(dir.path(), "git add -A && git commit -q -m change");
+            let edited = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+            std::fs::write(
+                dir.path().join("src/lib.rs"),
+                edited.replace("line 3\n", "line three\n"),
+            )
+            .unwrap();
+            dir
+        })
+        .path();
     let dir = tempfile::tempdir().unwrap();
-    let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
-    std::fs::write(dir.path().join("src/lib.rs"), &lines).unwrap();
-    std::fs::write(dir.path().join("CLAUDE.md"), "Every change adds a changelog entry.\n").unwrap();
-    sh(dir.path(), "git init -q -b main && git add -A && git commit -q -m base");
-    sh(dir.path(), "git checkout -q -b work");
-    std::fs::write(dir.path().join("src/lib.rs"), lines.replace("line 20\n", "line twenty\n"))
-        .unwrap();
-    std::fs::write(dir.path().join("src/new.rs"), "fn new() {}\n").unwrap();
-    sh(dir.path(), "git add -A && git commit -q -m change");
-    let edited = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
-    std::fs::write(dir.path().join("src/lib.rs"), edited.replace("line 3\n", "line three\n"))
-        .unwrap();
+    copy_dir_all(src, dir.path());
     dir
 }
 
@@ -96,22 +146,11 @@ impl MockAgents {
                 std::fs::write(path, json!({ "findings": [] }).to_string()).unwrap();
             }
         }
-        let script = format!(
-            "#!/bin/sh\n\
-             prompt=$(/bin/cat)\n\
-             case \"$prompt\" in\n\
-             'Two reviewers reviewed'*) /bin/cat '{root}/{name}.pairing' ;;\n\
-             'You are doing one focused pass'*) /bin/cat '{root}/{name}.focused' ;;\n\
-             'You are deciding which review findings'*) /bin/cat '{root}/{name}.check' ;;\n\
-             'You are helping order'*) printf '%s' \"$prompt\" > '{root}/{name}.harm-prompt'; /bin/cat '{root}/{name}.harm' ;;\n\
-             'You are checking whether an edit'*) /bin/cat '{root}/{name}.standing' ;;\n\
-             'You are helping decide which review findings'*) /bin/cat '{root}/{name}.reading' ;;\n\
-             *) /bin/cat '{root}/{name}.review' ;;\n\
-             esac\n"
-        );
         let bin = self.dir.path().join("bin").join(name);
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !bin.exists() {
+            std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn write_reply(&self, name: &str, kind: &str, reply: &Value) {
@@ -136,9 +175,44 @@ impl MockAgents {
             config: &self.config,
             resolver: &self.resolver,
             secrets: None,
-            runner: &ProcessRunner,
+            runner: self,
         };
         run_review(&context, &self.paths(), worktree, request)
+    }
+}
+
+impl CommandRunner for MockAgents {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        _cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        let name = Path::new(&invocation.command[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "missing agent binary".to_owned())?;
+        let prompt = invocation.stdin.as_deref().unwrap_or("");
+        let root = self.dir.path();
+        let reply_file = if prompt.starts_with("Two reviewers reviewed") {
+            format!("{name}.pairing")
+        } else if prompt.starts_with("You are doing one focused pass") {
+            format!("{name}.focused")
+        } else if prompt.starts_with("You are deciding which review findings") {
+            format!("{name}.check")
+        } else if prompt.starts_with("You are helping order") {
+            std::fs::write(root.join(format!("{name}.harm-prompt")), prompt).unwrap();
+            format!("{name}.harm")
+        } else if prompt.starts_with("You are checking whether an edit") {
+            format!("{name}.standing")
+        } else if prompt.starts_with("You are helping decide which review findings") {
+            format!("{name}.reading")
+        } else {
+            format!("{name}.review")
+        };
+        std::fs::read_to_string(root.join(&reply_file)).map_err(|error| {
+            format!("{} exited with code 1: {error}", invocation.agent.display_name())
+        })
     }
 }
 

@@ -3916,49 +3916,132 @@ mod tests {
         runner: Scratch,
     }
 
+    struct FixtureTemplate {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        root_str: String,
+        rewrite: Vec<PathBuf>,
+    }
+
+    fn find_paths_with_root(base: &Path, dir: &Path, needle: &[u8], out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                find_paths_with_root(base, &path, needle, out);
+            } else if kind.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && bytes.windows(needle.len()).any(|w| w == needle)
+            {
+                out.push(path.strip_prefix(base).unwrap().to_path_buf());
+            }
+        }
+    }
+
+    fn base_fixture_template() -> &'static FixtureTemplate {
+        static TEMPLATE: std::sync::OnceLock<FixtureTemplate> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let bare = root.join("remote.git");
+            let local_repo = root.join("local-repo");
+            let host_home = root.join("host-home");
+            fs::create_dir_all(&local_repo).unwrap();
+            fs::create_dir_all(&host_home).unwrap();
+            fs::create_dir_all(root.join("worktrees")).unwrap();
+
+            let shared_url = format!("ssh://git@example.test{}", bare.display());
+            run_sh(
+                &local_repo,
+                "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false \
+                 && git config core.fsmonitor false && printf '.env\\n' > .gitignore \
+                 && echo base > README.md && git add .gitignore README.md && git commit -q -m initial",
+                None,
+            );
+            run_sh(
+                &root,
+                &format!("git clone -q --bare {} {}", local_repo.display(), bare.display()),
+                None,
+            );
+            run_local_git_ok(&bare, &["config", "gc.auto", "0"]).unwrap();
+            run_local_git_ok(&bare, &["config", "maintenance.auto", "false"]).unwrap();
+            let fake_ssh = write_fake_ssh(&root);
+            run_local_git_ok(&local_repo, &["config", "core.sshCommand", &fake_ssh]).unwrap();
+            run_sh(
+                &local_repo,
+                &format!(
+                    "git remote add origin {shared_url} \
+                     && git fetch -q origin \
+                     && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main"
+                ),
+                None,
+            );
+            fs::write(host_home.join(".gitconfig"), format!("[core]\n\tsshCommand = {fake_ssh}\n"))
+                .unwrap();
+            let host_repo = host_home.join("tempest/repos/app");
+            fs::create_dir_all(host_repo.parent().unwrap()).unwrap();
+            run_sh(
+                &host_home,
+                &format!("git clone -q {shared_url} {}", host_repo.display()),
+                Some(&host_home),
+            );
+            run_local_git_ok(&host_repo, &["config", "gc.auto", "0"]).unwrap();
+            run_local_git_ok(&host_repo, &["config", "maintenance.auto", "false"]).unwrap();
+            run_local_git_ok(&host_repo, &["config", "core.fsmonitor", "false"]).unwrap();
+
+            let root_str = root.to_str().unwrap().to_owned();
+            let mut rewrite = Vec::new();
+            find_paths_with_root(&root, &root, root_str.as_bytes(), &mut rewrite);
+            FixtureTemplate { _dir: dir, root, root_str, rewrite }
+        })
+    }
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     fn make_fixture(branch: &str) -> Fixture {
+        let tpl = base_fixture_template();
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
+        copy_dir_all(&tpl.root, &root);
+        let root_str = root.to_str().unwrap();
+        for rel in &tpl.rewrite {
+            let path = root.join(rel);
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, text.replace(&tpl.root_str, root_str)).unwrap();
+        }
+
         let bare = root.join("remote.git");
         let local_repo = root.join("local-repo");
         let local_wt = root.join("worktrees").join(branch);
         let host_home = root.join("host-home");
-        fs::create_dir_all(&local_repo).unwrap();
-        fs::create_dir_all(&host_home).unwrap();
-        fs::create_dir_all(root.join("worktrees")).unwrap();
-
-        let shared_url = format!("ssh://git@example.test{}", bare.display());
-        run_sh(
-            &local_repo,
-            "git init -q -b main && printf '.env\\n' > .gitignore && echo base > README.md \
-             && git add .gitignore README.md && git commit -q -m initial",
-            None,
-        );
-        run_sh(
-            &root,
-            &format!("git clone -q --bare {} {}", local_repo.display(), bare.display()),
-            None,
-        );
-        let fake_ssh = write_fake_ssh(&root);
-        run_local_git_ok(&local_repo, &["config", "core.sshCommand", &fake_ssh]).unwrap();
-        run_sh(
-            &local_repo,
-            &format!(
-                "git remote add origin {shared_url} \
-                 && git fetch -q origin \
-                 && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main"
-            ),
-            None,
-        );
-        fs::write(host_home.join(".gitconfig"), format!("[core]\n\tsshCommand = {fake_ssh}\n"))
-            .unwrap();
         let host_repo = host_home.join("tempest/repos/app");
-        fs::create_dir_all(host_repo.parent().unwrap()).unwrap();
-        run_sh(
-            &host_home,
-            &format!("git clone -q {shared_url} {}", host_repo.display()),
-            Some(&host_home),
-        );
+        let shared_url = format!("ssh://git@example.test{}", bare.display());
 
         let actual_wt = if branch == "main" {
             local_repo.clone()

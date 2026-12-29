@@ -32,6 +32,10 @@ pub struct OpenPrState {
     pub bookmark_name: Option<String>,
     #[serde(rename = "prURL")]
     pub pr_url: String,
+    /// The user chose it, or opened it with Tempest: it stays, wherever the
+    /// branch is pushed. Others were found by the branch's name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

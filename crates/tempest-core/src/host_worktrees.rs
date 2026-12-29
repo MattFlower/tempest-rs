@@ -1341,7 +1341,7 @@ pub fn list_again(
 
 /// What is said of a worktree in [`HostListing::unsure`].
 pub fn not_told(path: &str) -> String {
-    format!("The host did not say in time whose worktree {path} is")
+    format!("The host did not say in time whose worktree {} is", shown_host_path(path))
 }
 
 fn is_unsure(listing: &HostListing, path: &str) -> bool {
@@ -1806,13 +1806,26 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
     }
 }
 
+/// A folder on a host, to be shown in a notice or timeout error: on one line,
+/// without secrets in any address (including single-slash or escaped forms, and
+/// across escape sequences) and without scheme-less sign-in or query path parts.
+fn shown_host_path(path: &str) -> String {
+    let hide = |text: &str| without_sign_in_parts(&without_secrets_in_path(text));
+    let shown = hide(&one_line(&hide(path)));
+    let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
+    match first_address_prefix_end(&shown) {
+        Some(end) if path.contains(starts_sequence) => format!("{}…", &shown[..end]),
+        _ => shown,
+    }
+}
+
 fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
     match out.code {
         Some(0) => {}
         Some(_) => return Err(out.reason()),
         None => {
-            let dir = without_secrets_in_path(dir);
+            let dir = shown_host_path(dir);
             return Err(format!("Finding out where {dir} leads took too long"));
         }
     }
@@ -5915,6 +5928,22 @@ mod tests {
                 && !error.contains("t0k3n"),
             "{error}"
         );
+        // Escape sequences splitting the scheme, and scheme-less sign-in folder names.
+        for path in [
+            "/srv/http\x1b[0ms:/alice:pw@box/app?token=sample",
+            "/srv/http\x1b[0ms:/box/app?sample",
+            "/srv/me:s3cret@git.example/current",
+            "/srv/https:/alice:s3cret@example.test/app",
+            "/srv/https://example.test/app?token=t0k3n",
+        ] {
+            let timeout = physical(&said(None, "", false), path).unwrap_err();
+            let unsure = not_told(path);
+            for secret in ["alice", "pw", "s3cret", "t0k3n", "sample"] {
+                assert!(!timeout.contains(secret), "{path:?} -> {timeout:?}");
+                assert!(!unsure.contains(secret), "{path:?} -> {unsure:?}");
+            }
+        }
+        assert_eq!(not_told("/srv/app"), "The host did not say in time whose worktree /srv/app is");
     }
 
     #[test]

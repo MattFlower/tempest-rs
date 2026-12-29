@@ -226,9 +226,6 @@ pub(super) struct PrWork {
     /// Pull requests a session shown in the Session panel mentioned, without it
     /// being known to have opened them.
     only_mentioned: HashSet<String>,
-    /// Pull requests let go of as another repository's: the defaults are not for
-    /// them until a worktree has them for its own.
-    let_go: HashSet<String>,
     /// PR URLs whose `watch.agent_id` was inferred automatically (without a
     /// known transcript origin yet) and may be refined once transcript
     /// discovery identifies the exact agent in the same worktree.
@@ -823,14 +820,12 @@ impl AppCore {
             if self.pr_worktree_path_for_detail(&key, detail).is_some() {
                 continue;
             }
-            if let Some(watch) = self.pr_watch.prs.get_mut(&key)
-                && watch.worktree_path.is_none()
-                && watch.merge_when_ready
-            {
+            let watch = self.pr_watch.entry(&key);
+            if watch.worktree_path.is_none() && (watch.merge_when_ready || !watch.let_go) {
                 watch.merge_when_ready = false;
-                unbound.push(key.clone());
+                watch.let_go = true;
+                unbound.push(key);
             }
-            self.pr_work.let_go.insert(key);
         }
         self.watches_were_unbound(&unbound, cx);
     }
@@ -2576,7 +2571,7 @@ impl AppCore {
         if self.pr_work.only_mentioned.contains(&key) && self.pr_worktree_path(url).is_none() {
             return false;
         }
-        if worktree.is_none() && self.pr_work.let_go.contains(&key) {
+        if worktree.is_none() && self.pr_watch.get(&key).let_go {
             return false;
         }
         // Nor one that is, or may turn out to be, another repository's.
@@ -4796,6 +4791,9 @@ esac
                 ..Default::default()
             });
             let detail = core.pr_statuses[&url(1)].1.clone().unwrap();
+            // Also after a restart: what is saved says so.
+            let saved = serde_json::to_string(&core.pr_watch.get(&url(1))).unwrap();
+            core.pr_watch.prs.insert(url(1), serde_json::from_str(&saved).unwrap());
             core.apply_pr_defaults(&url(1), &detail, cx);
             assert!(!core.pr_watch.get(&url(1)).merge_when_ready, "it is nobody's");
             let linked = OpenPrState { bookmark_name: None, pr_url: url(1), linked: true };

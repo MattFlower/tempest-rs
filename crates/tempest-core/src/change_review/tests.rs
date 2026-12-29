@@ -5441,4 +5441,133 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
     std::fs::write(paths.config_file(), damaged).unwrap();
     let _ = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
     assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), damaged);
+
+    // F14: even a Paid Change Review migrates a legacy plaintext apiKey into
+    // Keychain and scrubs config.json on disk.
+    let paid_paths = Paths::new(agents.dir.path().join("data-paid-migrate"));
+    std::fs::create_dir_all(paid_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        paid_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "paid",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "paid-review-migrates-me"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let paid_cfg = AppConfig::load(&paid_paths);
+    let paid_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_paid = AgentContext {
+        config: &paid_cfg,
+        resolver: &agents.resolver,
+        secrets: Some(&paid_store),
+        runner: &agents,
+    };
+    let _ = run_review(
+        &ctx_paid,
+        &paid_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(paid_store.stored().as_deref(), Some("paid-review-migrates-me"));
+    let paid_on_disk = std::fs::read_to_string(paid_paths.config_file()).unwrap();
+    assert!(
+        !paid_on_disk.contains("paid-review-migrates-me") && !paid_on_disk.contains("apiKey"),
+        "expected paid review to scrub legacy apiKey: {paid_on_disk}"
+    );
+
+    // F1: if config.json on disk is replaced with a newer legacy key before the
+    // review acquires the config lock, the review migrates the fresher key from
+    // disk rather than migrating the stale snapshot key and erasing the newer one.
+    let race_paths = Paths::new(agents.dir.path().join("data-race-migrate"));
+    std::fs::create_dir_all(race_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "paid",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "old-snapshot-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_cfg = AppConfig::load(&race_paths);
+    std::fs::write(
+        race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "paid",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "fresh-disk-replacement-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let race_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_race = AgentContext {
+        config: &stale_cfg,
+        resolver: &agents.resolver,
+        secrets: Some(&race_store),
+        runner: &agents,
+    };
+    let _ = run_review(
+        &ctx_race,
+        &race_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(race_store.stored().as_deref(), Some("fresh-disk-replacement-key"));
+    let race_on_disk = std::fs::read_to_string(race_paths.config_file()).unwrap();
+    assert!(
+        !race_on_disk.contains("fresh-disk-replacement-key") && !race_on_disk.contains("apiKey")
+    );
+
+    // F1 (round 2): when config.json on disk switches BOTH endpoint (A -> B)
+    // and legacy key (key_A -> key_B) before local_omlx_client_from_config runs,
+    // the built client uses endpoint B with key_B rather than sending key_B to A.
+    let ep_race_paths = Paths::new(agents.dir.path().join("data-ep-race"));
+    std::fs::create_dir_all(ep_race_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        ep_race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18111",
+                "apiKey": "key-for-a"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_a = AppConfig::load(&ep_race_paths);
+    std::fs::write(
+        ep_race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18222",
+                "apiKey": "key-for-b"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ep_race_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_ep_race = AgentContext {
+        config: &cfg_a,
+        resolver: &agents.resolver,
+        secrets: Some(&ep_race_store),
+        runner: &agents,
+    };
+    let client_b = local_omlx_client_from_config(&ctx_ep_race, &ep_race_paths).unwrap();
+    assert_eq!(client_b.endpoint(), "http://127.0.0.1:18222");
+    assert_eq!(ep_race_store.stored().as_deref(), Some("key-for-b"));
 }

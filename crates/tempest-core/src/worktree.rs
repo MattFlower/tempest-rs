@@ -1441,11 +1441,22 @@ impl WorktreeManager {
                     disk.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
             }
             config.change_review_local_omlx = merged_local.normalized();
+            // Authoritatively reflect disk's unmigrated legacy apiKey state so
+            // an unrelated Settings save neither drops a key whose startup
+            // migration failed (F17) nor resurrects one already scrubbed on disk.
+            config.legacy_change_review_local_omlx_api_key =
+                disk.legacy_change_review_local_omlx_api_key.clone();
             *disk = config.clone();
             Ok::<_, std::io::Error>((true, ()))
         })?;
         self.config = merged;
         Ok(())
+    }
+
+    /// Clear the in-memory legacy oMLX API key after startup migration
+    /// succeeds and scrubs `config.json`.
+    pub fn clear_legacy_change_review_local_omlx_api_key(&mut self) {
+        self.config.clear_legacy_change_review_local_omlx_api_key();
     }
 
     /// Read the current Change Review backend settings from `config.json`

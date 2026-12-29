@@ -510,7 +510,7 @@ fn execute(
                 }
             }
         }
-        Command::Review { base, worktree, request, request_file, agents, all, full } => {
+        Command::Review { base, worktree, request, request_file, agents, backend, all, full } => {
             let request = read_prompt_source(&request, request_file.as_deref(), io)?;
             let machine = std::env::var(tempest_core::agents::HOST_MACHINE_ENV).ok();
             let machine = machine.as_deref().map(str::trim).filter(|_| schedule_env.on_host);
@@ -523,6 +523,7 @@ fn execute(
                 id: None,
                 source: tempest_core::review_stats::ReviewSource::Cli,
                 full,
+                backend,
             };
             let ran = if schedule_env.on_host {
                 review::run_on_host(schedule_env.paths, &review::HostKeys::kept(), &ask)
@@ -531,6 +532,87 @@ fn execute(
             };
             let report = ran.map_err(|message| ControlError::new(422, "review_failed", message))?;
             show_review(io, json, &report, all);
+        }
+        Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model } => {
+            let mut config = tempest_core::config::AppConfig::load(schedule_env.paths);
+            let mut changed = false;
+            if let Some(new_backend) = backend {
+                config.set_change_review_backend(new_backend);
+                changed = true;
+            }
+            if clear_endpoint || endpoint.is_some() || clear_model || model.is_some() {
+                let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
+                if clear_endpoint {
+                    local.endpoint = None;
+                    config.change_review_local_omlx_endpoint_invalid = false;
+                } else if let Some(raw_ep) = endpoint {
+                    let Some(normalized) =
+                        tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
+                    else {
+                        return Err(ControlError::new(
+                            400,
+                            "invalid_endpoint",
+                            "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
+                        ));
+                    };
+                    local.endpoint = Some(normalized);
+                    config.change_review_local_omlx_endpoint_invalid = false;
+                }
+                if clear_model {
+                    local.model = None;
+                } else if let Some(raw_model) = model {
+                    let trimmed = raw_model.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with('-')
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(ControlError::new(
+                            400,
+                            "invalid_model",
+                            format!("'{raw_model}' is not a valid oMLX model ID."),
+                        ));
+                    }
+                    local.model = Some(trimmed.to_owned());
+                }
+                config.change_review_local_omlx = local.normalized();
+                changed = true;
+            }
+            if changed {
+                config
+                    .save(schedule_env.paths)
+                    .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?;
+            }
+            let active = config.change_review_backend();
+            let endpoint_invalid = config.change_review_local_omlx_endpoint_invalid();
+            let resolved_endpoint =
+                (!endpoint_invalid).then(|| config.change_review_local_omlx_endpoint());
+            let resolved_model = config.change_review_local_omlx_model();
+            let payload = json!({
+                "ok": true,
+                "backend": active.key(),
+                "label": active.label(),
+                "localOmlx": {
+                    "endpoint": resolved_endpoint,
+                    "endpointInvalid": endpoint_invalid,
+                    "model": resolved_model,
+                },
+                "updated": changed,
+            });
+            let endpoint_line = match resolved_endpoint.as_deref() {
+                Some(ep) => ep.to_owned(),
+                None => format!(
+                    "(invalid in config.json; fix with --endpoint or --clear-endpoint — default {})",
+                    tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
+                ),
+            };
+            let text = format!(
+                "Change Review backend: {} ({})\nLocal oMLX endpoint: {}\nLocal oMLX model: {}",
+                active.label(),
+                active.key(),
+                endpoint_line,
+                resolved_model,
+            );
+            io.show(json, &payload, text);
         }
         Command::ReviewShow { id, all } => {
             let report = change_review::load_report(schedule_env.paths, &id)
@@ -2108,6 +2190,86 @@ mod tests {
         let cleared: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(cleared["cleared"], json!(true));
         assert!(!paths.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn review_backend_cli_toggles_persists_and_rejects_non_loopback_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = tempest_core::config::Paths::new(dir.path());
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        // Defaults to Paid.
+        let (code, out, err) = run_cli("review backend --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("paid"));
+        assert_eq!(
+            val["localOmlx"]["endpoint"],
+            json!(tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT)
+        );
+        assert_eq!(
+            val["localOmlx"]["model"],
+            json!(tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_MODEL)
+        );
+
+        // Switch to Local oMLX with custom loopback endpoint and model.
+        let (code, out, err) = run_cli(
+            "review backend local-omlx --endpoint http://127.0.0.1:9090 --model Qwen4-35B-A3B-8bit --json",
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("localOmlx"));
+        assert_eq!(val["updated"], json!(true));
+        let persisted = tempest_core::config::AppConfig::load(&paths);
+        assert_eq!(
+            persisted.change_review_backend(),
+            tempest_core::config::ChangeReviewBackend::LocalOmlx
+        );
+        assert_eq!(persisted.change_review_local_omlx_endpoint(), "http://127.0.0.1:9090");
+        assert_eq!(persisted.change_review_local_omlx_model(), "Qwen4-35B-A3B-8bit");
+
+        // Non-loopback endpoints and credentialed URLs are rejected without echoing secrets.
+        let (code, _, _) = run_cli("review backend --endpoint https://evil.example:8989");
+        assert_ne!(code, 0);
+        let (code, out, err) =
+            run_cli("review backend --endpoint http://alice:secret-pass-42@127.0.0.1:8989");
+        assert_ne!(code, 0);
+        assert!(!out.contains("secret-pass-42") && !err.contains("secret-pass-42"), "{err}");
+        assert!(!out.contains("alice") && !err.contains("alice"), "{err}");
+
+        // Switch back to Paid and reset endpoint/model overrides.
+        let (code, out, err) = run_cli("review backend paid --clear-endpoint --clear-model --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("paid"));
+        let reverted = tempest_core::config::AppConfig::load(&paths);
+        assert_eq!(
+            reverted.change_review_backend(),
+            tempest_core::config::ChangeReviewBackend::Paid
+        );
+        assert_eq!(
+            reverted.change_review_local_omlx_endpoint(),
+            tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
+        );
     }
 
     #[test]

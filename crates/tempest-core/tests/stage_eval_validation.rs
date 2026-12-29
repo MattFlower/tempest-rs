@@ -107,6 +107,7 @@ fn synthetic_report(findings: Vec<Finding>, harm_stage: Option<HarmStageRecord>)
         reviewers: Vec::new(),
         focused: None,
         checker: Some("Claude".to_owned()),
+        stages: None,
         request: Some("Fix parser edge cases.".to_owned()),
         invoked_by: None,
         reviewed_tree: None,

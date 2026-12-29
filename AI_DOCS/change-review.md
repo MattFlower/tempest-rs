@@ -959,3 +959,15 @@ An opt-in shadow trial (`change_review/second_opinion.rs`) measures whether an i
   - `tempest review second-opinion [--json]` — summarizes recorded complete first reviews (including empty reviews), eligible follow-ups, `would_ask` vs `keep_follow_up`, route classifications, isolated failures, elapsed-time median/max, and matched subsequent owner decisions.
   - `tempest review second-opinion status [--json]` — reports opt-in state, pinned model/effort, log path, and record counts.
   - `tempest review second-opinion clear [--json]` — deletes the local shadow trial log.
+
+## Local oMLX hybrid backend (`changeReviewBackend`, TEM-225)
+
+Change Review defaults to the **Paid frontier** pipeline (`changeReviewBackend: "paid"`, or unset) with zero behavioral change. Users can toggle to **Local oMLX (`Qwen4` hybrid)** (`changeReviewBackend: "localOmlx"`) at any time without restarting under **Settings → Agents → Change Review**, via `tempest review backend [paid|local-omlx] [--endpoint <url>] [--model <id>]`, or per run via `tempest review --backend local-omlx`.
+
+- **Exact stage routing when `localOmlx` is enabled:**
+  - `Stage::Check` runs against the configured loopback oMLX server directly (`POST /v1/chat/completions`, default `http://127.0.0.1:8989`, default model `Qwen4-35B-A3B-8bit`), using `prompt::local_route_check_prompt` (`CHECK` + `CHECK_ROUTE`), bounded read-only `base/` and `head/` tools (`read_file`, `grep_code`, `list_files`, `diff_file` with strict path canonicalization blocking `..`, `.git`, and escaping symlinks), `reasoning_effort = "low"`, `tool_thinking_budget = 2048`, `final_thinking_budget = 4096`, `max_tool_turns = 4`, `max_calls_per_turn = 8`, fixed-key JSON Schema (`minItems = maxItems = expected_keys.len()`, `"key": {"enum": expected_keys}`), and an explicit `role: "user"` synthesis message after the final `role: "tool"` turn before requesting JSON.
+  - `Stage::Harm` runs directly against local oMLX with `reasoning_effort = "off"`, `temperature = 0.0`, and fixed-key JSON Schema.
+  - Discovery (reviewers + focused pass), `Stage::Pair`, `Stage::Reading`, and `second-opinion` stay on paid frontier models.
+- **Sequential execution & preflight/fallback:** local `Stage::Check` and `Stage::Harm` batches execute sequentially (`concurrency = 1`) to avoid unified-memory contention and maximize Splash KV cache reuse. Before running local stages, Tempest preflights `GET /v1/models/status` (refusing HTTP 3xx redirects and non-loopback endpoints). If oMLX is unreachable, the configured model cannot be served, or all local batches fail, Tempest falls back cleanly to paid frontier models and records a visible note in `report.notes`.
+- **Report provenance:** `ReviewReport::stages` (`StageProvenance`) records the backend, provider, model, effort, loopback endpoint (when local), and any `fallbackReason` for `Stage::Check` and `Stage::Harm`, displayed in Markdown reports, CLI text output, and `ChangeReviewView`.
+

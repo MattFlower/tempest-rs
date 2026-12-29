@@ -2286,6 +2286,7 @@ mod tests {
             }],
             focused: None,
             checker: None,
+            stages: None,
             request: None,
             invoked_by: Some("mcp".to_owned()),
             reviewed_tree: None,

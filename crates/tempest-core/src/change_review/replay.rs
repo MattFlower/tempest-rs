@@ -1509,6 +1509,7 @@ mod tests {
             reviewers: Vec::new(),
             focused: None,
             checker: Some("Claude".to_owned()),
+            stages: None,
             request: None,
             invoked_by: None,
             reviewed_tree: None,

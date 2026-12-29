@@ -107,6 +107,169 @@ impl ChangeReviewMode {
     }
 }
 
+/// Default loopback endpoint for Change Review's local oMLX backend.
+pub const DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT: &str = "http://127.0.0.1:8989";
+/// Default model ID for Change Review's local oMLX backend.
+pub const DEFAULT_CHANGE_REVIEW_OMLX_MODEL: &str = "Qwen4-35B-A3B-8bit";
+
+/// Which backend executes Change Review's empirically replaceable stages
+/// (`Stage::Check` and `Stage::Harm`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeReviewBackend {
+    /// Existing paid frontier pipeline across all stages (default).
+    #[default]
+    Paid,
+    /// Hybrid pipeline: local oMLX (`Qwen4-35B-A3B-8bit`) for `Stage::Check`
+    /// and `Stage::Harm`; Discovery, `Stage::Pair`, `Stage::Reading`, and
+    /// `second-opinion` remain on paid frontier models.
+    LocalOmlx,
+}
+
+impl ChangeReviewBackend {
+    pub const ALL: [ChangeReviewBackend; 2] = [Self::Paid, Self::LocalOmlx];
+
+    /// As written in `config.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Paid => "paid",
+            Self::LocalOmlx => "localOmlx",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|backend| backend.key() == key)
+    }
+
+    /// Accepts config keys as well as CLI-friendly aliases (`paid`,
+    /// `localOmlx`, `local-omlx`, `local_omlx`, `local`, `omlx`).
+    pub fn from_cli_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "paid" | "frontier" => Some(Self::Paid),
+            "localomlx" | "local-omlx" | "local_omlx" | "local" | "omlx" => Some(Self::LocalOmlx),
+            _ => None,
+        }
+    }
+
+    /// As Settings names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paid => "Paid frontier (default)",
+            Self::LocalOmlx => "Local oMLX (Qwen4 hybrid)",
+        }
+    }
+}
+
+/// Validate and normalize a loopback HTTP endpoint URL (e.g. `http://127.0.0.1:8989`).
+/// Refuses non-`http://` schemes, non-loopback hosts, userinfo, paths, queries,
+/// fragments, and port 0 so local review traffic never leaves loopback.
+pub fn normalize_loopback_http_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let authority = rest.trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_str, tail) = after_open.split_once(']')?;
+        let addr: std::net::Ipv6Addr = ipv6_str.parse().ok()?;
+        if !addr.is_loopback() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p: u16 = tail.strip_prefix(':')?.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        let (host_str, port) = match authority.split_once(':') {
+            Some((h, p_str)) => {
+                let p: u16 = p_str.parse().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        let host = if host_str.eq_ignore_ascii_case("localhost") {
+            "localhost".to_owned()
+        } else {
+            let addr: std::net::Ipv4Addr = host_str.parse().ok()?;
+            if !addr.is_loopback() {
+                return None;
+            }
+            addr.to_string()
+        };
+        (host, port)
+    };
+    Some(match port {
+        Some(p) => format!("http://{host}:{p}"),
+        None => format!("http://{host}"),
+    })
+}
+
+/// Configuration for Change Review's local oMLX backend (`changeReviewLocalOmlx` in `config.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReviewLocalOmlxConfig {
+    /// Loopback oMLX server base URL (default: `http://127.0.0.1:8989`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Model ID served by oMLX (default: `Qwen4-35B-A3B-8bit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional API key override for the local oMLX endpoint. When unset,
+    /// Tempest checks `OMLX_API_KEY` and `~/.omlx/settings.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl ChangeReviewLocalOmlxConfig {
+    pub fn normalized(self) -> Option<Self> {
+        let raw_endpoint_present = self.endpoint.as_deref().is_some_and(|e| !e.trim().is_empty());
+        let endpoint = self.endpoint.as_deref().and_then(normalize_loopback_http_endpoint);
+        let endpoint_invalid = raw_endpoint_present && endpoint.is_none();
+        let model = self
+            .model
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control));
+        let api_key = if endpoint_invalid {
+            // Never retain an API key paired with a rejected endpoint so it
+            // cannot be misrouted to the default loopback port.
+            None
+        } else {
+            self.api_key
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
+        };
+        let cleaned = Self { endpoint, model, api_key };
+        (cleaned.endpoint.is_some() || cleaned.model.is_some() || cleaned.api_key.is_some())
+            .then_some(cleaned)
+    }
+}
+
 /// Which Tempest MCP tools agents are offered. Unset means enabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -489,6 +652,45 @@ impl AppConfig {
     /// Toggle the opt-in Change Review second-opinion shadow trial.
     pub fn set_change_review_second_opinion_enabled(&mut self, enabled: bool) {
         self.change_review_second_opinion = Some(enabled);
+    }
+
+    /// Which backend executes Change Review's replaceable stages (`Stage::Check`
+    /// and `Stage::Harm`). Defaults to [`ChangeReviewBackend::Paid`].
+    pub fn change_review_backend(&self) -> ChangeReviewBackend {
+        self.change_review_backend.unwrap_or_default()
+    }
+
+    /// Switch Change Review between paid frontier and local oMLX hybrid backends.
+    pub fn set_change_review_backend(&mut self, backend: ChangeReviewBackend) {
+        self.change_review_backend = Some(backend);
+    }
+
+    /// True when `config.json` specified a non-empty `changeReviewLocalOmlx.endpoint`
+    /// that failed loopback validation. In that case local oMLX refuses to fall
+    /// back to default port 8989 so neither review data nor credentials are
+    /// misrouted to another service.
+    pub fn change_review_local_omlx_endpoint_invalid(&self) -> bool {
+        self.change_review_local_omlx_endpoint_invalid
+    }
+
+    /// Resolved loopback endpoint URL for Change Review's local oMLX backend.
+    pub fn change_review_local_omlx_endpoint(&self) -> String {
+        self.change_review_local_omlx
+            .as_ref()
+            .and_then(|c| c.endpoint.as_deref())
+            .and_then(normalize_loopback_http_endpoint)
+            .unwrap_or_else(|| DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT.to_owned())
+    }
+
+    /// Resolved model ID for Change Review's local oMLX backend.
+    pub fn change_review_local_omlx_model(&self) -> String {
+        self.change_review_local_omlx
+            .as_ref()
+            .and_then(|c| c.model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control))
+            .map(str::to_owned)
+            .unwrap_or_else(|| DEFAULT_CHANGE_REVIEW_OMLX_MODEL.to_owned())
     }
 
     /// Resolved PR Auto-Review configuration with defaults applied.
@@ -942,6 +1144,18 @@ pub struct AppConfig {
     /// local metrics without altering the review report. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_review_second_opinion: Option<bool>,
+    /// Backend for Change Review's empirically replaceable stages (`Stage::Check`
+    /// and `Stage::Harm`). Unset means paid frontier (`paid`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review_backend: Option<ChangeReviewBackend>,
+    /// Optional loopback endpoint, model ID, and API key override for Change
+    /// Review's local oMLX backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review_local_omlx: Option<ChangeReviewLocalOmlxConfig>,
+    /// In-memory flag set when `config.json` contained a non-empty invalid
+    /// `changeReviewLocalOmlx.endpoint`, preventing silent fallback to port 8989.
+    #[serde(skip)]
+    pub change_review_local_omlx_endpoint_invalid: bool,
     /// When this Mac counts as too busy for a new worktree, which then
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1017,6 +1231,9 @@ impl Default for AppConfig {
             pr_defaults: None,
             change_review: None,
             change_review_second_opinion: None,
+            change_review_backend: None,
+            change_review_local_omlx: None,
+            change_review_local_omlx_endpoint_invalid: false,
             placement: None,
             auto_pickup_disabled: None,
             linear_auto_pickup_instructions: None,
@@ -1090,6 +1307,8 @@ const KNOWN_KEYS: &[&str] = &[
     "prDefaults",
     "changeReview",
     "changeReviewSecondOpinion",
+    "changeReviewBackend",
+    "changeReviewLocalOmlx",
     "placement",
     "autoPickupDisabled",
     "linearAutoPickupInstructions",
@@ -1140,6 +1359,17 @@ fn normalize_mcp_tools(raw: &Map<String, Value>) -> Option<McpToolConfig> {
 fn normalize_omlx(raw: &Map<String, Value>) -> Option<OmlxConfig> {
     let port = raw.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
     OmlxConfig { host: string(raw, "host"), port, model: string(raw, "model") }.normalized()
+}
+
+fn normalize_change_review_local_omlx(
+    raw: &Map<String, Value>,
+) -> Option<ChangeReviewLocalOmlxConfig> {
+    ChangeReviewLocalOmlxConfig {
+        endpoint: string(raw, "endpoint"),
+        model: string(raw, "model"),
+        api_key: string(raw, "apiKey"),
+    }
+    .normalized()
 }
 
 fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutomationConfig> {
@@ -1404,6 +1634,18 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.change_review =
         raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
     config.change_review_second_opinion = boolean(raw, "changeReviewSecondOpinion");
+    config.change_review_backend = raw
+        .get("changeReviewBackend")
+        .and_then(Value::as_str)
+        .and_then(ChangeReviewBackend::from_key);
+    let raw_local_omlx = section(raw, "changeReviewLocalOmlx");
+    config.change_review_local_omlx_endpoint_invalid =
+        raw_local_omlx.and_then(|obj| obj.get("endpoint")).is_some_and(|val| match val.as_str() {
+            Some(s) if s.trim().is_empty() => false,
+            Some(s) => normalize_loopback_http_endpoint(s).is_none(),
+            None => !val.is_null(),
+        });
+    config.change_review_local_omlx = raw_local_omlx.and_then(normalize_change_review_local_omlx);
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
     config.auto_pickup_disabled = boolean(raw, "autoPickupDisabled");
@@ -1816,6 +2058,100 @@ mod tests {
         let malformed = normalize_config(&json!({ "changeReviewSecondOpinion": "yes" }));
         assert_eq!(malformed.change_review_second_opinion, None);
         assert!(!malformed.change_review_second_opinion_enabled());
+    }
+
+    #[test]
+    fn change_review_backend_defaults_to_paid_and_round_trips() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.change_review_backend(), ChangeReviewBackend::Paid);
+        assert_eq!(config.change_review_backend, None);
+        assert_eq!(config.change_review_local_omlx_endpoint(), DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT);
+        assert_eq!(config.change_review_local_omlx_model(), DEFAULT_CHANGE_REVIEW_OMLX_MODEL);
+
+        config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+        config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+            endpoint: Some("http://127.0.0.1:9001/".into()),
+            model: Some(" Qwen4-35B-A3B-8bit ".into()),
+            api_key: Some("secret-key".into()),
+        }
+        .normalized();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["changeReviewBackend"], json!("localOmlx"));
+        assert_eq!(
+            saved["changeReviewLocalOmlx"],
+            json!({
+                "endpoint": "http://127.0.0.1:9001",
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "secret-key",
+            })
+        );
+        let reloaded = normalize_config(&saved);
+        assert_eq!(reloaded.change_review_backend(), ChangeReviewBackend::LocalOmlx);
+        assert_eq!(reloaded.change_review_local_omlx_endpoint(), "http://127.0.0.1:9001");
+        assert_eq!(reloaded.change_review_local_omlx_model(), "Qwen4-35B-A3B-8bit");
+        assert!(!reloaded.unknown.contains_key("changeReviewBackend"));
+        assert!(!reloaded.unknown.contains_key("changeReviewLocalOmlx"));
+
+        // Toggling back to Paid persists cleanly.
+        config.set_change_review_backend(ChangeReviewBackend::Paid);
+        let saved_paid = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved_paid["changeReviewBackend"], json!("paid"));
+        assert_eq!(
+            normalize_config(&saved_paid).change_review_backend(),
+            ChangeReviewBackend::Paid
+        );
+
+        // Non-loopback, https, path, userinfo, and invalid values are rejected.
+        assert_eq!(
+            normalize_loopback_http_endpoint("http://localhost:8989/").as_deref(),
+            Some("http://localhost:8989")
+        );
+        assert_eq!(
+            normalize_loopback_http_endpoint("http://[::1]:8989").as_deref(),
+            Some("http://[::1]:8989")
+        );
+        for bad in [
+            "",
+            "abcdefé",
+            "http://é",
+            "https://127.0.0.1:8989",
+            "http://example.com:8989",
+            "http://192.168.1.5:8989",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8989/v1",
+            "http://user:pass@127.0.0.1:8989",
+            "http://127.0.0.1:8989?x=1",
+            "http://127.0.0.1:8989#frag",
+        ] {
+            assert_eq!(normalize_loopback_http_endpoint(bad), None, "should reject {bad:?}");
+        }
+        let invalid = normalize_config(&json!({
+            "changeReviewBackend": "magic",
+            "changeReviewLocalOmlx": {
+                "endpoint": "https://evil.example:8989",
+                "model": "-bad-flag",
+                "apiKey": "line1\nline2",
+            }
+        }));
+        assert_eq!(invalid.change_review_backend, None);
+        assert_eq!(invalid.change_review_local_omlx, None);
+        assert!(invalid.change_review_local_omlx_endpoint_invalid());
+
+        // An invalid endpoint with a valid key must drop the key and mark the
+        // endpoint invalid so the key is never misrouted to default port 8989.
+        let misrouted = normalize_config(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:9001/v1",
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-for-9001",
+            }
+        }));
+        assert!(misrouted.change_review_local_omlx_endpoint_invalid());
+        assert_eq!(
+            misrouted.change_review_local_omlx.as_ref().and_then(|c| c.api_key.as_deref()),
+            None
+        );
     }
 
     #[test]

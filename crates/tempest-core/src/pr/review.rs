@@ -4004,14 +4004,15 @@ mod tests {
         // A workspace beside it has no `.git` of its own.
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join(".jj")).unwrap();
-        let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n\
-             *'git root') echo '{}' ;;\n\
-             *'remote list') echo 'origin https://github.com/acme/app'\n\
-             echo 'fork https://github.com/me/app' ;;\n\
-             *) printf 'topic\\0origin\\0true\\n' ;;\nesac\n",
-            root.join(".git").display()
-        );
+        let script = r#"#!/bin/sh
+case "$*" in
+*"git root") echo "$(dirname "$0")/.git" ;;
+*"remote list")
+  echo 'origin https://github.com/acme/app'
+  echo 'fork https://github.com/me/app' ;;
+*) printf 'topic\0origin\0true\n' ;;
+esac
+"#;
         std::fs::write(&jj, script).unwrap();
         assert_eq!(push_target(&tools, &workspace, "topic"), goes_to("me/app"));
         git(&["config", "--unset", "branch.topic.pushRemote"]);

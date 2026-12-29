@@ -464,6 +464,17 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         ("a log that cannot be read", format!("{own}; git tag -d own; git checkout -q v1; chmod 0 $log")),
         ("a folder of logs that cannot be looked in", format!("{linked}; chmod 0 logs")),
         ("a file in place of that folder", format!("{linked}; rm -r logs; touch logs")),
+        // Its first commit is lost, and it goes on in the entry before it.
+        (
+            "a log in which an entry lost its start",
+            format!(
+                "{own}; git tag -d own > /dev/null; git checkout -q v1
+                 awk '/commit: own$/ {{ sub(/^[0-9a-f]+ /, \"\"); sub(/moving from .*/, \"mov\", last)
+                                       last = last $0; next }}
+                      NR > 1 {{ print last }} {{ last = $0 }} END {{ print last }}' $log > cut
+                 grep -q 'checkout: mov[0-9a-f]* t <.*commit: own$' cut; mv cut $log"
+            ),
+        ),
         // Where it says that the commit was left.
         (
             "a log that was cut off",
@@ -550,10 +561,19 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     sh(&path, "cd ../../beside; git push -q origin HEAD:refs/heads/beside");
     assert_eq!(has_own(), Ok(false));
     // One that is called what an entry of a log ends with, or all of one.
-    for ids in ["", "$(git rev-parse HEAD) $(git rev-parse HEAD) "] {
+    for (ids, branch) in [("", "end"), ("$(git rev-parse HEAD) $(git rev-parse HEAD) ", "all")] {
         sh(&path, &format!("new \"Parse {ids}Jo <jo@e.test> 1700000000 +0000\""));
         assert_eq!(has_own(), Ok(true), "{ids}");
-        sh(&path, "git push -q origin HEAD:refs/heads/parse; git -C ../../lib branch -q -D parse");
+        // Only the log tells of it then.
+        sh(&path, "git checkout -q v2");
+        assert_eq!(has_own(), Ok(true), "left: {ids}");
+        sh(
+            &path,
+            &format!(
+                "git push -q origin HEAD@{{1}}:refs/heads/{branch}
+                 git -C ../../lib branch -q -D {branch}"
+            ),
+        );
         assert_eq!(has_own(), Ok(false), "{ids}");
     }
     // The entries of a tagged one are dropped, but not the first. Only a checkout

@@ -314,7 +314,8 @@ look for both before anything is ended.
   If nothing is found, but a log cannot be read or has a line that is not as git writes
   it, or a worktree of the submodule lost its `HEAD`, the answer is an error, not "none".
   The subject of a commit can look like the end of an entry. A line of a file counts as
-  two that ran together only if both commits of the second are in it too.
+  two that ran together only if both commits of the second are in it too, or a tab comes
+  after what looks like that end: git writes none in a subject.
   So it is in a reftable repository on a branch without a commit that was on others
   before: git does not show its log.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to

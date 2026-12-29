@@ -819,31 +819,44 @@ impl<'a> LogEntry<'a> {
     }
 
     fn parse(line: &'a str) -> Option<Self> {
+        let mut parts = line.splitn(3, ' ');
+        let (from, to, rest) = (parts.next()?, parts.next()?, parts.next()?);
+        // First, as this is asked of each word of a message, which can be long.
+        if !is_id(from) || !is_id(to) || from.len() != to.len() {
+            return None;
+        }
         // There can be a tab in the name, but neither `<` nor `>`.
-        let (who, when) = line.split_once('>')?;
-        let mut parts = who.splitn(3, ' ');
-        let (from, to, name) = (parts.next()?, parts.next()?, parts.next()?);
-        let is_id = |id: &str| {
-            matches!(id.len(), 40 | 64)
-                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        let (name, when) = rest.split_once('>')?;
+        // Another entry can go on in the name: after its first commit, or with both.
+        // One alone is a name, as of a program that has the commit it was built from.
+        let ends_in_id = |word: &str| {
+            let at = word.len().checked_sub(from.len());
+            at.and_then(|at| word.get(at..)).is_some_and(is_id)
         };
-        let are_ids = is_id(from) && is_id(to) && from.len() == to.len();
-        // Another entry can go on in the name.
+        let words: Vec<&str> = name.split(' ').collect();
+        let has_another =
+            is_id(words[0]) || words.windows(2).any(|it| ends_in_id(it[0]) && is_id(it[1]));
         let is_name = name.matches('<').count() == 1
             && (name.starts_with('<') || name.contains(" <"))
-            && !name.split(' ').any(is_id);
+            && !has_another;
         let message = Self::message(when)?;
-        (are_ids && is_name).then_some(Self { from, to, message })
+        is_name.then_some(Self { from, to, message })
     }
 
-    /// Whether the message has all of another entry in it, from its two commits on. The
-    /// subject of a commit can look like the rest of one: `Parse Jo <j@e> 1 +0000`.
+    /// Whether another entry goes on in the message. The subject of a commit can look
+    /// like the end of one, `Parse Jo <j@e> 1 +0000`, but git writes no tab in it. So it
+    /// is one if a tab and a message follow, or if both its commits are there.
     fn has_another(&self) -> bool {
+        let mut parts = self.message.split('\t');
+        parts.next_back();
+        let mut ends = parts.filter_map(|it| it.rsplit_once('>'));
         // Its first commit ends at a space, and can come right after anything.
-        self.message
+        let mut starts = self
+            .message
             .match_indices(' ')
-            .filter_map(|(at, _)| self.message.get(at.checked_sub(self.from.len())?..))
-            .any(|rest| Self::parse(rest).is_some())
+            .filter_map(|(at, _)| self.message.get(at.checked_sub(self.from.len())?..));
+        ends.any(|(_, when)| Self::message(when).is_some())
+            || starts.any(|rest| Self::parse(rest).is_some())
     }
 
     /// What follows ` <time> <zone>`.
@@ -854,6 +867,11 @@ impl<'a> LogEntry<'a> {
         let is_zone = zone.len() == 5 && zone.strip_prefix(['+', '-']).is_some_and(is_number);
         (is_number(time) && is_zone).then_some(message)
     }
+}
+
+/// Whether it is the full ID of a commit, as git writes it.
+fn is_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_zero(id: &str) -> bool {
@@ -991,6 +1009,7 @@ fn finds_own_commits<E>(
 /// Git does not print where `HEAD` was before an entry, so one that was dropped in
 /// between seldom shows. A log with an entry from before `trusted_since`, which git
 /// drops though newer and older ones stay, is written as one whose start is missing.
+/// A line that is not as git prints it is written as one that is no entry either.
 fn log_of_reflog(entries: &str, is_linked: bool, trusted_since: u64) -> String {
     let mut log = String::new();
     let mut before = None;
@@ -999,7 +1018,10 @@ fn log_of_reflog(entries: &str, is_linked: bool, trusted_since: u64) -> String {
         .rev() // The newest is first.
         .map(|line| {
             let mut parts = line.splitn(3, '\t');
-            [(); 3].map(|()| parts.next().unwrap_or_default())
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(to), Some(at), Some(message)) => [to, at, message],
+                _ => [""; 3],
+            }
         })
         .collect();
     // `HEAD@{1798500531}`. What they say need not be in order.
@@ -1009,8 +1031,7 @@ fn log_of_reflog(entries: &str, is_linked: bool, trusted_since: u64) -> String {
         // This one does say where it was before, if `HEAD` was on no branch.
         let left =
             message.strip_prefix("checkout: moving from ").and_then(|it| it.split(' ').next());
-        let left =
-            left.filter(|it| it.len() == to.len() && it.bytes().all(|b| b.is_ascii_hexdigit()));
+        let left = left.filter(|it| it.len() == to.len() && is_id(it));
         let (nothing, dropped) = ("0".repeat(to.len()), "f".repeat(to.len()));
         let from = match before.replace(to) {
             Some(before) => left.unwrap_or(before),
@@ -1811,6 +1832,7 @@ mod tests {
                 format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é {b} K <k@e> 2 +0000"),
                 &format!("commit: é {b} K <k@e> 2 +0000"),
             ),
+            (format!("{a} {b} Build {a} <j@e> 1 +0000\tx"), "x"),
             (format!("{a} {b} <> 0 +0000\t"), ""),
             (format!("{a} {b} Jo <j@e> 1 +0000"), ""),
             (
@@ -1835,6 +1857,9 @@ mod tests {
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}"),
             format!("{a} {b} Jo <j@e> 1 +0000\t{next}"),
+            // The same, and its commits are not all there, or its name is like one.
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{a} Jo <j@e> 2 +0000\tcommit: own"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tx{b} {a} {a} <j@e> 2 +0000\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é{a} {b} J{next}\tcommit: own"),
             // Otherwise not as it was.
             format!("{} {b} Jo <j@e> 1 +0000", a.to_uppercase()),
@@ -1860,6 +1885,12 @@ mod tests {
         let clone = format!("{a}\tHEAD@{{1}}\tclone: from x\n");
         assert_eq!(found(clone.clone()), Ok(false));
         assert!(found(format!("what is this\n{clone}")).is_err());
+        assert!(found(format!("{a}\n{clone}")).is_err());
+        assert!(found(format!("{a}\tHEAD@{{2}}\n{clone}")).is_err());
+        // What was left is a branch, though it is called what a commit could be.
+        let branch = "AB".repeat(20);
+        let back = format!("{a}\tHEAD@{{2}}\tcheckout: moving from {branch} to main\n");
+        assert_eq!(found(format!("{back}{clone}")), Ok(false));
     }
 
     #[test]

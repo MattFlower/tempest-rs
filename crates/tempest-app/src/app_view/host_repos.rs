@@ -440,6 +440,11 @@ fn place_of_choice(
                     Some(load) => {
                         format!("This Mac has room ({}): it is made here.", describe_load(&load))
                     }
+                    // However busy this Mac turns out to be.
+                    None if takers == Takers::Unknown => "herdr-core is not answering, so Tempest cannot tell which hosts are connected: it is made here.".to_owned(),
+                    None if takers == Takers::NotConnected => {
+                        "No host that Automatic may choose is connected: it is made here.".to_owned()
+                    }
                     None => "It is made here unless this Mac is busy.".to_owned(),
                 }
             }
@@ -2566,6 +2571,14 @@ mod tests {
             place_hint(&state, &here, &any, Takers::Connected),
             "It is made here unless this Mac is busy."
         );
+        assert_eq!(
+            place_hint(&state, &here, &any, Takers::Unknown),
+            "herdr-core is not answering, so Tempest cannot tell which hosts are connected: it is made here."
+        );
+        assert_eq!(
+            place_hint(&state, &here, &any, Takers::NotConnected),
+            "No host that Automatic may choose is connected: it is made here."
+        );
         state.place = Place::Here;
         assert_eq!(place_hint(&state, &there, &any, Takers::Connected), "It is made on this Mac.");
         state.place = Place::Host("box".into());
@@ -3650,6 +3663,66 @@ mod tests {
         assert!(hint.contains(unknown), "{hint}");
 
         // Submitted like that, it is made here though this Mac is busy.
+        submitted_it_is_made_here(&view, cx);
+    }
+
+    /// Once the connection to herdr-core is known to have ended, Automatic does
+    /// not go by its last answer, however recent, nor by one handled after that.
+    #[gpui_kit::test]
+    fn automatic_chooses_no_host_once_herdr_core_is_lost(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::app_on_repo_in_root;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // No time passes in this test: the last answer stays a recent one.
+        core.update(cx, |core, cx| {
+            core.host = Some(core_that_hung_up());
+            core.watch_session_host(cx);
+        });
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| assert!(core.reconnecting));
+        let unknown = "herdr-core is not answering, so Tempest cannot tell which hosts";
+        let (machine, hint) = automatic(&view, cx);
+        assert_eq!(machine, None);
+        assert!(hint.contains(unknown), "{hint}");
+
+        // What it had still said before it was given up is too late, also when
+        // another connection has taken its place.
+        let answered = |generation: u64, cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, cx| {
+                core.take_machines_answer(generation, Ok(core.machines.clone()), cx)
+            })
+        };
+        let given_up = core.read_with(cx, |core, _| core.host_generation);
+        assert!(!answered(given_up, cx));
+        core.update(cx, |core, _| {
+            core.host_generation += 1;
+            core.reconnecting = false;
+        });
+        assert!(!answered(given_up, cx));
+        assert_eq!(automatic(&view, cx).0, None);
+
+        // Nor does it say anything of whether the new one answers.
+        core.update(cx, |core, cx| {
+            let lost = || Err(tempest_hc::HcError::Disconnected);
+            core.machines_verified = true;
+            core.take_polled_machines(given_up, Ok(core.machines.clone()), cx);
+            core.take_polled_machines(given_up, lost(), cx);
+            assert!(core.machines_verified);
+            core.take_polled_machines(given_up + 1, lost(), cx);
+            assert!(!core.machines_verified);
+        });
+
+        // The new one says again which are connected.
+        assert!(answered(given_up + 1, cx));
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
+
+        // Submitted while it is lost, it is made here though this Mac is busy.
+        core.update(cx, |core, cx| core.forget_machines_answer(cx));
         submitted_it_is_made_here(&view, cx);
     }
 

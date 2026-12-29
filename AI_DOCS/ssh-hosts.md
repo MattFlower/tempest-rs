@@ -414,8 +414,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   follows `decided`. Connected is what herdr-core last said, which is kept when
   it stops answering, so `may_take` takes its word only for
   `AppCore::MACHINES_RECENT_FOR` (`machines_recent`): one failed or slow look
-  changes nothing, but a call that hangs may wait for longer than that. After
-  it the hint says that Tempest cannot tell (`Takers::Unknown`), and the
+  changes nothing, but a call that hangs may wait for longer than that. Once
+  the connection to herdr-core is seen to end (`session_host_lost`), its word
+  is dropped at once, and an answer from that connection handled later is not
+  taken (`take_machines_answer`). Without its word the hint says that Tempest cannot tell (`Takers::Unknown`), and the
   worktree is made here. A host asked for by name does not go by this. If
   Automatic may no longer choose the host it chose by the time `place` answers
   (`AppView::still_stands`: it disconnected meanwhile, or herdr-core has not

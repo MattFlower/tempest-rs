@@ -336,6 +336,8 @@ pub const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 
 const RESERVATIONS_FILE: &str = "placement-reservations.json";
 const RESERVATIONS_LOCK: &str = ".placement-reservations.lock";
+/// How often letting a reservation go is tried again while the lock is held.
+const RELEASE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_RESERVATIONS_BYTES: usize = 1024 * 1024;
 
 /// One placement not yet seen through.
@@ -525,19 +527,47 @@ pub fn attach(paths: &Paths, reservation: &str, worktree: &str) {
 
 /// Let a reservation go: its worktree was not made after all.
 pub fn release(paths: &Paths, reservation: &str) {
-    release_those(paths, &|entry| entry.id == reservation);
+    let reservation = reservation.to_owned();
+    release_those(paths, move |entry| entry.id == reservation);
 }
 
 /// Let go what a worktree that was deleted still held, as one no agent was
 /// seen in does.
 pub fn release_worktree(paths: &Paths, worktree: &str) {
-    release_those(paths, &|entry| entry.worktree.as_deref() == Some(worktree));
+    let worktree = worktree.to_owned();
+    release_those(paths, move |entry| entry.worktree.as_ref() == Some(&worktree));
 }
 
-fn release_those(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
-    let Ok(_lock) = crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) else {
-        return;
-    };
+/// Let go of the reservations that `let_go` picks. When another process holds
+/// the lock for longer than is waited here, a thread goes on trying, so that
+/// they are not counted until they run out. It ends with this process.
+fn release_those(paths: &Paths, let_go: impl Fn(&Reservation) -> bool + Send + 'static) {
+    // By the time that thread has the lock, a worktree can have been made again
+    // where one was deleted. Its reservation is not the one to let go.
+    let asked_ms = crate::time::now_ms();
+    let let_go = move |entry: &Reservation| entry.at_ms <= asked_ms && let_go(entry);
+    match crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) {
+        Ok(_lock) => remove_entries(paths, &let_go),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            let paths = paths.clone();
+            std::thread::spawn(move || {
+                // After that they have run out.
+                while crate::time::now_ms().saturating_sub(asked_ms) < RESERVATION_TTL_MS {
+                    std::thread::sleep(RELEASE_RETRY);
+                    match crate::fan_out::try_acquire_private_lock(&paths, RESERVATIONS_LOCK) {
+                        Ok(_lock) => return remove_entries(&paths, &let_go),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+        Err(_) => {}
+    }
+}
+
+/// Take entries out of the ledger, whose lock the caller holds.
+fn remove_entries(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
     let mut ledger = load_ledger(paths);
     let before = ledger.entries.len();
     ledger.entries.retain(|entry| !let_go(entry));
@@ -835,6 +865,47 @@ mod tests {
         assert_eq!(counted.hosts[0].load.unwrap().committed_working(), 1);
         assert_eq!(counted.hosts[1].load.unwrap().starting, 0);
         assert_eq!(place(&paths, &snapshot, &Want::Auto).placement.machine(), Some("b"));
+    }
+
+    /// Another process can hold the lock for longer than letting go waits for it.
+    #[test]
+    fn a_reservation_is_let_go_once_the_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let reserve = |worktree: &str| {
+            let placed = place(&paths, &Snapshot::default(), &Want::Host("a".into()));
+            let id = placed.reservation.unwrap();
+            attach(&paths, &id, worktree);
+            id
+        };
+        let left = || load_ledger(&paths).entries.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        let by_id = reserve("ssh://a/one");
+        let by_worktree = reserve("ssh://a/two");
+        let kept = reserve("ssh://a/three");
+
+        let lock = crate::fan_out::acquire_private_lock(&paths, RESERVATIONS_LOCK).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| release(&paths, &by_id));
+            scope.spawn(|| release_worktree(&paths, "ssh://a/two"));
+        });
+        assert_eq!(left(), [by_id, by_worktree, kept.clone()], "both gave up waiting");
+
+        // One made again meanwhile where the deleted worktree was.
+        let mut ledger = load_ledger(&paths);
+        ledger.entries.push(Reservation {
+            id: "again".into(),
+            machine: Some("a".into()),
+            worktree: Some("ssh://a/two".into()),
+            at_ms: crate::time::now_ms(),
+        });
+        save_ledger(&paths, &ledger).unwrap();
+        drop(lock);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while left() != [kept.as_str(), "again"] {
+            assert!(std::time::Instant::now() < deadline, "left: {:?}", left());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

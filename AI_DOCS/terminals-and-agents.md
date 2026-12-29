@@ -288,9 +288,10 @@ look for both before anything is ended.
   first looks for changes, and for a submodule with commits or stashes of its own
   (`has_commits_only_in_submodules`): its repository is deleted with the worktree, and
   `git status` says nothing of them. It then lets Git try unforced, and forces it only after
-  that has failed and a second look has found nothing changed. So it is too when it was
-  agreed to lose the commits but no changes (`Removal::CleanButCommits`, on hosts
-  `HostRemoval::WithCommits`): that is no leave to force it past a file written since.
+  that has failed and a second look for both has found nothing new. When it was agreed to
+  lose the commits but no changes (`Removal::CleanButCommits`, on hosts
+  `HostRemoval::WithCommits`), only changes are looked for, but those again too: that is no
+  leave to force it past a file written since.
   **Any repository in the worktree counts, not only submodules**: one that a commit took
   out stays in its folder. In a folder that is ignored, Git deletes it unforced and without
   a word, so nothing may rely on Git refusing: `archive_worktree_checked` looks before every

@@ -1491,8 +1491,12 @@ impl VcsProvider for GitProvider {
         self.refuse_if_it_would_lose(path, lose_commits)?;
         match self.remove_unforced(path) {
             // Git never removes a worktree with submodules in it unforced.
-            // All that `--force` skips besides is the check just made again.
+            // All that `--force` skips besides is the check just made again. It
+            // says nothing of a stash made since the first look.
             Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
+                if !lose_commits && self.has_commits_only_in_submodules(path)? {
+                    return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+                }
                 self.archive_worktree(name, path)
             }
             removed => removed,
@@ -1833,6 +1837,44 @@ mod tests {
             assert_eq!(entries[1].path, rel_path_from_bytes(b"/w/wt-\xff"));
             assert_eq!(entries[2].path, Path::new("/w/wt-\u{fffd}"));
         }
+    }
+
+    #[test]
+    fn what_is_made_while_git_refuses_to_remove_a_worktree_is_not_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, root) = scratch();
+        git_repo(&root, "library");
+        let repo = git_repo(&root, "app");
+        let path = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("wt", &path, Some("wt"), false).unwrap();
+        let add = "git clone -q ../library lib && git add lib 2> /dev/null && git commit -q -m lib";
+        sh(&path, add);
+
+        // A Git that somebody else is quicker than, once it is asked. Before the
+        // command it gets `-c color.ui=never`, and after it the worktree.
+        let slow = root.join("slow-git");
+        let stash = "cd lib && echo late > file.txt \
+                     && git -c user.name=T -c user.email=t@e.test stash -q";
+        for (made, lose_commits, why) in [
+            (stash, false, SUBMODULE_COMMITS_ERROR),
+            ("echo late > late.txt", true, DIRTY_WORKTREE_ERROR),
+        ] {
+            let script = format!(
+                "#!/bin/sh\n[ \"$3 $4 $5\" != 'worktree remove --' ] || (cd \"$6\" && {made})\n\
+                 exec git \"$@\"\n"
+            );
+            std::fs::write(&slow, script).unwrap();
+            std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let slow = Tool::new("git", Some(slow.display().to_string()), resolver());
+            let kept =
+                GitProvider::new(&repo, slow).archive_clean_worktree("wt", &path, lose_commits);
+            assert_eq!(kept, Err(VcsError::new(why)));
+            assert!(path.join("lib/.git").exists());
+        }
+        std::fs::remove_file(path.join("late.txt")).unwrap();
+        git.archive_clean_worktree("wt", &path, true).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

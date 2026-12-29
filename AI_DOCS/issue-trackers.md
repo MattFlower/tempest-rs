@@ -404,9 +404,10 @@ place that makes a prompt from an issue does three things:
 - **A launch that cannot be recorded is not begun**, on a full disk say: nothing
   would start its agent if Tempest ended. Its worktree is taken back and its
   ticket given back before it is prepared on a host or an image is copied. If the
-  worktree cannot be taken back, it is prepared and the agent is started without
-  the images, and both it and the user are told. Either way the poll takes no
-  other ticket, whose launch could not be recorded either. On a host the launch
+  worktree cannot be taken back, the agent is started at once without running a
+  host prepare script or copying images, and both it and the user are told what
+  was skipped. Either way the poll takes no other ticket, whose launch could not
+  be recorded either. On a host the launch
   is only recorded with its mark in `linear-unstarted-launches/`, and nothing
   later adds one that is not there (`PendingLinearLaunch::record`). Updating
   `linear-pending-launches.json` reads it strictly (`read_pending_launches_unlocked`):

@@ -2631,14 +2631,33 @@ impl AppCore {
                             ));
                             continue;
                         }
-                        // One here was prepared as it was made. One that is not
-                        // on record is prepared too, as it is not left to wait.
+                        // One here was prepared as it was made. One on a host
+                        // whose launch could not be saved (and whose worktree
+                        // could not be taken back) is not prepared: a script
+                        // can take minutes while nothing is on record, so the
+                        // agent is started at once instead.
                         let mut prepared = Ok(());
+                        let mut skipped_prepare = false;
                         if let TicketWorktree::OnHost(made) = &mut created {
-                            let run = || ticket_hosts.prepare(&made.path, false);
-                            prepared = pending.prepare(&paths, run);
-                            made.notes
-                                .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                            match &unrecorded {
+                                None => {
+                                    let run = || ticket_hosts.prepare(&made.path, false);
+                                    prepared = pending.prepare(&paths, run);
+                                    made.notes
+                                        .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                                }
+                                Some(why) => {
+                                    if ticket_hosts.has_prepare_script() {
+                                        skipped_prepare = true;
+                                        pending.prepare_warning = Some(format!(
+                                            "The prepare script was not run for {} issue {}: {}",
+                                            tracker.name(),
+                                            one_line(&detail.label()),
+                                            one_line(why),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         if prepared.is_ok() {
                             pending.save_images(&paths, &detail, images, settings, |images| {
@@ -2651,8 +2670,14 @@ impl AppCore {
                             });
                         }
                         let PendingLinearLaunch {
-                            prompt, prepare_warning, images_warning, ..
+                            mut prompt, prepare_warning, images_warning, ..
                         } = pending;
+                        if skipped_prepare {
+                            prompt.push_str(
+                                "\n\nThe repository's prepare script was not run in this \
+                                 worktree, so dependencies or setup it handles may be missing.",
+                            );
+                        }
                         // Else it is why the agent could not be started.
                         let prepare_warning = prepare_warning.filter(|_| prepared.is_ok());
 
@@ -2715,7 +2740,7 @@ impl AppCore {
                                         ));
                                         continue;
                                     }
-                                    has_remaining_pending = true;
+                                    has_remaining_pending |= unrecorded.is_none();
                                     let tab =
                                         default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
                                     (
@@ -6284,9 +6309,10 @@ mod tests {
         assert!(Path::new(&clone).join(".git").exists());
         wait_for_made_clone(&paths, &clone, cx);
 
-        // 2. Where it cannot be taken back, as git there locks it, it is
-        //    prepared and the agent started, without the images. This time only
-        //    its mark cannot be made.
+        // 2. Where it cannot be taken back, as git there locks it, the agent is
+        //    started at once without running the prepare script or copying the
+        //    images, and both it and the user are told. This time only its mark
+        //    cannot be made.
         let (file, folder) =
             (super::pending_launches_path(&paths), paths.root().join(super::UNSTARTED_DIR));
         std::fs::remove_dir_all(&file).unwrap();
@@ -6304,8 +6330,17 @@ mod tests {
         eventually(cx, "the agent starts there", |_| args.exists());
         let args = std::fs::read_to_string(args).unwrap();
         assert!(args.contains("TEM-1") && args.contains(&missing), "{args}");
+        assert!(args.contains("prepare script was not run"), "{args}");
         assert!(!folder.join(".tempest/issue-images").exists());
-        assert!(ran.exists(), "it was prepared");
+        assert!(!ran.exists(), "not prepared while nothing is on record");
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            let image = format!("The agent did not get 1 image of Linear issue TEM-1: {missing}");
+            let prepare =
+                format!("The prepare script was not run for Linear issue TEM-1: {missing}");
+            assert!(told.contains(&image), "{told}");
+            assert!(told.contains(&prepare), "{told}");
+        });
         assert_eq!(agents(), 1);
         assert!(!file.exists(), "nothing is left to start");
         let path = format!("ssh://box{}", folder.display());
@@ -6374,6 +6409,7 @@ mod tests {
         for id in ["TEM-2", "TEM-3"] {
             assert_eq!(state(&fake, id), "In Progress", "{id}");
         }
+        assert!(ran.exists(), "prepared once launches can be saved again");
         view.read_with(cx, |app, cx| {
             let folders = &app.core.read(cx).host_folders;
             let used = folders.repo_for("box", &repo.path, None).unwrap();
@@ -6382,6 +6418,70 @@ mod tests {
             let others = folders.repo_at("box", &another).unwrap();
             assert_eq!(others.local_repo.as_deref(), Some("/another"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn an_unrecorded_host_launch_without_a_prepare_script_warns_nothing_about_preparing(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("up", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.paths.clone()
+            })
+        });
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: "   \n".into(),
+            ..Default::default()
+        };
+        view.update(cx, |app, cx| {
+            let manager = app.core.read(cx).manager.clone().unwrap();
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        });
+        let far = |name: &str| Path::new(&home).join(name);
+        let made = || -> Vec<std::path::PathBuf> {
+            let folder = std::fs::read_dir(far("tempest/worktrees/repos-app"));
+            folder.into_iter().flatten().map(|entry| entry.unwrap().path()).collect()
+        };
+
+        // First trigger a clone on the host, then lock new worktrees in its
+        // post-checkout hook and block recording unstarted marks.
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        block_launches(&paths);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        assert!(error.is_some());
+        assert_eq!(made().len(), 0);
+
+        let (file, marks_dir) =
+            (super::pending_launches_path(&paths), paths.root().join(super::UNSTARTED_DIR));
+        std::fs::remove_dir_all(&file).unwrap();
+        std::fs::remove_dir(&marks_dir).unwrap();
+        std::fs::write(&marks_dir, "").unwrap();
+        let hook = far("tempest/repos/app/.git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&hook, mode).unwrap();
+
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let [folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
+        let args = folder.join(".args");
+        eventually(cx, "the agent starts there", |_| args.exists());
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(args.contains("TEM-1"), "{args}");
+        assert!(!args.contains("prepare script"), "{args}");
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(!told.contains("prepare script"), "{told}");
+        });
+        let running = host.client.list(&Default::default()).unwrap();
+        assert_eq!(running.iter().filter(|t| t.is_live()).count(), 1);
     }
 
     #[gpui_kit::test]

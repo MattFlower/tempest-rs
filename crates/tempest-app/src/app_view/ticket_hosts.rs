@@ -891,6 +891,11 @@ impl TicketHosts {
         })
     }
 
+    /// Whether the repository has a prepare script to run in a new worktree.
+    pub fn has_prepare_script(&self) -> bool {
+        !self.manager.lock().repo_settings(&self.repo.path).prepare_script.trim().is_empty()
+    }
+
     /// Run the repository's prepare script, as it is now, in the worktree at
     /// `path`. Returns what the user is told: what went wrong with it, and that
     /// it was only run now where it was `left` by an earlier try, which may not

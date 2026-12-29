@@ -29,8 +29,8 @@ use crate::config::{
 use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
-    BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
-    detect_vcs, detect_vcs_type, path_created_ms,
+    BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, SubmoduleWork, Tool, VcsError,
+    VcsProvider, detect_vcs, detect_vcs_type, path_created_ms,
 };
 use crate::worktree_include::{
     CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
@@ -519,6 +519,12 @@ impl SidebarTarget {
         self.provider.has_uncommitted_changes(Path::new(&self.worktree_path))
     }
 
+    /// Whether a submodule or other repository in it has commits, stashes, or
+    /// uncommitted changes in an ignored repository that would be lost with it.
+    pub fn submodule_work(&self) -> Result<SubmoduleWork, VcsError> {
+        self.provider.submodule_work(Path::new(&self.worktree_path))
+    }
+
     /// Whether a submodule in it has commits or stashes that would be lost with it.
     pub fn has_commits_only_in_submodules(&self) -> Result<bool, VcsError> {
         self.provider.has_commits_only_in_submodules(Path::new(&self.worktree_path))
@@ -863,7 +869,11 @@ fn work_to_lose(
     if provider.vcs_type() == VcsType::Jj && provider.has_changes_in_no_commit(path)? {
         return Ok(Some(UNCOMMITTED_CHANGES));
     }
-    if provider.has_commits_only_in_submodules(path)? {
+    let work = provider.submodule_work(path)?;
+    if work.uncommitted {
+        return Ok(Some(UNCOMMITTED_CHANGES));
+    }
+    if work.commits {
         return Ok(Some(SUBMODULE_COMMITS));
     }
     // Last, as every look at a Jujutsu worktree takes the files as they are
@@ -885,8 +895,14 @@ fn work_not_agreed_to(
     if !changes && provider.has_uncommitted_changes(path)? {
         return Ok(Some(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
     }
-    if !submodules && provider.has_commits_only_in_submodules(path)? {
-        return Ok(Some(VcsError::new(crate::vcs::SUBMODULE_COMMITS_ERROR)));
+    if !changes || !submodules {
+        let work = provider.submodule_work_for(path, !changes, !submodules)?;
+        if !changes && work.uncommitted {
+            return Ok(Some(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
+        }
+        if !submodules && work.commits {
+            return Ok(Some(VcsError::new(crate::vcs::SUBMODULE_COMMITS_ERROR)));
+        }
     }
     Ok(None)
 }
@@ -3030,6 +3046,45 @@ mod tests {
             .archive_worktree_deleting_branch(&other.id, None, &keep, ArchiveScript::Run)
             .unwrap();
         assert!(!Path::new(&other.path).exists());
+
+        // An uncommitted edit in an ignored repository keeps the worktree even
+        // during automatic archiving, and agreeing to lose only a stash does
+        // not discard the edit.
+        let edited = manager.create_worktree(&repo_id, "edited", None, false).unwrap().worktree;
+        let edited_path = Path::new(&edited.path);
+        sh(edited_path, &make);
+        let edited_own = edited_path.join("vendor/own");
+        sh(&edited_own, "echo stashed > file.txt && git stash -q");
+        std::fs::write(edited_own.join("file.txt"), "edited\n").unwrap();
+        assert!(!manager.worktree_has_uncommitted_changes(&edited.id).unwrap());
+
+        for (work, expected) in [
+            (UnsavedWork::Keep, UNCOMMITTED_CHANGES),
+            (UnsavedWork::KeepIf(Box::new(|_| None)), UNCOMMITTED_CHANGES),
+            (UnsavedWork::Discard { changes: false, submodules: true }, UNCOMMITTED_CHANGES),
+            (UnsavedWork::Discard { changes: true, submodules: false }, SUBMODULE_COMMITS),
+        ] {
+            let archived = manager.archive_worktree_deleting_branch(
+                &edited.id,
+                None,
+                &work,
+                ArchiveScript::Run,
+            );
+            assert_eq!(
+                archived,
+                Err(NotArchived::WouldLoseWork { why: expected, script_ran: false })
+            );
+        }
+        assert!(edited_own.join("file.txt").exists());
+        manager
+            .archive_worktree_deleting_branch(
+                &edited.id,
+                None,
+                &UnsavedWork::Discard { changes: true, submodules: true },
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(!edited_path.exists());
     }
 
     #[test]

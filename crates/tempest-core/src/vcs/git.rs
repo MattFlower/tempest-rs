@@ -12,8 +12,8 @@ use super::diff_filter::{
 };
 use super::{
     BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR,
-    DiffStats, ResolvedBase, SUBMODULE_COMMITS_ERROR, Tool, VcsError, VcsProvider, WorktreeEntry,
-    is_commit_id, max_timestamp, path_modified_ms, symlink_modified_ms,
+    DiffStats, ResolvedBase, SUBMODULE_COMMITS_ERROR, SubmoduleWork, Tool, VcsError, VcsProvider,
+    WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms, symlink_modified_ms,
 };
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
@@ -552,7 +552,11 @@ impl GitProvider {
         if self.has_uncommitted_changes(path)? {
             return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
         }
-        if !lose_commits && self.has_commits_only_in_submodules(path)? {
+        let work = self.submodule_work_for(path, true, !lose_commits)?;
+        if work.uncommitted {
+            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        }
+        if !lose_commits && work.commits {
             return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
         }
         Ok(())
@@ -568,18 +572,81 @@ impl GitProvider {
         })
     }
 
+    /// Record gitlink commits from `HEAD` of `git_dir` (which may have no work tree).
+    fn record_head_gitlinks(
+        &self,
+        git_dir: &Path,
+        recorded: &mut BTreeSet<String>,
+    ) -> Result<(), VcsError> {
+        let in_it = ["--git-dir", ".", "--work-tree", "."];
+        if !matches!(
+            self.run_raw(
+                &[&in_it[..], &["rev-parse", "--quiet", "--verify", "HEAD"]].concat(),
+                git_dir,
+            ),
+            Ok((0, _, _))
+        ) {
+            return Ok(());
+        }
+        let (code, stdout, stderr) = self.run_raw(
+            &[&in_it[..], &["ls-tree", "-r", "-z", "--full-tree", "HEAD"]].concat(),
+            git_dir,
+        )?;
+        if code != 0 {
+            return Err(VcsError::new(format!("git ls-tree failed: {}", stderr.trim())));
+        }
+        for entry in stdout.split(|&byte| byte == 0) {
+            let Some(link) = entry.strip_prefix(b"160000 commit ") else { continue };
+            let Some(tab) = link.iter().position(|&byte| byte == b'\t') else { continue };
+            recorded.insert(String::from_utf8_lossy(&link[..tab]).into_owned());
+        }
+        Ok(())
+    }
+
+    /// Walk `git_dir/modules` (including nested submodules) and record any
+    /// gitlinks from their `HEAD`s. Skips `git_dir`s already scanned.
+    fn collect_stored_submodules(
+        &self,
+        git_dir: &Path,
+        scan: &mut SubmoduleScan<'_>,
+    ) -> Result<(), VcsError> {
+        if !scan.scanned_modules.insert(git_dir.to_owned()) {
+            return Ok(());
+        }
+        let modules = git_dir.join("modules");
+        if !modules.is_dir() {
+            return Ok(());
+        }
+        let mut stored = BTreeMap::new();
+        submodule_git_dirs(&modules, git_dir, &mut stored);
+        for (sub_dir, around) in stored {
+            scan.scanned_modules.insert(sub_dir.clone());
+            let is_new = !scan.found.git_dirs.contains_key(&sub_dir);
+            scan.found.git_dirs.entry(sub_dir.clone()).or_default().extend(around);
+            if is_new {
+                self.record_head_gitlinks(&sub_dir, &mut scan.found.recorded)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The repositories of the submodules checked out in `dir`, and in those.
     /// `.gitmodules` need not list them: one can be committed without it, and
     /// has its repository in its own directory then. That one stays when the
     /// submodule is taken out of the index, so what is checked out in the last
-    /// commit counts too, and any repository that is untracked or ignored. `around` is
-    /// the git folder of `dir`.
+    /// commit counts too, and any repository that is untracked or ignored,
+    /// including bare repositories. `around` is the git folder of `dir`.
     fn checked_out_submodules(
         &self,
         dir: &Path,
         around: &Path,
-        found: &mut Submodules,
+        scan: &mut SubmoduleScan<'_>,
     ) -> Result<(), VcsError> {
+        if let Ok(real_dir) = dir.canonicalize()
+            && !scan.visited_trees.insert(real_dir)
+        {
+            return Ok(());
+        }
         // Said outright, as one whose directory was renamed names the old one. Read as
         // bytes: a folder whose name is no UTF-8 would not be found by what stands for it.
         let run = |args: &[&str]| {
@@ -596,36 +663,128 @@ impl GitProvider {
         if run(&["rev-parse", "--quiet", "--verify", "HEAD"]).is_ok() {
             links.extend(run(&["ls-tree", "-r", "-z", "HEAD"])?);
         }
-        let mut paths = BTreeSet::new();
+        // Key is path without trailing '/'; value is (is_tracked, is_ignored).
+        let mut repos: BTreeMap<&[u8], (bool, bool)> = BTreeMap::new();
         for entry in links.split(|&byte| byte == 0) {
             // `160000 <commit> <stage>` in the index, `160000 commit <commit>` in a tree.
             let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else { continue };
             let Some(link) = entry[..tab].strip_prefix(b"160000 ") else { continue };
-            let link = String::from_utf8_lossy(link.strip_prefix(b"commit ").unwrap_or(link));
-            found.recorded.extend(link.split(' ').next().map(str::to_owned));
-            paths.insert(&entry[tab + 1..]);
+            if scan.check_commits {
+                let link = String::from_utf8_lossy(link.strip_prefix(b"commit ").unwrap_or(link));
+                scan.found.recorded.extend(link.split(' ').next().map(str::to_owned));
+            }
+            repos.entry(&entry[tab + 1..]).or_default().0 = true;
         }
         // Also of those deep in a folder that is ignored.
         let others = ["ls-files", "--others", "--exclude-standard", "-z"];
-        let untracked = run(&others)?;
+        let untracked = if scan.check_commits { run(&others)? } else { Vec::new() };
         let ignored = run(&[&others[..], &["--ignored"]].concat())?;
-        paths.extend(folders_of(&untracked).chain(folders_of(&ignored)));
-        for path in paths {
-            let submodule = dir.join(rel_path_from_bytes(path));
+        if scan.check_commits {
+            // Bare repositories (and separate git dirs) are listed file by file.
+            let bare_candidates: BTreeSet<&[u8]> =
+                bare_candidates_of(&untracked).chain(bare_candidates_of(&ignored)).collect();
+            for bare_rel in bare_candidates {
+                let candidate = dir.join(rel_path_from_bytes(bare_rel));
+                if !candidate.join("HEAD").is_file() || !candidate.join("objects").is_dir() {
+                    continue;
+                }
+                if !matches!(
+                    self.run_raw(&["rev-parse", "--resolve-git-dir", "."], &candidate),
+                    Ok((0, _, _))
+                ) {
+                    continue;
+                }
+                let Ok(git_dir) = candidate.canonicalize() else { continue };
+                if !is_inside_any(&git_dir, scan.worktree_root, scan.own) {
+                    continue;
+                }
+                scan.found.git_dirs.entry(git_dir.clone()).or_default().insert(around.to_owned());
+                if git_dir.join("modules").is_dir() {
+                    self.record_head_gitlinks(&git_dir, &mut scan.found.recorded)?;
+                    self.collect_stored_submodules(&git_dir, scan)?;
+                }
+            }
+        }
+        for folder in folders_of(&untracked) {
+            repos.entry(folder.strip_suffix(b"/").unwrap_or(folder)).or_default();
+        }
+        for folder in folders_of(&ignored) {
+            repos.entry(folder.strip_suffix(b"/").unwrap_or(folder)).or_default().1 = true;
+        }
+        for (rel, (is_tracked, is_ignored)) in repos {
+            let submodule = dir.join(rel_path_from_bytes(rel));
             let dot_git = submodule.join(".git");
-            let link = std::fs::read_to_string(&dot_git).ok();
-            // An untracked one with its repository elsewhere can be a worktree of
-            // another, which stays. What is in `modules` is found there.
-            let is_elsewhere = path.ends_with(b"/") && link.is_some();
-            let git_dir = match link {
-                Some(link) => submodule.join(link.trim_start_matches("gitdir:").trim()),
-                None => dot_git,
+            if !dot_git.exists() {
+                continue;
+            }
+            if scan.check_uncommitted && is_ignored && !scan.found.uncommitted {
+                let (code, out, why) = self.run_raw(
+                    &[
+                        "--git-dir",
+                        ".git",
+                        "--work-tree",
+                        ".",
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=normal",
+                        "--ignore-submodules=none",
+                    ],
+                    &submodule,
+                )?;
+                if code != 0 {
+                    return Err(VcsError::new(format!("git status failed: {}", why.trim())));
+                }
+                if !out.is_empty() {
+                    scan.found.uncommitted = true;
+                    if !scan.check_commits {
+                        return Ok(());
+                    }
+                }
+            }
+            let git_dir = if dot_git.is_file() {
+                let Some(target) = read_gitfile(&dot_git) else { continue };
+                target
+            } else if dot_git.is_dir() {
+                dot_git
+            } else {
+                continue;
             };
             let Ok(git_dir) = git_dir.canonicalize() else { continue };
-            if !is_elsewhere {
-                found.git_dirs.entry(git_dir.clone()).or_default().insert(around.to_owned());
+            // An untracked or ignored repository whose git directory is outside
+            // this worktree (e.g., a linked worktree of another repository) stays
+            // when this worktree is deleted. One whose git directory is inside
+            // this worktree (e.g., `--separate-git-dir`) is deleted with it.
+            let mut repo_git_dir = git_dir.clone();
+            let is_elsewhere = if is_tracked {
+                false
+            } else if is_inside_any(&git_dir, scan.worktree_root, scan.own) {
+                if git_dir.join("commondir").exists() {
+                    match common_git_dir(&git_dir) {
+                        Some(common) if is_inside_any(&common, scan.worktree_root, scan.own) => {
+                            repo_git_dir = common;
+                            false
+                        }
+                        Some(_) => true,
+                        None => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if scan.check_commits && !is_elsewhere {
+                scan.found
+                    .git_dirs
+                    .entry(repo_git_dir.clone())
+                    .or_default()
+                    .insert(around.to_owned());
+                self.collect_stored_submodules(&repo_git_dir, scan)?;
             }
-            self.checked_out_submodules(&submodule, &git_dir, found)?;
+            self.checked_out_submodules(&submodule, &repo_git_dir, scan)?;
+            if !scan.check_commits && scan.found.uncommitted {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -729,6 +888,44 @@ fn folders_of(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
     listing.split(|&byte| byte == 0).filter(|path| path.ends_with(b"/"))
 }
 
+/// Candidate bare repositories (or separate git directories) in what
+/// `git ls-files --others -z` printed, by their `HEAD` file.
+fn bare_candidates_of(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
+    listing
+        .split(|&byte| byte == 0)
+        .filter_map(|path| path.strip_suffix(b"/HEAD").filter(|dir| !dir.is_empty()))
+}
+
+fn is_inside_any(path: &Path, worktree_root: &Path, own: &Path) -> bool {
+    path.starts_with(worktree_root) || path.starts_with(own)
+}
+
+fn read_gitfile(dot_git: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(dot_git).ok()?;
+    let mut rest = bytes.strip_prefix(b"gitdir:")?;
+    while let Some(trimmed) = rest.strip_suffix(b"\n").or_else(|| rest.strip_suffix(b"\r")) {
+        rest = trimmed;
+    }
+    let start = rest.iter().position(|&b| b != b' ' && b != b'\t')?;
+    let target = &rest[start..];
+    if target.is_empty() {
+        return None;
+    }
+    Some(dot_git.parent()?.join(rel_path_from_bytes(target)))
+}
+
+fn common_git_dir(git_dir: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(git_dir.join("commondir")).ok()?;
+    let mut rest = bytes.as_slice();
+    while let Some(trimmed) = rest.strip_suffix(b"\n").or_else(|| rest.strip_suffix(b"\r")) {
+        rest = trimmed;
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    git_dir.join(rel_path_from_bytes(rest)).canonicalize().ok()
+}
+
 /// The submodules found in a worktree.
 #[derive(Default)]
 struct Submodules {
@@ -738,6 +935,18 @@ struct Submodules {
     /// whose each is: a path can have had another submodule before, or a worktree
     /// of one, and asking once too often loses nothing.
     recorded: BTreeSet<String>,
+    /// Whether any ignored repository in the worktree has uncommitted changes.
+    uncommitted: bool,
+}
+
+struct SubmoduleScan<'a> {
+    worktree_root: &'a Path,
+    own: &'a Path,
+    check_uncommitted: bool,
+    check_commits: bool,
+    found: Submodules,
+    scanned_modules: HashSet<PathBuf>,
+    visited_trees: HashSet<PathBuf>,
 }
 
 /// Has git print what each commit on any branch, tag, stash or `HEAD` changed, a line
@@ -1441,33 +1650,48 @@ impl VcsProvider for GitProvider {
             && ask("--show-toplevel", path) == path.canonicalize().ok()
     }
 
-    fn has_commits_only_in_submodules(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+    fn submodule_work(&self, worktree_path: &Path) -> Result<SubmoduleWork, VcsError> {
+        self.submodule_work_for(worktree_path, true, true)
+    }
+
+    fn submodule_work_for(
+        &self,
+        worktree_path: &Path,
+        check_uncommitted: bool,
+        check_commits: bool,
+    ) -> Result<SubmoduleWork, VcsError> {
+        if !check_uncommitted && !check_commits {
+            return Ok(SubmoduleWork::default());
+        }
         let own = self.run(&["rev-parse", "--absolute-git-dir"], worktree_path)?;
-        let mut found = Submodules::default();
-        // Also those of submodules that are not checked out just now.
-        let own = Path::new(strip_trailing_newline(&own));
-        submodule_git_dirs(&own.join("modules"), own, &mut found.git_dirs);
-        // Which can point to commits of those inside them.
-        for git_dir in found.git_dirs.keys() {
-            let run = |args: &[&str]| {
-                let in_it = ["--git-dir", path_str(git_dir), "--work-tree", "."];
-                self.run(&[&in_it[..], args].concat(), worktree_path)
-            };
-            if run(&["rev-parse", "--quiet", "--verify", "HEAD"]).is_ok() {
-                let tree = run(&["ls-tree", "-r", "-z", "--full-tree", "HEAD"])?;
-                let links = tree.split('\0').filter_map(|it| it.strip_prefix("160000 commit "));
-                found
-                    .recorded
-                    .extend(links.filter_map(|it| Some(it.split_once('\t')?.0.to_owned())));
+        let own = PathBuf::from(strip_trailing_newline(&own));
+        let own_real = own.canonicalize().unwrap_or(own);
+        let worktree_root =
+            worktree_path.canonicalize().unwrap_or_else(|_| worktree_path.to_owned());
+        let mut scan = SubmoduleScan {
+            worktree_root: &worktree_root,
+            own: &own_real,
+            check_uncommitted,
+            check_commits,
+            found: Submodules::default(),
+            scanned_modules: HashSet::new(),
+            visited_trees: HashSet::new(),
+        };
+        if check_commits {
+            // Also those of submodules that are not checked out just now.
+            self.collect_stored_submodules(&own_real, &mut scan)?;
+        }
+        self.checked_out_submodules(worktree_path, &own_real, &mut scan)?;
+        let mut commits = false;
+        if check_commits {
+            for (git_dir, around) in &scan.found.git_dirs {
+                if self.has_commits_on_no_remote(git_dir, around, &scan.found.recorded)? {
+                    commits = true;
+                    break;
+                }
             }
         }
-        self.checked_out_submodules(worktree_path, own, &mut found)?;
-        for (git_dir, around) in &found.git_dirs {
-            if self.has_commits_on_no_remote(git_dir, around, &found.recorded)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(SubmoduleWork { commits, uncommitted: scan.found.uncommitted })
     }
 
     fn archive_worktree(&self, _name: &str, path: &Path) -> Result<(), VcsError> {
@@ -1503,16 +1727,19 @@ impl VcsProvider for GitProvider {
         match self.remove_unforced(path) {
             // Git never removes a worktree with submodules in it unforced.
             // All that `--force` skips besides is the check just made again. It
-            // says nothing of a stash made since the first look. Looking for one
-            // takes a while, in which a file can be saved.
+            // says nothing of a stash or edit in an ignored repository made since
+            // the first look. Looking for one takes a while, in which a file can
+            // be saved.
             Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
-                if !lose_commits {
-                    if self.has_commits_only_in_submodules(path)? {
-                        return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
-                    }
-                    if self.has_uncommitted_changes(path)? {
-                        return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
-                    }
+                let work = self.submodule_work_for(path, true, !lose_commits)?;
+                if work.uncommitted {
+                    return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                }
+                if !lose_commits && work.commits {
+                    return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+                }
+                if self.has_uncommitted_changes(path)? {
+                    return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                 }
                 self.archive_worktree(name, path)
             }
@@ -1863,6 +2090,27 @@ mod tests {
         let as_they_are = [&b"vendor/lib\xff/"[..], b"vendor/lib\xef\xbf\xbd/", b"a/b\nc/"];
         assert_eq!(folders, as_they_are.map(rel_path_from_bytes));
         assert_eq!(folders_of(b"").count(), 0);
+    }
+
+    #[test]
+    fn gitfile_and_commondir_preserve_embedded_newlines_and_trim_trailing_line_endings() {
+        let (_guard, root) = scratch();
+        let checkout = root.join("checkout");
+        let meta = root.join("meta\nstore");
+        let common = root.join("common");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::create_dir_all(&common).unwrap();
+
+        let dot_git = checkout.join(".git");
+        std::fs::write(&dot_git, format!("gitdir: {}\n\n", meta.display())).unwrap();
+        assert_eq!(read_gitfile(&dot_git), Some(meta.clone()));
+
+        std::fs::write(&dot_git, "gitdir: ../.meta\r\n\r\n").unwrap();
+        assert_eq!(read_gitfile(&dot_git), Some(checkout.join("../.meta")));
+
+        std::fs::write(meta.join("commondir"), format!("{}\n\n", common.display())).unwrap();
+        assert_eq!(common_git_dir(&meta), Some(common.canonicalize().unwrap()));
     }
 
     #[test]

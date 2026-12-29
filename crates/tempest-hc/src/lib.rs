@@ -249,7 +249,8 @@ pub struct Machine {
     /// Its hc version when last seen.
     #[serde(default)]
     pub version: String,
-    /// connecting, connected, needs_login or unreachable.
+    /// connecting, connected, needs_login or unreachable. Empty if the core did
+    /// not say.
     #[serde(default)]
     pub state: String,
     /// Why it is not connected, when the core knows.
@@ -263,7 +264,17 @@ pub struct Machine {
 
 impl Machine {
     pub fn is_connected(&self) -> bool {
-        self.state == "connected"
+        self.connection() == Some(true)
+    }
+
+    /// Whether it is connected. None if the core did not say, or gave a state
+    /// that this version does not know.
+    pub fn connection(&self) -> Option<bool> {
+        match self.state.as_str() {
+            "connected" => Some(true),
+            "connecting" | "needs_login" | "unreachable" => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -2132,6 +2143,29 @@ mod tests {
             assert_eq!(list.unread, [None]);
             assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));
             assert!(named(&list, "vps").is_err());
+        }
+    }
+
+    #[test]
+    fn a_machine_whose_state_is_not_known_is_not_said_to_be_connected_or_not() {
+        let connection = |state: Value| {
+            let mut machine = json!({ "name": "box", "target": "me@box" });
+            if !state.is_null() {
+                machine["state"] = state;
+            }
+            let list = MachineList::read(&json!({ "machines": [machine] })).unwrap();
+            // It is one of the hosts all the same.
+            assert_eq!(list.unread, []);
+            let machine = &list.machines[0];
+            assert_eq!(machine.is_connected(), machine.connection() == Some(true));
+            machine.connection()
+        };
+        assert_eq!(connection(json!("connected")), Some(true));
+        for state in ["connecting", "needs_login", "unreachable"] {
+            assert_eq!(connection(json!(state)), Some(false), "{state}");
+        }
+        for state in [json!(null), json!(""), json!("resting")] {
+            assert_eq!(connection(state.clone()), None, "{state}");
         }
     }
 

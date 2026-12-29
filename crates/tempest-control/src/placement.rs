@@ -104,20 +104,23 @@ pub fn candidate_hosts(
     Ok(candidates_in(&client.machine_list()?, host_folders, allowed, eligible).0)
 }
 
-/// The [`candidate_hosts`] among those `listed`, and whether one that this
-/// version cannot read might be one too.
+/// The [`candidate_hosts`] among those `listed`, and whether there might be
+/// more: one that this version cannot read, or of which it is not known whether
+/// it is connected. `eligible` is not asked of the latter: that can mean asking
+/// the host, which may be out of reach and is not chosen anyway.
 pub fn candidates_in(
     listed: &MachineList,
     host_folders: &HostFolders,
     allowed: &AutomaticHosts,
     eligible: &dyn Fn(&str) -> bool,
 ) -> (Vec<String>, bool) {
-    let could_be = |machine: &str| {
-        host_folders.takes_work(machine) && allowed.allows(machine) && eligible(machine)
-    };
+    let may_take = |machine: &str| host_folders.takes_work(machine) && allowed.allows(machine);
+    let could_be = |machine: &str| may_take(machine) && eligible(machine);
     let connected = listed.machines.iter().filter(|machine| machine.is_connected());
     let found = connected.map(|machine| machine.name.clone()).filter(|name| could_be(name));
-    let more = listed.unread.iter().any(|name| name.as_deref().is_none_or(could_be));
+    let mut unsure = listed.machines.iter().filter(|machine| machine.connection().is_none());
+    let more = listed.unread.iter().any(|name| name.as_deref().is_none_or(could_be))
+        || unsure.any(|machine| may_take(&machine.name));
     (found.collect(), more)
 }
 
@@ -500,6 +503,8 @@ impl Drop for ReservationGuard {
 
 #[cfg(test)]
 mod tests {
+    use tempest_core::config::AutomaticHostsMode;
+
     use super::*;
 
     fn terminal(worktree: &str, kind: &str, state: Option<&str>, live: bool) -> HcTerminal {
@@ -525,6 +530,37 @@ mod tests {
         assert_eq!(parse_want(Some(" AUTO ")), Want::Auto);
         assert_eq!(parse_want(Some("here")), Want::Here);
         assert_eq!(parse_want(Some("box")), Want::Host("box".into()));
+    }
+
+    #[test]
+    fn a_host_that_may_not_be_connected_is_told_of_and_not_asked() {
+        let machine = |name: &str, state: &str| tempest_hc::Machine {
+            name: name.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+        let mut folders = HostFolders::default();
+        for name in ["box", "vps", "nas"] {
+            folders.set_takes_work(name, true);
+        }
+        let candidates = |other: tempest_hc::Machine, allowed: &AutomaticHosts| {
+            let machines = vec![machine("box", "connected"), other];
+            let listed = MachineList { machines, unread: Vec::new() };
+            candidates_in(&listed, &folders, allowed, &|name| {
+                assert_eq!(name, "box", "is asked");
+                true
+            })
+        };
+        let any = AutomaticHosts::default();
+        let found = |more| (vec!["box".to_owned()], more);
+        assert_eq!(candidates(machine("vps", ""), &any), found(true));
+        assert_eq!(candidates(machine("vps", "resting"), &any), found(true));
+        // It is known of these that they would not do.
+        assert_eq!(candidates(machine("nas", "unreachable"), &any), found(false));
+        assert_eq!(candidates(machine("mac", ""), &any), found(false));
+        let only_box =
+            AutomaticHosts { mode: AutomaticHostsMode::Selected, hosts: vec!["box".into()] };
+        assert_eq!(candidates(machine("vps", ""), &only_box), found(false));
     }
 
     #[test]

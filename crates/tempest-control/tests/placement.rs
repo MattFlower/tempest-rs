@@ -318,6 +318,8 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
     const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
     const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
     const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
+    const BOX_STATELESS: Spoilt =
+        Spoilt::Replaced(r#"{"machines":[{"name":"box","target":"me@box"}]}"#);
     for (name, how, said) in [
         // No answer, and one with no list in it.
         ("lost", Spoilt::Lost, "is known to have room (the hosts could not be listed), so"),
@@ -325,6 +327,8 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
         // A list with a host in it that cannot be read, and may be the one.
         ("box", BOX_UNREAD, "is known to have room (not every host could be listed), so"),
         ("nameless", NAMELESS, "is known to have room (not every host could be listed), so"),
+        // Nor is it known of this one whether it is connected.
+        ("stateless", BOX_STATELESS, "is known to have room (not every host could be listed), so"),
         // This one does not take new worktrees.
         ("vps", VPS_UNREAD, "keeps a clone of repo has room, so"),
     ] {

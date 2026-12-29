@@ -8510,6 +8510,17 @@ mod tests {
         const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
         const EMPTY_NAME: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":""}]}"#);
         const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
+        // They can be read, but not whether they are connected.
+        const BOX_STATELESS: Spoilt =
+            Spoilt::Replaced(r#"{"machines":[{"name":"box","target":"me@box"}]}"#);
+        const BOX_IN_A_NEW_STATE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"box","target":"me@box","state":"resting"}]}"#,
+        );
+        const VPS_STATELESS: Spoilt =
+            Spoilt::Replaced(r#"{"machines":[{"name":"vps","target":"me@vps"}]}"#);
+        const BOX_UNREACHABLE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"box","target":"me@box","state":"unreachable"}]}"#,
+        );
         const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
         const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
         const MAC_AND_BOX_UNREAD: Spoilt = Spoilt::Replaced(
@@ -8533,10 +8544,15 @@ mod tests {
             ([None, Some(BOX_UNREAD)], not_said),
             ([Some(NAMELESS), None], not_said),
             ([Some(EMPTY_NAME), None], not_said),
+            ([Some(BOX_STATELESS), None], not_said),
+            ([Some(BOX_IN_A_NEW_STATE), None], not_said),
             // Another host can be read, but will not do.
             ([Some(MAC_AND_BOX_UNREAD); 2], not_said),
             // One that is not to take new worktrees is not the one it waits for.
             ([Some(VPS_UNREAD), None], none_will_do),
+            ([Some(VPS_STATELESS), None], none_will_do),
+            // It is said that this one is not connected.
+            ([Some(BOX_UNREACHABLE), None], none_will_do),
             ([Some(NOBODY), None], none_will_do),
         ] {
             let (hosts, asked) = hosts_told(answers, &mac, cx);
@@ -8553,6 +8569,7 @@ mod tests {
             (BOX_UNREAD, false),
             (NAMELESS, false),
             (EMPTY_NAME, false),
+            (BOX_STATELESS, false),
             (VPS_UNREAD, true),
             (NOBODY, true),
         ] {

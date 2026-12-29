@@ -122,7 +122,8 @@ only: a worktree someone asks for is made where they asked.
   answer when asked what it runs may be the one that is needed, so it is named
   for that, before it is said that no host will do. So is herdr-core, if it did not
   list the hosts, or listed one that could be the one and that this version
-  cannot read (`candidates_in`). The label is checked again on
+  cannot read, or whose connection state is missing or not one it knows
+  (`candidates_in`, `Machine::connection`). The label is checked again on
   the claimed issue (`TicketTarget::suits`, which accepts a ticket without
   system labels placed on a host), which is given back if it changed.
 - **A worktree on a host is a ticket's like any other**: its `ssh://` path is the

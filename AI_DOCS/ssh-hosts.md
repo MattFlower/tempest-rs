@@ -391,8 +391,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   may have room: `Placement::Here` names such hosts (`BusyHere::unread`), and
   the dialog and `create_worktree` say so rather than that none has room.
   `create_worktree` does the same when herdr-core did not list the hosts, or
-  listed one that could take the work and that this version cannot read
-  (`BusyHere::unlisted`, set by `place_new_worktree`). A host
+  listed one that could take the work and that this version cannot read or
+  whose connection state it does not know (`Machine::connection`; such a host
+  is not asked for its clone, as it may be out of reach;
+  `BusyHere::unlisted`, set by `place_new_worktree`). A host
   asked for by name is used whatever the setting says; the dialog's hint and
   `create_worktree`'s `placement` then mention it. The names are herdr-core's,
   and are kept when such a host is out of reach or removed: Repository Settings

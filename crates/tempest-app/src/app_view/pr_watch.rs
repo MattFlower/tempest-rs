@@ -89,6 +89,12 @@ pub(super) enum PendingWatchOp {
     ForgetWorktree(String),
 }
 
+/// Whether a branch or bookmark, as it is shown, is the one named `name`. Jujutsu
+/// marks a bookmark that has moved or is in conflict.
+fn is_bookmark_named(shown: &str, name: &str) -> bool {
+    shown.trim_end_matches(['*', '?']) == name
+}
+
 fn unbind_watch_from_worktree(watch: &mut Watch, path: &str) -> bool {
     if watch.worktree_path.as_deref() != Some(path) {
         return false;
@@ -709,7 +715,7 @@ impl AppCore {
         let branch = self.pushed_branches.get(worktree_path);
         let has_its_name = branch
             .and_then(|branch| branch.name.as_deref())
-            .is_some_and(|name| name.trim_end_matches(['*', '?']) == detail.head_ref_name);
+            .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name));
         let is_ruled_out = branch.is_some_and(|branch| branch.to.rules_out(detail));
         let is_chosen = self
             .worktree_pr_state(worktree_path)
@@ -2666,7 +2672,10 @@ impl AppCore {
                 .iter()
                 .filter(|(path, info)| {
                     self.is_known_worktree(path)
-                        && info.bookmark_name.as_deref() == Some(detail.head_ref_name.as_str())
+                        && info
+                            .bookmark_name
+                            .as_deref()
+                            .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name))
                         && is_of_repository(path)
                 })
                 .map(|(path, _)| path.as_str())
@@ -3140,11 +3149,33 @@ impl AppCore {
         let url = url.to_owned();
         self.notice.set(format!("Merging #{number}: its checks pass…"));
         cx.spawn(async move |this, cx| {
+            let (tools, method) = {
+                let (owner, repo) = (owner.clone(), repo.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        let method = watch::merge_method(&tools, &owner, &repo);
+                        (tools, method)
+                    })
+                    .await
+            };
+            // It may have been turned off, or the pull request let go of, while
+            // GitHub was asked.
+            let is_wanted = this.update(cx, |this, cx| {
+                let is_wanted = this.pr_watch.get(&url).merge_when_ready;
+                if !is_wanted {
+                    this.notice
+                        .set(format!("Did not merge #{number}: Merge when ready was turned off."));
+                    cx.notify();
+                }
+                is_wanted
+            });
+            if !matches!(is_wanted, Ok(true)) {
+                return;
+            }
             let merged = {
                 let (owner, repo, head_oid) = (owner.clone(), repo.clone(), head_oid.clone());
                 cx.background_executor()
                     .spawn(async move {
-                        let method = watch::merge_method(&tools, &owner, &repo);
                         review::merge(&tools, &owner, &repo, number, method, &head_oid)
                     })
                     .await
@@ -4624,6 +4655,13 @@ esac
             };
             assert_eq!(found(core, "acme", "server"), None);
             assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
+            // As Jujutsu shows a bookmark that has moved.
+            let shown = |core: &mut super::AppCore, name: String| {
+                core.sidebar_info.get_mut(&scratch.worktree).unwrap().bookmark_name = Some(name);
+            };
+            shown(core, format!("{branch}*"));
+            assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
+            shown(core, branch.to_owned());
             // Not known yet: no reason to take it for that one.
             let repos = std::mem::take(&mut core.pushed_branches);
             assert_eq!(found(core, "acme", "mobile"), None);
@@ -4836,6 +4874,7 @@ esac
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".jj")).unwrap();
+        super::super::test_support::git(dir.path(), &["init", "-q", "--bare", ".git-store"]);
         let jj = dir.path().join("jj-fake");
         let script = r#"#!/bin/sh
 case "$*" in
@@ -4843,6 +4882,7 @@ case "$*" in
 *"-r @- "*bookmarks) echo 'topic*' ;;
 *"-r @- "*description) echo Topic ;;
 *"remote list") echo 'origin https://github.com/me/demo' ;;
+*"git root") echo "$PWD/.git-store" ;;
 *) exit 1 ;;
 esac
 "#;
@@ -5886,6 +5926,47 @@ esac
             merged_done.exists()
                 && core.read_with(cx, |core, _| core.pr_watch.get(pr_retry).finished)
         });
+    }
+
+    /// One let go of while GitHub is asked how to merge it is not merged.
+    #[gpui_kit::test]
+    fn merge_when_ready_turned_off_meanwhile_does_not_merge(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let merged = scratch.config.join("merged-34");
+        let gh = scratch.config.join("fake-gh-merge-34");
+        let script = r#"#!/bin/sh
+case "$*" in
+"repo view "*) echo '{"squashMergeAllowed":true}' ;;
+"pr merge "*) : > 'MERGED' ;;
+*) exit 1 ;;
+esac
+"#;
+        write_executable(&gh, &script.replace("MERGED", &merged.to_string_lossy()));
+        let url = "https://github.com/o/r/pull/34";
+        let start = |core: &mut super::AppCore, cx: &mut gpui_kit::Context<super::AppCore>| {
+            core.pr_watch.entry(url).merge_when_ready = true;
+            let mut detail = pr(34, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = ("o".into(), "r".into());
+            core.merge_when_ready(url, &detail, "3".repeat(40), cx);
+        };
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            start(core, cx);
+            // Before GitHub has answered.
+            core.pr_watch.entry(url).merge_when_ready = false;
+        });
+        eventually(cx, "it is said not to be merged", |cx| {
+            core.read_with(cx, |core, _| {
+                core.notice.as_deref().is_some_and(|said| said.starts_with("Did not merge #34"))
+            })
+        });
+        assert!(!merged.exists());
+        core.update(cx, start);
+        eventually(cx, "left on, it is merged", |_| merged.exists());
     }
 
     #[gpui_kit::test]

@@ -1257,8 +1257,6 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     let is_git = !super::is_non_colocated_jj(worktree);
     let git = |args: &[&str]| match super::run_git_bounded(&tools.git, args, worktree) {
         Ok(output) if output.code == 0 => Some(output.stdout),
-        // Asked for settings, Git says so when there are none.
-        Ok(output) if output.code == 1 && args[0] == "config" => Some(String::new()),
         _ => None,
     };
     let jj = |args: &[&str]| match tools.jj.output(args, worktree) {
@@ -1274,11 +1272,17 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     if remotes.is_empty() {
         return None;
     }
-    let config = if is_git {
-        let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
-        git(&["config", "-z", "--get-regexp", keys])?
-    } else {
-        String::new()
+    let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
+    let mut args = vec!["config", "-z", "--get-regexp", keys];
+    // A Jujutsu workspace can have its Git repository elsewhere.
+    let git_dir = super::repo_git_dir(tools, worktree).ok()?;
+    let git_dir = git_dir.map(|dir| format!("--git-dir={}", dir.display()));
+    args.splice(0..0, git_dir.as_deref());
+    let config = match super::run_git_bounded(&tools.git, &args, worktree).ok()? {
+        output if output.code == 0 => output.stdout,
+        // Git says so when there are none.
+        output if output.code == 1 => String::new(),
+        _ => return None,
     };
     // Said of this very branch, it goes ahead of what Jujutsu tracks.
     let chosen = config_value(&config, &format!("branch.{branch}.pushremote"));
@@ -3996,6 +4000,22 @@ mod tests {
         git(&["config", "branch.topic.pushRemote", "fork"]);
         assert_eq!(push_target(&tools, root, "topic"), goes_to("me/app"));
         assert_eq!(push_target(&tools, root, "topic*"), goes_to("me/app"), "as it is shown");
+
+        // A workspace beside it has no `.git` of its own.
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".jj")).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *'git root') echo '{}' ;;\n\
+             *'remote list') echo 'origin https://github.com/acme/app'\n\
+             echo 'fork https://github.com/me/app' ;;\n\
+             *) printf 'topic\\0origin\\0true\\n' ;;\nesac\n",
+            root.join(".git").display()
+        );
+        std::fs::write(&jj, script).unwrap();
+        assert_eq!(push_target(&tools, &workspace, "topic"), goes_to("me/app"));
+        git(&["config", "--unset", "branch.topic.pushRemote"]);
+        assert_eq!(push_target(&tools, &workspace, "topic"), goes_to("acme/app"));
     }
 
     #[test]

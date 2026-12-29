@@ -25,6 +25,7 @@ use tempest_core::config::{
     AppConfig, AutomaticHosts, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
 };
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
+use tempest_core::pr::review::PushTarget;
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
 use tempest_core::types::{AgentKind, PaneTabKind};
@@ -94,9 +95,8 @@ pub(super) enum SidebarInfoUpdate {
         created_at_ms: Option<i64>,
         last_modified_at_ms: Option<i64>,
     },
-    /// The repositories on GitHub (`owner/repo`, in lower case) that the
-    /// worktree's branch is pushed to.
-    BranchRepos(Vec<String>),
+    /// Where the worktree's branch is pushed to.
+    PushTarget(PushTarget),
 }
 
 /// What `targets` have to say of each worktree, and of the repositories its
@@ -113,17 +113,15 @@ fn read_sidebar_targets(
             let (created_at_ms, last_modified_at_ms) = target.timestamps();
             let entry = SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms };
             infos.push((path.clone(), entry));
-            infos.push((path, SidebarInfoUpdate::BranchRepos(Vec::new())));
+            infos.push((path, SidebarInfoUpdate::PushTarget(PushTarget::Unread)));
             continue;
         };
         let folder = std::path::Path::new(&path);
-        let slugs = info
-            .bookmark_name
-            .as_deref()
-            .and_then(|branch| tempest_core::pr::review::branch_slugs(tools, folder, branch))
-            .unwrap_or_default();
+        let target = info.bookmark_name.as_deref().map_or(PushTarget::Unread, |branch| {
+            tempest_core::pr::review::push_target(tools, folder, branch)
+        });
         infos.push((path.clone(), SidebarInfoUpdate::Full(info)));
-        infos.push((path, SidebarInfoUpdate::BranchRepos(slugs)));
+        infos.push((path, SidebarInfoUpdate::PushTarget(target)));
     }
     infos
 }
@@ -504,9 +502,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
-    /// The GitHub repositories each worktree's branch is pushed to, by the
-    /// worktree's path: read with the branches in `sidebar_info`.
-    pub(super) branch_repos: HashMap<String, Vec<String>>,
+    /// Where each worktree's branch is pushed to, by the worktree's path: read
+    /// with the branches in `sidebar_info`.
+    pub(super) push_targets: HashMap<String, PushTarget>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -1242,7 +1240,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
-            branch_repos: HashMap::new(),
+            push_targets: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -3665,6 +3663,7 @@ impl AppCore {
                     this.apply_colocated(&repos);
                     this.apply_worktree_changes(changes, cx);
                     this.apply_sidebar_infos(scan_gen, infos);
+                    this.let_go_of_others_prs(cx);
                     // Runs end and survivors appear without the app's doing.
                     this.refresh_gardening(cx);
                     this.show_launches_on_record(on_record, cx);
@@ -4566,8 +4565,8 @@ impl AppCore {
         };
         for (path, entry) in infos {
             let entry = match entry {
-                SidebarInfoUpdate::BranchRepos(slugs) => {
-                    self.branch_repos.insert(path, slugs);
+                SidebarInfoUpdate::PushTarget(target) => {
+                    self.push_targets.insert(path, target);
                     continue;
                 }
                 entry => entry,
@@ -4589,7 +4588,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
-                SidebarInfoUpdate::BranchRepos(_) => {}
+                SidebarInfoUpdate::PushTarget(_) => {}
             }
         }
     }
@@ -4674,6 +4673,7 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.apply_sidebar_infos(scan_gen, infos);
+                this.let_go_of_others_prs(cx);
                 cx.notify();
             });
         })

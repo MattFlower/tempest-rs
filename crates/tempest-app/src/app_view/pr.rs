@@ -221,7 +221,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
+        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone(), linked: true };
         let key = super::pr_watch::pr_key(&url);
         self.core.update(cx, |core, cx| {
             core.remember_pr(worktree_path, pr, cx);
@@ -522,7 +522,11 @@ impl AppView {
                                 },
                             );
                         }
-                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        core.remember_pr(
+                            &worktree.path,
+                            OpenPrState { bookmark_name, pr_url, linked: true },
+                            cx,
+                        );
                         // Asked about now, so that what Settings has new pull
                         // requests watched for starts at once.
                         core.poll_pr_or_queue(url, cx);
@@ -601,7 +605,11 @@ impl AppView {
                         && known.as_deref().is_none_or(|url| core.pr_is_done(url))
                     {
                         let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
-                        let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
+                        let pr = OpenPrState {
+                            bookmark_name,
+                            pr_url: detail.url.clone(),
+                            linked: false,
+                        };
                         core.remember_pr(&worktree.path, pr, cx);
                     }
                     if !core.pr_watch.get(&key).dismissed
@@ -664,7 +672,11 @@ impl AppView {
                     this.open_in_browser_tab(&pr_url, window, cx);
                     let key = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
-                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        core.remember_pr(
+                            &worktree.path,
+                            OpenPrState { bookmark_name, pr_url, linked: false },
+                            cx,
+                        );
                         if !core.pr_statuses.contains_key(&key) && !core.pr_work.is_polling(&key) {
                             core.poll_pr_or_queue(key, cx);
                         }
@@ -4519,6 +4531,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 12,
             deletions: 3,
             changed_files: 2,

@@ -322,6 +322,8 @@ pub struct Detail {
     pub base_ref_name: String,
     pub head_ref_oid: String,
     pub is_cross_repository: bool,
+    /// Who has the repository its branch is in. Empty when that is not known.
+    pub head_owner: String,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: u64,
@@ -819,7 +821,7 @@ pub fn fetch_triage_batch(
 // --- One pull request ---
 
 const DETAIL_FIELDS: &str = "number,title,body,url,state,isDraft,author,createdAt,updatedAt,headRefName,\
-baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
+headRepositoryOwner,baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
 reviewRequests,latestReviews,statusCheckRollup,labels";
 
 /// Combine GitHub's GraphQL `mergeable` (`MergeableState`) and
@@ -1089,6 +1091,7 @@ pub fn parse_detail(stdout: &str, owner: &str, repo: &str) -> Option<Detail> {
         base_ref_name: text("baseRefName"),
         head_ref_oid: text("headRefOid"),
         is_cross_repository: raw["isCrossRepository"].as_bool() == Some(true),
+        head_owner: raw["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
         additions: raw["additions"].as_u64().unwrap_or(0),
         deletions: raw["deletions"].as_u64().unwrap_or(0),
         changed_files: raw["changedFiles"].as_u64().unwrap_or(0),
@@ -1195,13 +1198,60 @@ pub fn repo_slugs(tools: &Tools, repo_path: &Path) -> Vec<String> {
     from(tools.jj.output(&["git", "remote", "list"], repo_path))
 }
 
+/// Where a branch is pushed to, which is where its pull request can come from. A
+/// repository can have several remotes, such as a fork's and the original's, and
+/// each of them a branch of the same name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushTarget {
+    /// These GitHub repositories (`owner/repo`, in lower case): none of them when
+    /// it goes to another server.
+    Known(Vec<String>),
+    /// Nothing says which of several it is, as before it is first pushed.
+    Unknown,
+    /// It could not be read.
+    Unread,
+}
+
+impl PushTarget {
+    /// Whether the branch is known to go to `owner_repo`, in lower case.
+    pub fn includes(&self, owner_repo: &str) -> bool {
+        matches!(self, Self::Known(slugs) if slugs.iter().any(|slug| slug == owner_repo))
+    }
+
+    /// Whether a pull request into `detail`'s repository, from a branch of this
+    /// one's name, is known to be from another repository than this one goes to.
+    pub fn rules_out(&self, detail: &Detail) -> bool {
+        let Self::Known(slugs) = self else {
+            return false;
+        };
+        if !detail.is_cross_repository {
+            let base = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
+            return !slugs.contains(&base);
+        }
+        !detail.head_owner.is_empty()
+            && !slugs
+                .iter()
+                .filter_map(|slug| slug.split_once('/'))
+                .any(|(owner, _)| owner.eq_ignore_ascii_case(&detail.head_owner))
+    }
+}
+
 /// The GitHub repositories the branch checked out in `worktree` is pushed to, in
-/// lower case. A repository can have several remotes, such as a fork's and the
-/// original's, and each of them a branch of the same name: only the one this
-/// branch goes to can have its pull request. Empty when that is not on GitHub,
-/// or when nothing says which of several it is, as before it is first pushed;
-/// `None` when it could not be read.
+/// lower case. Empty when that is not known; `None` when it could not be read.
 pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<String>> {
+    match push_target(tools, worktree, branch) {
+        PushTarget::Known(slugs) => Some(slugs),
+        PushTarget::Unknown => Some(Vec::new()),
+        PushTarget::Unread => None,
+    }
+}
+
+/// Where the branch checked out in `worktree` is pushed to.
+pub fn push_target(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
+    read_push_target(tools, worktree, branch).unwrap_or(PushTarget::Unread)
+}
+
+fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<PushTarget> {
     let is_git = !super::is_non_colocated_jj(worktree);
     let git = |args: &[&str]| match super::run_git_bounded(&tools.git, args, worktree) {
         Ok(output) if output.code == 0 => Some(output.stdout),
@@ -1213,55 +1263,80 @@ pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<
         Ok(output) if output.code == 0 => Some(output.stdout),
         _ => None,
     };
-    let remotes = parse_pushed_to(&if is_git {
+    let listed = if is_git {
         git(&["remote", "-v"])?
     } else {
         jj(&["--no-pager", "--color=never", "git", "remote", "list"])?
-    });
-    let config = if is_git {
-        let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
-        git(&["config", "-z", "--get-regexp", keys])?
-    } else {
-        String::new()
     };
-    let mut home = branch_home_in_config(&config, branch);
-    let has_default = config_value(&config, "remote.pushdefault").is_some();
-    if home == BranchHome::Unknown && (remotes.len() > 1 || has_default) {
-        if worktree.join(".jj").is_dir() {
-            // A bookmark is shown with a mark when it has moved or is in conflict.
-            let bookmark = branch.trim_end_matches(['*', '?']);
-            let name = format!("exact:{bookmark}");
-            let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
-            args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
-            args.extend(["--", &name]);
-            home = bookmark_home(&jj(&args)?, bookmark);
-        }
-        if is_git && home == BranchHome::Unknown {
-            home = pushed_home(&git, &config, &remotes, branch)?;
+    let remotes = parse_pushed_to(&listed);
+    if remotes.is_empty() {
+        return None;
+    }
+    let mut home = BranchHome::Unknown;
+    if remotes.len() > 1 && worktree.join(".jj").is_dir() {
+        // A bookmark is shown with a mark when it has moved or is in conflict.
+        let bookmark = branch.trim_end_matches(['*', '?']);
+        let name = format!("exact:{bookmark}");
+        let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
+        args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
+        args.extend(["--", &name]);
+        home = bookmark_home(&jj(&args)?, bookmark);
+    }
+    if is_git && home == BranchHome::Unknown {
+        let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
+        home = branch_home_in_config(&git(&["config", "-z", "--get-regexp", keys])?, branch);
+        if home == BranchHome::Unknown && remotes.len() > 1 {
+            home = pushed_home(&git, &remotes, branch)?;
         }
     }
-    let slugs_of = |remote: &str| {
-        remotes
-            .iter()
-            .find(|(name, _)| name == remote)
-            .map(|(_, slugs)| slugs.clone())
+    let target_of = |remote: &str| {
+        let slugs = match remotes.iter().find(|(name, _)| name == remote) {
+            Some((_, slugs)) => slugs.clone(),
             // `gh pr checkout` gives a fork by its address.
-            .or_else(|| parse_github_remote(remote).map(|slug| vec![slug.to_lowercase()]))
-            .unwrap_or_default()
+            None => {
+                parse_github_remote(remote).map(|slug| slug.to_lowercase()).into_iter().collect()
+            }
+        };
+        if slugs.is_empty() && !is_on_another_server(&listed, remote) {
+            return PushTarget::Unknown;
+        }
+        PushTarget::Known(slugs)
     };
-    match home {
-        BranchHome::Remote(remote) => Some(slugs_of(&remote)),
+    Some(match home {
+        BranchHome::Remote(remote) => target_of(&remote),
         BranchHome::Several(names) => {
             // Two names of one repository are no reason for doubt.
-            let mut each = names.iter().map(|name| slugs_of(name));
-            let first = each.next().unwrap_or_default();
-            Some(if each.all(|slugs| slugs == first) { first } else { Vec::new() })
+            let mut each = names.iter().map(|name| target_of(name));
+            let first = each.next().unwrap_or(PushTarget::Unknown);
+            if each.all(|target| target == first) { first } else { PushTarget::Unknown }
         }
-        BranchHome::SomebodyElses => Some(Vec::new()),
         // The only place it can go to.
-        BranchHome::Unknown if remotes.len() == 1 => Some(remotes[0].1.clone()),
-        BranchHome::PullRequest | BranchHome::Unknown => (remotes.len() > 1).then(Vec::new),
+        BranchHome::Unknown if remotes.len() == 1 => target_of(&remotes[0].0),
+        BranchHome::PullRequest | BranchHome::Unknown => PushTarget::Unknown,
+    })
+}
+
+/// Whether `remote`, by its name in `listed` or its address, is plainly on another
+/// server than GitHub. A name from the SSH settings may stand for GitHub.
+fn is_on_another_server(listed: &str, remote: &str) -> bool {
+    let is_other = |address: &str| {
+        let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+        let authority = rest.split('/').next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default().to_lowercase();
+        (address.contains("://") || authority.contains(':'))
+            && host.contains('.')
+            && !host.contains("github")
+    };
+    let mut addresses = listed
+        .lines()
+        .filter_map(|line| line.strip_prefix(remote).filter(|rest| rest.starts_with([' ', '\t'])))
+        .flat_map(|rest| rest.split_whitespace().filter(|part| !part.starts_with('(')))
+        .peekable();
+    if addresses.peek().is_none() {
+        return is_other(remote);
     }
+    addresses.all(|address| is_other(address.trim_end_matches(')')))
 }
 
 /// Whether the branch checked out in `worktree` is not the one of that name in
@@ -1278,20 +1353,17 @@ enum BranchHome {
     Remote(String),
     /// More than one remote, by their names, none of them before the others.
     Several(Vec<String>),
-    /// Only remotes it was not pushed to have one of its name.
-    SomebodyElses,
     /// It is a pull request's, checked out by its number: that one's branch may
     /// be in any repository.
     PullRequest,
     Unknown,
 }
 
-/// Where a branch that does not say so goes: to the remotes it was pushed to
-/// from here, as with `git push fork topic`, or where Git pushes by default. That
-/// some remote has one of its name is no sign: it may be somebody else's.
+/// Where a branch that does not say so goes: to the remotes it was pushed to from
+/// here, as with `git push fork topic`. That some remote has one of its name is no
+/// sign: it may be somebody else's.
 fn pushed_home(
     git: &impl Fn(&[&str]) -> Option<String>,
-    config: &str,
     remotes: &[(String, Vec<String>)],
     branch: &str,
 ) -> Option<BranchHome> {
@@ -1304,9 +1376,7 @@ fn pushed_home(
     let listed = git(&args)?;
     let there: Vec<&str> =
         listed.lines().filter(|line| asked.iter().any(|name| name == line)).collect();
-    let is_on = |remote: &str| there.contains(&reference(remote).as_str());
-    let is_on_any = remotes.iter().any(|(remote, _)| is_on(remote));
-    let log = if is_on_any {
+    let log = if there.iter().any(|name| *name != local) {
         let mut args = vec!["log", "-g", "--date=unix", "--format=%gD%x00%gs"];
         args.extend(there.iter().copied());
         args.push("--");
@@ -1334,15 +1404,12 @@ fn pushed_home(
         .map(|(remote, _)| remote)
         .filter(|remote| pushed.contains(reference(remote).as_str()))
         .collect();
-    let chosen = config_value(config, "remote.pushdefault");
-    let default = chosen.unwrap_or("origin");
     Some(match on.as_slice() {
-        [one] => BranchHome::Remote((*one).clone()),
-        [] if chosen.is_some() || is_on(default) => BranchHome::Remote(default.to_owned()),
-        [] if is_on_any => BranchHome::SomebodyElses,
         [] => BranchHome::Unknown,
-        several if several.iter().any(|on| *on == default) => {
-            BranchHome::Remote(default.to_owned())
+        [one] => BranchHome::Remote((*one).clone()),
+        // Where Git pushes to when not told.
+        several if several.iter().any(|on| *on == "origin") => {
+            BranchHome::Remote("origin".to_owned())
         }
         several => BranchHome::Several(several.iter().copied().cloned().collect()),
     })
@@ -1391,24 +1458,25 @@ fn parse_pushed_to(output: &str) -> Vec<(String, Vec<String>)> {
     remotes
 }
 
-/// Where `branch` goes according to `git config -z --get-regexp` output. That it
-/// tracks another branch, such as the trunk it was made from, says nothing. Nor
-/// does what it tracks when Git was told to push to one remote by default.
+/// Where `branch` goes according to `git config -z --get-regexp` output, in the
+/// order Git goes by. That it tracks another branch, such as the trunk it was made
+/// from, says nothing.
 fn branch_home_in_config(config: &str, branch: &str) -> BranchHome {
     let value = |setting: &str| config_value(config, &format!("branch.{branch}.{setting}"));
     if let Some(remote) = value("pushremote") {
         return BranchHome::Remote(remote.to_owned());
     }
-    match (value("remote"), value("merge")) {
-        (_, Some(merge)) if merge.starts_with("refs/pull/") => BranchHome::PullRequest,
-        (Some(remote), Some(merge))
-            if remote != "."
-                && merge.strip_prefix("refs/heads/") == Some(branch)
-                && config_value(config, "remote.pushdefault").is_none() =>
-        {
-            BranchHome::Remote(remote.to_owned())
-        }
-        _ => BranchHome::Unknown,
+    let merge = value("merge");
+    if merge.is_some_and(|merge| merge.starts_with("refs/pull/")) {
+        return BranchHome::PullRequest;
+    }
+    if let Some(remote) = config_value(config, "remote.pushdefault") {
+        return BranchHome::Remote(remote.to_owned());
+    }
+    let is_tracked = merge.and_then(|merge| merge.strip_prefix("refs/heads/")) == Some(branch);
+    match value("remote").filter(|remote| is_tracked && *remote != ".") {
+        Some(remote) => BranchHome::Remote(remote.to_owned()),
+        None => BranchHome::Unknown,
     }
 }
 
@@ -3719,11 +3787,14 @@ mod tests {
         is_on("mirror", "twice", PUSHED);
         assert_eq!(home("twice"), on("acme/app"));
         git(&["remote", "remove", "mirror"]);
+        // One only fetched from where Git pushes by default is somebody else's too.
+        is_on("origin", "fetched", FETCHED);
+        assert_eq!(home("fetched"), Some(Vec::new()));
         // Pushed to both: the one Git pushes to by default.
         is_on("upstream", "both", PUSHED);
         assert_eq!(home("both"), on("acme/app"));
         is_on("backup", "both", PUSHED);
-        assert_eq!(home("both"), Some(Vec::new()), "either");
+        assert_eq!(push_target(&tools, root, "both"), PushTarget::Unknown, "either");
         is_on("origin", "both", PUSHED);
         assert_eq!(home("both"), on("me/app"));
         git(&["config", "remote.pushDefault", "upstream"]);
@@ -3741,12 +3812,18 @@ mod tests {
         git(&["config", "remote.pushDefault", "origin"]);
         assert_eq!(home("feature/a"), on("me/app"));
         is_on("upstream", "feature/a", PUSHED);
-        assert_eq!(home("feature/a"), on("acme/app"), "where it was pushed all the same");
+        assert_eq!(home("feature/a"), on("me/app"), "as Git goes by it");
         git(&["config", "--unset", "remote.pushDefault"]);
         config("feature/a.b", "pushRemote", "origin");
         assert_eq!((home("feature/a.b"), home("feature/a")), (on("me/app"), on("acme/app")));
         config("feature/a.b", "pushRemote", "backup");
-        assert_eq!(home("feature/a.b"), Some(Vec::new()), "not on GitHub");
+        let elsewhere = push_target(&tools, root, "feature/a.b");
+        assert_eq!(elsewhere, PushTarget::Known(Vec::new()), "not on GitHub");
+        // One by a name from the SSH settings may be GitHub.
+        git(&["remote", "add", "work", "git@github-work:me/app.git"]);
+        config("feature/a.b", "pushRemote", "work");
+        assert_eq!(push_target(&tools, root, "feature/a.b"), PushTarget::Unknown);
+        git(&["remote", "remove", "work"]);
         // Checked out with `gh pr checkout`: a fork's address, or just a number.
         config("theirs", "remote", "https://github.com/Them/App.git");
         config("theirs", "merge", "refs/heads/theirs");
@@ -3793,6 +3870,24 @@ mod tests {
             find_local(&tools, std::slice::from_ref(&repo), &detail).unwrap().worktree_path
         };
         assert_eq!((found("me"), found("acme")), (Some(path), None));
+    }
+
+    #[test]
+    fn a_pull_request_from_elsewhere_is_ruled_out_only_when_that_is_known() {
+        let mut detail = parse_detail(&detail_json().to_string(), "Acme", "App").unwrap();
+        let known = |slug: &str| PushTarget::Known(vec![slug.to_owned()]);
+        assert!(!known("acme/app").rules_out(&detail));
+        assert!(known("me/app").rules_out(&detail));
+        assert!(PushTarget::Known(Vec::new()).rules_out(&detail));
+        assert!(!PushTarget::Unknown.rules_out(&detail));
+        assert!(!PushTarget::Unread.rules_out(&detail));
+        // From a fork into the original.
+        detail.is_cross_repository = true;
+        assert!(!known("me/app").rules_out(&detail), "whose fork is not known");
+        detail.head_owner = "Me".into();
+        assert!(!known("me/app").rules_out(&detail));
+        assert!(known("another/app").rules_out(&detail));
+        assert!(known("acme/app").rules_out(&detail));
     }
 
     #[test]

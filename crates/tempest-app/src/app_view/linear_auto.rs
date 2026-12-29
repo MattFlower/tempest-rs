@@ -112,8 +112,11 @@ pub(super) struct RepoPickupStatus {
 /// A ticket pickup could not get to work, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FailedTicket {
-    /// Its identifier as the tracker has it, in uppercase.
+    /// Its identifier as the tracker has it, in uppercase (for matching
+    /// against linked worktrees and available tickets, never displayed raw).
     pub id: String,
+    /// Its identifier as shown to the user, without any tracker key.
+    pub shown_id: String,
     pub why: String,
     /// Its worktree, when it has one and only its agent could not be started.
     pub worktree: Option<String>,
@@ -123,7 +126,7 @@ pub(super) struct FailedTicket {
 
 impl FailedTicket {
     fn new(id: String, why: String, available: bool) -> Self {
-        Self { id, why, worktree: None, available }
+        Self { shown_id: id.clone(), id, why, worktree: None, available }
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
@@ -141,7 +144,7 @@ impl FailedTicket {
     }
 
     fn error(&self) -> String {
-        format!("{}: {}", one_line(&self.id), self.why)
+        format!("{}: {}", one_line(&self.shown_id), self.why)
     }
 }
 
@@ -601,8 +604,7 @@ impl PendingLinearLaunch {
             .map(|(_, folder)| folder)
             .unwrap_or(&self.worktree_path);
         let name = folder.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(folder);
-        let hide_worktree = client.is_secret_in_name(name)
-            || (!self.answers_cleaned && client.has_no_kept_secret());
+        let hide_worktree = !self.answers_cleaned || client.is_secret_in_name(name);
         let mut out = why.to_owned();
         if hide_worktree {
             let shown_folder = tempest_core::host_worktrees::without_secrets_in_path(folder);
@@ -629,13 +631,10 @@ impl PendingLinearLaunch {
     /// Its prompt without the tracker's key, for when the launch was saved
     /// before answers were cleaned.
     fn shown_prompt(&self, trackers: &Providers, rebuilt: bool) -> String {
-        let client = trackers[self.tracker].client();
         if self.answers_cleaned || rebuilt {
-            client.redact_kept_secret(&self.prompt)
-        } else if client.has_no_kept_secret() {
-            "[REDACTED]".to_owned()
+            trackers[self.tracker].client().redact_kept_secret_prompt(&self.prompt)
         } else {
-            client.without_secret(&self.prompt)
+            "[REDACTED]".to_owned()
         }
     }
 
@@ -643,10 +642,10 @@ impl PendingLinearLaunch {
     /// disk or mentions a worktree folder named after the key.
     fn shown_prepare_warning(&self, trackers: &Providers, from_disk: bool) -> Option<String> {
         let warning = self.prepare_warning.as_deref()?;
-        let client = trackers[self.tracker].client();
-        if from_disk && !self.answers_cleaned && client.has_no_kept_secret() {
+        if from_disk && !self.answers_cleaned {
             return Some("[REDACTED]".to_owned());
         }
+        let client = trackers[self.tracker].client();
         let cleaned = if from_disk {
             client.without_secret_folded(warning)
         } else {
@@ -658,7 +657,8 @@ impl PendingLinearLaunch {
     /// Its ticket, as one whose agent could not be started.
     fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
-            id: self.shown_label(trackers).to_ascii_uppercase(),
+            id: self.issue_label.to_ascii_uppercase(),
+            shown_id: self.shown_label(trackers).to_ascii_uppercase(),
             why: self.shown_error(trackers, &why),
             worktree: Some(self.worktree_path.clone()),
             available: false,
@@ -4408,7 +4408,7 @@ impl AppCore {
                 // Every ticket is named: a launch that is given up is not heard
                 // of again.
                 let failed: Vec<String> =
-                    outcome.failed_issues.iter().map(|ticket| one_line(&ticket.id)).collect();
+                    outcome.failed_issues.iter().map(|ticket| one_line(&ticket.shown_id)).collect();
                 let any_new = status.note_errors(outcome.error, outcome.failed_issues);
                 let failure = (!status.last_errors.is_empty()).then(|| {
                     let errors = errors_notice(&status.last_errors, &failed);
@@ -5104,6 +5104,7 @@ mod tests {
                 "issueTitle": "Waiting task",
                 "agentKind": "claude",
                 "prompt": "RECOVERED_PROMPT_FOR_TEM_1",
+                "answersCleaned": true,
             }
         });
         let waiting_text = waiting.to_string();
@@ -5437,7 +5438,13 @@ mod tests {
 
     fn failed(id: &str, why: &str, worktree: Option<&str>) -> super::FailedTicket {
         let worktree = worktree.map(str::to_owned);
-        super::FailedTicket { id: id.into(), why: why.into(), worktree, available: false }
+        super::FailedTicket {
+            id: id.into(),
+            shown_id: id.into(),
+            why: why.into(),
+            worktree,
+            available: false,
+        }
     }
 
     #[test]
@@ -8547,6 +8554,7 @@ mod tests {
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
                 "agentKind": "claude", "prompt": "Go on with it", "hostRemote": made_from,
+                "answersCleaned": true,
             })
         };
         git(&scratch.repo, &["remote", "set-url", "origin", "git@example.test:new/name.git"]);
@@ -12705,10 +12713,25 @@ mod tests {
         ] {
             let launch = make(IssueTracker::Linear, &label, &format!("Fix {LINEAR_KEY}"));
             let failed = launch.failed(&connected, "box is out of reach".into());
-            assert_eq!(failed.id, "TEM-9 [REDACTED]", "{label:?}");
+            assert_eq!(failed.id, label.to_ascii_uppercase(), "{label:?}");
+            assert_eq!(failed.shown_id, "TEM-9 [REDACTED]", "{label:?}");
             assert_eq!(failed.error(), "TEM-9 [REDACTED]: box is out of reach", "{label:?}");
             assert_eq!(launch.shown_title(&connected), "Fix [REDACTED]");
         }
+
+        // F5: Retry bookkeeping still matches the original unredacted uppercase
+        // ID while `error()` shows only the redacted `shown_id`.
+        let raw_label = format!("tem-9 {LINEAR_KEY}");
+        let mut bookkeeping = make(IssueTracker::Linear, &raw_label, "Task");
+        bookkeeping.answers_cleaned = false;
+        let failed = bookkeeping.failed(&connected, "box is out of reach".into());
+        assert_eq!(failed.error(), "[REDACTED]: box is out of reach");
+        let skipped = super::SkippedTicket {
+            ticket: failed,
+            since: std::time::Instant::now(),
+            seen_available: false,
+        };
+        assert!(skipped.is_begun_in(&[("/other/wt".into(), raw_label.to_ascii_uppercase())]));
 
         // A ptrack launch uses ptrack's key, not Linear's.
         let ptrack_launch =
@@ -12771,9 +12794,9 @@ mod tests {
             assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
         }
 
-        // F3/F5: A host error that repeats the tracker key through a worktree
-        // folder name hides the folder path and name too (both connected with
-        // a slugified key and when signed out / Claude on a legacy launch).
+        // F3/F5/F2/F7: A host error that repeats the tracker key through a
+        // worktree folder name hides the folder path and name too — connected,
+        // signed out, and on a legacy launch after rotating to another key.
         let mut slug_wt = make(IssueTracker::Ptrack, "PT-9", "Task");
         slug_wt.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
         let why =
@@ -12786,6 +12809,24 @@ mod tests {
         assert_eq!(
             failed_signed_out,
             "PT-9: [REDACTED] on box is no longer a worktree of this repository"
+        );
+        let mut legacy_slug = slug_wt.clone();
+        legacy_slug.answers_cleaned = false;
+        let failed_rotated = legacy_slug.failed(&rotated, why.into()).error();
+        assert!(!failed_rotated.contains("secretkey98765"), "{failed_rotated}");
+        assert_eq!(
+            failed_rotated,
+            "PT-9: [REDACTED] on box is no longer a worktree of this repository"
+        );
+
+        // F3/F9: Prompt redaction bridges both spaces (from `one_line`) and
+        // `> ` Markdown blockquote markers (from `quote_lines`).
+        let mut formatted_prompt = make(IssueTracker::Linear, "TEM-9", "Task");
+        formatted_prompt.prompt =
+            "Title: Fix lin_api_ SecretKey12345\n> lin_api_\n> SecretKey12345\n> ok".into();
+        assert_eq!(
+            formatted_prompt.shown_prompt(&connected, false),
+            "Title: Fix [REDACTED]\n> [REDACTED]\n> ok"
         );
     }
 
@@ -12957,12 +12998,13 @@ mod tests {
         );
 
         // 4. Legacy launches (without `answersCleaned`) never expose an old key
-        //    even after rotating to another API key or switching to Claude (F2).
+        //    in notices, saved prepare/image warnings, or resumed prompts even
+        //    after rotating to another API key or switching to Claude (F1/F2/F4/F8).
         //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
         //    recovery without invoking an external `claude` binary.
-        for (credentials_kind, credentials) in [
-            ("rotated", Credentials::ApiKey { key: "lin_api_RotatedKey999".into() }),
-            ("claude", Credentials::Claude { mcp_server: None }),
+        for credentials in [
+            Credentials::ApiKey { key: "lin_api_RotatedKey999".into() },
+            Credentials::Claude { mcp_server: None },
         ] {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
@@ -12982,6 +13024,8 @@ mod tests {
                 false,
             );
             legacy["prompt"] = json!(format!("Legacy prompt with {LINEAR_KEY}"));
+            legacy["unprepared"] = json!(false);
+            legacy["prepareWarning"] = json!(format!("Prepare failed in /work/{LINEAR_KEY}"));
             legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| core.first_prompts.clear());
@@ -13001,14 +13045,14 @@ mod tests {
                 notice.contains("Resumed agent for Linear issue [REDACTED] ([REDACTED]) in "),
                 "{notice}"
             );
-            if matches!(credentials_kind, "claude") {
-                view.read_with(cx, |app, cx| {
-                    for prompt in app.core.read(cx).first_prompts.values() {
-                        assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
-                        assert_eq!(prompt, "[REDACTED]");
-                    }
-                });
-            }
+            view.read_with(cx, |app, cx| {
+                let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();
+                assert!(!prompts.is_empty());
+                for prompt in prompts {
+                    assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
+                    assert_eq!(prompt, "[REDACTED]");
+                }
+            });
         }
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.config.auto_pickup_disabled = None);

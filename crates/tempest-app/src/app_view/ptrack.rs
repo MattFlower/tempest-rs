@@ -1010,7 +1010,7 @@ mod tests {
                 "tracker": "ptrack", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made, "issueLabel": "PTR-1", "issueTitle": "With an image",
                 "agentKind": "claude", "prompt": "As it was on record", "comments": comments,
-                "imagesOf": linked,
+                "imagesOf": linked, "answersCleaned": true,
             }});
             std::fs::write(&file, left.to_string()).unwrap();
         };

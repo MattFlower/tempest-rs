@@ -30,7 +30,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::{REDACTED, redact, redact_folded};
+use crate::redact::{REDACTED, redact, redact_folded, redact_prompt};
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -842,7 +842,19 @@ impl LinearClient {
     /// is none any more, nothing of `text` is left but an identifier alone
     /// (`TEM-9`), as the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
-        let Ok(Some(kept)) = self.auth.kept() else {
+        let Ok(kept) = self.auth.kept() else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        Self::without_secret_with_credentials(text, kept.as_ref())
+    }
+
+    /// As [`Self::without_secret`], using an already-read sign-in snapshot so
+    /// a concurrent reconnect cannot pair an earlier address with another key.
+    pub(crate) fn without_secret_with_credentials(
+        text: &str,
+        kept: Option<&Credentials>,
+    ) -> String {
+        let Some(kept) = kept else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
         match secret_of(&kept.authorization()) {
@@ -879,10 +891,19 @@ impl LinearClient {
         }
     }
 
-    /// Whether there is no HTTP secret kept for this tracker to match against
-    /// (signed out, Keychain unreadable, or connected through Claude Code).
-    pub fn has_no_kept_secret(&self) -> bool {
-        matches!(self.auth.kept(), Err(_) | Ok(None) | Ok(Some(Credentials::Claude { .. })))
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// and Markdown blockquote markers (`> `) after line breaks in a saved
+    /// agent prompt.
+    pub fn redact_kept_secret_prompt(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_prompt(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
     }
 
     /// Whether a worktree's name has the key kept for this tracker in it, or a

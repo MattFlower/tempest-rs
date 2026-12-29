@@ -88,6 +88,10 @@ pub struct Watch {
     /// pull request from the Session panel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defaults_opted_out: bool,
+    /// It was taken for a worktree's own and let go of as another repository's:
+    /// PR defaults are not for it until a worktree has it for its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub let_go: bool,
 }
 
 impl Watch {
@@ -327,6 +331,7 @@ fn merge_duplicate_watch(
 ) {
     let dismissed = into.dismissed || other.dismissed;
     let defaults_opted_out = into.defaults_opted_out || other.defaults_opted_out;
+    let let_go = into.let_go || other.let_go;
     if prefer_candidate_watch(into, *into_is_canonical, &other, other_is_canonical) {
         std::mem::swap(into, &mut other);
         *into_is_canonical = other_is_canonical;
@@ -339,6 +344,7 @@ fn merge_duplicate_watch(
     if defaults_opted_out {
         into.defaults_opted_out = true;
     }
+    into.let_go = let_go;
     if dismissed {
         into.dismissed = true;
         into.auto_fix = false;

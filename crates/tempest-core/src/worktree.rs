@@ -1401,9 +1401,44 @@ impl WorktreeManager {
     }
 
     pub fn save_config(&mut self, config: AppConfig) -> std::io::Result<()> {
-        config.save(&self.paths)?;
-        self.config = config;
+        let baseline = crate::config::ChangeReviewBackendBaseline::from_config(&self.config);
+        self.save_config_with_baseline(config, &baseline)
+    }
+
+    /// Save `config` atomically under `config.json.lock`, preserving external
+    /// CLI changes to `changeReviewBackend` / `changeReviewLocalOmlx` whenever
+    /// those fields match `baseline` (the caller's last-synced UI snapshot).
+    pub fn save_config_with_baseline(
+        &mut self,
+        mut config: AppConfig,
+        baseline: &crate::config::ChangeReviewBackendBaseline,
+    ) -> std::io::Result<()> {
+        let (merged, ()) = AppConfig::update_locked(&self.paths, |disk| {
+            if config.change_review_backend == baseline.backend {
+                config.change_review_backend = disk.change_review_backend;
+            }
+            if config.change_review_local_omlx == baseline.local_omlx
+                && config.change_review_local_omlx_endpoint_invalid == baseline.endpoint_invalid
+            {
+                config.change_review_local_omlx = disk.change_review_local_omlx.clone();
+                config.change_review_local_omlx_endpoint_invalid =
+                    disk.change_review_local_omlx_endpoint_invalid;
+            }
+            *disk = config.clone();
+            Ok::<_, std::io::Error>((true, ()))
+        })?;
+        self.config = merged;
         Ok(())
+    }
+
+    /// Read the current Change Review backend settings from `config.json`
+    /// without mutating `self.config`, so an in-flight unrelated save carrying
+    /// an older UI snapshot cannot mistake the refresh for a user edit back to
+    /// the old backend (F3).
+    pub fn read_change_review_backend_from_disk(
+        &self,
+    ) -> crate::config::ChangeReviewBackendBaseline {
+        crate::config::ChangeReviewBackendBaseline::from_config(&AppConfig::load(&self.paths))
     }
 
     // --- Repositories ---

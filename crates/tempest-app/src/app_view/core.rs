@@ -646,6 +646,10 @@ pub(crate) struct AppCore {
     pub(super) linear_browser: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(super) saving_config: bool,
     pub(super) config_changed_while_saving: bool,
+    /// Last-synced Change Review backend values on the UI thread, passed as the
+    /// merge baseline on saves so background Settings refreshes never race with
+    /// unrelated saves (F3).
+    pub(super) synced_change_review_backend: tempest_core::config::ChangeReviewBackendBaseline,
     pub(super) git_list_width: Option<f32>,
     pub(super) jj_list_width: Option<f32>,
     pub(super) ai_panel_ratio: Option<f32>,
@@ -1339,6 +1343,8 @@ impl AppCore {
             linear_browser: None,
             saving_config: false,
             config_changed_while_saving: false,
+            synced_change_review_backend:
+                tempest_core::config::ChangeReviewBackendBaseline::default(),
             git_list_width: None,
             jj_list_width: None,
             ai_panel_ratio: None,
@@ -3447,6 +3453,8 @@ impl AppCore {
         }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        self.synced_change_review_backend =
+            tempest_core::config::ChangeReviewBackendBaseline::from_config(&self.config);
         self.sync_auto_pickup_pauses(cx);
         self.sync_perf_trace(cx);
         let light = self.config.theme == Some(tempest_core::config::Theme::Light);

@@ -2253,11 +2253,25 @@ impl AppView {
                             Some(settings::new_pr_auto_review_inputs(window, cx));
                     } else {
                         self.show_pickup_instructions(window, cx);
+                        let (ep, invalid) = {
+                            let cfg = &self.core.read(cx).config;
+                            (
+                                cfg.change_review_local_omlx
+                                    .as_ref()
+                                    .and_then(|c| c.endpoint.clone())
+                                    .unwrap_or_default(),
+                                cfg.change_review_local_omlx_endpoint_invalid,
+                            )
+                        };
+                        if !invalid {
+                            self.refresh_local_omlx_endpoint_input(None, &ep, window, cx);
+                        }
                     }
-                    // Each time Settings opens: the sign-in may have changed
-                    // (the command line, a Keychain unlocked since).
+                    // Each time Settings opens: the sign-in or CLI settings may
+                    // have changed (the command line, a Keychain unlocked since).
                     self.load_linear_connection_for_settings(window, cx);
                     self.load_ptrack_connection(window, cx);
+                    self.sync_change_review_backend_from_disk(window, cx);
                     self.core.update(cx, |core, cx| {
                         core.load_claude_cloud_status(cx);
                     });

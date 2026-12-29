@@ -1896,6 +1896,7 @@ impl AppView {
                     return self.fail_dialog("Choose where worktrees are kept", cx);
                 }
                 let mut config = self.core.read(cx).config.clone();
+                let baseline = self.core.read(cx).synced_change_review_backend.clone();
                 config.worktree_root = root;
                 state.busy = true;
                 state.error = None;
@@ -1903,12 +1904,22 @@ impl AppView {
                     let saving = config.clone();
                     let saved = cx
                         .background_executor()
-                        .spawn(async move { manager.lock().save_config(saving) })
+                        .spawn(async move {
+                            let mut guard = manager.lock();
+                            guard.save_config_with_baseline(saving, &baseline)?;
+                            Ok::<tempest_core::config::AppConfig, std::io::Error>(
+                                guard.config().clone(),
+                            )
+                        })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match saved {
-                        Ok(()) => {
+                        Ok(merged) => {
                             this.core.update(cx, |core, cx| {
-                                core.config = config;
+                                core.synced_change_review_backend =
+                                    tempest_core::config::ChangeReviewBackendBaseline::from_config(
+                                        &merged,
+                                    );
+                                core.config = merged;
                                 cx.notify();
                             });
                             this.close_dialog(window, cx);

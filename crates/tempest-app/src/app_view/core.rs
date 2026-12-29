@@ -37,7 +37,7 @@ use super::issue_links::IssueLinksOnDisk;
 #[cfg(test)]
 use super::load;
 use super::ticket_hosts::{
-    KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
+    AdoptedClone, KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
 };
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
@@ -803,6 +803,24 @@ pub(crate) struct AppCore {
 
 /// Tickets worked on on hosts ([`super::ticket_hosts`]).
 impl AppCore {
+    /// Build an `HcClient` and host runner factory when herdr-core is running,
+    /// keeping `host_repos::HcRunner` behind `core.rs`.
+    pub(super) fn host_runner_pair(
+        &self,
+    ) -> Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)> {
+        self.host.clone().map(|host| {
+            let client = host.client().clone();
+            let runner_on =
+                move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
+                    Box::new(super::host_repos::HcRunner {
+                        host: host.clone(),
+                        machine: machine.to_owned(),
+                    })
+                };
+            (client, Box::new(runner_on) as _)
+        })
+    }
+
     /// The hosts as a poll of `repo` is to see them.
     pub(super) fn ticket_hosts(
         &self,
@@ -815,17 +833,7 @@ impl AppCore {
             Some((machine.name.clone(), ((machine.target.clone(), machine.id.clone()), os)))
         });
         TicketHosts::new(TicketHostsParts {
-            core: self.host.clone().map(|host| {
-                let client = host.client().clone();
-                let runner_on =
-                    move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
-                        Box::new(super::host_repos::HcRunner {
-                            host: host.clone(),
-                            machine: machine.to_owned(),
-                        })
-                    };
-                (client, Box::new(runner_on) as _)
-            }),
+            core: self.host_runner_pair(),
             manager,
             paths: self.paths.clone(),
             config: self.config.placement.clone().unwrap_or_default(),
@@ -880,6 +888,57 @@ impl AppCore {
         self.host_folders.add_repo(clone);
         self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
+        cx.notify();
+    }
+
+    /// Save a clone finished on a host before an earlier Tempest run quit,
+    /// listing its worktrees when available, and drop it from the pending
+    /// claim record only once `hosts.json` is saved.
+    pub(super) fn keep_adopted_clone(&mut self, adopted: AdoptedClone, cx: &mut Context<Self>) {
+        let AdoptedClone {
+            made: MadeClone { repo: mut clone, on: (target, id) },
+            listed,
+            claim_id,
+            clone_path,
+        } = adopted;
+        let replaced = self.machines.iter().any(|machine| {
+            machine.name == clone.machine && (machine.target != target || machine.id != id)
+        });
+        if replaced {
+            let paths = self.paths.clone();
+            let machine = clone.machine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    super::linear_auto::forget_pending_claim_clone(
+                        &paths,
+                        &claim_id,
+                        &machine,
+                        &clone_path,
+                    );
+                })
+                .detach();
+            return;
+        }
+        clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
+        let (machine, path) = (clone.machine.clone(), clone.path.clone());
+        self.host_folders.add_repo(clone);
+        self.host_folders.prefer_repo(&machine, &path);
+        if let Some(listed) = &listed {
+            self.settle_linked_worktrees(&machine, &path, listed, None);
+            self.host_folders.add_listed(&machine, &path, listed);
+        }
+        let paths = self.paths.clone();
+        self.save_host_folders_then(
+            move || {
+                super::linear_auto::forget_pending_claim_clone(
+                    &paths,
+                    &claim_id,
+                    &machine,
+                    &clone_path,
+                );
+            },
+            cx,
+        );
         cx.notify();
     }
 

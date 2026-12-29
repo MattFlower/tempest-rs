@@ -283,9 +283,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   (`HostListing::of_one_made`): the prepare script may have checked out
   another, and Delete with Branch would offer the wrong one. It counts as asked
   for once the script had ended, so that a sync from while it ran does not
-  bring the branch back. Ticket pickup, which runs the prepare script itself once
-  the agent is on record (`issue-trackers.md`) and lists again after it, does the
-  same. The command line
+  bring the branch back. Ticket pickup, which skips `start_worktree`'s initial
+  listing (`StartHostWorktree::skip_list`), runs the prepare script itself once
+  the agent is on record (`issue-trackers.md`), and lists the clone after it,
+  does the same. The command line
   and the MCP tools pass a `list_error` on as a warning. The worktree's path is
   resolved before it is made, as the machine may be lost afterwards.
 - **Tokens in a remote's address.** They can be this Mac's or the host's, and

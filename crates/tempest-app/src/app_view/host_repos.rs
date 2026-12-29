@@ -1235,6 +1235,7 @@ impl AppView {
                                 use_existing_branch: asked.use_existing_branch,
                                 start_from,
                                 prepare_script: Some(prepare),
+                                skip_list: false,
                             },
                         )
                     });

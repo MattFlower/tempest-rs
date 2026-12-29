@@ -160,19 +160,55 @@ only: a worktree someone asks for is made where they asked.
   left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it
   is given up, unless the folder is simply gone.
-- **Its launch is on record before it is prepared.** A prepare script can take
-  minutes, and a Tempest that ends meanwhile must not leave a ticket In Progress
-  with no agent, nor a new clone that nothing lists. So `TicketHosts::make`
-  returns the worktree linked and not prepared, and pickup records the launch as
-  `unprepared` (`PendingLinearLaunch::record_new`) before it runs the script
-  (`prepare`) and lists the clone again (`list_again`: the script can have
-  changed the branch). The next run **runs the script again**, as the repository has it by then, and
-  tells the user so; an agent in a half prepared worktree would fail in ways
-  nobody is there to explain. It asks right before whether the worktree is still
-  the repository's. The one that was cut off is not still at work: herdr-core
-  ends a program on a host, and what it started, once the client that asked for
-  it is gone or the line is lost (tried with `hc` 0.1.22). No agent is started
-  before the script was run: if the line is lost meanwhile, the launch fails as
+- **Its claim is on record before cloning or making its worktree.** Before
+  claiming a ticket, pickup records it in `linear-pending-claims.json`
+  (`PendingLinearClaim`, mode `0600`), updating the record with the claimed
+  issue, any clone Tempest is about to make on an SSH host
+  (`MakeProgress::before_clone`, storing only `remoteFingerprint` and `RemoteId`
+  digests, never remote URLs or tokens), and any worktree whose creation is
+  about to start (`before_worktree`, both locally and on a host, right before
+  `git worktree add`). If Tempest cannot write the claim record (e.g. a full
+  disk), it stops before claiming or cloning. Once `PendingLinearLaunch::record_new`
+  succeeds, the claim record is dropped; if Tempest quits in between, recovery
+  sees the pending launch and drops the stale claim without touching the
+  worktree or ticket. If Tempest quits earlier (during claim verification, image
+  download, host clone, fetch, or `git worktree add`), the next run settles the
+  interrupted claim—both at the start of a repository's poll and via
+  `settle_interrupted_claims` when pickup is disabled, paused, at capacity, or
+  the repository was removed—removing any unrecorded worktree (verifying no live
+  agent, matching clone identity, and matching branch, without running
+  `archive_script` locally), adopting any finished host clone into `hosts.json`
+  (`AppCore::keep_adopted_clone`, clearing it from the claim record only after
+  `hosts.json` saves), and returning the ticket via
+  `LinearClient::release_interrupted_claim` only if it still carries our claim
+  and no other live worktree is linked to it. If a host is unreachable at
+  startup, the ticket is still returned immediately while host clone adoption
+  and worktree cleanup stay on record (`ticketSettled: true`) until the host
+  reconnects.
+- **Its launch is on record before it is prepared (on a host or on this Mac).**
+  A prepare script can take minutes, and a Tempest that ends meanwhile must not
+  leave a ticket In Progress with no agent, nor a new clone that nothing lists.
+  So `TicketHosts::make_recording` skips `start_worktree`'s redundant worktree
+  listing (`StartHostWorktree::skip_list`) and returns the worktree linked and
+  not prepared, and local pickup calls `create_worktree_from_issue_with_options`
+  with `PreparePolicy::Defer` (also deferring local Jujutsu bookmark creation
+  until preparation finishes so a script that runs `jj new` receives the
+  bookmark on the new `@`). Pickup records the launch as `unprepared`
+  (`PendingLinearLaunch::record_new`) before running the prepare script
+  (`TicketHosts::prepare` on a host, `prepare_here` off `WorktreeManager`'s lock
+  on this Mac) and listing the host clone (`list_again`: the script can have
+  changed the branch). The next run **runs the script again**, as the repository
+  has it by then, and tells the user so; an agent in a half prepared worktree
+  would fail in ways nobody is there to explain. It asks right before whether
+  the worktree is still the repository's (`not_to_start_at` on a host,
+  `is_worktree_at` locally). On a host, the one that was cut off is not still at
+  work: herdr-core ends a program on a host, and what it started, once the
+  client that asked for it is gone or the line is lost (tried with `hc` 0.1.22).
+  On this Mac, `prepare_worktree_exclusive` runs the script in its own process
+  group holding an exclusive `flock` (`linear-prepare-locks/`), so the next run
+  stops any cut-off process group and waits for the lock before running it
+  again. No agent is started before the script was run: if the line is lost
+  meanwhile or an earlier local script cannot be stopped, the launch fails as
   one that could not be started does, and stays on record as `unprepared` unless
   the worktree could be taken back. One that ran and failed, or took too long,
   has been run: the user is told (`prepareWarning`, on record until the agent is

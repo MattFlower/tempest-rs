@@ -364,10 +364,12 @@ pub fn without_secrets_in_path(path: &str) -> String {
 /// anything in it, spaces too; an `@` that starts a word (such as a scoped
 /// package name `@team/tool`) is skipped unless an earlier address on the line
 /// looks like an unclosed sign-in.
+#[cfg(test)]
 pub(crate) fn without_sign_ins(said: &str) -> String {
     said.split_inclusive('\n').map(without_sign_ins_in_line).collect()
 }
 
+#[cfg(test)]
 fn without_sign_ins_in_line(line: &str) -> String {
     match sign_in_at(line, false) {
         Some((start, at)) => format!("{}…{}", &line[..start.after], &line[at..]),

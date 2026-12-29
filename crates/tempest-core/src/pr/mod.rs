@@ -68,7 +68,13 @@ fn run(tool: &Tool, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
     if output.code != 0 {
         let said = output.stderr.trim();
         return Err(VcsError::new(if said.is_empty() {
-            format!("Command failed: {}", args.join(" "))
+            format!(
+                "Command failed: {}",
+                args.iter()
+                    .map(|arg| crate::redact::without_secrets_in_path(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
         } else {
             said.to_owned()
         }));
@@ -242,8 +248,12 @@ pub(crate) fn origin_slug_result(tools: &Tools, repo_path: &Path) -> Result<Stri
         .into_iter()
         .find(|(name, _)| name == "origin")
         .ok_or_else(|| "Could not get git remote 'origin'.".to_owned())?;
-    parse_github_remote(&remote_url)
-        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote_url}'"))
+    parse_github_remote(&remote_url).ok_or_else(|| {
+        format!(
+            "Could not parse GitHub remote from '{}'",
+            crate::host_worktrees::shown_address(&remote_url)
+        )
+    })
 }
 
 /// `owner/repo` of a repository's `origin`.

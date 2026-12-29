@@ -493,11 +493,11 @@ pub(super) fn gh_with_input(tools: &Tools, args: &[&str], input: &[u8]) -> Resul
 
 /// What gh said went wrong.
 pub(crate) fn gh_error(output: &Output, fallback: &str) -> String {
-    [output.stderr.trim(), output.stdout.trim()]
+    [&output.stderr, &output.stdout]
         .into_iter()
-        .find(|text| !text.is_empty())
-        .unwrap_or(fallback)
-        .to_owned()
+        .find(|text| !text.trim().is_empty())
+        .map(|text| crate::redact::without_secrets_in_output(text).trim().to_owned())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 // --- The lists ---
@@ -1976,7 +1976,7 @@ fn run_pr_git(
     if output.code != 0 {
         let said = output.stderr.trim();
         return Err(if said.is_empty() {
-            format!("git {} failed (exit {})", args.join(" "), output.code)
+            format!("{} failed (exit {})", crate::vcs::redacted_command("git", args), output.code)
         } else {
             said.to_owned()
         });
@@ -2034,8 +2034,12 @@ pub fn fetch_review_branch(
                 .into_iter()
                 .find(|(name, _)| name == "origin")
                 .ok_or_else(|| "Could not get git remote 'origin'.".to_owned())?;
-            let slug = parse_github_remote(&remote_url)
-                .ok_or_else(|| format!("Could not parse GitHub remote from '{remote_url}'"))?;
+            let slug = parse_github_remote(&remote_url).ok_or_else(|| {
+                format!(
+                    "Could not parse GitHub remote from '{}'",
+                    crate::host_worktrees::shown_address(&remote_url)
+                )
+            })?;
             ("origin".to_owned(), slug)
         }
     };

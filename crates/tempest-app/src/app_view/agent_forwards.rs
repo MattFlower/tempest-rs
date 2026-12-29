@@ -391,12 +391,11 @@ pub(super) fn settings_hint(
             "Forwarding · git there can use this Mac's SSH keys".into()
         }
         (true, Some(AgentForwardStatus::Failed(why))) => format!("Not forwarding: {why}"),
-        (true, Some(AgentForwardStatus::Starting)) => "Starting…".into(),
-        (true, None) if !machine.is_connected() => "Forwarded again when the host connects".into(),
+        (true, _) if !machine.is_connected() => "Forwarded again when the host connects".into(),
         (true, None) if !verified => {
             "Not forwarding: waiting for herdr-core to say which hosts are connected".into()
         }
-        (true, None) => "Starting…".into(),
+        (true, _) => "Starting…".into(),
     }
 }
 
@@ -676,6 +675,8 @@ mod tests {
         for verified in [false, true] {
             let hint = settings_hint(&down, true, None, verified);
             assert_eq!(hint, "Forwarded again when the host connects");
+            // Nor while one that was starting is still to be stopped.
+            assert_eq!(settings_hint(&down, true, starting, verified), hint);
             assert!(settings_hint(&up, false, None, verified).starts_with("Off by default"));
         }
     }

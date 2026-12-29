@@ -3537,7 +3537,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             !machine.via && core.host_folders.forward_agent_for(&name, &machine.target);
         let (agent_view, agent_machine) = (view.clone(), name.clone());
         let agent_hint = super::agent_forwards::settings_hint(
-            &machine,
+            machine,
             forward_agent,
             core.agent_forward_status(&name),
             core.machines_verified,

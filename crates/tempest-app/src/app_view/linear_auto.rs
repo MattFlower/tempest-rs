@@ -2554,7 +2554,7 @@ impl AppCore {
                     if let Some((tracker, _)) = this.auto_pickup_config(&repo_path)
                         && !this.auto_pickup_paused(tracker)
                     {
-                        this.linear_auto.due_now.insert(repo_path);
+                        this.linear_auto.queue_due_now(repo_path, false);
                         any_due = true;
                     }
                 }

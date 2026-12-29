@@ -621,15 +621,12 @@ impl GitProvider {
         };
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let (code, commit, _) = git(&["rev-parse", "--quiet", "--verify", "HEAD"])?;
-        let on = (code == 0).then(|| text(&commit).trim().to_owned());
-        let mut head = Head { on, is_damaged: code > 1, log: LogText::File(String::new()) };
+        let on = Some(text(&commit).trim().to_owned()).filter(|_| code == 0);
+        let mut head =
+            Head { on, is_damaged: !matches!(code, 0 | 1), log: LogText::File(String::new()) };
         match std::fs::read(git_dir.join("logs/HEAD")) {
             Ok(log) => head.log = LogText::File(text(&log)),
-            Err(error)
-                if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                head.is_damaged = true;
-            }
+            Err(error) if error.kind() != ErrorKind::NotFound => head.is_damaged = true,
             Err(_) if git_dir.join("reftable").is_dir() => {
                 let show = ["reflog", "show", "--no-show-signature", "--date=unix"];
                 let of_head = ["--format=%H%x09%gd%x09%gs", "HEAD", "--"];
@@ -664,7 +661,8 @@ struct Submodules {
 /// Where a repository or one of its worktrees is, and how it got there.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Head {
-    /// The commit it is on. None before the first, or if git cannot tell.
+    /// The commit it is on. None before the first, or if git cannot tell. All zeros
+    /// in a worktree that was not made to the end.
     pub(crate) on: Option<String>,
     /// Whether git cannot read what is there, or not all of it.
     pub(crate) is_damaged: bool,
@@ -685,36 +683,60 @@ impl LogText {
     /// end, or have the next entry in the middle of it.
     fn is_damaged(&self) -> bool {
         let LogText::File(log) = self else { return false };
-        // `<from> <to> <name> <<email>> <time> <zone>`, and mostly a tab and a
-        // message, in which there is no other tab, nor `<` or `>` in a name.
-        let is_as_written = |line: &str| {
-            let (entry, message) = line.split_once('\t').unwrap_or((line, ""));
-            let mut ids = entry.splitn(3, ' ');
-            let mut is_id = || {
-                ids.next().is_some_and(|id| {
-                    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-            };
-            let is_number =
-                |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-            let is_time = |text: &str| {
-                text.strip_prefix(' ').and_then(|text| text.split_once(" ")).is_some_and(
-                    |(time, zone)| {
-                        is_number(time)
-                            && zone.len() == 5
-                            && zone.strip_prefix(['+', '-']).is_some_and(is_number)
-                    },
-                )
-            };
-            is_id()
-                && is_id()
-                && entry.matches('<').count() == 1
-                && entry.matches('>').count() == 1
-                && entry.split_once('>').is_some_and(|(_, time)| is_time(time))
-                && !message.contains('\t')
-        };
-        !log.is_empty() && !(log.ends_with('\n') && log.lines().all(is_as_written))
+        !log.is_empty()
+            && (!log.ends_with('\n')
+                || log.contains('\0')
+                || LogEntry::all(log).any(|it| it.is_none()))
     }
+}
+
+/// A line of a log in a file:
+/// `<from> <to> <name> <<email>> <time> <zone>`, and mostly a tab and a message.
+struct LogEntry<'a> {
+    from: &'a str,
+    to: &'a str,
+    message: &'a str,
+}
+
+impl<'a> LogEntry<'a> {
+    /// The entries of a log, with None for each line that is not as git writes it.
+    fn all(log: &'a str) -> impl Iterator<Item = Option<Self>> {
+        log.split_terminator('\n').map(Self::parse)
+    }
+
+    fn parse(line: &'a str) -> Option<Self> {
+        // There can be a tab in the name, but neither `<` nor `>`.
+        let (who, when) = line.split_once('>')?;
+        let mut parts = who.splitn(3, ' ');
+        let (from, to, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let is_id = |id: &str| id.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let are_ids =
+            matches!(from.len(), 40 | 64) && from.len() == to.len() && is_id(from) && is_id(to);
+        let message = Self::message(when)?;
+        // Another entry in it, from its time on.
+        let is_spliced = message.match_indices('>').any(|(at, _)| {
+            let rest = &message[at + 1..];
+            rest.contains('\t') && Self::message(rest).is_some()
+        });
+        (are_ids && name.matches('<').count() == 1 && !is_spliced).then_some(Self {
+            from,
+            to,
+            message,
+        })
+    }
+
+    /// What follows ` <time> <zone>`.
+    fn message(when: &'a str) -> Option<&'a str> {
+        let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        let (when, message) = when.split_once('\t').unwrap_or((when, ""));
+        let (time, zone) = when.strip_prefix(' ')?.split_once(' ')?;
+        let is_zone = zone.len() == 5 && zone.strip_prefix(['+', '-']).is_some_and(is_number);
+        (is_number(time) && is_zone).then_some(message)
+    }
+}
+
+fn is_zero(id: &str) -> bool {
+    id.bytes().all(|byte| byte == b'0')
 }
 
 /// Whether a repository has commits or a stash that, as far as it knows, are on
@@ -746,10 +768,10 @@ pub(crate) fn has_own_commits<E: From<String>>(
                 Cow::Owned(log_of_reflog(entries, number > 0, trusted_since))
             }
         };
-        (head.on.as_deref(), log)
+        (head.on.as_deref().filter(|on| !is_zero(on)), log)
     });
     let logs: Vec<(Option<&str>, Cow<str>)> = logs.collect();
-    let on: Vec<&str> = heads.iter().filter_map(|head| head.on.as_deref()).collect();
+    let on: Vec<&str> = logs.iter().filter_map(|(on, _)| *on).collect();
     match finds_own_commits(run, HeadLog::parse(&logs), &on, recorded)? {
         false if heads.iter().any(|head| head.is_damaged || head.log.is_damaged()) => {
             Err("It could not be told what commits a damaged submodule has".to_owned().into())
@@ -816,35 +838,39 @@ fn finds_own_commits<E>(
 /// The entries of a [`LogText::Reflog`], written as they would be in a file.
 ///
 /// Git does not print where `HEAD` was before an entry, so one that was dropped in
-/// between seldom shows. A log with entries from before `trusted_since`, which git
+/// between seldom shows. A log with an entry from before `trusted_since`, which git
 /// drops though newer and older ones stay, is written as one whose start is missing.
 fn log_of_reflog(entries: &str, is_linked: bool, trusted_since: u64) -> String {
     let mut log = String::new();
     let mut before = None;
-    // The newest is first.
-    for line in entries.lines().rev() {
-        let mut parts = line.splitn(3, '\t');
-        let [to, at, message] = [(); 3].map(|()| parts.next().unwrap_or_default());
-        // `HEAD@{1798500531}`
-        let at = at.split(['{', '}']).nth(1).and_then(|at| at.parse::<u64>().ok());
-        let is_recent = at.is_some_and(|at| at > trusted_since);
-        // This one does say it, if `HEAD` was on no branch.
+    let entries: Vec<[&str; 3]> = entries
+        .lines()
+        .rev() // The newest is first.
+        .map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            [(); 3].map(|()| parts.next().unwrap_or_default())
+        })
+        .collect();
+    // `HEAD@{1798500531}`. What they say need not be in order.
+    let time = |at: &str| at.split(['{', '}']).nth(1)?.parse::<u64>().ok();
+    let is_recent = entries.iter().all(|[_, at, _]| time(at).is_some_and(|at| at > trusted_since));
+    for [to, _, message] in entries {
+        // This one does say where it was before, if `HEAD` was on no branch.
         let left =
             message.strip_prefix("checkout: moving from ").and_then(|it| it.split(' ').next());
         let left =
             left.filter(|it| it.len() == to.len() && it.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (nothing, dropped) = ("0".repeat(to.len()), "f".repeat(to.len()));
         let from = match before.replace(to) {
             Some(before) => left.unwrap_or(before),
             None => {
                 let is_first = message.starts_with("clone: ")
                     || message.starts_with("commit (initial)")
                     || (is_linked && message.is_empty());
-                if is_first && is_recent { "0" } else { "dropped" }
+                if is_first && is_recent { &nothing } else { &dropped }
             }
         };
-        // Without a message there is no tab, as when a worktree is made.
-        let tab = if message.is_empty() { "" } else { "\t" };
-        log.push_str(&format!("{from} {to} {tab}{message}\n"));
+        log.push_str(&format!("{from} {to} <> 0 +0000\t{message}\n"));
     }
     log
 }
@@ -868,21 +894,19 @@ impl<'a> HeadLog<'a> {
     /// Of each worktree the commit it is on, if git can tell, and its log.
     fn parse(logs: &'a [(Option<&str>, Cow<str>)]) -> Self {
         let end = |log: &'a str| {
-            let id = log.lines().last()?.split(' ').nth(1)?;
-            id.bytes().any(|byte| byte != b'0').then_some(id)
+            let last = LogEntry::all(log).last()??;
+            (!is_zero(last.to)).then_some(last.to)
         };
         let is_whole = |(on, log): &'a (Option<&str>, Cow<str>)| {
             let mut before = None;
-            let mut follows = |line: &'a str| {
-                let mut ids = line.split(' ');
-                let (from, to) = (ids.next().unwrap_or_default(), ids.next());
-                match before.replace(to) {
-                    Some(before) => before == Some(from),
-                    None => !from.is_empty() && from.bytes().all(|byte| byte == b'0'),
-                }
+            let mut follows = |entry: Option<LogEntry<'a>>| {
+                entry.is_some_and(|entry| match before.replace(entry.to) {
+                    Some(before) => before == entry.from,
+                    None => is_zero(entry.from),
+                })
             };
             !log.is_empty()
-                && log.lines().all(&mut follows)
+                && LogEntry::all(log).all(&mut follows)
                 && on.is_none_or(|on| end(log) == Some(on))
         };
         let mut found = HeadLog {
@@ -891,21 +915,13 @@ impl<'a> HeadLog<'a> {
             ends: logs.iter().filter_map(|(_, log)| end(log)).collect(),
             is_whole: logs.iter().all(is_whole),
         };
-        let lines = logs.iter().flat_map(|(_, log)| log.lines().enumerate());
-        for (number, line) in lines {
-            // Without a message there is no tab, until git drops others and writes
-            // it anew.
-            let (ids, entry) = line.split_once('\t').unwrap_or((line, ""));
-            if entry.is_empty() {
-                // As when a worktree is made. Of a later one it is not known what
-                // made it.
-                if number > 0 {
-                    found.made_here.extend(ids.split(' ').nth(1));
-                }
+        let entries = logs.iter().flat_map(|(_, log)| LogEntry::all(log).enumerate());
+        for (number, entry) in entries {
+            let Some(LogEntry { from, to, message: entry }) = entry else { continue };
+            // As when a worktree is made. Of others it is not known what made them.
+            if entry.is_empty() && number == 0 && is_zero(from) {
                 continue;
             }
-            let mut ids = ids.split(' ');
-            let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
             // What follows can be the subject of a commit, which can say anything.
             let (action, message) = entry.split_once(": ").unwrap_or((entry, ""));
             let command = action.split(' ').next().unwrap_or_default();

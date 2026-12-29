@@ -211,6 +211,14 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              rm $(git rev-parse --absolute-git-dir)/worktrees/*/gitdir",
             false,
         ),
+        (
+            "a log with a tab in a name and in a message",
+            "cd tagged; git checkout -q --detach
+             GIT_COMMITTER_NAME=$(printf 'a\\tb') git checkout -q origin/main; git checkout -q v1
+             log=$(git rev-parse --absolute-git-dir)/logs/HEAD
+             sed 's/moving from/moving%from/' $log | tr '%' '\\t' > ../tabs; mv ../tabs $log",
+            false,
+        ),
         ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
         (
             "in a worktree of the submodule that is damaged",
@@ -251,6 +259,20 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
             true,
         ),
         // From here on the remote has a branch with the tagged commit.
+        (
+            "made without a message, and first in what is left of the log",
+            "cd tagged; made=$(git commit-tree -p HEAD -m own HEAD^{tree}); git update-ref HEAD $made
+             git checkout -q origin/main; log=$(git rev-parse --absolute-git-dir)/logs/HEAD
+             tail -2 $log > ../rest; mv ../rest $log",
+            true,
+        ),
+        (
+            "a worktree of the submodule that was not made to the end",
+            "cd tagged; git worktree add -q --detach ../../half
+             cd $(git rev-parse --absolute-git-dir)/worktrees/*; rm logs/HEAD
+             git rev-parse HEAD | sed 's/./0/g' > zero; mv zero HEAD",
+            false,
+        ),
         (
             "the log is gone, and nothing with it",
             "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
@@ -315,6 +337,7 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         ("no HEAD", format!("{linked}; rm HEAD")),
         ("a log that cannot be read", format!("{own}; git tag -d own; git checkout -q v1; chmod 0 $log")),
         ("a folder of logs that cannot be looked in", format!("{linked}; chmod 0 logs")),
+        ("a file in place of that folder", format!("{linked}; rm -r logs; touch logs")),
         // Where it says that the commit was left.
         (
             "a log that was cut off",
@@ -347,6 +370,16 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         assert!(on_host(&path).is_err(), "on a host: {what}");
         sh(&root, "chmod -R u+rwX app/.git"); // For it to be deleted.
     }
+    // A host ends the log with a NUL. One in it is not the end, and hides nothing.
+    sh(
+        &root.join("app"),
+        "git worktree add -q --detach ../wt-nul; cd ../wt-nul
+         git submodule --quiet update --init; cd tagged; new nul; git checkout -q v1
+         printf '\\0L' >> $(git rev-parse --absolute-git-dir)/logs/HEAD",
+    );
+    let path = root.join("wt-nul");
+    assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(true));
+    assert!(on_host(&path).is_err());
 
     // Without files for `HEAD` and its log.
     let path = root.join("app/reftable");
@@ -400,6 +433,8 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              drop_kept 7.days",
         ),
         ("still-on-it", 0, "drop_kept now"),
+        // The clone is newer than what came after it says.
+        ("backdated", 0, "ago 40; git reset -q --hard origin/main; drop_kept now"),
     ] {
         let script = format!(
             "git init -q -b main app-{name}; cd app-{name}; new first; ago {days}

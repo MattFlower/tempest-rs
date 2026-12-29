@@ -2464,7 +2464,7 @@ head_log() {
   printf 'H%s\0' "$on"
   if [ -f "$1/logs/HEAD" ]; then
     printf L; cat -- "$1/logs/HEAD" || printf '\0X'
-  elif [ -e "$1/logs/HEAD" ] || { [ -d "$1/logs" ] && [ ! -x "$1/logs" ]; }; then
+  elif [ -e "$1/logs/HEAD" ] || { [ -e "$1/logs" ] && [ ! -x "$1/logs/" ]; }; then
     printf X
   elif [ -d "$1/reftable" ]; then
     # Git can print nothing of a damaged one and call it a success. One that is
@@ -2565,9 +2565,16 @@ pub fn has_commits_only_in_submodules(
             (Some("H"), Some(heads)) => {
                 let is_damaged = &record[1..] == "X";
                 let on = Some(record[1..].to_owned()).filter(|on| !on.is_empty() && !is_damaged);
+                if !on.as_ref().is_none_or(|on| on.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+                    return Err(unsure());
+                }
                 heads.push(Head { on, is_damaged, log: LogText::File(String::new()) });
             }
             (Some(kind), Some(heads)) => match (kind, heads.last_mut()) {
+                // A damaged log can have a NUL in it, and look like another then.
+                ("L" | "R", Some(head)) if head.log != LogText::File(String::new()) => {
+                    return Err(unsure());
+                }
                 ("L", Some(head)) => head.log = LogText::File(record[1..].to_owned()),
                 ("R", Some(head)) => head.log = LogText::Reflog(record[1..].to_owned()),
                 ("X", Some(head)) => head.is_damaged = true,

@@ -35,7 +35,8 @@ pub mod fake;
 
 pub use api::{
     CLAIM_ATTACHMENT_URL, ClaimOutcome, Comment, DEFAULT_CLAIM_VERIFY_DELAY, DoneTransition,
-    IssueQuery, LinearClient, Mine, StateTransition, TeamWithStates, WorkflowState,
+    IssueQuery, LinearClient, Mine, ReleaseClaimOutcome, StateTransition, TeamWithStates,
+    WorkflowState,
 };
 pub use claude::{ClaudeRunner, ProcessClaudeRunner};
 pub use credentials::{Account, Auth, Connection, Credentials, MemoryStore, Saved};

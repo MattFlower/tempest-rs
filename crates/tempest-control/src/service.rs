@@ -2144,6 +2144,7 @@ impl Control {
                 use_existing_branch: params.use_existing_branch && start_from.is_none(),
                 start_from,
                 prepare_script: Some(prepare),
+                skip_list: false,
             },
         )
         .map_err(failed)?;

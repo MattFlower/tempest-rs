@@ -253,6 +253,27 @@ pub enum ClaimOutcome {
     Stopped,
 }
 
+/// Outcome of releasing a ticket claim interrupted before its worktree launch
+/// was recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseClaimOutcome {
+    /// The claim was still ours and was released (status restored if it was
+    /// still in the claimed state and restorable, and/or claim attachment
+    /// removed).
+    Released {
+        /// Whether the issue's workflow state was moved back.
+        restored: bool,
+        /// The name of the workflow state it was restored to, if moved back.
+        restored_to: Option<String>,
+        /// Non-fatal cleanup warnings (for example, the claim attachment could
+        /// not be removed, or the previous state ID was unknown).
+        warnings: Vec<String>,
+    },
+    /// The issue no longer exists, was already moved out of the claimed state
+    /// without our attachment, or was claimed by another instance.
+    AlreadySettled,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Labels {
     pub nodes: Vec<Named>,
@@ -1875,6 +1896,135 @@ impl LinearClient {
             claim_attachment_id: attachment_id,
             comments_warning,
         })
+    }
+
+    /// Release a ticket claim that was interrupted before a worktree launch was
+    /// recorded, only if the issue is still held by this claim. Never reverts a
+    /// status the user changed since, nor a claim overwritten by another
+    /// Tempest instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_interrupted_claim(
+        &self,
+        issue_id_or_identifier: &str,
+        issue_url: &str,
+        claim_id: &str,
+        confirmed_claimed: bool,
+        moved: bool,
+        expected_in_progress_status: &str,
+        fallback_available_status: &str,
+        previous_state_id: Option<&str>,
+        claim_attachment_id: Option<&str>,
+    ) -> Result<ReleaseClaimOutcome> {
+        let client = self.on_server_of(issue_url).on_connected_server()?;
+        let shown = client.without_secret(issue_id_or_identifier);
+        let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
+            return Ok(ReleaseClaimOutcome::AlreadySettled);
+        };
+        let expected_workspace = tempest_core::issue::url_workspace(client.tracker(), issue_url);
+        if let Some(expected) =
+            expected_workspace.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let actual =
+                tempest_core::issue::url_workspace(client.tracker(), &found.issue.summary.url);
+            if actual.as_deref() != Some(expected) {
+                let place = match client.tracker() {
+                    IssueTracker::Linear => "Linear workspace",
+                    IssueTracker::Ptrack => "ptrack server",
+                };
+                let expected = client.without_secret(expected);
+                let actual = client.without_secret(&actual.unwrap_or_default());
+                return Err(client.api_error(format!(
+                    "This ticket belongs to {place} \"{expected}\", but Tempest is connected to \"{actual}\", where {shown} is a different issue."
+                )));
+            }
+        }
+
+        let claim_att = found.attachments.iter().find(|att| att.url == CLAIM_ATTACHMENT_URL);
+        let (our_attachment_id, proved_ours) = match claim_att {
+            Some(att) => {
+                let att_claim_id = att.metadata.get("claimId").and_then(Value::as_str);
+                let matches = match att_claim_id {
+                    Some(id) => id == claim_id,
+                    None => claim_attachment_id == Some(att.id.as_str()),
+                };
+                if !matches {
+                    return Ok(ReleaseClaimOutcome::AlreadySettled);
+                }
+                (Some(att.id.as_str()), true)
+            }
+            None => {
+                // Without an attachment, only roll back when the claim finished
+                // without attachment support (for example Claude's connector).
+                if confirmed_claimed && claim_attachment_id.is_none() {
+                    (None, true)
+                } else {
+                    return Ok(ReleaseClaimOutcome::AlreadySettled);
+                }
+            }
+        };
+
+        let mut warnings = Vec::new();
+        let mut restored = false;
+        let mut restored_to = None;
+        let still_in_progress =
+            eq_ignore_case_trimmed(&found.issue.summary.state.name, expected_in_progress_status);
+
+        if proved_ours && still_in_progress && (!confirmed_claimed || moved) {
+            let target_state = if let Some(prev_id) = previous_state_id {
+                let name = found
+                    .team
+                    .states
+                    .nodes
+                    .iter()
+                    .find(|s| s.id == prev_id)
+                    .map(|s| s.name.clone());
+                Some((prev_id.to_owned(), name))
+            } else if !confirmed_claimed {
+                client
+                    .resolve_team_state(&found.team, fallback_available_status)
+                    .ok()
+                    .map(|s| (s.id.clone(), Some(s.name.clone())))
+            } else {
+                None
+            };
+            match target_state {
+                Some((target_id, target_name)) => {
+                    if found.issue.summary.state.id != target_id {
+                        let updated = client.update_issue_state_expecting(
+                            &found.issue.summary.id,
+                            &target_id,
+                            target_name.as_deref(),
+                        )?;
+                        restored = true;
+                        restored_to = Some(updated.summary.state.name)
+                            .filter(|s| !s.is_empty())
+                            .or(target_name);
+                    }
+                }
+                None => {
+                    warnings.push(format!(
+                        "could not restore previous {} status because its previous state was not known",
+                        client.tracker()
+                    ));
+                }
+            }
+        }
+
+        if let Some(att_id) = our_attachment_id
+            && let Err(err) = client.delete_attachment(att_id)
+        {
+            warnings.push(format!(
+                "could not remove {} claim marker: {}",
+                client.tracker(),
+                one_line_error(&err)
+            ));
+        }
+
+        if !restored && our_attachment_id.is_none() && warnings.is_empty() {
+            return Ok(ReleaseClaimOutcome::AlreadySettled);
+        }
+
+        Ok(ReleaseClaimOutcome::Released { restored, restored_to, warnings })
     }
 
     /// Find "Available" issues matching a repository's configuration,

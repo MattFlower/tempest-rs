@@ -31,7 +31,7 @@ use tempest_core::config::{
 };
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
-use tempest_core::host_worktrees::prompt_on_host;
+use tempest_core::host_worktrees::{RemoteId, prompt_on_host};
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
     auto_pickup_agent_prompt, one_line, one_line_error, unique_issue_names, url_workspace,
@@ -39,13 +39,19 @@ use tempest_core::issue::{
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
 use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
-use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
-use tempest_linear::{ClaimOutcome, Error as LinearError, Providers, TeamWithStates};
+use tempest_core::worktree::{
+    CreateWorktreeOptions, PreparePolicy, SourceRepo, Worktree, WorktreeManager,
+};
+use tempest_linear::{
+    ClaimOutcome, Error as LinearError, Providers, ReleaseClaimOutcome, TeamWithStates,
+};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
-    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, TicketHosts, TicketTarget, host_env,
-    is_on_host, listed_errors, runs_here,
+    AdoptedClone, Found, HostTicketWorktree, KeptOnHost, MadeFrom, MakeProgress, NotMade,
+    PendingHostClone, PendingWorktree, PendingWorktreeOutcome, TicketHosts, TicketTarget,
+    adopt_pending_clone_with, discard_pending_worktree_with, host_env, is_on_host, listed_errors,
+    runs_here,
 };
 
 /// How often the loop checks whether any repository is due for a Linear poll.
@@ -283,6 +289,17 @@ pub(super) struct LinearAutoState {
     pub listed_started: Option<Instant>,
     /// The worktrees it could not list, and why.
     pub unlisted: HashMap<String, String>,
+    /// Claim IDs currently being set up or recovered by an in-flight task in
+    /// this process, so concurrent tasks never treat an active claim as
+    /// interrupted or settle one twice.
+    pub in_flight_claim_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    /// Whether [`AppCore::settle_interrupted_claims`] is at work, and when it
+    /// last was.
+    pub settling_claims: bool,
+    pub settled_claims: Option<Instant>,
+    /// Interrupted claims that could not be returned by
+    /// [`AppCore::settle_interrupted_claims`], and why (deduplicates notices).
+    pub claim_release_errors: HashMap<String, String>,
     /// The launches on record when that was last read, for the numbers shown.
     pub on_record: LaunchesOnRecord,
     /// Repositories with a background `repo-settings.json` save in flight from
@@ -329,6 +346,10 @@ impl Default for LinearAutoState {
             listing_started: false,
             listed_started: None,
             unlisted: HashMap::new(),
+            in_flight_claim_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            settling_claims: false,
+            settled_claims: None,
+            claim_release_errors: HashMap::new(),
             on_record: LaunchesOnRecord::default(),
             saving_auto_pickup: HashSet::new(),
             pending_auto_pickup_save: HashMap::new(),
@@ -394,6 +415,9 @@ struct PendingLinearLaunch {
     unprepared: bool,
     /// What the user is to be told about it once the agent is started.
     prepare_warning: Option<String>,
+    /// For a local Jujutsu worktree whose prepare script was deferred, the
+    /// bookmark name to create at `@` once preparation finishes.
+    jj_bookmark: Option<String>,
     /// How many of the ticket's comments `prompt` was made from.
     comments: usize,
     /// The ticket, while its images are not all saved in the worktree. `prompt`
@@ -422,6 +446,7 @@ const PENDING_LAUNCH_KNOWN_FIELDS: &[&str] = &[
     "prompt",
     "unprepared",
     "prepareWarning",
+    "jjBookmark",
     "comments",
     "imagesOf",
     "imagesWarning",
@@ -445,6 +470,7 @@ impl PendingLinearLaunch {
             "prompt": self.prompt,
             "unprepared": self.unprepared,
             "prepareWarning": self.prepare_warning,
+            "jjBookmark": self.jj_bookmark,
             "comments": self.comments,
             "imagesOf": self.images_of,
             "imagesWarning": self.images_warning,
@@ -485,6 +511,7 @@ impl PendingLinearLaunch {
             // prepared.
             unprepared: !matches!(v.get("unprepared"), None | Some(serde_json::Value::Bool(false))),
             prepare_warning: v["prepareWarning"].as_str().map(str::to_owned),
+            jj_bookmark: v["jjBookmark"].as_str().map(str::to_owned),
             comments: v["comments"].as_u64().unwrap_or_default() as usize,
             images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
             images_warning: v["imagesWarning"].as_str().map(str::to_owned),
@@ -956,6 +983,656 @@ pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
     });
 }
 
+/// Durable record of a ticket claim while its worktree is still being set up
+/// (cloning on an SSH host, fetching, or running `git worktree add`), before
+/// [`PendingLinearLaunch::record_new`] takes over. Persisted to
+/// `linear-pending-claims.json` so quitting before there is a recorded launch
+/// adopts any finished clone, removes any unrecorded worktree, and returns the
+/// ticket to the tracker instead of stranding it In Progress without an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingLinearClaim {
+    claim_id: String,
+    tracker: IssueTracker,
+    repo_id: String,
+    repo_path: String,
+    issue_id: String,
+    issue_label: String,
+    issue_url: String,
+    /// True once `claim_issue_for_worktree_unless` returned `Claimed`.
+    confirmed: bool,
+    /// Whether claiming moved the issue's workflow state.
+    moved: bool,
+    available_status: String,
+    in_progress_status: String,
+    previous_state_id: Option<String>,
+    claim_attachment_id: Option<String>,
+    /// True once the tracker side needs no further rollback (either returned,
+    /// already settled, or `move_to_in_progress` was off), leaving only host
+    /// cleanup/adoption if a host was unreachable.
+    ticket_settled: bool,
+    clones: Vec<PendingHostClone>,
+    worktree: Option<PendingWorktree>,
+}
+
+impl PendingLinearClaim {
+    fn is_done(&self) -> bool {
+        self.ticket_settled && self.clones.is_empty() && self.worktree.is_none()
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let clones: Vec<serde_json::Value> = self
+            .clones
+            .iter()
+            .map(|clone| {
+                serde_json::json!({
+                    "machine": clone.machine,
+                    "machineTarget": clone.machine_target,
+                    "machineId": clone.machine_id,
+                    "path": clone.path,
+                    "remoteFingerprint": clone.remote_fingerprint,
+                    "origin": clone.origin,
+                    "managed": clone.managed,
+                })
+            })
+            .collect();
+        let worktree = self.worktree.as_ref().map(|wt| {
+            serde_json::json!({
+                "path": wt.path,
+                "branch": wt.branch,
+                "hostRepo": wt.host_repo,
+                "machineTarget": wt.machine_target,
+                "machineId": wt.machine_id,
+                "hostRemote": wt.made_from.remote,
+                "hostCommit": wt.made_from.commit,
+                "hostNewClone": wt.made_from.new_clone,
+            })
+        });
+        serde_json::json!({
+            "claimId": self.claim_id,
+            "tracker": self.tracker,
+            "repoId": self.repo_id,
+            "repoPath": self.repo_path,
+            "issueId": self.issue_id,
+            "issueLabel": self.issue_label,
+            "issueUrl": self.issue_url,
+            "confirmed": self.confirmed,
+            "moved": self.moved,
+            "availableStatus": self.available_status,
+            "inProgressStatus": self.in_progress_status,
+            "previousStateId": self.previous_state_id,
+            "claimAttachmentId": self.claim_attachment_id,
+            "ticketSettled": self.ticket_settled,
+            "clones": clones,
+            "worktree": worktree,
+        })
+    }
+
+    fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let clones = match v.get("clones") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    Some(PendingHostClone {
+                        machine: item["machine"].as_str()?.to_owned(),
+                        machine_target: item["machineTarget"].as_str()?.to_owned(),
+                        machine_id: item["machineId"].as_str()?.to_owned(),
+                        path: item["path"].as_str()?.to_owned(),
+                        remote_fingerprint: item["remoteFingerprint"].as_str()?.to_owned(),
+                        origin: serde_json::from_value::<RemoteId>(item["origin"].clone()).ok()?,
+                        managed: item["managed"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) => return None,
+        };
+        let worktree = match v.get("worktree") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(wt) => Some(PendingWorktree {
+                path: wt["path"].as_str()?.to_owned(),
+                branch: wt["branch"].as_str()?.to_owned(),
+                host_repo: wt["hostRepo"].as_str().map(str::to_owned),
+                machine_target: wt["machineTarget"].as_str().map(str::to_owned),
+                machine_id: wt["machineId"].as_str().map(str::to_owned),
+                made_from: MadeFrom {
+                    remote: wt["hostRemote"].as_str().map(str::to_owned),
+                    commit: wt["hostCommit"].as_str().map(str::to_owned),
+                    new_clone: wt["hostNewClone"].as_str().map(str::to_owned),
+                },
+            }),
+        };
+        Some(Self {
+            claim_id: v["claimId"].as_str()?.to_owned(),
+            tracker: serde_json::from_value(v["tracker"].clone()).ok()?,
+            repo_id: v["repoId"].as_str()?.to_owned(),
+            repo_path: v["repoPath"].as_str()?.to_owned(),
+            issue_id: v["issueId"].as_str()?.to_owned(),
+            issue_label: v["issueLabel"].as_str()?.to_owned(),
+            issue_url: v["issueUrl"].as_str()?.to_owned(),
+            confirmed: v["confirmed"].as_bool().unwrap_or(false),
+            moved: v["moved"].as_bool().unwrap_or(false),
+            available_status: v["availableStatus"].as_str().unwrap_or("Todo").to_owned(),
+            in_progress_status: v["inProgressStatus"].as_str().unwrap_or("In Progress").to_owned(),
+            previous_state_id: v["previousStateId"].as_str().map(str::to_owned),
+            claim_attachment_id: v["claimAttachmentId"].as_str().map(str::to_owned),
+            ticket_settled: v["ticketSettled"].as_bool().unwrap_or(false),
+            clones,
+            worktree,
+        })
+    }
+}
+
+static PENDING_CLAIM_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+const PENDING_CLAIMS_FILE: &str = "linear-pending-claims.json";
+
+fn pending_claims_path(paths: &Paths) -> PathBuf {
+    paths.root().join(PENDING_CLAIMS_FILE)
+}
+
+fn load_pending_claims_strict_unlocked(
+    paths: &Paths,
+) -> io::Result<BTreeMap<String, PendingLinearClaim>> {
+    let path = pending_claims_path(paths);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err),
+    };
+    let serde_json::Value::Object(entries) = serde_json::from_slice(&bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending claims file is not a JSON object",
+        ));
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in entries {
+        let claim = PendingLinearClaim::from_json(&v).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed pending claim entry")
+        })?;
+        map.insert(k, claim);
+    }
+    Ok(map)
+}
+
+fn load_pending_claims(paths: &Paths) -> BTreeMap<String, PendingLinearClaim> {
+    let _guard = PENDING_CLAIM_LOCK.lock();
+    let path = pending_claims_path(paths);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(&bytes) else {
+        return BTreeMap::new();
+    };
+    entries.into_iter().filter_map(|(k, v)| Some((k, PendingLinearClaim::from_json(&v)?))).collect()
+}
+
+fn update_pending_claims(
+    paths: &Paths,
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearClaim>),
+) -> io::Result<()> {
+    let _guard = PENDING_CLAIM_LOCK.lock();
+    let mut map = load_pending_claims_strict_unlocked(paths)?;
+    f(&mut map);
+    if map.is_empty() {
+        match std::fs::remove_file(pending_claims_path(paths)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    } else {
+        let obj: serde_json::Map<String, serde_json::Value> =
+            map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
+        write_atomic_private_under(paths.root(), &[], PENDING_CLAIMS_FILE, &bytes)?;
+    }
+    Ok(())
+}
+
+fn record_pending_claim(paths: &Paths, claim: &PendingLinearClaim) -> io::Result<()> {
+    update_pending_claims(paths, |map| {
+        map.insert(claim.claim_id.clone(), claim.clone());
+    })
+}
+
+fn drop_pending_claim(paths: &Paths, claim_id: &str) {
+    let _ = update_pending_claims(paths, |map| {
+        map.remove(claim_id);
+    });
+}
+
+/// Drop an adopted clone from a pending claim record once `hosts.json` has
+/// saved it; removes the entire claim entry if nothing else remains.
+pub(super) fn forget_pending_claim_clone(
+    paths: &Paths,
+    claim_id: &str,
+    machine: &str,
+    clone_path: &str,
+) {
+    let _ = update_pending_claims(paths, |map| {
+        let Some(claim) = map.get_mut(claim_id) else {
+            return;
+        };
+        claim.clones.retain(|clone| !(clone.machine == machine && clone.path == clone_path));
+        if claim.is_done() {
+            map.remove(claim_id);
+        }
+    });
+}
+
+/// RAII guard that releases a claim ID from `in_flight_claim_ids` when dropped.
+struct InFlightClaimIdGuard {
+    ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    claim_id: String,
+}
+
+impl InFlightClaimIdGuard {
+    fn acquire(ids: &Arc<parking_lot::Mutex<HashSet<String>>>, claim_id: String) -> Option<Self> {
+        let mut locked = ids.lock();
+        if !locked.insert(claim_id.clone()) {
+            return None;
+        }
+        Some(Self { ids: ids.clone(), claim_id })
+    }
+}
+
+impl Drop for InFlightClaimIdGuard {
+    fn drop(&mut self) {
+        self.ids.lock().remove(&self.claim_id);
+    }
+}
+
+/// Persists host clone/worktree progress into `linear-pending-claims.json`
+/// before long remote operations run.
+struct ClaimRecorder<'a> {
+    paths: &'a Paths,
+    claim: &'a mut PendingLinearClaim,
+}
+
+impl MakeProgress for ClaimRecorder<'_> {
+    fn before_clone(&mut self, clone: PendingHostClone) -> Result<(), String> {
+        self.claim.clones.push(clone);
+        if let Err(error) = record_pending_claim(self.paths, self.claim) {
+            self.claim.clones.pop();
+            let folder = self.paths.root().display();
+            return Err(format!("Tempest could not save the claim in {folder}: {error}"));
+        }
+        Ok(())
+    }
+
+    fn clone_not_made(&mut self, machine: &str, path: &str) {
+        let before = self.claim.clones.len();
+        self.claim.clones.retain(|clone| !(clone.machine == machine && clone.path == path));
+        if self.claim.clones.len() != before {
+            let _ = record_pending_claim(self.paths, self.claim);
+        }
+    }
+
+    fn clone_made(&mut self, machine: &str, planned: &str, actual: &str) {
+        if planned == actual {
+            return;
+        }
+        let mut changed = false;
+        for clone in &mut self.claim.clones {
+            if clone.machine == machine && clone.path == planned {
+                clone.path = actual.to_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = record_pending_claim(self.paths, self.claim);
+        }
+    }
+
+    fn before_worktree(&mut self, worktree: PendingWorktree) -> Result<(), String> {
+        self.claim.worktree = Some(worktree);
+        if let Err(error) = record_pending_claim(self.paths, self.claim) {
+            self.claim.worktree = None;
+            let folder = self.paths.root().display();
+            return Err(format!("Tempest could not save the claim in {folder}: {error}"));
+        }
+        Ok(())
+    }
+}
+
+/// Run the repository's prepare script on this Mac, off the `WorktreeManager`
+/// lock, under an exclusive per-worktree lock so a cut-off script from an
+/// earlier run is stopped before starting it again. For a local Jujutsu
+/// workspace with a deferred bookmark, creates the bookmark at `@` afterwards
+/// so a script that runs `jj new` receives the bookmark on the new `@`.
+fn prepare_here(
+    paths: &Paths,
+    manager: &parking_lot::Mutex<WorktreeManager>,
+    repo_path: &str,
+    path: &str,
+    jj_bookmark: Option<&str>,
+    left: bool,
+) -> Result<Option<String>, String> {
+    let (script, jj_tool) = {
+        let mgr = manager.lock();
+        let script = mgr.repo_settings(repo_path).prepare_script;
+        let jj_tool = jj_bookmark.map(|_| (mgr.config().jj_path.clone(), mgr.resolver().clone()));
+        (script, jj_tool)
+    };
+    let mut told = Vec::new();
+    if !script.trim().is_empty() {
+        let failed =
+            tempest_core::worktree::prepare_worktree_exclusive(paths, &script, Path::new(path))?;
+        if left {
+            told.push(
+                "Tempest had not seen the prepare script finish, so it ran it before starting the agent."
+                    .to_owned(),
+            );
+        }
+        told.extend(failed);
+    }
+    if let (Some(branch), Some((jj_path, resolver))) = (jj_bookmark, jj_tool) {
+        told.extend(tempest_core::worktree::create_jj_bookmark(
+            jj_path,
+            resolver,
+            Path::new(path),
+            branch,
+        ));
+    }
+    Ok((!told.is_empty()).then(|| told.join(" ")))
+}
+
+fn forget_claim_link(paths: &Paths, worktree_path: &str, claim: &PendingLinearClaim) {
+    let expected = Ticket::new(claim.tracker, &claim.issue_label, &claim.issue_url);
+    let _ = IssueLinkStore::update_if_changed(paths, |links| {
+        links.get(worktree_path).and_then(Ticket::linked) == Some(expected.clone())
+            && links.remove(worktree_path)
+    });
+}
+
+#[derive(Default)]
+struct SettledClaimResult {
+    adopted_clones: Vec<AdoptedClone>,
+    notices: Vec<String>,
+    error: Option<String>,
+    released_ticket: bool,
+    worktrees_changed: bool,
+    still_pending: bool,
+}
+
+enum ClaimHostAccess<'a> {
+    TicketHosts(&'a TicketHosts),
+    Direct {
+        core: Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)>,
+        folders: &'a tempest_core::hosts::HostFolders,
+        local_origin: Option<String>,
+        local_repo: Option<String>,
+    },
+}
+
+impl ClaimHostAccess<'_> {
+    fn keeps(&self, path: &str) -> bool {
+        match self {
+            Self::TicketHosts(hosts) => hosts.keeps(path),
+            Self::Direct { folders, .. } => folders.find(path).is_some(),
+        }
+    }
+
+    fn adopt_clone(
+        &self,
+        clone: &PendingHostClone,
+    ) -> Result<
+        Option<(super::ticket_hosts::MadeClone, Option<tempest_core::hosts::HostListing>)>,
+        String,
+    > {
+        match self {
+            Self::TicketHosts(hosts) => hosts.adopt_pending_clone(clone),
+            Self::Direct { core: Some((client, runner_on)), folders, local_repo, .. } => {
+                adopt_pending_clone_with(client, runner_on, folders, clone, local_repo.as_deref())
+            }
+            Self::Direct { core: None, .. } => Err("herdr-core is not running".to_owned()),
+        }
+    }
+
+    fn discard_worktree(
+        &self,
+        paths: &Paths,
+        wt: &PendingWorktree,
+        control: Option<&Control>,
+    ) -> Result<PendingWorktreeOutcome, String> {
+        match self {
+            Self::TicketHosts(hosts) => hosts.discard_pending_worktree(wt, control),
+            Self::Direct { core: Some((client, runner_on)), local_origin, .. } => {
+                discard_pending_worktree_with(
+                    client,
+                    runner_on,
+                    paths,
+                    wt,
+                    local_origin.as_deref(),
+                    control,
+                )
+            }
+            Self::Direct { core: None, .. } => Err("herdr-core is not running".to_owned()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_one_interrupted_claim(
+    mut claim: PendingLinearClaim,
+    paths: &Paths,
+    trackers: &Providers,
+    manager: Option<&Arc<parking_lot::Mutex<WorktreeManager>>>,
+    hc_client: Option<&tempest_hc::HcClient>,
+    hosts: &ClaimHostAccess<'_>,
+    hook_binary: Option<&PathBuf>,
+    mcp_binary: Option<&PathBuf>,
+) -> SettledClaimResult {
+    let mut out = SettledClaimResult::default();
+    if let Some(wt) = &claim.worktree {
+        match read_pending_launches(paths) {
+            Ok(file) if file.launches.contains_key(&wt.path) => {
+                drop_pending_claim(paths, &claim.claim_id);
+                return out;
+            }
+            Ok(file) if file.unreadable.contains_key(&wt.path) => {
+                out.still_pending = true;
+                out.error = Some(format!(
+                    "Could not read pending launch entry for {} issue {}",
+                    claim.tracker,
+                    one_line(&claim.issue_label)
+                ));
+                return out;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                out.still_pending = true;
+                out.error = Some(format!(
+                    "Could not check pending launches for {} issue {}: {err}",
+                    claim.tracker,
+                    one_line(&claim.issue_label)
+                ));
+                return out;
+            }
+        }
+    }
+
+    // 1. Clean up any unrecorded worktree first (before listing adopted clones
+    //    so a deleted worktree is not listed in the sidebar).
+    let mut agent_running = false;
+    let mut local_agent_check_failed = false;
+    if let Some(wt) = claim.worktree.clone() {
+        let control = hc_client.map(|client| {
+            let caller = Caller {
+                agent_id: None,
+                worktree_path: Some(wt.path.clone()),
+                cwd: wt.path.clone(),
+                hc_terminal: None,
+                host: None,
+            };
+            let mut control = Control::new(client.clone(), paths.clone(), caller);
+            control.hook_binary = hook_binary.cloned();
+            control.mcp_binary = mcp_binary.cloned();
+            control.mcp_hint = mcp_binary.is_some();
+            control.host_env = host_env(&wt.path);
+            control
+        });
+        if is_on_host(&wt.path) {
+            match hosts.discard_worktree(paths, &wt, control.as_ref()) {
+                Ok(PendingWorktreeOutcome::AgentRunning) => {
+                    agent_running = true;
+                    claim.worktree = None;
+                    claim.ticket_settled = true;
+                }
+                Ok(PendingWorktreeOutcome::Cleared) => {
+                    forget_claim_link(paths, &wt.path, &claim);
+                    claim.worktree = None;
+                }
+                Err(_) => {
+                    // Host unreachable or temporary error: keep worktree
+                    // cleanup pending until the host is back, while still
+                    // returning the ticket below.
+                }
+            }
+        } else {
+            let local_running =
+                control.as_ref().map(|control| control.has_live_local_agent_in_worktree(&wt.path));
+            match local_running {
+                Some(Ok(true)) => {
+                    agent_running = true;
+                    claim.worktree = None;
+                    claim.ticket_settled = true;
+                }
+                Some(Err(_)) => {
+                    local_agent_check_failed = true;
+                }
+                Some(Ok(false)) | None => {
+                    let removed = match manager {
+                        Some(mgr) => mgr.lock().discard_unprepared_worktree(
+                            &claim.repo_id,
+                            &wt.path,
+                            &wt.branch,
+                        ),
+                        None => Ok(false),
+                    };
+                    match removed {
+                        Ok(did_remove) => {
+                            out.worktrees_changed |= did_remove;
+                            tempest_core::placement::release_worktree(paths, &wt.path);
+                            forget_claim_link(paths, &wt.path, &claim);
+                            claim.worktree = None;
+                        }
+                        Err(_) => {
+                            // Keep pending to retry later.
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Adopt any newly finished host clones into `hosts.json`.
+    let mut remaining_clones = Vec::new();
+    for clone in std::mem::take(&mut claim.clones) {
+        match hosts.adopt_clone(&clone) {
+            Ok(Some((made, listed))) => {
+                out.adopted_clones.push(AdoptedClone {
+                    made,
+                    listed,
+                    claim_id: claim.claim_id.clone(),
+                    clone_path: clone.path.clone(),
+                });
+                // Kept until `keep_adopted_clone`'s `save_host_folders_then`
+                // confirms `hosts.json` is durably saved.
+                remaining_clones.push(clone);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                remaining_clones.push(clone);
+            }
+        }
+    }
+    claim.clones = remaining_clones;
+
+    // 3. Release the ticket in the tracker unless already settled, an agent is
+    //    already running there, or another live worktree is working on it.
+    if !claim.ticket_settled && !agent_running && !local_agent_check_failed {
+        let claim_ticket = Ticket::new(claim.tracker, &claim.issue_label, &claim.issue_url);
+        let claimed_path = claim.worktree.as_ref().map(|w| w.path.as_str());
+        let another_live = IssueLinkStore::load(paths).all().iter().any(|(wt_path, link)| {
+            claimed_path != Some(wt_path.as_str())
+                && Ticket::linked(link) == Some(claim_ticket.clone())
+                && if is_on_host(wt_path) {
+                    hosts.keeps(wt_path)
+                } else {
+                    Path::new(wt_path).exists()
+                }
+        });
+        if another_live {
+            claim.ticket_settled = true;
+        } else {
+            let client = trackers[claim.tracker].client();
+            let id_or_label =
+                if claim.issue_id.is_empty() { &claim.issue_label } else { &claim.issue_id };
+            match client.release_interrupted_claim(
+                id_or_label,
+                &claim.issue_url,
+                &claim.claim_id,
+                claim.confirmed,
+                claim.moved,
+                &claim.in_progress_status,
+                &claim.available_status,
+                claim.previous_state_id.as_deref(),
+                claim.claim_attachment_id.as_deref(),
+            ) {
+                Ok(ReleaseClaimOutcome::AlreadySettled) => {
+                    claim.ticket_settled = true;
+                    if let Some(wt) = &claim.worktree {
+                        forget_claim_link(paths, &wt.path, &claim);
+                    }
+                }
+                Ok(ReleaseClaimOutcome::Released { restored, restored_to, warnings }) => {
+                    claim.ticket_settled = true;
+                    if let Some(wt) = &claim.worktree {
+                        forget_claim_link(paths, &wt.path, &claim);
+                    }
+                    if restored {
+                        out.released_ticket = true;
+                        let label = one_line(&claim.issue_label);
+                        let where_to = restored_to
+                            .as_deref()
+                            .map(|status| format!(" to {}", one_line(status)))
+                            .unwrap_or_default();
+                        out.notices.push(format!(
+                            "Returned {} issue {label}{where_to} after Tempest ended before its worktree was ready.",
+                            claim.tracker
+                        ));
+                    }
+                    for warning in warnings {
+                        out.notices.push(format!(
+                            "{} issue {}: {}",
+                            claim.tracker,
+                            one_line(&claim.issue_label),
+                            one_line_error(&warning)
+                        ));
+                    }
+                }
+                Err(err) => {
+                    out.error = Some(format!(
+                        "Could not return interrupted {} issue {}: {}",
+                        claim.tracker,
+                        one_line(&claim.issue_label),
+                        one_line_error(&err)
+                    ));
+                }
+            }
+        }
+    }
+
+    if claim.is_done() {
+        drop_pending_claim(paths, &claim.claim_id);
+    } else {
+        out.still_pending = true;
+        let _ = record_pending_claim(paths, &claim);
+    }
+    out
+}
+
 /// What [`Control::launch_in_host_worktree`] fails with when the worktree is not
 /// what it was made as any more.
 const NOT_THE_WORKTREE: &str = "not_the_worktree";
@@ -1179,6 +1856,11 @@ struct PollOutcome {
     /// Worktrees on hosts, by path, whose agents turned out to be running
     /// though no run had got to noting that.
     started_on_hosts: Vec<(String, KeptOnHost)>,
+    /// Host clones finished before an earlier Tempest run quit, ready to save
+    /// in `hosts.json`.
+    adopted_clones: Vec<AdoptedClone>,
+    /// Notices produced while settling interrupted claims from an earlier run.
+    claim_notices: Vec<String>,
     has_remaining_pending: bool,
     /// Worktrees that wait for an agent no longer, by path, though this check
     /// started none: one runs there already, or the worktree is gone.
@@ -1626,6 +2308,135 @@ impl AppCore {
                 self.poll_linear_repo(repo, tracker, cfg, cx);
             }
         }
+
+        let settled_claims = self.linear_auto.settled_claims;
+        if settled_claims.is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL) {
+            self.settle_interrupted_claims(cx);
+        }
+    }
+
+    /// Settle interrupted claims from `linear-pending-claims.json` whose
+    /// repositories are not currently being polled (for example, pickup is off
+    /// or paused, the repository is at capacity, or it was removed).
+    fn settle_interrupted_claims(&mut self, cx: &mut Context<Self>) {
+        if self.linear_auto.settling_claims {
+            return;
+        }
+        self.linear_auto.settling_claims = true;
+        let paths = self.paths.clone();
+        let trackers = self.trackers.clone();
+        let in_flight_claim_ids = self.linear_auto.in_flight_claim_ids.clone();
+        let hook_binary = self.hook_binary.clone();
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let from = paths.clone();
+            let claims: Vec<PendingLinearClaim> = background
+                .spawn(async move { load_pending_claims(&from).into_values().collect() })
+                .await;
+            let mcp_binary = hook_binary
+                .as_deref()
+                .and_then(|hook| Some(hook.parent()?.join("tempest")))
+                .filter(|p| p.is_file());
+            let mut next_errors = HashMap::new();
+            let mut wake_repos = Vec::new();
+            for claim in claims {
+                let Some(_guard) =
+                    InFlightClaimIdGuard::acquire(&in_flight_claim_ids, claim.claim_id.clone())
+                else {
+                    continue;
+                };
+                let snapshot = this.update(cx, |this, _| {
+                    if this.linear_auto.in_flight_repos.contains(&claim.repo_path) {
+                        return None;
+                    }
+                    let repo_exists = this.repos.iter().any(|r| r.path == claim.repo_path);
+                    let manager = repo_exists.then(|| this.manager.clone()).flatten();
+                    let core = this.host_runner_pair();
+                    let folders = this.host_folders.clone();
+                    Some((manager, repo_exists, core, folders))
+                });
+                let Ok(Some((manager, repo_exists, core, folders))) = snapshot else {
+                    continue;
+                };
+                let paths_bg = paths.clone();
+                let trackers_bg = trackers.clone();
+                let hook_bg = hook_binary.clone();
+                let mcp_bg = mcp_binary.clone();
+                let claim_id = claim.claim_id.clone();
+                let repo_id = claim.repo_id.clone();
+                let repo_path = claim.repo_path.clone();
+                let repo_id_bg = repo_id.clone();
+                let repo_path_bg = repo_path.clone();
+                let res = background
+                    .spawn(async move {
+                        let local_origin =
+                            manager.as_ref().and_then(|mgr| mgr.lock().origin_url(&repo_path_bg));
+                        let hc_client = core.as_ref().map(|(client, _)| client.clone());
+                        let access = ClaimHostAccess::Direct {
+                            core,
+                            folders: &folders,
+                            local_origin,
+                            local_repo: repo_exists.then_some(repo_path_bg),
+                        };
+                        let settled = settle_one_interrupted_claim(
+                            claim,
+                            &paths_bg,
+                            &trackers_bg,
+                            manager.as_ref(),
+                            hc_client.as_ref(),
+                            &access,
+                            hook_bg.as_ref(),
+                            mcp_bg.as_ref(),
+                        );
+                        let refreshed = (settled.worktrees_changed)
+                            .then(|| manager.as_ref().map(|mgr| mgr.lock().worktrees(&repo_id_bg)))
+                            .flatten();
+                        (settled, refreshed)
+                    })
+                    .await;
+                let (settled, refreshed) = res;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(worktrees) = refreshed {
+                        this.worktrees.insert(repo_id, worktrees);
+                    }
+                    for adopted in settled.adopted_clones {
+                        this.keep_adopted_clone(adopted, cx);
+                    }
+                    let mut notices = settled.notices;
+                    if let Some(error) = settled.error {
+                        if this.linear_auto.claim_release_errors.get(&claim_id) != Some(&error) {
+                            notices.push(error.clone());
+                        }
+                        next_errors.insert(claim_id, error);
+                    }
+                    if !notices.is_empty() {
+                        this.show_notice(notices.join("\n"), cx);
+                    }
+                    if settled.released_ticket {
+                        wake_repos.push(repo_path);
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.linear_auto.claim_release_errors = next_errors;
+                this.linear_auto.settling_claims = false;
+                this.linear_auto.settled_claims = Some(Instant::now());
+                let mut any_due = false;
+                for repo_path in wake_repos {
+                    if let Some((tracker, _)) = this.auto_pickup_config(&repo_path)
+                        && !this.auto_pickup_paused(tracker)
+                    {
+                        this.linear_auto.due_now.insert(repo_path);
+                        any_due = true;
+                    }
+                }
+                if any_due {
+                    this.poll_linear_auto(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// List the worktrees on hosts whose agents an earlier run started without
@@ -1824,6 +2635,7 @@ impl AppCore {
 
         let locally_claimed = self.linear_auto.locally_claimed.clone();
         let in_process_claims = self.linear_auto.in_process_claims.clone();
+        let in_flight_claim_ids = self.linear_auto.in_flight_claim_ids.clone();
         let instance_id = self.linear_auto.instance_id.clone();
         let claim_verify_delay = self.linear_auto.claim_verify_delay;
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1903,8 +2715,51 @@ impl AppCore {
                     let mut failed_issues = Vec::new();
                     let mut recovered = Vec::new();
                     let mut started_on_hosts = Vec::new();
+                    let mut adopted_clones = Vec::new();
+                    let mut claim_notices = Vec::new();
                     let mut settled = Vec::new();
                     let mut has_remaining_pending = launches_unreadable;
+                    let mut local_worktrees_changed = false;
+
+                    // Settle any interrupted claims for this repository from an
+                    // earlier run before checking available issues, so returned
+                    // tickets can be picked up again in this same poll.
+                    let interrupted_claims: Vec<PendingLinearClaim> = load_pending_claims(&paths)
+                        .into_values()
+                        .filter(|claim| claim.repo_path == repo.path)
+                        .collect();
+                    let hc_client = host.as_ref().map(|h| h.client().clone());
+                    let host_access = ClaimHostAccess::TicketHosts(&ticket_hosts);
+                    for claim in interrupted_claims {
+                        let Some(_claim_guard) = InFlightClaimIdGuard::acquire(
+                            &in_flight_claim_ids,
+                            claim.claim_id.clone(),
+                        ) else {
+                            continue;
+                        };
+                        let issue_label = claim.issue_label.clone();
+                        let res = settle_one_interrupted_claim(
+                            claim,
+                            &paths,
+                            &trackers,
+                            Some(&manager),
+                            hc_client.as_ref(),
+                            &host_access,
+                            hook_binary.as_ref(),
+                            mcp_binary.as_ref(),
+                        );
+                        adopted_clones.extend(res.adopted_clones);
+                        claim_notices.extend(res.notices);
+                        local_worktrees_changed |= res.worktrees_changed;
+                        has_remaining_pending |= res.still_pending;
+                        if let Some(error) = res.error {
+                            failed_issues.push(FailedTicket::new(
+                                issue_label.to_ascii_uppercase(),
+                                error,
+                                false,
+                            ));
+                        }
+                    }
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
@@ -2069,14 +2924,39 @@ impl AppCore {
                                     Err(why) => Err(unreachable(why)),
                                 };
                             let mut notes = Vec::new();
-                            let prepared = match &mut on_host {
-                                Some(kept) if entry.unprepared => may_start(&path).and_then(|()| {
-                                    let run = || ticket_hosts.prepare(&path, true);
-                                    entry.prepare(&paths, run).map_err(unreachable)?;
-                                    notes.extend(ticket_hosts.list_again(&path, kept));
-                                    Ok(())
-                                }),
-                                _ => Ok(()),
+                            let prepared = if entry.unprepared {
+                                match &mut on_host {
+                                    Some(kept) => may_start(&path).and_then(|()| {
+                                        let run = || ticket_hosts.prepare(&path, true);
+                                        entry.prepare(&paths, run).map_err(unreachable)?;
+                                        notes.extend(ticket_hosts.list_again(&path, kept));
+                                        Ok(())
+                                    }),
+                                    None => {
+                                        if !manager.lock().is_worktree_at(&repo.id, &path) {
+                                            Err(ControlError::new(
+                                                409,
+                                                NOT_THE_WORKTREE,
+                                                "its worktree is no longer there".to_owned(),
+                                            ))
+                                        } else {
+                                            let jj_bookmark = entry.jj_bookmark.clone();
+                                            let run = || {
+                                                prepare_here(
+                                                    &paths,
+                                                    &manager,
+                                                    &repo.path,
+                                                    &path,
+                                                    jj_bookmark.as_deref(),
+                                                    true,
+                                                )
+                                            };
+                                            entry.prepare(&paths, run).map_err(unreachable)
+                                        }
+                                    }
+                                }
+                            } else {
+                                Ok(())
                             };
                             let launched = prepared.and_then(|()| {
                                 get_images(&mut entry);
@@ -2136,10 +3016,37 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
+                            if entry.unprepared && !there {
+                                if !manager.lock().is_worktree_at(&repo.id, &entry.worktree_path) {
+                                    let told = give_up(
+                                        &paths,
+                                        &ticket_hosts,
+                                        &entry,
+                                        "its worktree is no longer there",
+                                    );
+                                    failed_issues.push(told);
+                                    continue;
+                                }
+                                let wt_path = entry.worktree_path.clone();
+                                let jj_bookmark = entry.jj_bookmark.clone();
+                                let _ = entry.prepare(&paths, || {
+                                    prepare_here(
+                                        &paths,
+                                        &manager,
+                                        &repo.path,
+                                        &wt_path,
+                                        jj_bookmark.as_deref(),
+                                        true,
+                                    )
+                                });
+                            }
                             get_images(&mut entry);
                             drop_launch(&paths, &entry.worktree_path);
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
+                            let mut warnings: Vec<String> =
+                                entry.prepare_warning.into_iter().collect();
+                            warnings.extend(entry.images_warning);
                             recovered.push(RecoveredLaunch {
                                 tracker: entry.tracker,
                                 worktree_path: entry.worktree_path,
@@ -2148,7 +3055,7 @@ impl AppCore {
                                 issue_title: entry.issue_title,
                                 tab,
                                 first_prompt: Some(entry.prompt),
-                                warnings: entry.images_warning.into_iter().collect(),
+                                warnings,
                             });
                         }
                     }
@@ -2156,6 +3063,8 @@ impl AppCore {
                     // If we only ran to check/recover pending launches (repository
                     // already at capacity or global cap full), skip polling the tracker.
                     if slots == 0 {
+                        let worktrees =
+                            local_worktrees_changed.then(|| manager.lock().worktrees(&repo.id));
                         return PollOutcome {
                             tracker,
                             repo_id: repo.id,
@@ -2165,9 +3074,11 @@ impl AppCore {
                             picked: Vec::new(),
                             recovered,
                             started_on_hosts,
+                            adopted_clones,
+                            claim_notices,
                             has_remaining_pending,
                             settled,
-                            worktrees: None,
+                            worktrees,
                             failed_issues,
                             available: None,
                             error: None,
@@ -2184,6 +3095,8 @@ impl AppCore {
                     let (client, candidates) = match found {
                         Ok(found) => found,
                         Err(LinearError::NotConnected(_)) => {
+                            let worktrees =
+                                local_worktrees_changed.then(|| manager.lock().worktrees(&repo.id));
                             return PollOutcome {
                                 tracker,
                                 repo_id: repo.id,
@@ -2193,9 +3106,11 @@ impl AppCore {
                                 picked: Vec::new(),
                                 recovered,
                                 started_on_hosts,
+                                adopted_clones,
+                                claim_notices,
                                 has_remaining_pending,
                                 settled,
-                                worktrees: None,
+                                worktrees,
                                 failed_issues,
                                 available: None,
                                 error: Some(format!(
@@ -2205,6 +3120,8 @@ impl AppCore {
                             };
                         }
                         Err(err) => {
+                            let worktrees =
+                                local_worktrees_changed.then(|| manager.lock().worktrees(&repo.id));
                             return PollOutcome {
                                 tracker,
                                 repo_id: repo.id,
@@ -2214,9 +3131,11 @@ impl AppCore {
                                 picked: Vec::new(),
                                 recovered,
                                 started_on_hosts,
+                                adopted_clones,
+                                claim_notices,
                                 has_remaining_pending,
                                 settled,
-                                worktrees: None,
+                                worktrees,
                                 failed_issues,
                                 available: None,
                                 error: Some(one_line_error(&err)),
@@ -2428,11 +3347,46 @@ impl AppCore {
                         // Claim in the tracker FIRST (when enabled) using our unique
                         // instance + claim ID attachment and post-write verify so
                         // competing Tempest instances never both claim the same ticket.
+                        // Record the claim on disk beforehand so quitting during
+                        // claim verification, image download, host cloning, or
+                        // worktree creation cleanly returns the ticket on restart.
                         let target_status =
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
+                        let _claim_id_guard = InFlightClaimIdGuard::acquire(
+                            &in_flight_claim_ids,
+                            claim_id.clone(),
+                        );
+                        let mut pending_claim = PendingLinearClaim {
+                            claim_id: claim_id.clone(),
+                            tracker,
+                            repo_id: repo.id.clone(),
+                            repo_path: repo.path.clone(),
+                            issue_id: candidate.id.clone(),
+                            issue_label: candidate.identifier.clone(),
+                            issue_url: candidate.url.clone(),
+                            confirmed: false,
+                            moved: false,
+                            available_status: available_status.clone(),
+                            in_progress_status: in_progress_status.clone(),
+                            previous_state_id: None,
+                            claim_attachment_id: None,
+                            ticket_settled: !move_to_in_progress,
+                            clones: Vec::new(),
+                            worktree: None,
+                        };
+                        if let Err(error) = record_pending_claim(&paths, &pending_claim) {
+                            let folder = paths.root().display();
+                            let why = format!(
+                                "Could not start agent: Tempest could not save the claim in \
+                                 {folder}: {error}"
+                            );
+                            failed_issues.push(FailedTicket::new(id_upper, why, true));
+                            break;
+                        }
                         let (
                             issue,
+                            moved,
                             restorable,
                             previous_state_id,
                             claim_attachment_id,
@@ -2454,6 +3408,7 @@ impl AppCore {
                                 comments_warning,
                             }) => (
                                 *issue,
+                                moved,
                                 // Whether its status is as it was once it
                                 // is given back.
                                 !moved || previous_state_id.is_some(),
@@ -2466,10 +3421,15 @@ impl AppCore {
                                 | ClaimOutcome::ClaimedByAnother { .. }
                                 | ClaimOutcome::NotFound,
                             ) => {
+                                drop_pending_claim(&paths, &claim_id);
                                 continue;
                             }
-                            Ok(ClaimOutcome::Stopped) => break,
+                            Ok(ClaimOutcome::Stopped) => {
+                                drop_pending_claim(&paths, &claim_id);
+                                break;
+                            }
                             Err(err @ LinearError::MissingWorkflowState { .. }) => {
+                                drop_pending_claim(&paths, &claim_id);
                                 // Only this team lacks the configured status; record
                                 // it and continue checking tickets from other teams.
                                 // Nothing was changed: the ticket is still available.
@@ -2479,6 +3439,7 @@ impl AppCore {
                                 continue;
                             }
                             Err(err) => {
+                                drop_pending_claim(&paths, &claim_id);
                                 // Do NOT create the worktree if transitioning to
                                 // In Progress failed; otherwise the ticket would
                                 // stay Available and be picked up again. The
@@ -2504,6 +3465,7 @@ impl AppCore {
                                 previous_state_id.as_deref(),
                                 claim_attachment_id.as_deref(),
                             );
+                            drop_pending_claim(&paths, &claim_id);
                             if !rb_errs.is_empty() {
                                 let systems = HostOs::names(&systems);
                                 let why = format!("It was labelled for {systems} meanwhile");
@@ -2511,6 +3473,34 @@ impl AppCore {
                                     id_upper, tracker, why, restorable, rb_errs,
                                 ));
                             }
+                            continue;
+                        }
+
+                        pending_claim.confirmed = true;
+                        pending_claim.moved = moved;
+                        pending_claim.issue_id = issue.summary.id.clone();
+                        pending_claim.issue_label = issue.summary.identifier.clone();
+                        pending_claim.issue_url = issue.summary.url.clone();
+                        pending_claim.previous_state_id = previous_state_id.clone();
+                        pending_claim.claim_attachment_id = claim_attachment_id.clone();
+                        pending_claim.ticket_settled = !moved && claim_attachment_id.is_none();
+                        if let Err(error) = record_pending_claim(&paths, &pending_claim) {
+                            cannot_record = true;
+                            let rb_errs = rollback_linear_claim(
+                                &client,
+                                &issue.summary.id,
+                                previous_state_id.as_deref(),
+                                claim_attachment_id.as_deref(),
+                            );
+                            drop_pending_claim(&paths, &claim_id);
+                            let folder = paths.root().display();
+                            let why = format!(
+                                "Could not start agent: Tempest could not save the claim in \
+                                 {folder}: {error}"
+                            );
+                            failed_issues.push(FailedTicket::given_back(
+                                id_upper, tracker, why, restorable, rb_errs,
+                            ));
                             continue;
                         }
 
@@ -2526,6 +3516,7 @@ impl AppCore {
                             AlreadyLinked,
                             CopyLinked,
                             CapacityFull,
+                            CannotRecord(String),
                             Failed(String),
                         }
                         // To be asked with the manager's lock held.
@@ -2542,7 +3533,8 @@ impl AppCore {
                                 .then_some(CreateAttempt::CapacityFull)
                         };
                         let make_here =
-                            |reservation: tempest_control::placement::ReservationGuard| {
+                            |reservation: tempest_control::placement::ReservationGuard,
+                             pending_claim: &mut PendingLinearClaim| {
                                 let result = {
                                     let mut mgr = manager.lock();
                                     let live_wts = mgr.current_worktrees(&repo.id);
@@ -2563,11 +3555,34 @@ impl AppCore {
                                         &existing_wt_names,
                                         &existing_local_branches,
                                     );
-                                    mgr.create_worktree_from_issue(
+                                    if let Some(planned) =
+                                        mgr.planned_worktree_path(&repo.id, &wt_name)
+                                    {
+                                        pending_claim.worktree = Some(PendingWorktree {
+                                            path: planned,
+                                            branch: branch_name.clone(),
+                                            host_repo: None,
+                                            machine_target: None,
+                                            machine_id: None,
+                                            made_from: MadeFrom::default(),
+                                        });
+                                        if let Err(error) =
+                                            record_pending_claim(&paths, pending_claim)
+                                        {
+                                            pending_claim.worktree = None;
+                                            let folder = paths.root().display();
+                                            return CreateAttempt::CannotRecord(format!(
+                                                "Tempest could not save the claim in {folder}: \
+                                                 {error}"
+                                            ));
+                                        }
+                                    }
+                                    mgr.create_worktree_from_issue_with_options(
                                         &repo.id,
                                         Some(&wt_name),
                                         Some(&branch_name),
                                         &detail,
+                                        CreateWorktreeOptions { prepare: PreparePolicy::Defer },
                                     )
                                 };
                                 match result {
@@ -2586,7 +3601,9 @@ impl AppCore {
                         // it is looked at again once the worktree is there.
                         let mut left_there = None;
                         let attempt = match place {
-                            TicketTarget::Here(reservation) => make_here(reservation),
+                            TicketTarget::Here(reservation) => {
+                                make_here(reservation, &mut pending_claim)
+                            }
                             TicketTarget::Host(place) => {
                                 let precheck = {
                                     let mgr = manager.lock();
@@ -2595,8 +3612,16 @@ impl AppCore {
                                 match precheck {
                                     Some(attempt) => attempt,
                                     None => {
-                                        match ticket_hosts.make(
-                                            place, &systems, &detail, in_the_way,
+                                        let mut recorder = ClaimRecorder {
+                                            paths: &paths,
+                                            claim: &mut pending_claim,
+                                        };
+                                        match ticket_hosts.make_recording(
+                                            place,
+                                            &systems,
+                                            &detail,
+                                            in_the_way,
+                                            &mut recorder,
                                         ) {
                                             Ok(made) => CreateAttempt::Created(
                                                 TicketWorktree::OnHost(Box::new(made)),
@@ -2605,10 +3630,16 @@ impl AppCore {
                                                 left_there = left;
                                                 what
                                             }
+                                            Err(NotMade::CannotRecord(error)) => {
+                                                CreateAttempt::CannotRecord(error)
+                                            }
                                             Err(NotMade::BeforeStart(_))
                                                 if runs_here(&systems) =>
                                             {
-                                                make_here(ticket_hosts.reserve_here())
+                                                make_here(
+                                                    ticket_hosts.reserve_here(),
+                                                    &mut pending_claim,
+                                                )
                                             }
                                             Err(
                                                 NotMade::BeforeStart(error)
@@ -2622,6 +3653,7 @@ impl AppCore {
                         let mut created = match attempt {
                             CreateAttempt::Created(created) => created,
                             CreateAttempt::AlreadyLinked => {
+                                drop_pending_claim(&paths, &claim_id);
                                 failed_issues.extend(
                                     left_there.map(|left| {
                                         FailedTicket::new(id_upper.clone(), left, false)
@@ -2638,6 +3670,7 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
+                                drop_pending_claim(&paths, &claim_id);
                                 let what = format!(
                                     "This repository began work on another {} before worktree creation",
                                     one_line(&id_upper)
@@ -2660,6 +3693,7 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
+                                drop_pending_claim(&paths, &claim_id);
                                 let what = "Repository reached its concurrent ticket limit before worktree creation";
                                 failed_issues.extend(failed_in_giving_way(
                                     id_upper,
@@ -2671,6 +3705,21 @@ impl AppCore {
                                 ));
                                 break;
                             }
+                            CreateAttempt::CannotRecord(err_msg) => {
+                                cannot_record = true;
+                                let rb_errs = rollback_linear_claim(
+                                    &client,
+                                    &issue.summary.id,
+                                    previous_state_id.as_deref(),
+                                    claim_attachment_id.as_deref(),
+                                );
+                                drop_pending_claim(&paths, &claim_id);
+                                let why = format!("Could not start agent: {err_msg}");
+                                failed_issues.push(FailedTicket::given_back(
+                                    id_upper, tracker, why, restorable, rb_errs,
+                                ));
+                                continue;
+                            }
                             CreateAttempt::Failed(err_msg) => {
                                 let rb_errs = rollback_linear_claim(
                                     &client,
@@ -2678,6 +3727,7 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
+                                drop_pending_claim(&paths, &claim_id);
                                 failed_issues.push(FailedTicket::given_back(
                                     id_upper, tracker, err_msg, restorable, rb_errs,
                                 ));
@@ -2686,6 +3736,10 @@ impl AppCore {
                         };
 
                         let worktree_path = created.path().to_owned();
+                        let jj_bookmark = (repo.vcs_type == VcsType::Jj
+                            && !is_on_host(&worktree_path))
+                        .then(|| pending_claim.worktree.as_ref().map(|wt| wt.branch.clone()))
+                        .flatten();
                         // Record the pending launch on disk before anything else
                         // so a crash or restart before launch finishes resumes
                         // the agent on the next startup.
@@ -2699,8 +3753,9 @@ impl AppCore {
                             issue_title: detail.title.clone(),
                             agent_kind,
                             prompt: String::new(),
-                            unprepared: is_on_host(&worktree_path),
+                            unprepared: true,
                             prepare_warning: None,
+                            jj_bookmark,
                             comments: 0,
                             images_of: None,
                             images_warning: None,
@@ -2745,21 +3800,39 @@ impl AppCore {
                                 previous_state_id.as_deref(),
                                 claim_attachment_id.as_deref(),
                             );
+                            drop_pending_claim(&paths, &claim_id);
                             let why = format!("Could not start agent: {why}");
                             failed_issues.push(FailedTicket::given_back(
                                 id_upper, tracker, why, restorable, rb_errs,
                             ));
                             continue;
                         }
-                        // One here was prepared as it was made. One that is not
-                        // on record is prepared too, as it is not left to wait.
-                        let mut prepared = Ok(());
-                        if let TicketWorktree::OnHost(made) = &mut created {
-                            let run = || ticket_hosts.prepare(&made.path, false);
-                            prepared = pending.prepare(&paths, run);
-                            made.notes
-                                .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
-                        }
+                        // The launch is now on record (or its worktree could not
+                        // be taken back and its agent is about to start).
+                        drop_pending_claim(&paths, &claim_id);
+                        let prepared = match &mut created {
+                            TicketWorktree::OnHost(made) => {
+                                let run = || ticket_hosts.prepare(&made.path, false);
+                                let prepared = pending.prepare(&paths, run);
+                                made.notes
+                                    .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                                prepared
+                            }
+                            TicketWorktree::Here(made) => {
+                                let jj_bookmark = pending.jj_bookmark.clone();
+                                let run = || {
+                                    prepare_here(
+                                        &paths,
+                                        &manager,
+                                        &repo.path,
+                                        &made.worktree.path,
+                                        jj_bookmark.as_deref(),
+                                        false,
+                                    )
+                                };
+                                pending.prepare(&paths, run)
+                            }
+                        };
                         if prepared.is_ok() {
                             pending.save_images(&paths, &detail, images, settings, |images| {
                                 match &unrecorded {
@@ -2891,8 +3964,8 @@ impl AppCore {
                         });
                     }
 
-                    let worktrees =
-                        (!picked.is_empty()).then(|| manager.lock().worktrees(&repo.id));
+                    let worktrees = (!picked.is_empty() || local_worktrees_changed)
+                        .then(|| manager.lock().worktrees(&repo.id));
                     PollOutcome {
                         tracker,
                         repo_id: repo.id,
@@ -2902,6 +3975,8 @@ impl AppCore {
                         picked,
                         recovered,
                         started_on_hosts,
+                        adopted_clones,
+                        claim_notices,
                         has_remaining_pending,
                         settled,
                         worktrees,
@@ -2943,11 +4018,14 @@ impl AppCore {
                     this.worktrees.insert(outcome.repo_id.clone(), worktrees);
                 }
 
-                let mut notices = Vec::new();
+                let mut notices = outcome.claim_notices;
                 let mut last_picked = None;
                 let tracker = outcome.tracker;
                 let repo_name = one_line(&outcome.repo_name);
                 let mut settled = outcome.settled;
+                for adopted in outcome.adopted_clones {
+                    this.keep_adopted_clone(adopted, cx);
+                }
                 for (path, kept) in outcome.started_on_hosts {
                     this.keep_on_host(&path, &kept, cx);
                 }
@@ -3212,6 +4290,7 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: true,
             prepare_warning: Some("It failed".into()),
+            jj_bookmark: None,
             comments: 3,
             images_of: Some(ticket("TEM-9", "me/task").to_linked()),
             images_warning: Some("One is missing".into()),
@@ -3279,6 +4358,7 @@ mod tests {
             prompt: String::new(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -3470,6 +4550,7 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -3599,6 +4680,7 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -3780,6 +4862,7 @@ mod tests {
             prompt: String::new(),
             unprepared: true,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -3861,6 +4944,7 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -5049,6 +6133,7 @@ mod tests {
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
                             unprepared: false,
                             prepare_warning: None,
+                            jj_bookmark: None,
                             comments: 0,
                             images_of: None,
                             images_warning: Some("An image\nis missing".into()),
@@ -5209,6 +6294,7 @@ mod tests {
                         prompt: "WORK_ON_TEM_1".into(),
                         unprepared: false,
                         prepare_warning: None,
+                        jj_bookmark: None,
                         comments: 0,
                         images_of: None,
                         images_warning: None,
@@ -6331,7 +7417,9 @@ mod tests {
     ) -> Result<HostTicketWorktree, String> {
         let nothing = |_: &[_]| None::<std::convert::Infallible>;
         hosts.make(place, &[HostOs::Linux], issue, nothing).map_err(|error| match error {
-            NotMade::BeforeStart(error) | NotMade::Failed(error) => error,
+            NotMade::BeforeStart(error) | NotMade::Failed(error) | NotMade::CannotRecord(error) => {
+                error
+            }
             NotMade::InTheWay { what, .. } => match what {},
         })
     }
@@ -9660,6 +10748,805 @@ mod tests {
         });
         assert!(!probed.exists(), "host login shell was never invoked");
         assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing was cloned on host");
+    }
+
+    #[test]
+    fn a_pending_claim_round_trips_and_leaves_unreadable_files_alone() {
+        use crate::app_view::ticket_hosts::{PendingHostClone, PendingWorktree};
+        use tempest_core::host_worktrees::RemoteId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path().join("config"));
+        let secret_url = "https://user:s3cret-token@example.test/team/app.git";
+        let fp = tempest_core::host_worktrees::remote_fingerprint(secret_url);
+        let origin = RemoteId::of_clone(&tempest_core::host_worktrees::without_sign_in(secret_url));
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-1".into(),
+            tracker: IssueTracker::Ptrack,
+            repo_id: "r1".into(),
+            repo_path: "/repo".into(),
+            issue_id: "id-1".into(),
+            issue_label: "TEM-142".into(),
+            issue_url: "https://ptrack.test/issue/TEM-142".into(),
+            confirmed: true,
+            moved: true,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: Some("todo".into()),
+            claim_attachment_id: Some("att-1".into()),
+            ticket_settled: false,
+            clones: vec![PendingHostClone {
+                machine: "box".into(),
+                machine_target: "box.test".into(),
+                machine_id: "m1".into(),
+                path: "/home/me/tempest/repos/app".into(),
+                remote_fingerprint: fp.clone(),
+                origin: origin.clone(),
+                managed: true,
+            }],
+            worktree: Some(PendingWorktree {
+                path: "ssh://box/home/me/tempest/worktrees/app/tem-142".into(),
+                branch: "me/tem-142".into(),
+                host_repo: Some("/home/me/tempest/repos/app".into()),
+                machine_target: Some("box.test".into()),
+                machine_id: Some("m1".into()),
+                made_from: MadeFrom {
+                    remote: Some(fp),
+                    commit: None,
+                    new_clone: Some("/home/me/tempest/repos/app".into()),
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        let raw = std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap();
+        assert!(!raw.contains("s3cret-token"), "secrets must never be written to disk: {raw}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                std::fs::metadata(super::pending_claims_path(&paths)).unwrap().permissions().mode()
+                    & 0o777;
+            assert_eq!(mode, 0o600, "pending claims file must be 0600, got {mode:o}");
+        }
+        assert_eq!(super::load_pending_claims(&paths).get("claim-1"), Some(&claim));
+
+        // Corrupt JSON is not silently wiped or overwritten on an update.
+        std::fs::write(super::pending_claims_path(&paths), "{corrupt").unwrap();
+        assert!(super::record_pending_claim(&paths, &claim).is_err());
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            "{corrupt"
+        );
+
+        // Malformed individual claim entry (missing required `repoId`) or
+        // nested malformed `worktree` (missing `branch`) is NOT silently
+        // dropped or coerced to null on a subsequent write.
+        let mut malformed_entry = claim.to_json();
+        malformed_entry.as_object_mut().unwrap().remove("repoId");
+        let file_with_malformed = serde_json::json!({ "claim-bad": malformed_entry }).to_string();
+        std::fs::write(super::pending_claims_path(&paths), &file_with_malformed).unwrap();
+        assert!(super::record_pending_claim(&paths, &claim).is_err());
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            file_with_malformed
+        );
+
+        let mut malformed_wt = claim.to_json();
+        malformed_wt["worktree"].as_object_mut().unwrap().remove("branch");
+        let file_with_malformed_wt = serde_json::json!({ "claim-1": malformed_wt }).to_string();
+        std::fs::write(super::pending_claims_path(&paths), &file_with_malformed_wt).unwrap();
+        assert!(super::record_pending_claim(&paths, &claim).is_err());
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            file_with_malformed_wt
+        );
+
+        // Malformed entry keys must not be echoed in the error message (they could
+        // hold arbitrary untrusted text or credentials).
+        let secret_key_file =
+            r#"{"https://alice:sample-password@git.example/repo":null}"#.to_owned();
+        std::fs::write(super::pending_claims_path(&paths), &secret_key_file).unwrap();
+        let err = super::record_pending_claim(&paths, &claim).unwrap_err();
+        assert!(!err.to_string().contains("sample-password"), "{err}");
+        assert!(!err.to_string().contains("git.example"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            secret_key_file
+        );
+
+        // Removing the file lets new records succeed again, and dropping removes the file.
+        std::fs::remove_file(super::pending_claims_path(&paths)).unwrap();
+        super::record_pending_claim(&paths, &claim).unwrap();
+        super::drop_pending_claim(&paths, "claim-1");
+        assert!(!super::pending_claims_path(&paths).exists());
+    }
+
+    /// Quitting while a local prepare script runs records the launch first,
+    /// re-runs the prepare script on the next run, and refuses to run it if
+    /// the worktree folder was replaced.
+    #[gpui_kit::test]
+    fn a_local_prepare_script_that_was_cut_off_is_run_again_before_the_agent_starts(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            (core.manager.clone().unwrap(), core.paths.clone())
+        });
+        let launches_file = super::pending_launches_path(&paths);
+        let claims_file = super::pending_claims_path(&paths);
+        let runs = scratch._dir.path().join("local-runs");
+        let noted_launch = scratch._dir.path().join("noted-launch.json");
+        let noted_claim_exists = scratch._dir.path().join("claim-existed");
+        let set_script = |extra: &str| {
+            let prepare_script = format!(
+                "echo run >> '{runs}'\ncp '{launches}' '{noted}'\n\
+                 [ ! -e '{claims}' ] || touch '{claim_flag}'\n{extra}",
+                runs = runs.display(),
+                launches = launches_file.display(),
+                noted = noted_launch.display(),
+                claims = claims_file.display(),
+                claim_flag = noted_claim_exists.display(),
+            );
+            let settings =
+                tempest_core::config::RepoSettings { prepare_script, ..Default::default() };
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        };
+        let told = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned()
+            })
+        };
+
+        // 1. Local launch is already on record as `unprepared: true` (and the
+        //    pending claim is already dropped) while the prepare script runs.
+        set_script("");
+        add_issue(&fake, "TEM-1", "Fix locally", &[]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+        assert!(!noted_claim_exists.exists(), "pending claim dropped once launch is on record");
+        assert!(!launches_file.exists());
+        assert!(!claims_file.exists());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&noted_launch).unwrap()).unwrap();
+        let [(wt_path, launch)] = &saved.as_object().unwrap().iter().collect::<Vec<_>>()[..] else {
+            panic!("one local launch: {saved}");
+        };
+        assert_eq!(launch["unprepared"], true);
+
+        // 2. Simulate quitting mid-local-prepare-script: next poll re-runs the
+        //    prepare script and tells the user before starting the agent.
+        std::fs::write(&launches_file, saved.to_string()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.first_prompts.clear();
+                core.notice.clear();
+                core.linear_auto.recovered_on_startup.clear();
+            });
+        });
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\nrun\n");
+        let notice = told(cx);
+        assert!(notice.starts_with("Resumed agent for Linear issue TEM-1 "), "{notice}");
+        assert!(
+            notice.contains(
+                "Tempest had not seen the prepare script finish, so it ran it before starting the agent."
+            ),
+            "{notice}"
+        );
+        assert!(!launches_file.exists());
+
+        // 3. If the worktree folder was replaced with a plain directory, the
+        //    prepare script is NOT run and the launch is given up.
+        let wt_dir = Path::new(wt_path);
+        std::fs::remove_dir_all(wt_dir).unwrap();
+        std::fs::create_dir_all(wt_dir).unwrap();
+        std::fs::write(&launches_file, saved.to_string()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.linear_auto.recovered_on_startup.clear();
+            });
+        });
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("given up when replaced");
+        assert!(error.contains("Its agent was not started"), "{error}");
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\nrun\n");
+        assert!(!launches_file.exists());
+    }
+
+    /// Quitting while a host is cloning a ticket's repository or making its
+    /// worktree returns the ticket, adopts any finished clone into the sidebar,
+    /// and removes any unrecorded worktree (including once an offline host
+    /// reconnects).
+    #[gpui_kit::test]
+    fn quitting_during_host_clone_or_worktree_returns_ticket_and_adopts_clone(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::ticket_hosts::{PendingHostClone, PendingWorktree};
+        use tempest_core::host_worktrees::{self, RemoteId};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tc", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths, box_machine) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                let box_m =
+                    core.machines.iter().find(|m| m.name == "box").cloned().expect("box machine");
+                (core.manager.clone().unwrap(), core.paths.clone(), box_m)
+            })
+        });
+        let origin_url = manager.lock().origin_url(&repo.path).expect("origin url");
+        let fp = host_worktrees::remote_fingerprint(&origin_url);
+        let remote_id = RemoteId::of_clone(&host_worktrees::without_sign_in(&origin_url));
+        let clone_path = format!("{home}/tempest/repos/app");
+
+        let linear_client =
+            view.read_with(cx, |app, cx| app.core.read(cx).trackers.linear.client().clone());
+        let claim_ticket = |id: &str, claim_id: &str| match linear_client
+            .claim_issue_for_worktree(
+                id,
+                "Todo",
+                Some("In Progress"),
+                "old-mac",
+                claim_id,
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+        {
+            tempest_linear::ClaimOutcome::Claimed {
+                issue,
+                moved,
+                previous_state_id,
+                claim_attachment_id,
+                ..
+            } => (issue, moved, previous_state_id, claim_attachment_id),
+            other => panic!("expected claimed, got {other:?}"),
+        };
+
+        // 1. Quit while `git clone` was in progress and left no clone behind:
+        //    with pickup disabled, `poll_linear_auto` returns the ticket to Todo.
+        add_issue(&fake, "TEM-1", "Clone interrupted", &["linux"]);
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-1");
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-1".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: vec![PendingHostClone {
+                machine: "box".into(),
+                machine_target: box_machine.target.clone(),
+                machine_id: box_machine.id.clone(),
+                path: clone_path.clone(),
+                remote_fingerprint: fp.clone(),
+                origin: remote_id.clone(),
+                managed: true,
+            }],
+            worktree: None,
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.auto_pickup_disabled = Some(true);
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "interrupted claim returned even with pickup off", |_| {
+            !super::pending_claims_path(&paths).exists() && state(&fake, "TEM-1") == "Todo"
+        });
+        assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+
+        // 2. Quit AFTER `git clone` finished AND `git worktree add` created an
+        //    unrecorded worktree on the host (before `PendingLinearLaunch::record_new`):
+        //    next run removes the unrecorded worktree + branch + stale link,
+        //    adopts the finished clone into `hosts.json` (`managed == true`)
+        //    without listing the deleted worktree, and returns the ticket to Todo!
+        std::fs::create_dir_all(Path::new(&home).join("tempest/repos")).unwrap();
+        git(Path::new(&home), &["clone", "-q", &repo.path, &clone_path]);
+        git(Path::new(&clone_path), &["remote", "set-url", "origin", &origin_url]);
+        let wt_folder = format!("{home}/tempest/worktrees/app/tem-1");
+        std::fs::create_dir_all(Path::new(&home).join("tempest/worktrees/app")).unwrap();
+        git(Path::new(&clone_path), &["worktree", "add", "-q", "-b", "me/tem-1", &wt_folder]);
+        let wt_ssh = format!("ssh://box{wt_folder}");
+        IssueLinkStore::update(&paths, |links| {
+            links.set(&wt_ssh, ticket("TEM-1", "me/tem-1").to_linked());
+        })
+        .unwrap();
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-2");
+        let claim2 = super::PendingLinearClaim {
+            claim_id: "claim-2".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: vec![PendingHostClone {
+                machine: "box".into(),
+                machine_target: box_machine.target.clone(),
+                machine_id: box_machine.id.clone(),
+                path: clone_path.clone(),
+                remote_fingerprint: fp.clone(),
+                origin: remote_id.clone(),
+                managed: true,
+            }],
+            worktree: Some(PendingWorktree {
+                path: wt_ssh.clone(),
+                branch: "me/tem-1".into(),
+                host_repo: Some(clone_path.clone()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom {
+                    remote: Some(fp.clone()),
+                    commit: None,
+                    new_clone: Some(clone_path.clone()),
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim2).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.repos.clear();
+                core.host_folders.folders.clear();
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "claim settled, worktree removed, clone adopted and saved", |cx| {
+            !super::pending_claims_path(&paths).exists()
+                && state(&fake, "TEM-1") == "Todo"
+                && !Path::new(&wt_folder).exists()
+                && view.read_with(cx, |app, cx| {
+                    app.core
+                        .read(cx)
+                        .host_folders
+                        .repo_at("box", &clone_path)
+                        .is_some_and(|r| r.managed && r.local_repo.as_deref() == Some(&repo.path))
+                })
+        });
+        assert!(IssueLinkStore::load(&paths).get(&wt_ssh).is_none(), "stale link removed");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.host_folders.find(&wt_ssh).is_none(),
+                "deleted unrecorded worktree must not be listed"
+            );
+            assert!(
+                core.host_folders.find(&format!("ssh://box{clone_path}")).is_some(),
+                "adopted clone's main checkout is listed in the sidebar"
+            );
+        });
+
+        // 3. If the host is OFFLINE at restart: the ticket is STILL returned to
+        //    Todo right away, while host worktree cleanup stays pending until
+        //    the host reconnects.
+        let wt2_folder = format!("{home}/tempest/worktrees/app/tem-1-b");
+        git(Path::new(&clone_path), &["worktree", "add", "-q", "-b", "me/tem-1-b", &wt2_folder]);
+        let wt2_ssh = format!("ssh://box{wt2_folder}");
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-3");
+        let claim3 = super::PendingLinearClaim {
+            claim_id: "claim-3".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: wt2_ssh,
+                branch: "me/tem-1-b".into(),
+                host_repo: Some(clone_path.clone()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom { remote: Some(fp), commit: None, new_clone: None },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim3).unwrap();
+        host.reachable(false);
+        host.cut();
+        eventually(cx, "host disconnects", |_| {
+            !host.client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected())
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "ticket returned even while host is offline", |_| {
+            state(&fake, "TEM-1") == "Todo"
+                && super::load_pending_claims(&paths)
+                    .get("claim-3")
+                    .is_some_and(|c| c.ticket_settled && c.worktree.is_some())
+        });
+        assert!(Path::new(&wt2_folder).exists(), "host was offline");
+
+        // Once the host reconnects, the orphaned worktree is removed and the claim clears.
+        host.reachable(true);
+        eventually(cx, "host reconnects", |_| {
+            host.client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected())
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "orphaned worktree cleaned up after reconnect", |_| {
+            !super::pending_claims_path(&paths).exists() && !Path::new(&wt2_folder).exists()
+        });
+
+        // 3b. A replacement worktree at the recorded host path on a DIFFERENT
+        //     branch (with uncommitted edits) must NEVER be forcibly removed.
+        let wt_rep_folder = format!("{home}/tempest/worktrees/app/tem-1-rep");
+        git(Path::new(&clone_path), &["worktree", "add", "-q", "-b", "hotfix", &wt_rep_folder]);
+        std::fs::write(Path::new(&wt_rep_folder).join("edits.txt"), "keep me\n").unwrap();
+        let wt_rep_ssh = format!("ssh://box{wt_rep_folder}");
+        let claim_rep = super::PendingLinearClaim {
+            claim_id: "claim-rep".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: "id-rep".into(),
+            issue_label: "TEM-99".into(),
+            issue_url: "https://linear.app/acme/issue/TEM-99".into(),
+            confirmed: true,
+            moved: false,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: None,
+            claim_attachment_id: None,
+            ticket_settled: true,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: wt_rep_ssh,
+                branch: "me/tem-99".into(),
+                host_repo: Some(clone_path.clone()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom {
+                    remote: Some(host_worktrees::remote_fingerprint(&origin_url)),
+                    commit: None,
+                    new_clone: None,
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim_rep).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "claim cleared without removing replacement worktree", |_| {
+            !super::pending_claims_path(&paths).exists()
+        });
+        assert!(
+            Path::new(&wt_rep_folder).join("edits.txt").exists(),
+            "replacement host worktree on another branch must be preserved"
+        );
+
+        // 4. With pickup ENABLED, an interrupted claim is returned AND picked
+        //    back up in the very same poll.
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-4");
+        let claim4 = super::PendingLinearClaim {
+            claim_id: "claim-4".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: Vec::new(),
+            worktree: None,
+        };
+        super::record_pending_claim(&paths, &claim4).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.auto_pickup_disabled = None;
+            });
+        });
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        assert!(!super::pending_claims_path(&paths).exists());
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.issue_links
+                    .iter()
+                    .any(|(p, link)| super::is_on_host(p)
+                        && link.identifier.as_deref() == Some("TEM-1")),
+                "re-picked up on the host in the same poll"
+            );
+        });
+    }
+
+    /// Blocking `linear-pending-claims.json` prevents claiming any ticket in
+    /// the tracker, and an interrupted local worktree creation is cleaned up
+    /// without running the archive script (unless a `PendingLinearLaunch` or
+    /// another live worktree already owns the ticket).
+    #[gpui_kit::test]
+    fn a_claim_that_cannot_be_saved_is_not_made_and_local_interrupted_claims_clean_up(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::ticket_hosts::PendingWorktree;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            (core.manager.clone().unwrap(), core.paths.clone())
+        });
+        add_issue(&fake, "TEM-1", "Blocked claim", &[]);
+        add_issue(&fake, "TEM-2", "Second ticket", &[]);
+
+        // 1. Block `linear-pending-claims.json`: neither ticket is claimed at all.
+        let claims_file = super::pending_claims_path(&paths);
+        std::fs::create_dir_all(claims_file.join("in the way")).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("error reported");
+        assert!(error.contains("Tempest could not save the claim"), "{error}");
+        assert!(!error.contains("TEM-2"), "stops after first failure: {error}");
+        for id in ["TEM-1", "TEM-2"] {
+            assert_eq!((state(&fake, id).as_str(), fake.attachment_claim_id(id)), ("Todo", None));
+        }
+        std::fs::remove_dir_all(&claims_file).unwrap();
+
+        // 2. Interrupted local worktree creation (even with a failing archive
+        //    script!): removes the unprepared local worktree, removes its link,
+        //    and returns the ticket to Todo.
+        let settings = tempest_core::config::RepoSettings {
+            archive_script: "exit 1".to_owned(),
+            ..Default::default()
+        };
+        manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        let detail = ticket("TEM-1", "me/tem-1");
+        let made = manager
+            .lock()
+            .create_worktree_from_issue_with_options(
+                &repo.id,
+                Some("tem-1-interrupted"),
+                Some("me/tem-1-interrupted"),
+                &detail,
+                tempest_core::worktree::CreateWorktreeOptions {
+                    prepare: tempest_core::worktree::PreparePolicy::Defer,
+                },
+            )
+            .unwrap();
+        let wt_path = made.worktree.path.clone();
+        assert!(Path::new(&wt_path).exists());
+        let client =
+            view.read_with(cx, |app, cx| app.core.read(cx).trackers.linear.client().clone());
+        let tempest_linear::ClaimOutcome::Claimed {
+            issue,
+            moved,
+            previous_state_id,
+            claim_attachment_id,
+            ..
+        } = client
+            .claim_issue_for_worktree(
+                "TEM-1",
+                "Todo",
+                Some("In Progress"),
+                "old-mac",
+                "claim-local-1",
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+        else {
+            panic!("expected claimed");
+        };
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-local-1".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id,
+            claim_attachment_id,
+            ticket_settled: false,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: wt_path.clone(),
+                branch: "me/tem-1-interrupted".into(),
+                host_repo: None,
+                machine_target: None,
+                machine_id: None,
+                made_from: MadeFrom::default(),
+            }),
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.auto_pickup_disabled = Some(true);
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "interrupted local worktree cleaned and ticket returned", |_| {
+            !claims_file.exists()
+                && !Path::new(&wt_path).exists()
+                && state(&fake, "TEM-1") == "Todo"
+        });
+        assert!(IssueLinkStore::load(&paths).get(&wt_path).is_none());
+
+        // 3. If a `PendingLinearLaunch` ALREADY took over the worktree, the
+        //    stale pending claim is dropped without touching the worktree or ticket!
+        let made2 = manager
+            .lock()
+            .create_worktree_from_issue(
+                &repo.id,
+                Some("tem-2-owned"),
+                Some("me/tem-2-owned"),
+                &ticket("TEM-2", "me/tem-2"),
+            )
+            .unwrap();
+        let wt2_path = made2.worktree.path.clone();
+        let tempest_linear::ClaimOutcome::Claimed {
+            issue,
+            moved,
+            previous_state_id,
+            claim_attachment_id,
+            ..
+        } = client
+            .claim_issue_for_worktree(
+                "TEM-2",
+                "Todo",
+                Some("In Progress"),
+                "old-mac",
+                "claim-local-2",
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+        else {
+            panic!("expected claimed");
+        };
+        super::update_pending_launches(&paths, |map| {
+            map.insert(
+                wt2_path.clone(),
+                super::PendingLinearLaunch {
+                    tracker: IssueTracker::Linear,
+                    repo_id: repo.id.clone(),
+                    repo_path: repo.path.clone(),
+                    worktree_path: wt2_path.clone(),
+                    issue_label: "TEM-2".into(),
+                    issue_title: "Second ticket".into(),
+                    agent_kind: AgentKind::Claude,
+                    prompt: "Go".into(),
+                    unprepared: false,
+                    prepare_warning: None,
+                    jj_bookmark: None,
+                    comments: 0,
+                    images_of: None,
+                    images_warning: None,
+                    made_from: MadeFrom::default(),
+                    unstarted: None,
+                    extra: Default::default(),
+                },
+            );
+        })
+        .unwrap();
+        super::record_pending_claim(
+            &paths,
+            &super::PendingLinearClaim {
+                claim_id: "claim-local-2".into(),
+                tracker: IssueTracker::Linear,
+                repo_id: repo.id.clone(),
+                repo_path: repo.path.clone(),
+                issue_id: issue.summary.id,
+                issue_label: issue.summary.identifier,
+                issue_url: issue.summary.url,
+                confirmed: true,
+                moved,
+                available_status: "Todo".into(),
+                in_progress_status: "In Progress".into(),
+                previous_state_id,
+                claim_attachment_id,
+                ticket_settled: false,
+                clones: Vec::new(),
+                worktree: Some(PendingWorktree {
+                    path: wt2_path.clone(),
+                    branch: "me/tem-2-owned".into(),
+                    host_repo: None,
+                    machine_target: None,
+                    machine_id: None,
+                    made_from: MadeFrom::default(),
+                }),
+            },
+        )
+        .unwrap();
+        // If `linear-pending-launches.json` is temporarily unreadable, recovery
+        // fails closed and leaves both the worktree and ticket alone.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let launches_file = super::pending_launches_path(&paths);
+            std::fs::set_permissions(&launches_file, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.linear_auto.settled_claims = None;
+                    core.poll_linear_auto(cx);
+                });
+            });
+            eventually(cx, "recovery finishes fail-closed sweep", |cx| {
+                view.read_with(cx, |app, cx| !app.core.read(cx).linear_auto.settling_claims)
+            });
+            std::fs::set_permissions(&launches_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(claims_file.exists(), "claim stays pending when launch file is unreadable");
+            assert!(Path::new(&wt2_path).exists(), "worktree preserved on unreadable launch file");
+            assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        }
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "stale claim dropped while launch keeps ownership", |_| {
+            !claims_file.exists()
+        });
+        assert!(Path::new(&wt2_path).exists(), "worktree owned by PendingLinearLaunch stays");
+        assert_eq!(state(&fake, "TEM-2"), "In Progress", "ticket stays In Progress");
+
+        // 4. A replacement worktree at the same path on a DIFFERENT branch (with
+        //    uncommitted edits) must NEVER be forcibly removed by recovery.
+        let replacement = manager
+            .lock()
+            .create_worktree(&repo.id, "tem-1-replaced", Some("hotfix"), false)
+            .unwrap();
+        let rep_path = replacement.worktree.path.clone();
+        std::fs::write(Path::new(&rep_path).join("work.txt"), "unsaved\n").unwrap();
+        let removed = manager
+            .lock()
+            .discard_unprepared_worktree(&repo.id, &rep_path, "me/tem-1-interrupted")
+            .unwrap();
+        assert!(!removed, "must not remove a worktree on a different branch");
+        assert!(Path::new(&rep_path).join("work.txt").exists(), "user edits preserved");
     }
 
     #[gpui_kit::test]

@@ -1902,16 +1902,18 @@ pub fn create_worktree(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
 ) -> Result<CreatedHostWorktree, String> {
-    create_worktree_in(runner, new, None)
+    create_worktree_in(runner, new, None, |_| Ok(()))
 }
 
 /// [`create_worktree`], in the repository that `new.repo` was `found` to be.
 /// Another can be put at its path meanwhile, as fetching takes a while, so it is
-/// looked at again right before the worktree is made.
+/// looked at again right before the worktree is made. `before_add` runs right
+/// before `git worktree add` with the resolved path of the worktree to be made.
 fn create_worktree_in(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
     found: Option<&RepoProbe>,
+    mut before_add: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<CreatedHostWorktree, String> {
     if !is_valid_worktree_name(new.name) {
         return Err("Name contains invalid characters".to_owned());
@@ -1965,6 +1967,7 @@ fn create_worktree_in(
             one_line(new.repo)
         ));
     }
+    before_add(&dest)?;
     let add = match &base {
         // git makes a local branch that follows the remote's when only
         // the remote has it.
@@ -2063,6 +2066,28 @@ fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<boo
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
     Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The short name of the branch checked out in `folder`, or `None` if HEAD is
+/// detached. `Err` when git could not tell.
+pub fn current_branch(runner: &dyn HostRunner, folder: &str) -> Result<Option<String>, String> {
+    // Request the full ref instead of `--short`: when a tag shares the branch's
+    // name, `--short` disambiguates as `heads/<branch>`.
+    let out = git(runner, folder, &["symbolic-ref", "-q", "HEAD"], QUICK)?;
+    match out.code {
+        Some(0) => {
+            out.require_complete_utf8("git symbolic-ref")?;
+            let branch = printed_path(&out.stdout)
+                .strip_prefix("refs/heads/")
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned);
+            Ok(branch)
+        }
+        // 1 means HEAD is detached (not a symbolic ref).
+        Some(1) => Ok(None),
+        Some(_) => Err(out.reason()),
+        None => Err("git symbolic-ref took too long".to_owned()),
+    }
 }
 
 /// The one commit `git rev-parse` printed, by its full name.
@@ -2858,6 +2883,9 @@ pub struct StartHostWorktree {
     pub start_from: Option<String>,
     /// Run in the new worktree, through the login shell.
     pub prepare_script: Option<String>,
+    /// Do not list the clone's worktrees after making this one: the caller
+    /// lists them itself afterwards (for example once it has prepared it).
+    pub skip_list: bool,
 }
 
 /// What [`start_worktree`] did.
@@ -2895,8 +2923,11 @@ const CLONE_PLACE_SCRIPT: &str = "\
 place=$1
 shift
 real=$(cd -P -- \"${place%/*}\" 2>/dev/null && pwd -P) && real=${real%/}/${place##*/} || real=$place
-printf '%s\\n' \"$real\"
-if [ -e \"$place\" ]; then exit 0; fi
+if [ -e \"$place\" ]; then
+  printf '1\\n%s\\n' \"$real\"
+  exit 0
+fi
+printf '0\\n%s\\n' \"$real\"
 for worktree; do
   [ -f \"$worktree/.git\" ] || continue
   line=
@@ -2913,6 +2944,8 @@ done";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClonePlace {
     pub path: String,
+    /// Whether something already exists at `path`.
+    pub exists: bool,
     /// A worktree of a clone that was there and is gone. A new clone's git would
     /// not know of it.
     pub orphan: Option<String>,
@@ -2934,15 +2967,33 @@ pub fn clone_place(
     }
     out.require_complete_utf8("pwd -P")?;
     let printed = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    // By what was given, as a path can have a line break in it.
-    let orphan = worktrees
-        .iter()
-        .find(|path| printed.strip_suffix(**path).is_some_and(|before| before.ends_with('\n')));
-    let path = match orphan {
-        Some(orphan) => printed[..printed.len() - orphan.len()].trim_end_matches('\n'),
-        None => printed,
+    let (exists, rest) = if let Some(rest) = printed.strip_prefix("1\n") {
+        (true, rest)
+    } else if let Some(rest) = printed.strip_prefix("0\n") {
+        (false, rest)
+    } else {
+        return Err(format!("The host gave an unexpected answer about {dest}"));
     };
-    Ok(ClonePlace { path: whole_drive(path), orphan: orphan.map(|path| (*path).to_owned()) })
+    // By what was given, as a path can have a line break in it.
+    let orphan = (!exists)
+        .then(|| {
+            worktrees
+                .iter()
+                .find(|path| rest.strip_suffix(**path).is_some_and(|before| before.ends_with('\n')))
+        })
+        .flatten();
+    let path = match orphan {
+        Some(orphan) => {
+            let before = &rest[..rest.len() - orphan.len()];
+            before.strip_suffix('\n').unwrap_or(before)
+        }
+        None => rest,
+    };
+    Ok(ClonePlace {
+        path: whole_drive(path),
+        exists,
+        orphan: orphan.map(|path| (*path).to_owned()),
+    })
 }
 
 /// Have a machine clone the repository at `origin` under `~/tempest/repos`,
@@ -2973,6 +3024,17 @@ pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
 ) -> Result<StartedHostWorktree, String> {
+    start_worktree_with(runner, start, |_| Ok(()))
+}
+
+/// Like [`start_worktree`], calling `before_add` right before `git worktree add`
+/// with the resolved path of the worktree to be made. If `before_add` returns an
+/// error, `git worktree add` is not run.
+pub fn start_worktree_with(
+    runner: &dyn HostRunner,
+    start: &StartHostWorktree,
+    before_add: impl FnMut(&str) -> Result<(), String>,
+) -> Result<StartedHostWorktree, String> {
     let (repo, cloned) = match &start.repo {
         Some(repo) => (repo.clone(), None),
         None => {
@@ -2994,17 +3056,22 @@ pub fn start_worktree(
             start_from: start.start_from.as_deref(),
         },
         Some(&probe),
+        before_add,
     )?;
     let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
     let prepare_error = prepare_worktree(runner, script, &created.path);
     let prepared = Instant::now();
-    let (listed, list_error) = match list_worktrees(runner, &repo) {
-        Ok(mut listed) => {
-            listed.is_known(&created.path);
-            (listed, None)
+    let (listed, list_error) = if start.skip_list {
+        (HostListing::of_one_made(&created.path, made, prepared), None)
+    } else {
+        match list_worktrees(runner, &repo) {
+            Ok(mut listed) => {
+                listed.is_known(&created.path);
+                (listed, None)
+            }
+            Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
         }
-        Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
     };
     Ok(StartedHostWorktree {
         repo,
@@ -3546,7 +3613,7 @@ mod tests {
         let place = clone_dest(&home, "app");
         let look = |worktrees: &[&str]| clone_place(&runner, origin, worktrees).unwrap();
         // Nothing was ever cloned there.
-        assert_eq!(look(&[]), ClonePlace { path: place.clone(), orphan: None });
+        assert_eq!(look(&[]), ClonePlace { path: place.clone(), exists: false, orphan: None });
 
         sh(&runner, &home, &format!("mkdir -p tempest/repos && git clone -q {remote} {place}"));
         sh(&runner, &home, &format!("git clone -q {remote} other"));
@@ -3556,10 +3623,13 @@ mod tests {
         let its = format!("{home}/its\none");
         let (two, others) = (format!("{home}/two"), format!("{home}/three"));
         let all = [home.as_str(), "/not/there", &others, &its, &two];
-        assert_eq!(look(&all).orphan, None, "the clone is there");
+        assert_eq!(look(&all), ClonePlace { path: place.clone(), exists: true, orphan: None });
 
         sh(&runner, &home, &format!("rm -rf {place}"));
-        assert_eq!(look(&all), ClonePlace { path: place.clone(), orphan: Some(its.clone()) });
+        assert_eq!(
+            look(&all),
+            ClonePlace { path: place.clone(), exists: false, orphan: Some(its.clone()) }
+        );
         assert_eq!(look(&[&others]).orphan, None, "it is another clone's");
         // As git writes it with `worktree.useRelativePaths`.
         std::fs::write(format!("{two}/.git"), "gitdir: ../tempest/repos/app/.git/worktrees/two\n")
@@ -6206,5 +6276,77 @@ mod tests {
         );
 
         drop(dir);
+    }
+
+    #[test]
+    fn start_worktree_with_can_skip_listing_and_stop_before_adding() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let start = StartHostWorktree {
+            repo: Some(repo.clone()),
+            name: "task-1".into(),
+            branch: Some("me/task-1".into()),
+            skip_list: true,
+            ..Default::default()
+        };
+
+        // Returning an error from `before_add` prevents `git worktree add` from running.
+        let mut seen_dest = None;
+        let err = start_worktree_with(&runner, &start, |dest| {
+            seen_dest = Some(dest.to_owned());
+            Err("disk full".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(err, "disk full");
+        let dest = seen_dest.expect("before_add received resolved destination");
+        assert!(!Path::new(&dest).exists(), "git worktree add must not run on error");
+
+        // With `skip_list: true`, `before_add` runs right before adding and listing is skipped.
+        let mut saw = None;
+        let started = start_worktree_with(&runner, &start, |path| {
+            assert!(!Path::new(path).exists(), "before_add runs before worktree exists");
+            saw = Some(path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saw.as_deref(), Some(started.created.path.as_str()));
+        assert!(Path::new(&started.created.path).is_dir());
+        assert_eq!(started.list_error, None);
+        assert_eq!(started.listed.worktrees.len(), 1);
+        assert_eq!(started.listed.worktrees[0].path, started.created.path);
+        assert_eq!(started.listed.worktrees[0].branch, None, "skipped listing leaves branch unset");
+    }
+
+    #[test]
+    fn current_branch_ignores_tag_with_same_name_and_handles_detached_head() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let start = StartHostWorktree {
+            repo: Some(repo.clone()),
+            name: "tem-42".into(),
+            branch: Some("tem-42".into()),
+            skip_list: true,
+            ..Default::default()
+        };
+        let started = start_worktree(&runner, &start).unwrap();
+        let wt = started.created.path;
+
+        // Create a tag with the exact same name as the branch. `symbolic-ref --short`
+        // would return `heads/tem-42`, but `current_branch` must still return `tem-42`.
+        assert!(runner.run(&["git", "tag", "tem-42"], Some(&wt), QUICK).unwrap().succeeded());
+        assert_eq!(current_branch(&runner, &wt).unwrap(), Some("tem-42".to_owned()));
+
+        // Detached HEAD returns None.
+        assert!(
+            runner
+                .run(&["git", "checkout", "--quiet", "--detach", "HEAD"], Some(&wt), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+        assert_eq!(current_branch(&runner, &wt).unwrap(), None);
     }
 }

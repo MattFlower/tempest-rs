@@ -123,9 +123,11 @@ only: a worktree someone asks for is made where they asked.
   for that, before it is said that no host will do. So is herdr-core, if it did not
   list the hosts, or listed one that could be the one and that this version
   cannot read, or whose connection state is missing or not one it knows
-  (`candidates_in`, `Machine::connection`). It is asked again before each host is
-  asked what it runs, and that answer is read in the same way
-  (`TicketHosts::connected`). The label is checked again on
+  (`candidates_in`, `Machine::connection`). A host can take a while to say what it
+  runs, so herdr-core is asked again after each, until its answer has no connected
+  host that was not asked yet. That last answer is the one that counts
+  (`TicketHosts::place`): a host that connected meanwhile is asked too, and one
+  that was lost is neither chosen nor blamed. The label is checked again on
   the claimed issue (`TicketTarget::suits`, which accepts a ticket without
   system labels placed on a host), which is given back if it changed.
 - **A worktree on a host is a ticket's like any other**: its `ssh://` path is the

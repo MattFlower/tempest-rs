@@ -55,6 +55,13 @@ impl RunOutput {
         !self.truncated && !self.stdout_lossy
     }
 
+    /// Whether `part` of what it printed may not be what was there: U+FFFD stands
+    /// for bytes that are not UTF-8, but a file's name can have that character too.
+    /// Where nothing had to be replaced, it is the file's own.
+    fn may_be_replaced(&self, part: &str) -> bool {
+        self.stdout_lossy && part.contains('\u{FFFD}')
+    }
+
     /// Verify output is complete valid UTF-8, returning an error suitable for refusing
     /// partial or undecodable identity-bearing host responses.
     pub fn require_complete_utf8(&self, command: &str) -> Result<(), String> {
@@ -2164,20 +2171,21 @@ pub struct ChangesSince {
 
 /// Like [`git_ok`], refusing truncated responses while tolerating non-UTF-8
 /// filename bytes (`stdout_lossy`) in NUL-delimited Git output so a single
-/// non-UTF-8 path does not abort the whole hosted query.
+/// non-UTF-8 path does not abort the whole hosted query. Which paths those can
+/// be, [`RunOutput::may_be_replaced`] says.
 fn git_ok_allow_lossy(
     runner: &dyn HostRunner,
     cwd: &str,
     args: &[&str],
     within: Duration,
-) -> Result<String, String> {
+) -> Result<RunOutput, String> {
     let out = git(runner, cwd, args, within)?;
     let sub = args.first().copied().unwrap_or_default();
     if out.succeeded() {
         if out.truncated {
             return Err(format!("output from 'git {sub}' on the host was truncated"));
         }
-        return Ok(out.stdout);
+        return Ok(out);
     }
     let reason = out.reason();
     Err(match (out.code, reason.is_empty()) {
@@ -2314,8 +2322,8 @@ pub fn changes_since(
         SLOW,
     )?;
     let mut tracked_all = std::collections::HashSet::new();
-    let _ = parse_numstat_z(raw_diff.as_bytes(), |path| {
-        if !path.contains('\u{FFFD}') {
+    let _ = parse_numstat_z(raw_diff.stdout.as_bytes(), |path| {
+        if !raw_diff.may_be_replaced(path) {
             tracked_all.insert(path.to_owned());
         }
         false
@@ -2327,8 +2335,11 @@ pub fn changes_since(
         &["ls-files", "--others", "--exclude-standard", "-z"],
         SLOW,
     )?;
-    let untracked_paths: Vec<&str> =
-        untracked.split('\0').filter(|p| !p.is_empty() && !p.contains('\u{FFFD}')).collect();
+    let untracked_paths: Vec<&str> = untracked
+        .stdout
+        .split('\0')
+        .filter(|p| !p.is_empty() && !untracked.may_be_replaced(p))
+        .collect();
     let untracked_set: std::collections::HashSet<&str> = untracked_paths.iter().copied().collect();
 
     let mut all_files = std::collections::BTreeSet::new();
@@ -2370,8 +2381,10 @@ pub fn changes_since(
             SLOW,
         )?;
         let deleted_unspecified: Vec<&str> = deleted_raw
+            .stdout
             .split('\0')
-            .filter(|p| !p.is_empty() && !p.contains('\u{FFFD}') && !untracked_set.contains(p))
+            .filter(|p| !p.is_empty() && !deleted_raw.may_be_replaced(p))
+            .filter(|p| !untracked_set.contains(p))
             .filter(|p| matches!(merged.get(*p), None | Some(LinguistAttrOverride::Unspecified)))
             .collect();
         for chunk in deleted_unspecified.chunks(200) {
@@ -2390,9 +2403,11 @@ pub fn changes_since(
     };
 
     let mut kept_tracked = std::collections::HashSet::new();
-    let mut stats = parse_numstat_z(raw_diff.as_bytes(), |path| {
-        let keep = should_include_in_diff_stats(path, overrides.as_ref());
-        if keep && !path.contains('\u{FFFD}') {
+    let mut stats = parse_numstat_z(raw_diff.stdout.as_bytes(), |path| {
+        // The attributes can be those of an untracked file that really has this name.
+        let is_told = !raw_diff.may_be_replaced(path);
+        let keep = should_include_in_diff_stats(path, overrides.as_ref().filter(|_| is_told));
+        if keep && is_told {
             kept_tracked.insert(path.to_owned());
         }
         keep
@@ -2429,6 +2444,7 @@ pub fn changes_since(
         &["status", "--porcelain", "--untracked-files=all"],
         SLOW,
     )?
+    .stdout
     .trim()
     .is_empty();
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
@@ -2554,7 +2570,7 @@ pub fn has_commits_only_in_submodules(
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
         let heads = repositories.last_mut().map(|(_, heads)| heads);
         match (record.get(..1), heads) {
-            (Some("G" | "S"), _) if out.stdout_lossy && record.contains('\u{fffd}') => {
+            (Some("G" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
             }
             (Some("S"), _) => {
@@ -2589,7 +2605,7 @@ pub fn has_commits_only_in_submodules(
         // Its own work tree can be gone, which is an error. Any other will do.
         let run = |args: &[&str]| {
             let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
-            git_ok_allow_lossy(runner, worktree, &args, SLOW)
+            git_ok_allow_lossy(runner, worktree, &args, SLOW).map(|out| out.stdout)
         };
         if crate::vcs::has_own_commits(run, heads, &recorded)? {
             return Ok(true);
@@ -3137,6 +3153,53 @@ mod tests {
             crate::vcs::DiffStats { additions: 2, deletions: 2, files_changed: 2 }
         );
         assert_eq!(changes_since(&old, &made2.path, &gen_base).as_ref(), Ok(&changed2));
+        drop(dir);
+    }
+
+    /// A name can really have U+FFFD in it, the character that stands for bytes
+    /// that are not UTF-8.
+    #[test]
+    fn a_change_to_a_file_with_the_replacement_character_in_its_name_is_counted_as_any_other() {
+        let (dir, runner, _) = fixture();
+        let home = runner.home.clone();
+        let repo = format!("{home}/seed");
+        let commit = |line: &str| {
+            sh(&runner, &repo, &format!("{line} && git commit -q -m next"));
+            git_ok(&runner, &repo, &["rev-parse", "HEAD"], QUICK).unwrap().trim().to_owned()
+        };
+        let old = OldGit::new(&runner, &home);
+        let changed = |base: &str| {
+            let changed = changes_since(&runner, &repo, base).unwrap();
+            assert_eq!(changes_since(&old, &repo, base).as_ref(), Ok(&changed));
+            let stats = changed.stats;
+            (stats.files_changed, stats.additions, stats.deletions, changed.changed_files)
+        };
+        let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+
+        // A generated file deleted together with its rule, which is one line.
+        let base = commit(
+            "echo 'retired*.ts linguist-generated' > .gitattributes \
+             && printf '1\\n2\\n3\\n' > 'retired\u{fffd}.ts' && git add .",
+        );
+        let retired = commit("git rm -q .gitattributes 'retired\u{fffd}.ts'");
+        assert_eq!(changed(&base), (1, 0, 1, names(&[".gitattributes", "retired\u{fffd}.ts"])));
+
+        // New ones, of which one is generated and one is not.
+        sh(&runner, &repo, "echo 'made*.ts linguist-generated' > .git/info/attributes");
+        sh(&runner, &repo, "echo 1 > 'made\u{fffd}.ts' && printf '1\\n2\\n' > 'new\u{fffd}.ts'");
+        let new = names(&["made\u{fffd}.ts", "new\u{fffd}.ts"]);
+        assert_eq!(changed(&retired), (1, 2, 0, new.clone()));
+
+        // Beside one whose name is not UTF-8, which looks like the generated one once
+        // decoded: that is counted, but its name cannot be told. Not every filesystem
+        // has such names, so it is only ever in the index.
+        let base = commit(
+            "id=$(git hash-object -w a.txt) \
+             && printf '100644 %s\\tmade\\377.ts\\n' \"$id\" | git update-index --index-info",
+        );
+        let none = "0".repeat(40);
+        commit(&format!("printf '0 {none}\\tmade\\377.ts\\n' | git update-index --index-info"));
+        assert_eq!(changed(&base), (2, 2, 1, new));
         drop(dir);
     }
 

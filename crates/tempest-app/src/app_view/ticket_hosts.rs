@@ -572,7 +572,9 @@ impl TicketHosts {
                 _ => true,
             });
             let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
-            listed.machines.retain(|machine| connected.contains(&machine.name));
+            // A name listed twice is not that of a host twice.
+            let is_one = |it: &Machine| it.is_connected() && connected.contains(&it.name);
+            listed.machines.retain(is_one);
             let mut machines = listed.machines.iter();
             let Some(next) = machines.find(|machine| !said.contains_key(&which(machine))) else {
                 break (listed.machines, more);

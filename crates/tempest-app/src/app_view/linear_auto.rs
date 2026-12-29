@@ -8532,6 +8532,12 @@ mod tests {
         const BOX_UNREACHABLE: Spoilt = Spoilt::Replaced(
             r#"{"machines":[{"name":"box","target":"me@box","state":"unreachable"}]}"#,
         );
+        const BOX_LISTED_TWICE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"box","target":"me@box","state":"connected"}
+            ]}"#,
+        );
         const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
         const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
         const MAC_AND_BOX_UNREAD: Spoilt = Spoilt::Replaced(
@@ -8602,6 +8608,7 @@ mod tests {
             ([None, Some(BOX_IN_A_NEW_STATE)], not_said),
             ([None, Some(BOX_UNREACHABLE)], none_will_do),
             ([None, Some(NOBODY)], none_will_do),
+            ([Some(BOX_LISTED_TWICE); 2], no_system),
             // One that connected meanwhile is asked too.
             (
                 [Some(BOX_NOT_FAR), Some(FAR_NOT_BOX)],

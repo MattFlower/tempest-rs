@@ -5941,11 +5941,11 @@ esac
         let script = r#"#!/bin/sh
 case "$*" in
 "repo view "*) echo '{"squashMergeAllowed":true}' ;;
-"pr merge "*) : > 'MERGED' ;;
+"pr merge "*) : > "$(dirname "$0")/merged-34" ;;
 *) exit 1 ;;
 esac
 "#;
-        write_executable(&gh, &script.replace("MERGED", &merged.to_string_lossy()));
+        write_executable(&gh, script);
         let url = "https://github.com/o/r/pull/34";
         let start = |core: &mut super::AppCore, cx: &mut gpui_kit::Context<super::AppCore>| {
             core.pr_watch.entry(url).merge_when_ready = true;

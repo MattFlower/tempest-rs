@@ -383,12 +383,13 @@ mod tests {
     /// socket tunnel) with no port forwards, and the link on the host is
     /// made in a private directory; git there is given its path. When
     /// herdr-core cannot be asked which hosts are connected the forward
-    /// stops; a start given up on leaves nothing running; turned off, git
-    /// there is no longer given the path.
+    /// stops, and what it said over a connection that has closed since does
+    /// not start it; a start given up on leaves nothing running; turned off,
+    /// git there is no longer given the path.
     #[gpui_kit::test]
     fn forwarding_the_agent_starts_ssh_and_gives_git_the_socket(cx: &mut gpui_kit::TestAppContext) {
         use super::super::host_repos::HcRunner;
-        use super::super::test_support::{app_on_repo, eventually};
+        use super::super::test_support::{app_on_repo, core_that_hung_up, eventually};
         use crate::host_fs::test_support::ScratchHost;
         use tempest_core::host_worktrees::HostRunner as _;
 
@@ -508,6 +509,25 @@ mod tests {
         });
         verified(cx, true);
         eventually(cx, "the agent is forwarded again", active);
+
+        // herdr-core said that the host is connected, and its connection closed
+        // before that was handled: nothing is started.
+        verified(cx, false);
+        eventually(cx, "the forward stops", |_| tracker.active_count() == 0);
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                let mut looked = |host: SessionHost| {
+                    core.host = Some(host);
+                    core.take_polled_machines(core.host_generation, Ok(machines.clone()), cx);
+                    core.supervise_agent_forwards(cx);
+                    core.agent_forward_status("box").cloned()
+                };
+                assert_eq!(looked(core_that_hung_up()), None);
+                // Over a connection that is still up, it is.
+                assert_eq!(looked(session.clone()), Some(AgentForwardStatus::Starting));
+            })
+        });
+        eventually(cx, "the agent is forwarded once more", active);
 
         // Turned off while a start is under way: nothing is left running.
         verified(cx, false);

@@ -39,7 +39,7 @@ use tempest_core::placement::{
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
-use tempest_term::hosted::OpenSpec;
+use tempest_term::hosted::{OpenSpec, SessionHost};
 use tempest_term::{TermSize, TerminalEvent};
 
 use super::agents;
@@ -379,16 +379,20 @@ impl AppCore {
     /// Take what herdr-core said when asked for its machines over the connection
     /// that was `generation` (`host_generation`). It counts for nothing once that
     /// one is given up, even if it is still open: it would bring back what
-    /// [`Self::forget_machines_answer`] did away with. Returns whether there is
-    /// an answer to go by.
+    /// [`Self::forget_machines_answer`] did away with. Nor once that one has
+    /// closed, which can be before `session_host_lost` hears of it. Returns
+    /// whether there is an answer to go by.
     pub(super) fn take_machines_answer(
         &mut self,
         generation: u64,
         answer: Result<Vec<Machine>, tempest_hc::HcError>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let is_current = !self.reconnecting
+            && self.host_generation == generation
+            && self.host.as_ref().is_some_and(SessionHost::is_connected);
         match answer {
-            Ok(machines) if !self.reconnecting && self.host_generation == generation => {
+            Ok(machines) if is_current => {
                 self.apply_machines_update(machines, cx);
                 true
             }

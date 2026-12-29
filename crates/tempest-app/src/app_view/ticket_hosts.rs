@@ -44,7 +44,7 @@ use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::AgentKind;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::windows::needs_git;
-use tempest_hc::{HcClient, HcError};
+use tempest_hc::{HcClient, HcError, Machine};
 
 /// Why a ticket waits when herdr-core did not list the hosts, or not so that
 /// this version can read it.
@@ -95,6 +95,10 @@ pub(super) type RunnerOn = Box<dyn Fn(&str) -> Box<dyn HostRunner> + Send>;
 
 /// Which machine a name leads to: its target, and its core's own id.
 pub(super) type Identity = (String, String);
+
+fn identity_of(machine: &Machine) -> Identity {
+    (machine.target.clone(), machine.id.clone())
+}
 
 /// A clone made on a host, and the machine its name led to then.
 pub(super) struct MadeClone {
@@ -319,8 +323,19 @@ impl TicketHosts {
     /// The machine a name leads to now, if it leads to one; `Err` if
     /// herdr-core did not say.
     fn identity(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, HcError> {
-        let listed = client.machine_list()?;
-        Ok(listed.named(name)?.map(|machine| (machine.target.clone(), machine.id.clone())))
+        Ok(client.machine_list()?.named(name)?.map(identity_of))
+    }
+
+    /// The machine a host's name leads to now, if that is connected; `Err` says
+    /// why this is not known. Such a host is not to be asked anything, as it may
+    /// be out of reach (as in [`candidates_in`]).
+    fn connected(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, &'static str> {
+        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
+        let Some(machine) = listed.named(name).map_err(|_| HOSTS_NOT_LISTED)? else {
+            return Ok(None);
+        };
+        let is_connected = machine.connection().ok_or(HOSTS_NOT_LISTED)?;
+        Ok(is_connected.then(|| identity_of(machine)))
     }
 
     /// Count worktrees with a launch on record as kept, each given with whether
@@ -561,11 +576,11 @@ impl TicketHosts {
         let (candidates, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
         let mut not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
         for machine in candidates {
-            let now = match self.identity(client, &machine) {
+            let now = match self.connected(client, &machine) {
                 Ok(Some(now)) => now,
                 Ok(None) => continue,
-                Err(_) => {
-                    not_listed = Some(HOSTS_NOT_LISTED.to_owned());
+                Err(why) => {
+                    not_listed = Some(why.to_owned());
                     continue;
                 }
             };

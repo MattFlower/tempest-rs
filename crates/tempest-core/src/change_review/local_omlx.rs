@@ -26,6 +26,8 @@ use std::fmt::Write as _;
 use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -39,6 +41,7 @@ pub const CHECK_PER_CALL_OUTPUT_CHARS: usize = 8_000;
 pub const CHECK_PER_ROUND_OUTPUT_CHARS: usize = 24_000;
 
 pub const HARM_REASONING_EFFORT: &str = "off";
+pub const HARM_THINKING_BUDGET: u32 = 0;
 pub const HARM_TEMPERATURE: f64 = 0.0;
 
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,12 +77,23 @@ pub struct LocalHarmAnswer {
     pub because: String,
 }
 
+/// Strictly validated re-review standing answer returned by local oMLX.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalStandingAnswer {
+    pub key: String,
+    pub standing: String,
+    pub quote: String,
+    pub source: String,
+    pub why: String,
+}
+
 /// Resolved loopback oMLX client for local Change Review stages.
 #[derive(Clone, Debug)]
 pub struct LocalOmlxClient {
     endpoint: String,
     model: String,
     api_key: Option<String>,
+    lock_dir: Option<PathBuf>,
 }
 
 impl LocalOmlxClient {
@@ -95,7 +109,43 @@ impl LocalOmlxClient {
         let api_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
-        Ok(Self { endpoint, model, api_key })
+        Ok(Self { endpoint, model, api_key, lock_dir: None })
+    }
+
+    /// Configure a directory for cross-process advisory lock files enforcing
+    /// `concurrency = 1` across simultaneous reviews targeting this endpoint.
+    pub fn with_lock_dir(mut self, dir: PathBuf) -> Self {
+        self.lock_dir = Some(dir);
+        self
+    }
+
+    fn with_endpoint_lock<T>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let mem_mutex = endpoint_mutex(&self.endpoint);
+        let _mem_guard = loop {
+            if is_cancelled() {
+                return Err("Review cancelled.".to_owned());
+            }
+            match mem_mutex.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let _file_guard = match self.lock_dir.as_deref() {
+            Some(dir) => Some(acquire_endpoint_file_lock(dir, &self.endpoint, cancel)?),
+            None => None,
+        };
+        if is_cancelled() {
+            return Err("Review cancelled.".to_owned());
+        }
+        f()
     }
 
     pub fn endpoint(&self) -> &str {
@@ -204,9 +254,18 @@ impl LocalOmlxClient {
         initial_prompt: &str,
         expected_keys: &[String],
         is_rereview: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<HashMap<String, LocalCheckAnswer>, String> {
-        self.run_check_batch_inner(tools_exec, initial_prompt, expected_keys, is_rereview)
-            .map_err(|e| self.redact(&e))
+        self.with_endpoint_lock(cancel, || {
+            self.run_check_batch_inner(
+                tools_exec,
+                initial_prompt,
+                expected_keys,
+                is_rereview,
+                cancel,
+            )
+        })
+        .map_err(|e| self.redact(&e))
     }
 
     fn run_check_batch_inner(
@@ -215,19 +274,75 @@ impl LocalOmlxClient {
         initial_prompt: &str,
         expected_keys: &[String],
         is_rereview: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<HashMap<String, LocalCheckAnswer>, String> {
         if expected_keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let tool_defs = check_tool_definitions(tools_exec.has_reviewed());
+        let messages = self.run_tool_loop(tools_exec, initial_prompt, cancel)?;
+        let content = self.run_synthesis_turn(
+            messages,
+            &synthesis_user_message(expected_keys, is_rereview),
+            check_response_format(expected_keys, is_rereview),
+            "Stage::Check",
+            cancel,
+        )?;
+        validate_check_response(&content, expected_keys, is_rereview)
+    }
 
+    /// Run one re-review standing-finding check batch sequentially on local oMLX
+    /// using bounded read-only `base/`/`reviewed/`/`head/` tools, fixed-key JSON
+    /// Schema, and an explicit `role: "user"` synthesis message.
+    pub fn run_standing_batch(
+        &self,
+        tools_exec: &LocalSnapshotTools,
+        initial_prompt: &str,
+        expected_keys: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocalStandingAnswer>, String> {
+        self.with_endpoint_lock(cancel, || {
+            self.run_standing_batch_inner(tools_exec, initial_prompt, expected_keys, cancel)
+        })
+        .map_err(|e| self.redact(&e))
+    }
+
+    fn run_standing_batch_inner(
+        &self,
+        tools_exec: &LocalSnapshotTools,
+        initial_prompt: &str,
+        expected_keys: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<LocalStandingAnswer>, String> {
+        if expected_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let messages = self.run_tool_loop(tools_exec, initial_prompt, cancel)?;
+        let content = self.run_synthesis_turn(
+            messages,
+            &standing_synthesis_user_message(expected_keys),
+            standing_response_format(expected_keys),
+            "standing check",
+            cancel,
+        )?;
+        validate_standing_response(&content, expected_keys)
+    }
+
+    fn run_tool_loop(
+        &self,
+        tools_exec: &LocalSnapshotTools,
+        initial_prompt: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Value>, String> {
+        let tool_defs = check_tool_definitions(tools_exec.has_reviewed());
         let mut messages = vec![json!({
             "role": "user",
             "content": initial_prompt,
         })];
 
-        let mut used_tools = false;
         for _turn in 0..CHECK_MAX_TOOL_TURNS {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err("Review cancelled.".to_owned());
+            }
             let payload = json!({
                 "model": self.model,
                 "messages": messages,
@@ -242,7 +357,6 @@ impl LocalOmlxClient {
             let assistant = extract_assistant_turn(&reply)?;
 
             if !assistant.tool_calls.is_empty() {
-                used_tools = true;
                 messages.push(assistant.raw_message);
                 const SKIP_BUDGET_MSG: &str = "Tool call skipped: per-round output budget reached.";
                 const SKIP_MAX_CALLS_MSG: &str =
@@ -275,26 +389,31 @@ impl LocalOmlxClient {
                 continue;
             }
 
-            // No tool calls emitted. If no tools were called yet or the model
-            // already produced a complete, strictly valid JSON answer, accept it.
-            if !used_tools
-                && let Some(content) = assistant.content.as_deref()
-                && let Ok(parsed) = validate_check_response(content, expected_keys, is_rereview)
-            {
-                return Ok(parsed);
-            }
             if assistant.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                 messages.push(assistant.raw_message);
             }
             break;
         }
+        Ok(messages)
+    }
 
-        // Always append an explicit `role: "user"` synthesis message before
-        // requesting fixed-key JSON (critical after `role: "tool"` turns so
-        // Splash does not collapse to `{"findings":[]}`).
+    /// Always run a dedicated final synthesis turn with an explicit `role: "user"`
+    /// message, `CHECK_FINAL_THINKING_BUDGET` (`4096`), fixed-key JSON Schema,
+    /// and no tool definitions—even when the model emitted no tool calls on turn 0.
+    fn run_synthesis_turn(
+        &self,
+        mut messages: Vec<Value>,
+        synthesis_prompt: &str,
+        response_format: Value,
+        stage_label: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Review cancelled.".to_owned());
+        }
         messages.push(json!({
             "role": "user",
-            "content": synthesis_user_message(expected_keys, is_rereview),
+            "content": synthesis_prompt,
         }));
 
         let final_payload = json!({
@@ -303,28 +422,28 @@ impl LocalOmlxClient {
             "temperature": 0.0,
             "reasoning_effort": CHECK_REASONING_EFFORT,
             "thinking_budget": CHECK_FINAL_THINKING_BUDGET,
-            "response_format": check_response_format(expected_keys, is_rereview),
+            "response_format": response_format,
             "max_tokens": 4096,
         });
         let final_reply =
             self.post_json("/v1/chat/completions", &final_payload, COMPLETION_TIMEOUT)?;
         let final_turn = extract_assistant_turn(&final_reply)?;
-        let content = final_turn
+        final_turn
             .content
-            .as_deref()
-            .ok_or_else(|| "Local oMLX returned an empty Stage::Check reply.".to_owned())?;
-        validate_check_response(content, expected_keys, is_rereview)
+            .ok_or_else(|| format!("Local oMLX returned an empty {stage_label} reply."))
     }
 
     /// Run one `Stage::Harm` batch directly on local oMLX with
-    /// `reasoning_effort = "off"`, `temperature = 0.0`, and fixed-key JSON
-    /// Schema, followed by independent validation.
+    /// `reasoning_effort = "off"`, `thinking_budget = 0`, `temperature = 0.0`,
+    /// and fixed-key JSON Schema, followed by independent validation.
     pub fn run_harm_batch(
         &self,
         prompt_text: &str,
         expected_keys: &[String],
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocalHarmAnswer>, String> {
-        self.run_harm_batch_inner(prompt_text, expected_keys).map_err(|e| self.redact(&e))
+        self.with_endpoint_lock(cancel, || self.run_harm_batch_inner(prompt_text, expected_keys))
+            .map_err(|e| self.redact(&e))
     }
 
     fn run_harm_batch_inner(
@@ -345,6 +464,7 @@ impl LocalOmlxClient {
             ],
             "temperature": HARM_TEMPERATURE,
             "reasoning_effort": HARM_REASONING_EFFORT,
+            "thinking_budget": HARM_THINKING_BUDGET,
             "response_format": harm_response_format(expected_keys),
             "max_tokens": 2048,
         });
@@ -356,6 +476,72 @@ impl LocalOmlxClient {
             .ok_or_else(|| "Local oMLX returned an empty Stage::Harm reply.".to_owned())?;
         validate_harm_response(content, expected_keys)
     }
+}
+
+/// Process-wide per-endpoint mutex ensuring `concurrency = 1` across threads
+/// targeting the same local oMLX server.
+fn endpoint_mutex(endpoint: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(endpoint.to_owned()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
+/// Cross-process advisory lock file enforcing `concurrency = 1` across
+/// simultaneous reviews (e.g. app auto-review + CLI review) targeting the same
+/// local oMLX endpoint. Fails closed if the lock file cannot be created/locked,
+/// and observes `cancel` while waiting so cancelled reviews do not run.
+#[cfg(unix)]
+fn acquire_endpoint_file_lock(
+    lock_dir: &Path,
+    endpoint: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::create_dir_all(lock_dir)
+        .map_err(|e| format!("Failed to create local oMLX lock directory: {e}"))?;
+    let slug: String =
+        endpoint.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let lock_path = lock_dir.join(format!("omlx-{slug}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed to open local oMLX lock file: {e}"))?;
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Review cancelled.".to_owned());
+        }
+        // SAFETY: `file` holds a live file descriptor to the advisory lock file.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        return Err(format!("Failed to acquire local oMLX endpoint lock: {err}"));
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_endpoint_file_lock(
+    _lock_dir: &Path,
+    _endpoint: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("Review cancelled.".to_owned());
+    }
+    Ok(())
 }
 
 /// Decode `\uXXXX` and `\/` JSON escape sequences in a string so secret
@@ -663,6 +849,55 @@ pub fn check_response_format(expected_keys: &[String], is_rereview: bool) -> Val
     })
 }
 
+/// Explicit `role: "user"` synthesis message appended after tool turns before
+/// requesting fixed-key JSON output for re-review standing checks.
+pub fn standing_synthesis_user_message(expected_keys: &[String]) -> String {
+    format!(
+        "You now have all the tool results you need. Do not call any more tools. Synthesize your final standing verdict and return one JSON object matching the required schema with exactly one entry for each expected finding key: [{}].",
+        expected_keys.join(", ")
+    )
+}
+
+/// Fixed-key JSON Schema for re-review standing checks
+/// (`minItems = maxItems = expected_keys.len()`, `"key": {"enum": expected_keys}`).
+pub fn standing_response_format(expected_keys: &[String]) -> Value {
+    let count = expected_keys.len();
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "change_review_standing",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["findings"],
+                "properties": {
+                    "findings": {
+                        "type": "array",
+                        "minItems": count,
+                        "maxItems": count,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["key", "standing", "quote", "source", "why"],
+                            "properties": {
+                                "key": { "type": "string", "enum": expected_keys },
+                                "standing": {
+                                    "type": "string",
+                                    "enum": ["resolved", "still_present", "cannot_tell"]
+                                },
+                                "quote": { "type": "string" },
+                                "source": { "type": "string" },
+                                "why": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Fixed-key JSON Schema for `Stage::Harm` (`minItems = maxItems = expected_keys.len()`,
 /// `"key": {"enum": expected_keys}`).
 pub fn harm_response_format(expected_keys: &[String]) -> Value {
@@ -774,63 +1009,108 @@ fn extract_json_object(raw: &str) -> Result<String, String> {
     prose_fallback.ok_or_else(|| "Reply does not contain a valid JSON object.".to_owned())
 }
 
+fn extract_strict_findings_array<'a>(
+    value: &'a Value,
+    stage: &str,
+) -> Result<&'a Vec<Value>, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("Local {stage} reply root must be a JSON object."))?;
+    for key in obj.keys() {
+        if key != "findings" {
+            return Err(format!(
+                "Local {stage} reply contains unexpected top-level field '{key}'."
+            ));
+        }
+    }
+    obj.get("findings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("Local {stage} reply has no 'findings' array."))
+}
+
+fn reject_unknown_fields(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    stage: &str,
+    key: &str,
+) -> Result<(), String> {
+    for field in obj.keys() {
+        if !allowed.contains(&field.as_str()) {
+            return Err(format!("Local {stage} returned unexpected field '{field}' for {key}."));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a local `Stage::Check` JSON reply independently of schema
-/// enforcement: exact key coverage, no duplicate/unknown keys, strict enums.
+/// enforcement: exact top-level/item keys (`additionalProperties: false`),
+/// required `hand_off`, exact key coverage (no trimming/case-folding), and
+/// exact enum strings.
 pub fn validate_check_response(
     raw: &str,
     expected_keys: &[String],
     is_rereview: bool,
 ) -> Result<HashMap<String, LocalCheckAnswer>, String> {
+    const BASE_ALLOWED: &[&str] =
+        &["key", "holds", "cause", "intent", "quote", "source", "hand_off", "why"];
+    const REREVIEW_ALLOWED: &[&str] = &[
+        "key",
+        "holds",
+        "cause",
+        "intent",
+        "quote",
+        "source",
+        "hand_off",
+        "why",
+        "since_review",
+        "reviewed_quote",
+        "reviewed_source",
+    ];
+    let allowed = if is_rereview { REREVIEW_ALLOWED } else { BASE_ALLOWED };
+
     let json_text = extract_json_object(raw)?;
     let value: Value = serde_json::from_str(&json_text)
         .map_err(|e| format!("Local Stage::Check reply is not valid JSON: {e}"))?;
-    let findings = value
-        .get("findings")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Local Stage::Check reply has no 'findings' array.".to_owned())?;
+    let findings = extract_strict_findings_array(&value, "Stage::Check")?;
 
-    let expected: HashSet<String> = expected_keys.iter().map(|k| k.trim().to_uppercase()).collect();
+    let expected: HashSet<&str> = expected_keys.iter().map(String::as_str).collect();
     let mut out = HashMap::with_capacity(expected.len());
 
     for item in findings {
         let obj = item
             .as_object()
             .ok_or_else(|| "Local Stage::Check finding entry is not an object.".to_owned())?;
-        let key = require_str(obj, "key")?.trim().to_uppercase();
-        if !expected.contains(&key) {
+        let key = require_str(obj, "key")?;
+        if !expected.contains(key) {
             return Err(format!("Local Stage::Check returned unexpected key '{key}'."));
         }
-        if out.contains_key(&key) {
+        if out.contains_key(key) {
             return Err(format!("Local Stage::Check returned duplicate key '{key}'."));
         }
-        let holds = match require_str(obj, "holds")?.trim() {
+        reject_unknown_fields(obj, allowed, "Stage::Check", key)?;
+
+        let holds = match require_str(obj, "holds")? {
             v @ ("yes" | "no" | "unsure") => v.to_owned(),
             other => return Err(format!("Invalid holds enum '{other}' for {key}.")),
         };
-        let cause = match require_str(obj, "cause")?.trim() {
+        let cause = match require_str(obj, "cause")? {
             v @ ("change" | "new_path" | "before" | "unclear") => v.to_owned(),
             other => return Err(format!("Invalid cause enum '{other}' for {key}.")),
         };
-        let intent = match require_str(obj, "intent")?.trim() {
+        let intent = match require_str(obj, "intent")? {
             v @ ("stated" | "none" | "required_otherwise") => v.to_owned(),
             other => return Err(format!("Invalid intent enum '{other}' for {key}.")),
         };
+        let hand_off = require_str(obj, "hand_off")?;
+        if !matches!(hand_off, "fix" | "ask" | "drop") {
+            return Err(format!("Invalid hand_off enum '{hand_off}' for {key}."));
+        }
         let quote = require_str(obj, "quote")?.to_owned();
         let source = require_str(obj, "source")?.to_owned();
         let why = require_str(obj, "why")?.to_owned();
 
-        // Validate hand_off enum if present (even though `decide::settle` ignores it).
-        if let Some(hand_off) = obj.get("hand_off") {
-            let hand_off = hand_off
-                .as_str()
-                .ok_or_else(|| format!("Field 'hand_off' must be a string for {key}."))?;
-            if !matches!(hand_off.trim(), "fix" | "ask" | "drop") {
-                return Err(format!("Invalid hand_off enum '{hand_off}' for {key}."));
-            }
-        }
-
         let (since_review, reviewed_quote, reviewed_source) = if is_rereview {
-            let since = match require_str(obj, "since_review")?.trim() {
+            let since = match require_str(obj, "since_review")? {
                 v @ ("edit" | "there_before") => Some(v.to_owned()),
                 other => return Err(format!("Invalid since_review enum '{other}' for {key}.")),
             };
@@ -844,7 +1124,7 @@ pub fn validate_check_response(
         };
 
         out.insert(
-            key,
+            key.to_owned(),
             LocalCheckAnswer {
                 holds,
                 cause,
@@ -861,7 +1141,7 @@ pub fn validate_check_response(
 
     if out.len() != expected.len() {
         let mut missing: Vec<&str> =
-            expected.iter().filter(|k| !out.contains_key(k.as_str())).map(String::as_str).collect();
+            expected.iter().copied().filter(|k| !out.contains_key(*k)).collect();
         missing.sort_unstable();
         return Err(format!(
             "Local Stage::Check omitted expected finding key(s): {}.",
@@ -872,51 +1152,103 @@ pub fn validate_check_response(
     Ok(out)
 }
 
+/// Validate a local re-review standing JSON reply independently of schema
+/// enforcement: exact top-level/item keys, exact key coverage, strict enums.
+pub fn validate_standing_response(
+    raw: &str,
+    expected_keys: &[String],
+) -> Result<Vec<LocalStandingAnswer>, String> {
+    const ALLOWED: &[&str] = &["key", "standing", "quote", "source", "why"];
+
+    let json_text = extract_json_object(raw)?;
+    let value: Value = serde_json::from_str(&json_text)
+        .map_err(|e| format!("Local standing check reply is not valid JSON: {e}"))?;
+    let findings = extract_strict_findings_array(&value, "standing check")?;
+
+    let expected: HashSet<&str> = expected_keys.iter().map(String::as_str).collect();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(expected.len());
+    let mut out = Vec::with_capacity(expected.len());
+
+    for item in findings {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "Local standing check finding entry is not an object.".to_owned())?;
+        let key = require_str(obj, "key")?;
+        if !expected.contains(key) {
+            return Err(format!("Local standing check returned unexpected key '{key}'."));
+        }
+        if !seen.insert(key) {
+            return Err(format!("Local standing check returned duplicate key '{key}'."));
+        }
+        reject_unknown_fields(obj, ALLOWED, "standing check", key)?;
+        let standing = match require_str(obj, "standing")? {
+            v @ ("resolved" | "still_present" | "cannot_tell") => v.to_owned(),
+            other => return Err(format!("Invalid standing enum '{other}' for {key}.")),
+        };
+        let quote = require_str(obj, "quote")?.to_owned();
+        let source = require_str(obj, "source")?.to_owned();
+        let why = require_str(obj, "why")?.to_owned();
+        out.push(LocalStandingAnswer { key: key.to_owned(), standing, quote, source, why });
+    }
+
+    if seen.len() != expected.len() {
+        let mut missing: Vec<&str> =
+            expected.iter().copied().filter(|k| !seen.contains(*k)).collect();
+        missing.sort_unstable();
+        return Err(format!(
+            "Local standing check omitted expected finding key(s): {}.",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(out)
+}
+
 /// Validate a local `Stage::Harm` JSON reply independently of schema
-/// enforcement: exact key coverage, no duplicate/unknown keys, strict enums.
+/// enforcement: exact top-level/item keys (`additionalProperties: false`),
+/// exact key coverage (no trimming/case-folding), and exact enum strings.
 pub fn validate_harm_response(
     raw: &str,
     expected_keys: &[String],
 ) -> Result<Vec<LocalHarmAnswer>, String> {
+    const ALLOWED: &[&str] = &["key", "harm", "reach", "because"];
+
     let json_text = extract_json_object(raw)?;
     let value: Value = serde_json::from_str(&json_text)
         .map_err(|e| format!("Local Stage::Harm reply is not valid JSON: {e}"))?;
-    let findings = value
-        .get("findings")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Local Stage::Harm reply has no 'findings' array.".to_owned())?;
+    let findings = extract_strict_findings_array(&value, "Stage::Harm")?;
 
-    let expected: HashSet<String> = expected_keys.iter().map(|k| k.trim().to_uppercase()).collect();
-    let mut seen: HashSet<String> = HashSet::with_capacity(expected.len());
+    let expected: HashSet<&str> = expected_keys.iter().map(String::as_str).collect();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(expected.len());
     let mut out = Vec::with_capacity(expected.len());
 
     for item in findings {
         let obj = item
             .as_object()
             .ok_or_else(|| "Local Stage::Harm finding entry is not an object.".to_owned())?;
-        let raw_key = require_str(obj, "key")?.trim();
-        let upper = raw_key.to_uppercase();
-        if !expected.contains(&upper) {
-            return Err(format!("Local Stage::Harm returned unexpected key '{raw_key}'."));
+        let key = require_str(obj, "key")?;
+        if !expected.contains(key) {
+            return Err(format!("Local Stage::Harm returned unexpected key '{key}'."));
         }
-        if !seen.insert(upper) {
-            return Err(format!("Local Stage::Harm returned duplicate key '{raw_key}'."));
+        if !seen.insert(key) {
+            return Err(format!("Local Stage::Harm returned duplicate key '{key}'."));
         }
-        let harm = match require_str(obj, "harm")?.trim() {
+        reject_unknown_fields(obj, ALLOWED, "Stage::Harm", key)?;
+        let harm = match require_str(obj, "harm")? {
             v @ ("serious" | "limited") => v.to_owned(),
-            other => return Err(format!("Invalid harm enum '{other}' for {raw_key}.")),
+            other => return Err(format!("Invalid harm enum '{other}' for {key}.")),
         };
-        let reach = require_str(obj, "reach")?.trim();
+        let reach = require_str(obj, "reach")?;
         if !matches!(reach, "ordinary" | "unusual" | "deliberate") {
-            return Err(format!("Invalid reach enum '{reach}' for {raw_key}."));
+            return Err(format!("Invalid reach enum '{reach}' for {key}."));
         }
         let because = require_str(obj, "because")?.to_owned();
-        out.push(LocalHarmAnswer { key: raw_key.to_owned(), harm, because });
+        out.push(LocalHarmAnswer { key: key.to_owned(), harm, because });
     }
 
     if seen.len() != expected.len() {
         let mut missing: Vec<&str> =
-            expected.iter().filter(|k| !seen.contains(k.as_str())).map(String::as_str).collect();
+            expected.iter().copied().filter(|k| !seen.contains(*k)).collect();
         missing.sort_unstable();
         return Err(format!(
             "Local Stage::Harm omitted expected finding key(s): {}.",
@@ -1400,6 +1732,22 @@ impl LocalSnapshotTools {
         let text = match side {
             SnapshotSide::Head => {
                 let target = self.resolve_head_path(&rel)?;
+                let canonical_rel = self.canonical_rel_path(&target)?;
+                if !self.is_tracked_in_head(&rel)?
+                    || (canonical_rel != rel && !self.is_tracked_in_head(&canonical_rel)?)
+                {
+                    return Err(format!("Access denied: '{rel}' is not tracked by git in head/."));
+                }
+                let check_paths = if canonical_rel != rel {
+                    vec![rel.clone(), canonical_rel]
+                } else {
+                    vec![rel.clone()]
+                };
+                if !self.clean_filtered_paths(&check_paths).is_empty() {
+                    return Err(format!(
+                        "Access denied: '{rel}' uses a Git clean filter; working-copy contents are not exposed."
+                    ));
+                }
                 let meta = std::fs::metadata(&target)
                     .map_err(|e| format!("Could not stat '{rel}': {e}"))?;
                 if !meta.is_file() {
@@ -1496,10 +1844,8 @@ impl LocalSnapshotTools {
                 (paths, false)
             }
             SnapshotSide::Head => {
-                let root = self.resolve_head_path(&rel)?;
-                let mut found = Vec::new();
-                let truncated = self.walk_head_files(&root, &rel, &mut found);
-                (found, truncated)
+                let _root = self.resolve_head_path(&rel)?;
+                self.tracked_head_files(&rel)?
             }
         };
 
@@ -1550,7 +1896,7 @@ impl LocalSnapshotTools {
         let regex = regex::RegexBuilder::new(pattern).size_limit(1 << 20).build().ok();
         let side_label = side.label();
 
-        let (matches, truncated, skipped_oversized, scanned) = match side {
+        let (matches, truncated, skipped_oversized, skipped_filtered, scanned) = match side {
             SnapshotSide::Base | SnapshotSide::Reviewed => {
                 let rev = self.git_rev_for_side(side)?;
                 let all_entries = self.git_ls_tree_entries(rev, &rel, true)?;
@@ -1602,28 +1948,59 @@ impl LocalSnapshotTools {
                         );
                     }
                 }
-                (matches, truncated, skipped_oversized, scanned)
+                (matches, truncated, skipped_oversized, 0usize, scanned)
             }
             SnapshotSide::Head => {
                 let root = self.resolve_head_path(&rel)?;
-                let mut files = Vec::new();
-                let truncated = if root.is_file() {
-                    if let Ok(r) = root.strip_prefix(&self.canonical_root) {
-                        files.push(r.to_string_lossy().into_owned());
+                let (mut files, truncated) = if root.is_file() {
+                    let canonical_rel = self.canonical_rel_path(&root)?;
+                    if !self.is_tracked_in_head(&rel)?
+                        || (canonical_rel != rel && !self.is_tracked_in_head(&canonical_rel)?)
+                    {
+                        return Err(format!(
+                            "Access denied: '{rel}' is not tracked by git in head/."
+                        ));
                     }
-                    false
+                    (vec![rel.clone()], false)
                 } else {
-                    self.walk_head_files(&root, &rel, &mut files)
+                    self.tracked_head_files(&rel)?
                 };
                 files.sort();
+                // Resolve canonical targets so tracked symlinks cannot bypass
+                // tracked-only or clean-filter checks (F2 / F10).
+                let mut resolved_entries: Vec<(String, PathBuf, String)> =
+                    Vec::with_capacity(files.len());
+                let mut attr_candidates: Vec<String> = Vec::with_capacity(files.len());
+                let mut seen_attr: HashSet<String> = HashSet::with_capacity(files.len());
+                for rel_file in files {
+                    let Ok(abs) = self.resolve_head_path(&rel_file) else { continue };
+                    let Ok(canon_rel) = self.canonical_rel_path(&abs) else { continue };
+                    if canon_rel != rel_file
+                        && !self.is_tracked_in_head(&canon_rel).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if seen_attr.insert(rel_file.clone()) {
+                        attr_candidates.push(rel_file.clone());
+                    }
+                    if canon_rel != rel_file && seen_attr.insert(canon_rel.clone()) {
+                        attr_candidates.push(canon_rel.clone());
+                    }
+                    resolved_entries.push((rel_file, abs, canon_rel));
+                }
+                let filtered = self.clean_filtered_paths(&attr_candidates);
                 let mut matches = Vec::new();
                 let mut skipped_oversized = 0usize;
+                let mut skipped_filtered = 0usize;
                 let mut scanned = 0usize;
-                for rel_file in files {
+                for (rel_file, abs, canon_rel) in resolved_entries {
                     if matches.len() >= cap {
                         break;
                     }
-                    let Ok(abs) = self.resolve_head_path(&rel_file) else { continue };
+                    if filtered.contains(&rel_file) || filtered.contains(&canon_rel) {
+                        skipped_filtered += 1;
+                        continue;
+                    }
                     let Ok(meta) = std::fs::metadata(&abs) else { continue };
                     if !meta.is_file() {
                         continue;
@@ -1648,22 +2025,25 @@ impl LocalSnapshotTools {
                         &mut matches,
                     );
                 }
-                (matches, truncated, skipped_oversized, scanned)
+                (matches, truncated, skipped_oversized, skipped_filtered, scanned)
             }
         };
 
-        let incomplete_note = match (truncated, skipped_oversized) {
-            (true, 0) => Some(format!(
+        let mut note_parts = Vec::new();
+        if truncated {
+            note_parts.push(format!(
                 "search truncated after {scanned} files; narrow 'path' to inspect remaining files"
-            )),
-            (false, n @ 1..) => {
-                Some(format!("skipped {n} file(s) larger than {MAX_GREP_FILE_BYTES} bytes"))
-            }
-            (true, n) => Some(format!(
-                "search truncated after {scanned} files and skipped {n} file(s) larger than {MAX_GREP_FILE_BYTES} bytes; narrow 'path' to inspect remaining files"
-            )),
-            (false, 0) => None,
-        };
+            ));
+        }
+        if skipped_oversized > 0 {
+            note_parts.push(format!(
+                "skipped {skipped_oversized} file(s) larger than {MAX_GREP_FILE_BYTES} bytes"
+            ));
+        }
+        if skipped_filtered > 0 {
+            note_parts.push(format!("skipped {skipped_filtered} clean-filtered file(s)"));
+        }
+        let incomplete_note = (!note_parts.is_empty()).then(|| note_parts.join("; "));
 
         if matches.is_empty() {
             match incomplete_note {
@@ -1685,6 +2065,35 @@ impl LocalSnapshotTools {
 
     pub fn diff_file(&self, raw_path: &str, from: SnapshotSide) -> Result<String, String> {
         let (_, rel) = Self::parse_side_and_path(Some(raw_path), None, false)?;
+        // Refuse plain directories (while still allowing Git submodules and
+        // tracked symlinks whose target is a directory, since Git diffs their
+        // single entry/blob rather than expanding directory contents), and
+        // refuse clean-filtered files fail-closed so unredacted working-copy
+        // changes cannot bypass read_file's clean-filter exclusion (F1/F2/F6).
+        let raw_head_path = self.canonical_root.join(&rel);
+        let is_symlink = std::fs::symlink_metadata(&raw_head_path)
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if let Ok(target) = self.resolve_head_path(&rel) {
+            if !is_symlink && target.is_dir() && !self.is_submodule_in_head(&rel) {
+                return Err(format!(
+                    "'{rel}' is a directory; diff_file expects a single file path."
+                ));
+            }
+            if !target.is_dir()
+                && let Ok(canon_rel) = self.canonical_rel_path(&target)
+                && canon_rel != rel
+                && self.clean_filtered_paths(std::slice::from_ref(&canon_rel)).contains(&canon_rel)
+            {
+                return Err(format!(
+                    "Access denied: '{rel}' points to a Git clean-filtered file; working-copy diff is not exposed."
+                ));
+            }
+        }
+        if self.clean_filtered_paths(std::slice::from_ref(&rel)).contains(&rel) {
+            return Err(format!(
+                "Access denied: '{rel}' uses a Git clean filter; working-copy diff is not exposed."
+            ));
+        }
         let rev = match from {
             SnapshotSide::Reviewed => self.git_rev_for_side(SnapshotSide::Reviewed)?,
             SnapshotSide::Base | SnapshotSide::Head => &self.base,
@@ -1713,87 +2122,120 @@ impl LocalSnapshotTools {
         }
     }
 
-    /// Walk files under `start` inside `head/`, respecting `.gitignore` while
-    /// also including Git-tracked files that match an ignore rule (`git add -f`),
-    /// skipping `.git` and symlinks escaping `canonical_root`. Returns `true`
-    /// when the walk stopped early due to `MAX_WALK_ENTRIES`.
-    fn walk_head_files(&self, start: &Path, rel_scope: &str, out: &mut Vec<String>) -> bool {
-        let mut seen = HashSet::new();
-        let mut truncated = false;
+    /// Whether `rel` (or its canonical symlink target in `head/`) has a Git
+    /// clean/smudge `filter` attribute in `.gitattributes`. Fails closed.
+    pub fn is_clean_filtered(&self, rel: &str) -> bool {
+        let Ok(rel) = validate_relative_path(rel, false) else {
+            return true;
+        };
+        let mut candidates = vec![rel.clone()];
+        if let Ok(target) = self.resolve_head_path(&rel)
+            && let Ok(canon_rel) = self.canonical_rel_path(&target)
+            && canon_rel != rel
+        {
+            candidates.push(canon_rel);
+        }
+        !self.clean_filtered_paths(&candidates).is_empty()
+    }
 
-        // First include Git-tracked files in scope (so force-tracked ignored
-        // files are never hidden from `list_files` or `grep_code`).
+    fn canonical_rel_path(&self, canonical_abs: &Path) -> Result<String, String> {
+        let stripped = canonical_abs
+            .strip_prefix(&self.canonical_root)
+            .map_err(|_| "Access denied: path escapes the snapshot root.".to_owned())?;
+        let mut parts = Vec::new();
+        for comp in stripped.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                _ => return Err("Access denied: invalid canonical path component.".to_owned()),
+            }
+        }
+        Ok(parts.join("/"))
+    }
+
+    /// List Git-tracked files under `rel_scope` in `head/` (including
+    /// force-tracked files added with `git add -f`, while excluding untracked
+    /// and gitignored files, `.git`, and symlinks escaping `canonical_root`).
+    /// Returns `(paths, truncated)`.
+    fn tracked_head_files(&self, rel_scope: &str) -> Result<(Vec<String>, bool), String> {
         let mut ls_args = vec!["--literal-pathspecs", "ls-files", "-z"];
         if !rel_scope.is_empty() {
             ls_args.push("--");
             ls_args.push(rel_scope);
         }
-        if let Ok(raw) = self.run_git_bytes(&ls_args, None) {
-            for seg in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-                let rel = String::from_utf8_lossy(seg).into_owned();
-                if seen.len() >= MAX_WALK_ENTRIES {
-                    truncated = true;
-                    break;
-                }
-                if let Ok(abs) = self.resolve_head_path(&rel)
-                    && abs.is_file()
-                    && seen.insert(rel.clone())
-                {
-                    out.push(rel);
-                }
+        let raw = self.run_git_bytes(&ls_args, None)?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut truncated = false;
+        for seg in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let rel = String::from_utf8_lossy(seg).into_owned();
+            if seen.len() >= MAX_WALK_ENTRIES {
+                truncated = true;
+                break;
             }
-        }
-
-        let walker = ignore::WalkBuilder::new(start)
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .follow_links(false)
-            .filter_entry(|entry| !entry.file_name().to_string_lossy().eq_ignore_ascii_case(".git"))
-            .build();
-
-        for (visited, entry) in walker.flatten().enumerate() {
-            if visited >= MAX_WALK_ENTRIES {
-                return true;
-            }
-            let path = entry.path();
-            if path == start && path.is_dir() {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
-            if meta.file_type().is_symlink() {
-                let Ok(canon) = std::fs::canonicalize(path) else { continue };
-                if !canon.starts_with(&self.canonical_root) {
-                    continue;
-                }
-                if let Ok(rel) = canon.strip_prefix(&self.canonical_root)
-                    && rel.components().any(|c| {
-                        matches!(c, Component::Normal(p) if p.to_string_lossy().eq_ignore_ascii_case(".git"))
-                    })
-                {
-                    continue;
-                }
-                if canon.is_file()
-                    && let Ok(rel) = path.strip_prefix(&self.canonical_root)
-                {
-                    let rel_str = rel.to_string_lossy().into_owned();
-                    if seen.insert(rel_str.clone()) {
-                        out.push(rel_str);
-                    }
-                }
-                continue;
-            }
-            if meta.is_file()
-                && let Ok(rel) = path.strip_prefix(&self.canonical_root)
+            if let Ok(abs) = self.resolve_head_path(&rel)
+                && abs.is_file()
+                && seen.insert(rel.clone())
             {
-                let rel_str = rel.to_string_lossy().into_owned();
-                if seen.insert(rel_str.clone()) {
-                    out.push(rel_str);
+                out.push(rel);
+            }
+        }
+        Ok((out, truncated))
+    }
+
+    /// Whether `rel` is currently tracked in Git's index (`git ls-files`).
+    fn is_tracked_in_head(&self, rel: &str) -> Result<bool, String> {
+        let raw =
+            self.run_git_bytes(&["--literal-pathspecs", "ls-files", "-z", "--", rel], None)?;
+        Ok(raw.split(|&b| b == 0).any(|seg| seg == rel.as_bytes()))
+    }
+
+    /// Whether `rel` is tracked in Git's index as a gitlink/submodule (`160000`).
+    fn is_submodule_in_head(&self, rel: &str) -> bool {
+        let Ok(raw) = self
+            .run_git_bytes(&["--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel], None)
+        else {
+            return false;
+        };
+        raw.split(|&b| b == 0).filter(|seg| !seg.is_empty()).any(|record| {
+            let Some(tab) = record.iter().position(|&b| b == b'\t') else { return false };
+            let meta = std::str::from_utf8(&record[..tab]).unwrap_or_default();
+            let path = &record[tab + 1..];
+            path == rel.as_bytes() && meta.starts_with("160000 ")
+        })
+    }
+
+    /// Return the subset of `paths` that have a Git `filter` attribute set in
+    /// `.gitattributes` (clean/smudge filters). Fails CLOSED if `git check-attr`
+    /// fails so unredacted working-copy secrets are never exposed.
+    fn clean_filtered_paths(&self, paths: &[String]) -> HashSet<String> {
+        let mut out_set = HashSet::new();
+        if paths.is_empty() {
+            return out_set;
+        }
+        for chunk in paths.chunks(200) {
+            let mut args: Vec<&str> =
+                vec!["--literal-pathspecs", "check-attr", "-z", "filter", "--"];
+            args.extend(chunk.iter().map(String::as_str));
+            let Ok(stdout) = self.run_git_bytes(&args, None) else {
+                // Fail closed: treat every path in this chunk as clean-filtered.
+                out_set.extend(chunk.iter().cloned());
+                continue;
+            };
+            let mut parts = stdout.split(|&b| b == 0);
+            let _ = parts.next_back();
+            while let (Some(path_b), Some(attr_b), Some(val_b)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                let Ok(path_s) = std::str::from_utf8(path_b) else { continue };
+                let Ok(attr_s) = std::str::from_utf8(attr_b) else { continue };
+                let Ok(val_s) = std::str::from_utf8(val_b) else { continue };
+                if attr_s == "filter" && !matches!(val_s, "unspecified" | "unset") {
+                    out_set.insert(path_s.to_owned());
                 }
             }
         }
-        truncated
+        out_set
     }
 
     fn tool_read_file(&self, args: &Value) -> Result<String, String> {
@@ -2216,6 +2658,97 @@ mod tests {
         })
         .to_string();
         assert!(validate_harm_response(&bad_harm, &keys).unwrap_err().contains("harm"));
+
+        // Strict schema validation: missing hand_off, extra top-level/item keys,
+        // wrong-case or whitespace-padded keys/enums are all rejected.
+        let missing_hand_off = json!({
+            "findings": [
+                {"key": "F1", "holds": "yes", "cause": "change", "intent": "none", "quote": "", "source": "", "why": ""},
+                {"key": "F2", "holds": "no", "cause": "before", "intent": "none", "quote": "", "source": "", "hand_off": "drop", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(
+            validate_check_response(&missing_hand_off, &keys, false)
+                .unwrap_err()
+                .contains("hand_off")
+        );
+
+        let extra_top = json!({
+            "extra": true,
+            "findings": [
+                {"key": "F1", "holds": "yes", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": ""},
+                {"key": "F2", "holds": "no", "cause": "before", "intent": "none", "quote": "", "source": "", "hand_off": "drop", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_check_response(&extra_top, &keys, false).unwrap_err().contains("extra"));
+
+        let extra_item = json!({
+            "findings": [
+                {"key": "F1", "holds": "yes", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": "", "sneaky": 1},
+                {"key": "F2", "holds": "no", "cause": "before", "intent": "none", "quote": "", "source": "", "hand_off": "drop", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_check_response(&extra_item, &keys, false).unwrap_err().contains("sneaky"));
+
+        let lowercase_key = json!({
+            "findings": [
+                {"key": "f1", "holds": "yes", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": ""},
+                {"key": "F2", "holds": "no", "cause": "before", "intent": "none", "quote": "", "source": "", "hand_off": "drop", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_check_response(&lowercase_key, &keys, false).is_err());
+
+        let padded_enum = json!({
+            "findings": [
+                {"key": "F1", "holds": " yes ", "cause": "change", "intent": "none", "quote": "", "source": "", "hand_off": "fix", "why": ""},
+                {"key": "F2", "holds": "no", "cause": "before", "intent": "none", "quote": "", "source": "", "hand_off": "drop", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_check_response(&padded_enum, &keys, false).is_err());
+
+        let extra_harm = json!({
+            "findings": [
+                {"key": "F1", "harm": "serious", "reach": "ordinary", "because": "x", "extra": 1},
+                {"key": "F2", "harm": "limited", "reach": "ordinary", "because": "y"}
+            ]
+        })
+        .to_string();
+        assert!(validate_harm_response(&extra_harm, &keys).unwrap_err().contains("extra"));
+
+        let padded_harm = json!({
+            "findings": [
+                {"key": " F1 ", "harm": "serious", "reach": "ordinary", "because": "x"},
+                {"key": "F2", "harm": "limited", "reach": "ordinary", "because": "y"}
+            ]
+        })
+        .to_string();
+        assert!(validate_harm_response(&padded_harm, &keys).is_err());
+
+        // Standing response validation.
+        let valid_standing = json!({
+            "findings": [
+                {"key": "F1", "standing": "resolved", "quote": "check()", "source": "src/lib.rs:4", "why": "Fixed."},
+                {"key": "F2", "standing": "still_present", "quote": "", "source": "", "why": "Still broken."}
+            ]
+        })
+        .to_string();
+        let standings = validate_standing_response(&valid_standing, &keys).unwrap();
+        assert_eq!(standings.len(), 2);
+        assert_eq!(standings[0].standing, "resolved");
+
+        let extra_standing = json!({
+            "findings": [
+                {"key": "F1", "standing": "resolved", "quote": "", "source": "", "why": "", "bonus": 1},
+                {"key": "F2", "standing": "cannot_tell", "quote": "", "source": "", "why": ""}
+            ]
+        })
+        .to_string();
+        assert!(validate_standing_response(&extra_standing, &keys).unwrap_err().contains("bonus"));
     }
 
     #[test]
@@ -2232,10 +2765,20 @@ mod tests {
         // Modify both a[1].rs and a1.rs in head.
         std::fs::write(dir.path().join("a[1].rs"), "const BRACKET: u8 = 2;\n").unwrap();
         std::fs::write(dir.path().join("a1.rs"), "const PLAIN: u8 = 2;\n").unwrap();
-        // Late NUL byte past 8192 bytes.
+        // Late NUL byte past 8192 bytes (tracked in git).
         let mut late_nul = vec![b'a'; 8192];
         late_nul.extend_from_slice(b"\n\0\nmarker=secret_late_nul\n");
         std::fs::write(dir.path().join("late_nul.bin"), &late_nul).unwrap();
+        sh(dir.path(), "git add late_nul.bin");
+
+        // Clean-filtered file (.gitattributes) and untracked/gitignored secrets.
+        std::fs::write(dir.path().join(".gitattributes"), "secret.env filter=redact\n").unwrap();
+        std::fs::write(dir.path().join("secret.env"), "RAW_CLEAN_FILTER_SECRET=do_not_expose\n")
+            .unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "generated.rs\nignored.env\n").unwrap();
+        std::fs::write(dir.path().join("ignored.env"), "IGNORED_SECRET=hidden\n").unwrap();
+        std::fs::write(dir.path().join("untracked.txt"), "UNTRACKED_SECRET=hidden\n").unwrap();
+        sh(dir.path(), "git add .gitattributes secret.env .gitignore");
 
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.txt"), "TOP_SECRET_PAYLOAD_999").unwrap();
@@ -2274,13 +2817,95 @@ mod tests {
         assert!(huge_grep.contains("skipped 1 file(s)"), "{huge_grep}");
 
         // F2: force-tracked ignored files remain visible in head list_files and grep_code.
-        std::fs::write(dir.path().join(".gitignore"), "generated.rs\n").unwrap();
         std::fs::write(dir.path().join("generated.rs"), "const FORCED_TRACKED: u8 = 7;\n").unwrap();
         sh(dir.path(), "git add -f generated.rs");
         let forced_list = tools.list_files(SnapshotSide::Head, "", Some("generated"), 20).unwrap();
         assert!(forced_list.contains("generated.rs"), "{forced_list}");
         let forced_grep = tools.grep_code(SnapshotSide::Head, "FORCED_TRACKED", "", 20).unwrap();
         assert!(forced_grep.contains("generated.rs:1:"), "{forced_grep}");
+
+        // F27 & F1: clean-filtered files are never exposed from head/ (read, grep, or diff),
+        // and untracked/ignored files are blocked.
+        let filtered_read =
+            tools.read_file(SnapshotSide::Head, "secret.env", 1, Some(10)).unwrap_err();
+        assert!(filtered_read.contains("clean filter"), "{filtered_read}");
+        assert!(!filtered_read.contains("RAW_CLEAN_FILTER_SECRET"), "{filtered_read}");
+        let filtered_diff = tools.diff_file("secret.env", SnapshotSide::Base).unwrap_err();
+        assert!(filtered_diff.contains("clean filter"), "{filtered_diff}");
+        assert!(!filtered_diff.contains("RAW_CLEAN_FILTER_SECRET"), "{filtered_diff}");
+        assert!(tools.is_clean_filtered("secret.env"));
+        assert!(!tools.is_clean_filtered("src/lib.rs"));
+        let filtered_grep =
+            tools.grep_code(SnapshotSide::Head, "RAW_CLEAN_FILTER_SECRET", "", 20).unwrap();
+        assert!(filtered_grep.contains("skipped 1 clean-filtered file(s)"), "{filtered_grep}");
+        assert!(!filtered_grep.contains("do_not_expose"), "{filtered_grep}");
+
+        // F2 & F10: tracked symlinks pointing to untracked or clean-filtered in-tree targets
+        // must not bypass tracked-only or clean-filter guards on read, grep, or diff.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.path().join("ignored.env"),
+                dir.path().join("tracked_link_to_ignored.env"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                dir.path().join("secret.env"),
+                dir.path().join("tracked_link_to_filtered.env"),
+            )
+            .unwrap();
+            sh(dir.path(), "git add tracked_link_to_ignored.env tracked_link_to_filtered.env");
+            let link_ign_err = tools
+                .read_file(SnapshotSide::Head, "tracked_link_to_ignored.env", 1, Some(10))
+                .unwrap_err();
+            assert!(link_ign_err.contains("not tracked"), "{link_ign_err}");
+            assert!(!link_ign_err.contains("IGNORED_SECRET"), "{link_ign_err}");
+
+            let link_flt_err = tools
+                .read_file(SnapshotSide::Head, "tracked_link_to_filtered.env", 1, Some(10))
+                .unwrap_err();
+            assert!(link_flt_err.contains("clean filter"), "{link_flt_err}");
+            assert!(!link_flt_err.contains("RAW_CLEAN_FILTER_SECRET"), "{link_flt_err}");
+
+            let link_diff_err =
+                tools.diff_file("tracked_link_to_filtered.env", SnapshotSide::Base).unwrap_err();
+            assert!(link_diff_err.contains("clean-filtered"), "{link_diff_err}");
+
+            let link_grep = tools.grep_code(SnapshotSide::Head, "IGNORED_SECRET", "", 20).unwrap();
+            assert!(link_grep.starts_with("No matches"), "{link_grep}");
+            assert!(!link_grep.contains("hidden"), "{link_grep}");
+
+            // F2/F6: tracked symlink pointing to an in-tree directory still yields its own diff,
+            // while a plain directory is rejected by diff_file.
+            std::fs::create_dir_all(dir.path().join("releases/v1")).unwrap();
+            std::fs::create_dir_all(dir.path().join("releases/v2")).unwrap();
+            std::fs::write(dir.path().join("releases/v1/tag"), "v1\n").unwrap();
+            std::fs::write(dir.path().join("releases/v2/tag"), "v2\n").unwrap();
+            std::os::unix::fs::symlink("releases/v1", dir.path().join("current_dir_link")).unwrap();
+            sh(dir.path(), "git add releases current_dir_link && git commit -q -m dir-link");
+            let base3 = git_out(dir.path(), &["rev-parse", "HEAD"]);
+            std::fs::remove_file(dir.path().join("current_dir_link")).unwrap();
+            std::os::unix::fs::symlink("releases/v2", dir.path().join("current_dir_link")).unwrap();
+            let tools3 =
+                LocalSnapshotTools::new(dir.path(), &base3, None, Path::new("git")).unwrap();
+            let sym_diff = tools3.diff_file("current_dir_link", SnapshotSide::Base).unwrap();
+            assert!(
+                sym_diff.contains("releases/v1") && sym_diff.contains("releases/v2"),
+                "{sym_diff}"
+            );
+            let plain_dir_err = tools3.diff_file("releases", SnapshotSide::Base).unwrap_err();
+            assert!(plain_dir_err.contains("is a directory"), "{plain_dir_err}");
+        }
+
+        for hidden in ["ignored.env", "untracked.txt"] {
+            let err = tools.read_file(SnapshotSide::Head, hidden, 1, Some(10)).unwrap_err();
+            assert!(err.contains("not tracked"), "expected rejection for {hidden}: {err}");
+        }
+        let head_list = tools.list_files(SnapshotSide::Head, "", None, 100).unwrap();
+        assert!(!head_list.lines().any(|l| l == "ignored.env"), "{head_list}");
+        assert!(!head_list.lines().any(|l| l == "untracked.txt"), "{head_list}");
+        let hidden_grep = tools.grep_code(SnapshotSide::Head, "SECRET=hidden", "", 20).unwrap();
+        assert!(hidden_grep.starts_with("No matches"), "{hidden_grep}");
 
         // F17: non-ASCII filenames in base list_files are unquoted and match filters.
         let base_list = tools.list_files(SnapshotSide::Base, "", Some("café"), 50).unwrap();
@@ -2430,7 +3055,8 @@ mod tests {
         let (url, recorded) =
             start_fake_server(vec![(200, turn1), (200, turn2), (200, final_turn)]);
         let client = LocalOmlxClient::new(&url, "Qwen4-35B-A3B-8bit".to_owned(), None).unwrap();
-        let result = client.run_check_batch(&tools, "Check F1", &["F1".to_owned()], false).unwrap();
+        let result =
+            client.run_check_batch(&tools, "Check F1", &["F1".to_owned()], false, None).unwrap();
         assert_eq!(result["F1"].holds, "yes");
         assert_eq!(result["F1"].cause, "change");
 
@@ -2458,6 +3084,149 @@ mod tests {
             json!(["F1"])
         );
         assert!(final_req.get("tools").is_none());
+
+        // 4. F21: Even when turn 0 emits no tool_calls and valid JSON, run_check_batch
+        // still performs the schema-constrained synthesis turn with CHECK_FINAL_THINKING_BUDGET.
+        let turn0_json = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"findings\":[{\"key\":\"F1\",\"holds\":\"yes\",\"cause\":\"change\",\"intent\":\"none\",\"quote\":\"\",\"source\":\"\",\"hand_off\":\"fix\",\"why\":\"Draft answer without schema.\"}]}"
+                }
+            }]
+        })
+        .to_string();
+        let synth_json = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"findings\":[{\"key\":\"F1\",\"holds\":\"yes\",\"cause\":\"change\",\"intent\":\"none\",\"quote\":\"\",\"source\":\"\",\"hand_off\":\"fix\",\"why\":\"Schema-constrained final answer.\"}]}"
+                }
+            }]
+        })
+        .to_string();
+        let (no_tool_url, no_tool_reqs) =
+            start_fake_server(vec![(200, turn0_json), (200, synth_json)]);
+        let no_tool_client =
+            LocalOmlxClient::new(&no_tool_url, "Qwen4-35B-A3B-8bit".to_owned(), None).unwrap();
+        let no_tool_res = no_tool_client
+            .run_check_batch(&tools, "Check F1", &["F1".to_owned()], false, None)
+            .unwrap();
+        assert_eq!(no_tool_res["F1"].why, "Schema-constrained final answer.");
+        let reqs = no_tool_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "must not short-circuit turn 0 without synthesis turn");
+        assert_eq!(reqs[1].1["thinking_budget"], CHECK_FINAL_THINKING_BUDGET);
+        assert_eq!(reqs[1].1["response_format"]["json_schema"]["name"], "change_review_check");
+        assert!(reqs[1].1.get("tools").is_none());
+
+        // 5. F22: Stage::Harm explicitly sets thinking_budget = 0 alongside reasoning_effort = "off".
+        let harm_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"findings\":[{\"key\":\"F1\",\"harm\":\"limited\",\"reach\":\"ordinary\",\"because\":\"Minor UI glitch.\"}]}"
+                }
+            }]
+        })
+        .to_string();
+        let (harm_url, harm_reqs) = start_fake_server(vec![(200, harm_reply)]);
+        let harm_client =
+            LocalOmlxClient::new(&harm_url, "Qwen4-35B-A3B-8bit".to_owned(), None).unwrap();
+        let harms = harm_client.run_harm_batch("Weigh F1", &["F1".to_owned()], None).unwrap();
+        assert_eq!(harms.len(), 1);
+        let reqs = harm_reqs.lock().unwrap();
+        assert_eq!(reqs[0].1["reasoning_effort"], HARM_REASONING_EFFORT);
+        assert_eq!(reqs[0].1["thinking_budget"], HARM_THINKING_BUDGET);
+        assert_eq!(reqs[0].1["temperature"], HARM_TEMPERATURE);
+    }
+
+    #[test]
+    fn endpoint_lock_serializes_concurrent_local_requests_across_reviews() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_bg = in_flight.clone();
+        let max_bg = max_in_flight.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let inf = in_flight_bg.clone();
+                let max_inf = max_bg.clone();
+                handlers.push(std::thread::spawn(move || {
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_inf.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(Duration::from_millis(80));
+                    let body = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"findings\":[{\"key\":\"F1\",\"harm\":\"limited\",\"reach\":\"ordinary\",\"because\":\"Ok.\"}]}"
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let lock_dir = tempfile::tempdir().unwrap();
+        let c1 = LocalOmlxClient::new(&format!("http://{addr}"), "Qwen4".to_owned(), None)
+            .unwrap()
+            .with_lock_dir(lock_dir.path().to_path_buf());
+        let c2 = LocalOmlxClient::new(&format!("http://{addr}"), "Qwen4".to_owned(), None)
+            .unwrap()
+            .with_lock_dir(lock_dir.path().to_path_buf());
+
+        let t1 =
+            std::thread::spawn(move || c1.run_harm_batch("P1", &["F1".to_owned()], None).unwrap());
+        let t2 =
+            std::thread::spawn(move || c2.run_harm_batch("P2", &["F1".to_owned()], None).unwrap());
+        t1.join().unwrap();
+        t2.join().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "concurrent reviews targeting the same oMLX endpoint must serialize at concurrency = 1"
+        );
+
+        // F9: If lock_dir cannot be created (e.g. regular file at lock_dir), fail closed instead of running unlocked.
+        let bad_lock_parent = tempfile::tempdir().unwrap();
+        let file_as_dir = bad_lock_parent.path().join("not-a-dir");
+        std::fs::write(&file_as_dir, "blocking").unwrap();
+        let bad_client = LocalOmlxClient::new("http://127.0.0.1:8989", "Qwen4".to_owned(), None)
+            .unwrap()
+            .with_lock_dir(file_as_dir);
+        let lock_err = bad_client.run_harm_batch("P", &["F1".to_owned()], None).unwrap_err();
+        assert!(lock_err.contains("lock"), "expected fail-closed lock error: {lock_err}");
+
+        // F5: A review cancelled while queued behind an active lock aborts without running inference.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled_client =
+            LocalOmlxClient::new("http://127.0.0.1:8989", "Qwen4".to_owned(), None).unwrap();
+        let cancel_err = cancelled_client
+            .run_harm_batch("P", &["F1".to_owned()], Some(cancel.as_ref()))
+            .unwrap_err();
+        assert_eq!(cancel_err, "Review cancelled.");
     }
 
     #[test]

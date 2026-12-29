@@ -231,6 +231,11 @@ pub fn normalize_loopback_http_endpoint(raw: &str) -> Option<String> {
 }
 
 /// Configuration for Change Review's local oMLX backend (`changeReviewLocalOmlx` in `config.json`).
+///
+/// Only non-secret settings (`endpoint` and `model`) are persisted here; any
+/// local oMLX API key is read from Keychain (`OMLX_API_KEY`), the `OMLX_API_KEY`
+/// environment variable, or `~/.omlx/{settings,config}.json` and never written
+/// in plaintext to `config.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeReviewLocalOmlxConfig {
@@ -240,33 +245,37 @@ pub struct ChangeReviewLocalOmlxConfig {
     /// Model ID served by oMLX (default: `Qwen4-35B-A3B-8bit`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Optional API key override for the local oMLX endpoint. When unset,
-    /// Tempest checks `OMLX_API_KEY` and `~/.omlx/settings.json`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
+}
+
+/// Snapshot of Change Review backend settings last synced between disk and
+/// the UI, used as a merge baseline so unrelated app saves preserve external
+/// CLI edits (`tempest review backend`) without racing against Settings refresh.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeReviewBackendBaseline {
+    pub backend: Option<ChangeReviewBackend>,
+    pub local_omlx: Option<ChangeReviewLocalOmlxConfig>,
+    pub endpoint_invalid: bool,
+}
+
+impl ChangeReviewBackendBaseline {
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            backend: config.change_review_backend,
+            local_omlx: config.change_review_local_omlx.clone(),
+            endpoint_invalid: config.change_review_local_omlx_endpoint_invalid,
+        }
+    }
 }
 
 impl ChangeReviewLocalOmlxConfig {
     pub fn normalized(self) -> Option<Self> {
-        let raw_endpoint_present = self.endpoint.as_deref().is_some_and(|e| !e.trim().is_empty());
         let endpoint = self.endpoint.as_deref().and_then(normalize_loopback_http_endpoint);
-        let endpoint_invalid = raw_endpoint_present && endpoint.is_none();
         let model = self
             .model
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control));
-        let api_key = if endpoint_invalid {
-            // Never retain an API key paired with a rejected endpoint so it
-            // cannot be misrouted to the default loopback port.
-            None
-        } else {
-            self.api_key
-                .map(|k| k.trim().to_owned())
-                .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
-        };
-        let cleaned = Self { endpoint, model, api_key };
-        (cleaned.endpoint.is_some() || cleaned.model.is_some() || cleaned.api_key.is_some())
-            .then_some(cleaned)
+        let cleaned = Self { endpoint, model };
+        (cleaned.endpoint.is_some() || cleaned.model.is_some()).then_some(cleaned)
     }
 }
 
@@ -1148,8 +1157,9 @@ pub struct AppConfig {
     /// and `Stage::Harm`). Unset means paid frontier (`paid`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_review_backend: Option<ChangeReviewBackend>,
-    /// Optional loopback endpoint, model ID, and API key override for Change
-    /// Review's local oMLX backend.
+    /// Optional loopback endpoint and model ID override for Change Review's
+    /// local oMLX backend (secrets live in Keychain / env / oMLX config, never
+    /// in `config.json`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_review_local_omlx: Option<ChangeReviewLocalOmlxConfig>,
     /// In-memory flag set when `config.json` contained a non-empty invalid
@@ -1364,12 +1374,8 @@ fn normalize_omlx(raw: &Map<String, Value>) -> Option<OmlxConfig> {
 fn normalize_change_review_local_omlx(
     raw: &Map<String, Value>,
 ) -> Option<ChangeReviewLocalOmlxConfig> {
-    ChangeReviewLocalOmlxConfig {
-        endpoint: string(raw, "endpoint"),
-        model: string(raw, "model"),
-        api_key: string(raw, "apiKey"),
-    }
-    .normalized()
+    ChangeReviewLocalOmlxConfig { endpoint: string(raw, "endpoint"), model: string(raw, "model") }
+        .normalized()
 }
 
 fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutomationConfig> {
@@ -1694,7 +1700,34 @@ impl AppConfig {
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
+        let _lock = acquire_config_lock(paths)?;
+        self.save_unlocked(paths)
+    }
+
+    fn save_unlocked(&self, paths: &Paths) -> std::io::Result<()> {
         write_atomic(&paths.config_file(), &to_pretty_json(&self.on_disk()))
+    }
+
+    /// Atomically load `config.json`, apply `mutator`, and write it back under
+    /// an exclusive advisory file lock (`config.json.lock`) so concurrent CLI
+    /// and app updates serialize instead of clobbering each other.
+    ///
+    /// `mutator` returns `Ok((changed, value))`; the file is written only when
+    /// `changed` is `true`.
+    pub fn update_locked<T, E>(
+        paths: &Paths,
+        mutator: impl FnOnce(&mut AppConfig) -> Result<(bool, T), E>,
+    ) -> Result<(AppConfig, T), E>
+    where
+        E: From<std::io::Error>,
+    {
+        let _lock = acquire_config_lock(paths)?;
+        let mut config = Self::load(paths);
+        let (changed, out) = mutator(&mut config)?;
+        if changed {
+            config.save_unlocked(paths)?;
+        }
+        Ok((config, out))
     }
 
     /// The settings as they are saved: with `workspaceRoot` and
@@ -1718,6 +1751,58 @@ pub fn load_repo_paths(paths: &Paths) -> Vec<String> {
 
 pub fn save_repo_paths(paths: &Paths, repos: &[String]) -> std::io::Result<()> {
     write_atomic(&paths.repos_file(), &to_pretty_json(&repos))
+}
+
+#[cfg(unix)]
+struct ConfigLockGuard {
+    _file: std::fs::File,
+}
+
+#[cfg(not(unix))]
+struct ConfigLockGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Acquire an exclusive advisory lock for `config.json` across threads and
+/// processes using `config.json.lock` (`O_NOFOLLOW`, `0600`, `flock(LOCK_EX)`).
+fn acquire_config_lock(paths: &Paths) -> std::io::Result<ConfigLockGuard> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::create_dir_all(paths.root())?;
+        let lock_path = paths.root().join("config.json.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)?;
+        loop {
+            // SAFETY: `file` holds an open file descriptor for the lock file.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(ConfigLockGuard { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(ConfigLockGuard { _guard: guard })
+    }
 }
 
 #[cfg(test)]
@@ -2072,7 +2157,6 @@ mod tests {
         config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
             endpoint: Some("http://127.0.0.1:9001/".into()),
             model: Some(" Qwen4-35B-A3B-8bit ".into()),
-            api_key: Some("secret-key".into()),
         }
         .normalized();
         let saved = serde_json::to_value(&config).unwrap();
@@ -2082,7 +2166,6 @@ mod tests {
             json!({
                 "endpoint": "http://127.0.0.1:9001",
                 "model": "Qwen4-35B-A3B-8bit",
-                "apiKey": "secret-key",
             })
         );
         let reloaded = normalize_config(&saved);
@@ -2130,28 +2213,66 @@ mod tests {
             "changeReviewLocalOmlx": {
                 "endpoint": "https://evil.example:8989",
                 "model": "-bad-flag",
-                "apiKey": "line1\nline2",
+                "apiKey": "legacy-plaintext-key",
             }
         }));
         assert_eq!(invalid.change_review_backend, None);
         assert_eq!(invalid.change_review_local_omlx, None);
         assert!(invalid.change_review_local_omlx_endpoint_invalid());
 
-        // An invalid endpoint with a valid key must drop the key and mark the
-        // endpoint invalid so the key is never misrouted to default port 8989.
-        let misrouted = normalize_config(&json!({
+        // Plaintext `apiKey` from legacy config.json is never retained or written back.
+        let legacy = normalize_config(&json!({
             "changeReviewBackend": "localOmlx",
             "changeReviewLocalOmlx": {
-                "endpoint": "http://127.0.0.1:9001/v1",
+                "endpoint": "http://127.0.0.1:9001",
                 "model": "Qwen4-35B-A3B-8bit",
-                "apiKey": "key-for-9001",
+                "apiKey": "legacy-secret-should-not-persist",
             }
         }));
-        assert!(misrouted.change_review_local_omlx_endpoint_invalid());
-        assert_eq!(
-            misrouted.change_review_local_omlx.as_ref().and_then(|c| c.api_key.as_deref()),
-            None
-        );
+        assert!(!legacy.change_review_local_omlx_endpoint_invalid());
+        let reserialized = serde_json::to_value(&legacy).unwrap();
+        assert!(reserialized["changeReviewLocalOmlx"].get("apiKey").is_none());
+    }
+
+    #[test]
+    fn update_locked_serializes_concurrent_writers_without_losing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        AppConfig::default().save(&paths).unwrap();
+
+        let p1 = paths.clone();
+        let p2 = paths.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..10 {
+                let port = 9100 + i;
+                AppConfig::update_locked(&p1, |cfg| {
+                    cfg.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+                    let mut local = cfg.change_review_local_omlx.clone().unwrap_or_default();
+                    local.endpoint = Some(format!("http://127.0.0.1:{port}"));
+                    cfg.change_review_local_omlx = local.normalized();
+                    Ok::<_, std::io::Error>((true, ()))
+                })
+                .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..10 {
+                AppConfig::update_locked(&p2, |cfg| {
+                    let mut local = cfg.change_review_local_omlx.clone().unwrap_or_default();
+                    local.model = Some(format!("Qwen4-v{i}"));
+                    cfg.change_review_local_omlx = local.normalized();
+                    Ok::<_, std::io::Error>((true, ()))
+                })
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let final_cfg = AppConfig::load(&paths);
+        assert_eq!(final_cfg.change_review_backend(), ChangeReviewBackend::LocalOmlx);
+        assert_eq!(final_cfg.change_review_local_omlx_endpoint(), "http://127.0.0.1:9109");
+        assert_eq!(final_cfg.change_review_local_omlx_model(), "Qwen4-v9");
     }
 
     #[test]

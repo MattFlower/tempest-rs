@@ -2191,7 +2191,39 @@ pub struct AgentContext<'a> {
     pub runner: &'a dyn CommandRunner,
 }
 
+#[cfg(test)]
+pub(crate) struct StaticSecretStore {
+    name: &'static str,
+    value: String,
+}
+
+#[cfg(test)]
+impl StaticSecretStore {
+    pub(crate) fn new(name: &'static str, value: &str) -> Self {
+        Self { name, value: value.to_owned() }
+    }
+}
+
+#[cfg(test)]
+impl SecretStore for StaticSecretStore {
+    fn set(&self, _: &str, _: &str) -> Result<(), crate::secrets::SecretError> {
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+        Ok((name == self.name).then(|| self.value.clone()))
+    }
+
+    fn delete(&self, _: &str) -> Result<(), crate::secrets::SecretError> {
+        Ok(())
+    }
+}
+
 impl AgentContext<'_> {
+    pub(crate) fn secret(&self, name: &str) -> Option<String> {
+        self.secrets.and_then(|store| store.get(name).ok().flatten())
+    }
+
     pub(crate) fn run(
         &self,
         agent: ReviewAgentKind,

@@ -534,54 +534,73 @@ fn execute(
             show_review(io, json, &report, all);
         }
         Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model } => {
-            let mut config = tempest_core::config::AppConfig::load(schedule_env.paths);
-            let mut changed = false;
-            if let Some(new_backend) = backend {
-                config.set_change_review_backend(new_backend);
-                changed = true;
-            }
-            if clear_endpoint || endpoint.is_some() || clear_model || model.is_some() {
-                let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
-                if clear_endpoint {
-                    local.endpoint = None;
-                    config.change_review_local_omlx_endpoint_invalid = false;
-                } else if let Some(raw_ep) = endpoint {
-                    let Some(normalized) =
-                        tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
-                    else {
-                        return Err(ControlError::new(
-                            400,
-                            "invalid_endpoint",
-                            "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
-                        ));
-                    };
-                    local.endpoint = Some(normalized);
-                    config.change_review_local_omlx_endpoint_invalid = false;
+            let wants_update = backend.is_some()
+                || clear_endpoint
+                || endpoint.is_some()
+                || clear_model
+                || model.is_some();
+            // Validate CLI arguments before touching disk or acquiring the lock.
+            let normalized_endpoint = if let Some(raw_ep) = endpoint {
+                let Some(normalized) =
+                    tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
+                else {
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_endpoint",
+                        "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
+                    ));
+                };
+                Some(normalized)
+            } else {
+                None
+            };
+            let normalized_model = if let Some(raw_model) = model {
+                let trimmed = raw_model.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_model",
+                        format!("'{raw_model}' is not a valid oMLX model ID."),
+                    ));
                 }
-                if clear_model {
-                    local.model = None;
-                } else if let Some(raw_model) = model {
-                    let trimmed = raw_model.trim();
-                    if trimmed.is_empty()
-                        || trimmed.starts_with('-')
-                        || trimmed.chars().any(char::is_control)
-                    {
-                        return Err(ControlError::new(
-                            400,
-                            "invalid_model",
-                            format!("'{raw_model}' is not a valid oMLX model ID."),
-                        ));
+                Some(trimmed.to_owned())
+            } else {
+                None
+            };
+            let (config, changed) = if wants_update {
+                tempest_core::config::AppConfig::update_locked(schedule_env.paths, |config| {
+                    if let Some(new_backend) = backend {
+                        config.set_change_review_backend(new_backend);
                     }
-                    local.model = Some(trimmed.to_owned());
-                }
-                config.change_review_local_omlx = local.normalized();
-                changed = true;
-            }
-            if changed {
-                config
-                    .save(schedule_env.paths)
-                    .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?;
-            }
+                    if clear_endpoint
+                        || normalized_endpoint.is_some()
+                        || clear_model
+                        || normalized_model.is_some()
+                    {
+                        let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
+                        if clear_endpoint {
+                            local.endpoint = None;
+                            config.change_review_local_omlx_endpoint_invalid = false;
+                        } else if let Some(ep) = normalized_endpoint {
+                            local.endpoint = Some(ep);
+                            config.change_review_local_omlx_endpoint_invalid = false;
+                        }
+                        if clear_model {
+                            local.model = None;
+                        } else if let Some(m) = normalized_model {
+                            local.model = Some(m);
+                        }
+                        config.change_review_local_omlx = local.normalized();
+                    }
+                    Ok::<_, std::io::Error>((true, true))
+                })
+                .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?
+            } else {
+                (tempest_core::config::AppConfig::load(schedule_env.paths), false)
+            };
             let active = config.change_review_backend();
             let endpoint_invalid = config.change_review_local_omlx_endpoint_invalid();
             let resolved_endpoint =

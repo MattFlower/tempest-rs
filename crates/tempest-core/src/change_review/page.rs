@@ -263,22 +263,24 @@ pub const ASK: &str = "Each of these holds, but something written says the behav
 
 pub const FOLLOW_UPS: &str = "Each of these holds, and this change did not cause it, so none needs to hold up a pull request. For each, choose a new session, a ticket, a fix here, or nothing; what you choose is remembered, and it is not raised again.";
 
-/// Human-readable summary of which backend/model executed `Stage::Check` and
-/// `Stage::Harm`, when recorded in the report.
+/// Human-readable summary of which backend/model executed standing checks,
+/// `Stage::Check`, and `Stage::Harm`, when recorded in the report.
 pub fn stages_text(report: &ReviewReport) -> Option<String> {
     let stages = report.stages.as_ref()?;
     let describe = |exec: &StageExecution| {
         let model = exec.model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
-        let backend = if exec.backend == "local_omlx" {
-            "local oMLX"
-        } else if exec.fallback_reason.is_some() {
-            "paid fallback"
-        } else {
-            "paid"
+        let backend = match (exec.backend.as_str(), exec.fallback_reason.is_some()) {
+            ("local_omlx", true) => "local oMLX + paid fallback",
+            ("local_omlx", false) => "local oMLX",
+            (_, true) => "paid fallback",
+            (_, false) => "paid",
         };
         format!("{}{model} [{backend}]", exec.provider)
     };
     let mut parts = Vec::new();
+    if let Some(standing) = &stages.standing {
+        parts.push(format!("Standing: {}", describe(standing)));
+    }
     if let Some(check) = &stages.check {
         parts.push(format!("Check: {}", describe(check)));
     }

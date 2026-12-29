@@ -400,10 +400,13 @@ impl SessionPanel {
                     this.host_work_asked = Some(Instant::now());
                     // Without an answer, what was last read stands.
                     if let Ok(mut work) = work {
-                        // Nor were the changes counted: those of this branch stay.
+                        // Nor were the changes counted: those of this branch
+                        // stay, if its name says for sure that it is the same.
+                        let is_sure = |name: &String| !name.contains(char::REPLACEMENT_CHARACTER);
                         if work.diff.is_none()
                             && let Some(before) = this.host_work.take()
                             && before.branch == work.branch
+                            && work.branch.as_ref().is_some_and(is_sure)
                         {
                             work.diff = before.diff;
                         }
@@ -2664,19 +2667,25 @@ mod tests {
         git_answers.store(true, Ordering::Relaxed);
         let counted = tempest_core::vcs::DiffStats { additions: 3, ..Default::default() };
         for (branch, diff, shown) in [
-            ("feature", Some(counted), Some(3)),
-            ("feature", None, Some(3)),
-            ("other", None, None),
-            ("feature", None, None),
+            (Some("feature"), Some(counted), Some(3)),
+            (Some("feature"), None, Some(3)),
+            (Some("other"), None, None),
+            (Some("feature"), None, None),
+            // Of two commits, or of two names that cannot be shown.
+            (None, Some(counted), Some(3)),
+            (None, None, None),
+            (Some("topic-\u{fffd}"), Some(counted), Some(3)),
+            (Some("topic-\u{fffd}"), None, None),
+            (Some("feature"), None, None),
         ] {
-            *now.lock() = HostWork { branch: Some(branch.into()), diff };
+            *now.lock() = HostWork { branch: branch.map(str::to_owned), diff };
             panel.update(cx, |panel, cx| {
                 panel.host_work_asked = None;
                 panel.refresh_now(cx);
             });
             cx.run_until_parked();
             let diff = panel.read_with(cx, |p, _| p.host_work().unwrap().diff);
-            assert_eq!(diff.map(|diff| diff.additions), shown, "{branch}");
+            assert_eq!(diff.map(|diff| diff.additions), shown, "{branch:?}");
         }
 
         // The session alone not being read leaves the folder's branch.

@@ -743,7 +743,7 @@ impl PendingLinearLaunch {
         let cleaned = if from_disk {
             client.without_secret_folded(warning)
         } else {
-            client.redact_kept_secret(warning)
+            client.redact_kept_secret_folded(warning)
         };
         Some(self.shown_error(trackers, &cleaned))
     }
@@ -878,9 +878,16 @@ impl PendingLinearLaunch {
     fn prepare(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         run: impl FnOnce() -> Result<Option<String>, String>,
     ) -> Result<(), String> {
-        let result = run().map_err(|error| format!("The prepare script could not be run: {error}"));
+        let clean = |warning: String| {
+            let cleaned = trackers[self.tracker].client().redact_kept_secret_folded(&warning);
+            self.shown_error(trackers, &cleaned)
+        };
+        let result = run()
+            .map(|warning| warning.map(&clean))
+            .map_err(|error| clean(format!("The prepare script could not be run: {error}")));
         self.unprepared = result.is_err();
         self.prepare_warning = result.clone().unwrap_or_else(Some);
         // If this fails, what is on record still has it as to be run.
@@ -3318,7 +3325,7 @@ impl AppCore {
                                 match &mut on_host {
                                     Some(kept) => may_start(&path).and_then(|()| {
                                         let run = || ticket_hosts.prepare(&path, true);
-                                        entry.prepare(&paths, run).map_err(unreachable)?;
+                                        entry.prepare(&paths, &trackers, run).map_err(unreachable)?;
                                         notes.extend(ticket_hosts.list_again(&path, kept));
                                         Ok(())
                                     }),
@@ -3341,7 +3348,9 @@ impl AppCore {
                                                     true,
                                                 )
                                             };
-                                            entry.prepare(&paths, run).map_err(unreachable)
+                                            entry
+                                                .prepare(&paths, &trackers, run)
+                                                .map_err(unreachable)
                                         }
                                     }
                                 }
@@ -3448,7 +3457,7 @@ impl AppCore {
                                 }
                                 let wt_path = entry.worktree_path.clone();
                                 let jj_bookmark = entry.jj_bookmark.clone();
-                                let _ = entry.prepare(&paths, || {
+                                let _ = entry.prepare(&paths, &trackers, || {
                                     prepare_here(
                                         &paths,
                                         &manager,
@@ -4246,7 +4255,7 @@ impl AppCore {
                             TicketWorktree::OnHost(made) => match &unrecorded {
                                 None => {
                                     let run = || ticket_hosts.prepare(&made.path, false);
-                                    let prepared = pending.prepare(&paths, run);
+                                    let prepared = pending.prepare(&paths, &trackers, run);
                                     made.notes
                                         .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
                                     prepared
@@ -4276,7 +4285,7 @@ impl AppCore {
                                         false,
                                     )
                                 };
-                                pending.prepare(&paths, run)
+                                pending.prepare(&paths, &trackers, run)
                             }
                         };
                         if prepared.is_ok() {
@@ -5387,11 +5396,20 @@ mod tests {
             |_| Ok(PNG.to_vec()),
         );
         let issue = ticket("TEM-9", "me/task");
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::default()),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         launch.prompt_without_images(&issue, &images, &settings);
         launch.record_new(&paths).unwrap();
 
         // The line was lost: it is still to be run.
-        let lost = launch.prepare(&paths, || {
+        let lost = launch.prepare(&paths, &trackers, || {
             assert_eq!(on_record(), (true, None), "on record while it runs");
             Err("lost the line".into())
         });
@@ -5399,9 +5417,9 @@ mod tests {
         assert_eq!(lost, Err(why.to_owned()));
         assert_eq!(on_record(), (true, Some(why.to_owned())));
         // One that failed has ended, and is not run again.
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         assert_eq!(on_record(), (false, Some("It failed".to_owned())));
-        assert_eq!(launch.prepare(&paths, || Ok(None)), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(None)), Ok(()));
         assert_eq!(on_record(), (false, None));
 
         // One that is not on record is not put there without its mark.
@@ -5410,7 +5428,7 @@ mod tests {
             state: super::LaunchState::Unstarted,
             ..launch.clone()
         };
-        assert_eq!(unrecorded.prepare(&paths, || Ok(None)), Ok(()));
+        assert_eq!(unrecorded.prepare(&paths, &trackers, || Ok(None)), Ok(()));
         unrecorded.save_images(&paths, &issue, images, &settings, |images| {
             Err(images.unsaved("the disk is full"))
         });
@@ -5423,7 +5441,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         mode(0o000);
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         mode(0o600);
         assert_eq!(on_record(), (false, None));
 
@@ -13429,6 +13447,48 @@ mod tests {
         assert_eq!(
             formatted_prompt.shown_prompt(&connected, false),
             "Title: Fix [REDACTED]\n> [REDACTED]\n> ok"
+        );
+
+        // F14: `prepare` redacts `prepareWarning` before writing it to disk so
+        // rotating keys before recovery cannot expose the earlier key.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let mut prepared = make(IssueTracker::Ptrack, "PT-9", "Task");
+        prepared.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
+        prepared.unprepared = true;
+        prepared.record_new(&paths).unwrap();
+        let err = prepared
+            .prepare(&paths, &connected, || {
+                Err(format!(
+                    "setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"
+                ))
+            })
+            .unwrap_err();
+        assert!(!err.contains(PTRACK_KEY), "{err}");
+        assert!(!err.contains("secretkey98765"), "{err}");
+        assert_eq!(
+            err,
+            "The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]"
+        );
+        let raw_on_disk = std::fs::read_to_string(super::pending_launches_path(&paths)).unwrap();
+        assert!(!raw_on_disk.contains(PTRACK_KEY), "{raw_on_disk}");
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]")
+        );
+        assert_eq!(
+            prepared.prepare(&paths, &connected, || {
+                Ok(Some(format!(
+                    "Prepare failed: setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"
+                )))
+            }),
+            Ok(())
+        );
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("Prepare failed: setup rejected [REDACTED] in [REDACTED]")
         );
     }
 

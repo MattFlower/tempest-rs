@@ -902,6 +902,20 @@ impl LinearClient {
     }
 
     /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// where a line break used to be inside the key.
+    pub fn redact_kept_secret_folded(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
     /// and Markdown blockquote markers (`> `) after line breaks in a saved
     /// agent prompt.
     pub fn redact_kept_secret_prompt(&self, text: &str) -> String {

@@ -29,6 +29,7 @@ use crate::redact::{
 };
 pub use crate::redact::{without_secrets, without_secrets_in_output};
 use crate::types::VcsType;
+use crate::vcs::{Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -2456,10 +2457,11 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 }
 
 /// Run at the top of a worktree: prints `G` and the folder of each repository its
-/// submodules have, also of those not checked out just now, and after it the logs
-/// of `HEAD` in it and in each of its own worktrees: `L` and what is in the file,
-/// or `R` and what git makes of one that is in no file. Each ends in a NUL, as
-/// does the `.` that comes last. `!` stands for what could not be looked at, and
+/// submodules have, also of those not checked out just now, and after it of it and
+/// of each of its own worktrees `H` and the commit it is on, if any, and the log of
+/// `HEAD`: `L` and what is in the file, or `R` and what git makes of one that is in
+/// no file. `X`, also for the commit, says that this could not be read, or not all
+/// of it. Each ends in a NUL, as does the `.` that comes last. `!` stands for what could not be looked at, and
 /// `S` comes before the commits of submodules that a repository around them points
 /// to, a line for each, in its index and in its last commit.
 ///
@@ -2473,12 +2475,30 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// as git does, for git to find them on Windows too.
 const SUBMODULES_SCRIPT: &str = r#"
 head_log() {
+  on=$(git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD)
+  case $? in
+    0) ;;
+    # Before its first commit it is on a branch. Of one that is damaged git can say
+    # no more than that there is no commit.
+    1) if git --git-dir "$1" --work-tree . symbolic-ref --quiet HEAD > /dev/null; then on=; else on=X; fi ;;
+    *) on=X ;;
+  esac
+  printf 'H%s\0' "$on"
   if [ -f "$1/logs/HEAD" ]; then
-    printf L; cat -- "$1/logs/HEAD"
+    printf L; cat -- "$1/logs/HEAD" || printf '\0X'
+  elif [ -e "$1/logs/HEAD" ] || { [ -e "$1/logs" ] && [ ! -x "$1/logs/" ]; }; then
+    printf X
   elif [ -d "$1/reftable" ]; then
-    printf R
-    git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
-      --format=%H%x09%gd%x09%gs HEAD --
+    # Git can print nothing of a damaged one and call it a success. One that is
+    # there can be empty, and there is none before a commit.
+    log=$(git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
+      --format=%H%x09%gd%x09%gs HEAD --)
+    shown=$?
+    printf 'R%s' "$log"
+    if [ $shown != 0 ] || [ -z "$log" ]; then
+      git --git-dir "$1" --work-tree . reflog exists HEAD
+      case "$? $shown $on" in '0 0 '* | '1 '*' ') ;; *) printf '\0X' ;; esac
+    fi
   else
     printf L
   fi
@@ -2551,11 +2571,18 @@ pub fn has_commits_only_in_submodules(
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
-    let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut repositories: Vec<(&str, Vec<Head>)> = Vec::new();
     let mut recorded = BTreeSet::new();
+    let mut has_log = false;
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
-        let logs = repositories.last_mut().map(|(_, logs)| logs);
-        match (record.get(..1), logs) {
+        let heads = repositories.last_mut().map(|(_, heads)| heads);
+        // A damaged log can have a NUL in it, and what follows look like another.
+        let is_second = has_log && matches!(record.get(..1), Some("L" | "R"));
+        has_log = matches!(record.get(..1), Some("L" | "R"));
+        if is_second {
+            return Err(unsure());
+        }
+        match (record.get(..1), heads) {
             (Some("G" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
             }
@@ -2564,23 +2591,32 @@ pub fn has_commits_only_in_submodules(
                 recorded.extend(ids.map(str::to_owned));
             }
             (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
-            (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
-            (Some("R"), Some(logs)) => {
-                let is_linked = !logs.is_empty();
-                logs.push(crate::vcs::log_of_reflog(&record[1..], is_linked));
+            (Some("H"), Some(heads)) => {
+                let is_damaged = &record[1..] == "X";
+                let on = Some(record[1..].to_owned()).filter(|on| !on.is_empty() && !is_damaged);
+                if !on.as_ref().is_none_or(|on| on.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+                    return Err(unsure());
+                }
+                heads.push(Head { on, is_damaged, log: LogText::File(String::new()) });
             }
+            (Some(kind), Some(heads)) => match (kind, heads.last_mut()) {
+                ("L", Some(head)) => head.log = LogText::File(record[1..].to_owned()),
+                ("R", Some(head)) => head.log = LogText::Reflog(record[1..].to_owned()),
+                ("X", Some(head)) => head.is_damaged = true,
+                _ => return Err(unsure()),
+            },
             _ => return Err(unsure()),
         }
     }
     repositories.sort();
     repositories.dedup();
-    for (git_dir, logs) in &repositories {
+    for (git_dir, heads) in &repositories {
         // Its own work tree can be gone, which is an error. Any other will do.
         let run = |args: &[&str]| {
             let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
             git_ok_allow_lossy(runner, worktree, &args, SLOW).map(|out| out.stdout)
         };
-        if crate::vcs::has_own_commits(run, logs, &recorded)? {
+        if crate::vcs::has_own_commits(run, heads, &recorded)? {
             return Ok(true);
         }
     }
@@ -5003,13 +5039,17 @@ mod tests {
         }
         let look = |says| has_commits_only_in_submodules(&Says(says), "/wt");
         // Beside one that is called what the first looks like once decoded.
-        let both = b"G/wt/a\xff/.git\0L\0G/wt/a\xef\xbf\xbd/.git\0L\0.\0";
+        let both = b"G/wt/a\xff/.git\0H\0L\0G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0";
         assert!(look(both).is_err());
         // Its repository can be called something else than where it is checked out.
-        assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0L\0.\0").is_err());
-        assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0L\0.\0"), Ok(false));
+        assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0H\0L\0.\0").is_err());
+        assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0"), Ok(false));
+        // A log with nothing but a NUL and an `L` in it.
+        assert!(look(b"G/wt/a/.git\0H\0L\0L\0.\0").is_err());
         // What a commit is called does not matter.
-        assert_eq!(look(b"G/wt/a/.git\0L0 1 t\tcommit: \xff\n\0.\0"), Ok(false));
+        let line = format!("{:040} {:040} t <t@e> 1 +0000\tcommit: ", 0, 1);
+        let one = [b"G/wt/a/.git\0H\0L", line.as_bytes(), b"\xff\n\0.\0"].concat();
+        assert_eq!(look(one.leak()), Ok(false));
     }
 
     #[test]

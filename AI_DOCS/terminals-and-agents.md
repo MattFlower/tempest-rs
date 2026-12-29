@@ -291,9 +291,14 @@ look for both before anything is ended.
   A commit on no remote branch may still have come from the remote, as with a
   submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
   what was made there counts, and without a whole log the commit it is on and all tagged ones do.
-  Git drops old entries from the middle of a log too, so one is whole only if each
-  entry starts where the one before it ended. In a reftable repository git does not
-  print that, and a log older than 30 days, when git starts to do this, is not whole.
+  Git drops old entries from the middle and the end of a log too, so one is whole only
+  if each entry starts where the one before it ended, and the last ends at the commit
+  the worktree is on. In a reftable repository git does not print where one started, and
+  a log older than `gc.reflogExpireUnreachable`, but at most 30 days, is not whole.
+  If nothing is found, but a log cannot be read or has a line that is not as git writes
+  it, or a worktree of the submodule lost its `HEAD`, the answer is an error, not "none".
+  So it is in a reftable repository on a branch without a commit that was on others
+  before: git does not show its log.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
   coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless

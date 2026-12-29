@@ -701,10 +701,14 @@ impl PendingLinearLaunch {
         let hide_worktree = !self.answers_cleaned || client.is_secret_in_name(name);
         let mut out = why.to_owned();
         if hide_worktree {
+            let shown_path =
+                tempest_core::host_worktrees::without_secrets_in_path(&self.worktree_path);
             let shown_folder = tempest_core::host_worktrees::without_secrets_in_path(folder);
             let mut needles = [
                 self.worktree_path.clone(),
                 one_line(&self.worktree_path),
+                shown_path.clone(),
+                one_line(&shown_path),
                 folder.to_owned(),
                 one_line(folder),
                 shown_folder.clone(),
@@ -719,7 +723,7 @@ impl PendingLinearLaunch {
                 }
             }
         }
-        client.redact_kept_secret(&out)
+        client.redact_kept_secret_folded(&out)
     }
 
     /// Its prompt without the tracker's key, for when the launch was saved
@@ -3326,7 +3330,11 @@ impl AppCore {
                                     Some(kept) => may_start(&path).and_then(|()| {
                                         let run = || ticket_hosts.prepare(&path, true);
                                         entry.prepare(&paths, &trackers, run).map_err(unreachable)?;
-                                        notes.extend(ticket_hosts.list_again(&path, kept));
+                                        notes.extend(
+                                            ticket_hosts
+                                                .list_again(&path, kept)
+                                                .map(|warning| entry.shown_error(&trackers, &warning)),
+                                        );
                                         Ok(())
                                     }),
                                     None => {
@@ -4256,8 +4264,11 @@ impl AppCore {
                                 None => {
                                     let run = || ticket_hosts.prepare(&made.path, false);
                                     let prepared = pending.prepare(&paths, &trackers, run);
-                                    made.notes
-                                        .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                                    made.notes.extend(
+                                        ticket_hosts
+                                            .list_again(&made.path, &mut made.kept)
+                                            .map(|warning| pending.shown_error(&trackers, &warning)),
+                                    );
                                     prepared
                                 }
                                 Some(why) => {
@@ -4407,6 +4418,10 @@ impl AppCore {
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
                             (Some(tab), Some(launch_prompt), None)
                         };
+                        let created_notice =
+                            created.notice().map(|notice| pending.shown_error(&trackers, &notice));
+                        let launch_warning = launch_warning
+                            .map(|warning| pending.shown_error(&trackers, &warning));
                         let PendingLinearLaunch { prepare_warning, images_warning, .. } = pending;
                         // Else it is why the agent could not be started.
                         let prepare_warning =
@@ -4420,7 +4435,7 @@ impl AppCore {
                         let warnings: Vec<String> = [
                             comments_warning,
                             images_warning,
-                            created.notice(),
+                            created_notice,
                             prepare_warning,
                             launch_warning,
                         ]
@@ -13489,6 +13504,20 @@ mod tests {
         assert_eq!(
             loaded.shown_prepare_warning(&rotated, true).as_deref(),
             Some("Prepare failed: setup rejected [REDACTED] in [REDACTED]")
+        );
+
+        // F15/F18: A `list_again` warning naming a key-derived host worktree
+        // path (including one whose `shown_path` had URL credentials stripped)
+        // is redacted via `shown_error`.
+        let relist_warning = format!(
+            "The branch of {} is not shown for now, as box could not list its worktrees: \
+             rejected {PTRACK_KEY}",
+            slug_wt.worktree_path
+        );
+        assert_eq!(
+            slug_wt.shown_error(&connected, &relist_warning),
+            "The branch of [REDACTED] is not shown for now, as box could not list its worktrees: \
+             rejected [REDACTED]"
         );
     }
 

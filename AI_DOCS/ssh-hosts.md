@@ -415,8 +415,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   in `PlaceState::decided`, then submits again; `host_worktree_request`
   follows `decided`. Connected is what herdr-core last said, which is kept when
   it stops answering, so `may_take` takes its word only for
-  `AppCore::MACHINES_RECENT_FOR` (`machines_recent`): one failed or slow look
-  changes nothing, but a call that hangs may wait for longer than that. Once
+  `AppCore::MACHINES_RECENT_FOR` (`machines_recent`), and only while the
+  connection is up (`AppCore::knows_connections`): one failed or slow look
+  over a connection that is up changes nothing, but a call that hangs may wait
+  for longer than that. Once
   the connection to herdr-core is seen to end (`session_host_lost`), its word
   is dropped at once, and an answer from that connection handled later is not
   taken (`take_machines_answer`, which also refuses one whose connection has

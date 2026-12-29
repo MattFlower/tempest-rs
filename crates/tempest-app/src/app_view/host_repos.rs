@@ -554,7 +554,7 @@ impl AppView {
     /// by what herdr-core said not long ago, it takes work, and the repository's
     /// settings allow it.
     fn may_take(&self, machine: &str, allowed: &AutomaticHosts, cx: &App) -> bool {
-        self.core.read(cx).machines_recent.is_some()
+        self.core.read(cx).knows_connections()
             && self.host_connected(machine, cx)
             && self.is_set_to_take(machine, allowed, cx)
     }
@@ -567,7 +567,7 @@ impl AppView {
     fn known_takers(&self, hosts: &[String], allowed: &AutomaticHosts, cx: &App) -> Takers {
         if hosts.iter().any(|machine| self.may_take(machine, allowed, cx)) {
             Takers::Connected
-        } else if self.core.read(cx).machines_recent.is_none()
+        } else if !self.core.read(cx).knows_connections()
             && hosts.iter().any(|machine| self.is_set_to_take(machine, allowed, cx))
         {
             Takers::Unknown
@@ -3583,7 +3583,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::super::AppCore;
-        use super::super::test_support::{app_on_repo_in_root, core_that_hung_up};
+        use super::super::test_support::{app_on_repo_in_root, core_that_is_up};
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);
@@ -3596,12 +3596,18 @@ mod tests {
         };
         let unknown = "herdr-core is not answering, so Tempest cannot tell which hosts";
 
-        // Each look fails from now on. One that does makes no difference.
-        core.update(cx, |core, cx| {
-            core.host = Some(core_that_hung_up());
-            core.watch_machines(cx);
-        });
+        // The connection stays up, but each look fails from now on. One that does
+        // makes no difference.
+        let (up, _open) = core_that_is_up();
+        core.update(cx, |core, _| core.host = Some(up));
+        let look_fails = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, cx| {
+                let late = tempest_hc::HcError::Timeout("machine.list".into());
+                core.take_polled_machines(core.host_generation, Err(late), cx);
+            });
+        };
         wait(cx);
+        look_fails(cx);
         core.read_with(cx, |core, _| assert!(!core.machines_verified, "the look failed"));
         let (machine, hint) = automatic(&view, cx);
         assert_eq!(machine.as_deref(), Some("box"));
@@ -3612,6 +3618,7 @@ mod tests {
         let redrawn = std::rc::Rc::new(std::cell::Cell::new(false));
         let on_redraw = redrawn.clone();
         cx.update(|_, cx| cx.observe(&core, move |_, _| on_redraw.set(true)).detach());
+        look_fails(cx);
         wait(cx);
         assert!(redrawn.get());
         let (machine, hint) = automatic(&view, cx);
@@ -3634,8 +3641,11 @@ mod tests {
         assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
 
         // Without a herdr-core there is nothing to wait for.
-        core.update(cx, |core, _| core.host = None);
-        wait(cx);
+        core.update(cx, |core, cx| {
+            core.host = None;
+            core.watch_machines(cx);
+        });
+        cx.run_until_parked();
         let (machine, hint) = automatic(&view, cx);
         assert_eq!(machine, None);
         assert!(hint.contains(unknown), "{hint}");
@@ -3664,14 +3674,20 @@ mod tests {
             assert!(!core.reconnecting && core.machines_verified);
             core.take_polled_machines(core.host_generation, Ok(core.machines.clone()), cx);
             assert!(!core.machines_verified);
-            core.watch_session_host(cx);
         });
-        cx.run_until_parked();
-        core.read_with(cx, |core, _| assert!(core.reconnecting));
+        // Nor is what it said before gone by in that moment.
         let unknown = "herdr-core is not answering, so Tempest cannot tell which hosts";
-        let (machine, hint) = automatic(&view, cx);
-        assert_eq!(machine, None);
-        assert!(hint.contains(unknown), "{hint}");
+        let is_unknown = |cx: &mut gpui_kit::VisualTestContext| {
+            let (machine, hint) = automatic(&view, cx);
+            assert_eq!(machine, None);
+            assert!(hint.contains(unknown), "{hint}");
+        };
+        core.read_with(cx, |core, _| assert!(core.machines_recent.is_some()));
+        is_unknown(cx);
+        core.update(cx, |core, cx| core.watch_session_host(cx));
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| assert!(core.reconnecting && core.machines_recent.is_none()));
+        is_unknown(cx);
 
         // So it is once that one was given up, even if it is open, also when
         // another connection has taken its place.
@@ -3948,12 +3964,12 @@ mod tests {
     fn a_failure_after_the_dialog_was_closed_leaves_no_reservation(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use super::super::test_support::{app_on_repo_in_root, core_that_hung_up, eventually};
+        use super::super::test_support::{app_on_repo_in_root, core_that_is_up, eventually};
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);
         // Here, where git refuses the name of the branch, and on a host that
-        // cannot be asked anything.
+        // cannot be asked anything, as herdr-core hangs up once it is chosen.
         for (mac, machine) in [(load(0.1, 4), None), (load(40.0, 4), Some("box".to_owned()))] {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
@@ -3964,6 +3980,8 @@ mod tests {
             });
             open_measured(&view, measured(mac, load(0.1, 4)), cx);
             cx.simulate_input("refused");
+            let (up, open) = core_that_is_up();
+            let asked = up.clone();
             view.update_in(cx, |app, window, cx| {
                 let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog
                 else {
@@ -3971,7 +3989,7 @@ mod tests {
                 };
                 let branch = branch.clone();
                 // Only now, or the machines are measured again.
-                app.core.update(cx, |core, _| core.host = Some(core_that_hung_up()));
+                app.core.update(cx, |core, _| core.host = Some(up));
                 branch.update(cx, |input, cx| input.set_value("not..a..branch", window, cx));
                 app.submit_dialog(window, cx);
             });
@@ -3986,6 +4004,10 @@ mod tests {
                 assert!(cx.executor().tick(), "it is never decided");
             }
             assert_eq!(reservations(&view, cx), [(machine, None)]);
+            drop(open);
+            while asked.is_connected() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
             eventually(cx, "its reservation is let go", |cx| reservations(&view, cx).is_empty());
         }

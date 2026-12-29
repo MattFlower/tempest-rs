@@ -376,6 +376,13 @@ impl AppCore {
         }
     }
 
+    /// Whether herdr-core said not long ago which machines there is a line to,
+    /// and the connection it did so over is still up. That can have closed
+    /// before `session_host_lost` hears of it.
+    pub(super) fn knows_connections(&self) -> bool {
+        self.machines_recent.is_some() && self.host.as_ref().is_none_or(SessionHost::is_connected)
+    }
+
     /// Take what herdr-core said when asked for its machines over the connection
     /// that was `generation` (`host_generation`). It counts for nothing once that
     /// one is given up, even if it is still open: it would bring back what

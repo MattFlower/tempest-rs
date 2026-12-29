@@ -13,7 +13,7 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
-pub(crate) use git::{has_own_commits, log_of_reflog};
+pub(crate) use git::{GITLINK_HISTORY, Head, LogText, has_own_commits};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::ffi::OsStr;
@@ -55,6 +55,12 @@ pub struct VcsError(pub String);
 impl VcsError {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
+    }
+}
+
+impl From<String> for VcsError {
+    fn from(message: String) -> Self {
+        Self(message)
     }
 }
 
@@ -275,14 +281,16 @@ pub trait VcsProvider: Send + Sync {
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
     /// Whether removing the worktree would delete the only copy of commits or
-    /// stashes made in a submodule. No status tells of them.
+    /// stashes made in a submodule, or in another repository that is in it. No
+    /// status tells of them.
     fn has_commits_only_in_submodules(&self, _worktree_path: &Path) -> Result<bool, VcsError> {
         Ok(false)
     }
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
     /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
-    /// changes and avoids forced removal.
+    /// changes, and with [`SUBMODULE_COMMITS_ERROR`] if
+    /// [`Self::has_commits_only_in_submodules`], and avoids forced removal.
     fn archive_worktree_checked(
         &self,
         name: &str,
@@ -298,8 +306,13 @@ pub trait VcsProvider: Send + Sync {
     /// [`Self::archive_worktree_checked`] for a worktree without uncommitted
     /// changes whose submodules may go with it. Git keeps one that has any
     /// unless it is told otherwise. One of them with commits that are nowhere
-    /// else stops it with [`SUBMODULE_COMMITS_ERROR`].
-    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+    /// else stops it with [`SUBMODULE_COMMITS_ERROR`], unless `lose_commits`.
+    fn archive_clean_worktree(
+        &self,
+        name: &str,
+        path: &Path,
+        _lose_commits: bool,
+    ) -> Result<(), VcsError> {
         self.archive_worktree_checked(name, path, false)
     }
 

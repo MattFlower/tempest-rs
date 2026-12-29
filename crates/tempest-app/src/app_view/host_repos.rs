@@ -12,7 +12,7 @@
 //! a host that takes work has room.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -1869,11 +1869,10 @@ impl AppView {
                     };
                     let there = found.as_ref().map_or(kept.as_str(), |found| &found.path);
                     let dirty = host_worktrees::uncommitted_count(&runner, there);
-                    // Without changes git keeps one that has any submodule.
-                    let submodules = match dirty {
-                        Ok(0) => Some(false),
-                        _ => host_worktrees::has_commits_only_in_submodules(&runner, there).ok(),
-                    };
+                    // Also without changes: in a folder that is ignored, git
+                    // deletes a repository with the rest.
+                    let submodules =
+                        host_worktrees::has_commits_only_in_submodules(&runner, there).ok();
                     Ok((found.filter(|found| found.path != kept), dirty, submodules))
                 })
                 .await;
@@ -1910,13 +1909,13 @@ impl AppView {
             match submodules {
                 Some(false) => {}
                 Some(true) => detail.push(
-                    "A submodule in it has commits or stashes that are on no remote branch, which \
-                     will be lost."
+                    "A submodule or other repository in it has commits or stashes that are on no \
+                     remote branch, which will be lost."
                         .to_owned(),
                 ),
                 None => detail.push(
-                    "Whether a submodule in it has commits or stashes that are on no remote branch \
-                     could not be checked; any there are lost."
+                    "Whether a submodule or other repository in it has commits or stashes that are \
+                     on no remote branch could not be checked; any there are lost."
                         .to_owned(),
                 ),
             }
@@ -1955,6 +1954,7 @@ impl AppView {
             let _ =
                 this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
             // The issue it was for, and the repository here whose it was.
+            let asked_at = Instant::now();
             let Ok((linked, local_repo, settings, trackers, paths)) =
                 this.update_in(cx, |this, _, cx| {
                     let core = this.core.read(cx);
@@ -1977,7 +1977,7 @@ impl AppView {
                 (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
             let removal = HostRemoval::agreed(dirty.ok().map(|count| count > 0), submodules);
             let (gone, name) = (path.clone(), folder.name.clone());
-            let (removed, listed, is_gone, (ticket_warning, done_ticket)) = cx
+            let (removed, listed, is_gone, unlinked_at, (ticket_warning, done_ticket)) = cx
                 .background_executor()
                 .spawn(async move {
                     let removed = host_worktrees::remove_worktree(
@@ -1987,10 +1987,14 @@ impl AppView {
                         removal,
                         delete_branch.as_deref(),
                     );
+                    // If another issue is there by now, only what was known before goes.
+                    let mut unlinked_at = asked_at;
                     let finished = if removed.is_ok() {
                         placement::release_worktree(&paths, &gone);
-                        if let Some(linked) = &linked {
-                            forget_links(&paths, &[(gone, linked.clone())]);
+                        if let Some(linked) = &linked
+                            && !forget_links(&paths, &[(gone, linked.clone())]).is_empty()
+                        {
+                            unlinked_at = Instant::now();
                         }
                         tempest_linear::finish_issue(&trackers, &settings, linked, &name)
                     } else {
@@ -2001,7 +2005,7 @@ impl AppView {
                     let is_gone = removed.is_err()
                         && listed.is_err()
                         && host_worktrees::is_gone_with_repo(&runner, &main, &there);
-                    (removed, listed, is_gone, finished)
+                    (removed, listed, is_gone, unlinked_at, finished)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -2014,7 +2018,7 @@ impl AppView {
                         }));
                         said.extend(ticket_warning);
                         this.core.update(cx, |core, cx| {
-                            core.issue_links.remove(&path);
+                            core.issue_links.remove_as_of(&path, unlinked_at);
                             if let Some(ticket) = &done_ticket {
                                 core.clear_local_claim(ticket);
                             }
@@ -2767,6 +2771,11 @@ mod tests {
         });
     }
 
+    /// The issues of worktrees, from JSON as in `issue-links.json`.
+    fn links_from(json: serde_json::Value) -> super::super::issue_links::IssueLinks {
+        serde_json::from_value::<BTreeMap<_, _>>(json).unwrap().into()
+    }
+
     /// Tempest makes a worktree where one of another repository was, before the
     /// regular check has found that one gone.
     #[gpui_kit::test]
@@ -2788,7 +2797,7 @@ mod tests {
                         "source": "linear", "number": 1, "title": "A bug", "identifier": "TEM-1",
                         "url": "https://linear.app/tempest-rs/issue/TEM-1",
                     } });
-                    core.issue_links = serde_json::from_value(link).unwrap();
+                    core.issue_links = links_from(link);
                 });
                 task_is_made(app, listing(start, 2, &["/r", "/w/task"]), list_error, window, cx);
                 let core = app.core.read(cx);
@@ -3128,7 +3137,7 @@ mod tests {
             } });
             std::fs::write(paths.issue_links_file(), links.to_string()).unwrap();
             core.update(cx, |core, _| {
-                core.issue_links = serde_json::from_value(links).unwrap();
+                core.issue_links = links_from(links);
                 core.discovered_branch_heads.insert(task.clone(), Some("task".into()));
                 let watch = core.pr_watch.entry(pull);
                 watch.auto_archive = true;
@@ -3389,14 +3398,13 @@ mod tests {
         //    is not that one's.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.issue_links = serde_json::from_value(serde_json::json!({ &task: {
+                core.issue_links = links_from(serde_json::json!({ &task: {
                     "source": "linear",
                     "number": 17,
                     "title": "A bug",
                     "url": "https://linear.app/tempest-rs/issue/TEM-17",
                     "identifier": "TEM-17",
-                } }))
-                .unwrap();
+                } }));
             })
         });
         std::fs::remove_dir_all(&by_git).unwrap();

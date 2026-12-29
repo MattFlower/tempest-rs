@@ -3,10 +3,11 @@
 //! the pages it showed, the pull requests it opened and what it looked up.
 //!
 //! The transcript is read off the main thread, every few seconds while
-//! the panel is open, and only what was appended since the last read.
+//! the panel is open, and only what was appended since the last read. For a
+//! folder on an SSH host it is read there ([`PanelHost`]).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, EventEmitter, Hsla, SharedString, Window, div, px, relative};
@@ -16,7 +17,7 @@ use tempest_core::change_review::progress::{
     ReviewProgress, ReviewStage, TaskState, list_active_reviews, list_reports,
 };
 use tempest_core::change_review::{ReviewReport, Tier};
-use tempest_core::config::{Paths, home_dir};
+use tempest_core::config::Paths;
 use tempest_core::pr::review::{CheckState, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
@@ -29,6 +30,8 @@ use tempest_ui::theme;
 pub const WIDTH: f32 = 300.;
 const POLL: Duration = Duration::from_secs(3);
 const POLL_ACTIVE_REVIEW: Duration = Duration::from_secs(1);
+/// How often a host is asked for the branch and changes of its folder.
+const HOST_WORK_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub enum SessionPanelEvent {
@@ -72,10 +75,31 @@ pub enum WatchOption {
     AutoArchive,
 }
 
+/// The branch checked out in a host's folder, and its changes from the trunk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostWork {
+    pub branch: Option<String>,
+    pub diff: Option<tempest_core::vcs::DiffStats>,
+}
+
+type ReadInsights = Arc<dyn Fn(&Request) -> Result<Insights, String> + Send + Sync>;
+
+/// How the panel asks a host about one of its folders.
+#[derive(Clone)]
+pub struct PanelHost {
+    /// What a session there has done.
+    pub insights: ReadInsights,
+    /// What there is to say of it without asking the host.
+    pub basics: Arc<dyn Fn(&Request) -> Insights + Send + Sync>,
+    pub work: Arc<dyn Fn() -> Result<HostWork, String> + Send + Sync>,
+}
+
 /// The agent tab the panel is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub request: Request,
+    /// The worktree is a folder on an SSH host.
+    pub on_host: bool,
     /// The tab's label, shown until the session has a title.
     pub label: String,
     /// The pull request opened from the worktree, if one was.
@@ -109,6 +133,19 @@ pub struct SessionPanel {
     request: u64,
     /// Every pull request is listed, not only the first few.
     show_all_prs: bool,
+    /// Reads the session when the worktree is on an SSH host.
+    host: Option<PanelHost>,
+    /// The request a host has not answered yet: it is not asked again
+    /// meanwhile, or one slower than the polling would never be heard.
+    host_asked: Option<u64>,
+    /// The branch and changes of a host's folder, as last read.
+    host_work: Option<HostWork>,
+    /// When they were last asked for, answered or not.
+    host_work_asked: Option<Instant>,
+    /// Why the host could not be asked, if it could not.
+    host_error: Option<String>,
+    /// Out of sight: a host is left alone.
+    hidden: bool,
 }
 
 /// How many pull requests are listed before "Show more".
@@ -241,6 +278,12 @@ impl SessionPanel {
             recent_reviews: Vec::new(),
             request: 0,
             show_all_prs: false,
+            host: None,
+            host_asked: None,
+            host_work: None,
+            host_work_asked: None,
+            host_error: None,
+            hidden: false,
         }
     }
 
@@ -255,9 +298,27 @@ impl SessionPanel {
         self.insights.as_ref().map(session_prs)
     }
 
+    /// How to reach the host of the next target, if it is on one.
+    pub fn set_host(&mut self, host: Option<PanelHost>) {
+        self.host = host;
+    }
+
+    /// The panel is not on screen. It is again with the next target.
+    pub fn hide(&mut self) {
+        self.hidden = true;
+    }
+
+    fn on_host(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| target.on_host)
+    }
+
     /// Point the panel at an agent tab, or at none.
     pub fn set_target(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
+        let shown_again = std::mem::take(&mut self.hidden);
         if self.target == target {
+            if shown_again && self.on_host() {
+                self.refresh(cx);
+            }
             return;
         }
         // Another session: what is shown is no longer about it.
@@ -269,9 +330,15 @@ impl SessionPanel {
         if !same_worktree {
             self.active_review = None;
             self.recent_reviews.clear();
+            self.host_work = None;
+            self.host_work_asked = None;
         }
         if !same_session {
             self.insights = None;
+            self.host_error = None;
+            self.host_asked = None;
+        }
+        if !same_session || shown_again && self.on_host() {
             self.refresh(cx);
         }
         cx.notify();
@@ -288,11 +355,87 @@ impl SessionPanel {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn host_work(&self) -> Option<&HostWork> {
+        self.host_work.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn recent_review_count(&self) -> usize {
         self.recent_reviews.len()
     }
 
+    /// [`Self::refresh`] for a folder on an SSH host.
+    fn refresh_on_host(&mut self, target: Target, cx: &mut Context<Self>) {
+        if self.hidden || self.host_asked.is_some() {
+            return;
+        }
+        let Some(host) = self.host.clone() else {
+            self.host_error =
+                Some("Tempest is running without herdr-core, so it cannot reach hosts.".to_owned());
+            return cx.notify();
+        };
+        self.request += 1;
+        let request = self.request;
+        self.host_asked = Some(request);
+        let work_due = self.host_work_asked.is_none_or(|at| at.elapsed() >= HOST_WORK_EVERY);
+        let worktree_path = target.request.workspace_path.clone();
+        cx.spawn(async move |this, cx| {
+            let (insights, work) = cx
+                .background_executor()
+                .spawn(async move {
+                    let insights = (host.insights)(&target.request);
+                    (insights, work_due.then(|| (host.work)()))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.host_asked != Some(request) {
+                    return;
+                }
+                this.host_asked = None;
+                if let Some(work) = work {
+                    this.host_work_asked = Some(Instant::now());
+                    // Without an answer, what was last read stands.
+                    if let Ok(work) = work {
+                        this.host_work = Some(work);
+                    }
+                }
+                match insights {
+                    Ok(insights) => {
+                        this.host_error = None;
+                        this.show_insights(insights, worktree_path, cx);
+                    }
+                    // What was read before is still what the session did.
+                    Err(error) => this.host_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Take over what was read of the session. Whether it is news.
+    fn show_insights(
+        &mut self,
+        insights: Insights,
+        worktree_path: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.insights.as_ref() == Some(&insights) {
+            return false;
+        }
+        let urls = session_prs(&insights);
+        let listed = self.insights.as_ref().map(session_prs);
+        self.insights = Some(insights);
+        if listed.as_ref() != Some(&urls) {
+            cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
+        }
+        true
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.target.clone().filter(|_| self.on_host()) {
+            return self.refresh_on_host(target, cx);
+        }
         self.request += 1;
         let request = self.request;
         let Some(target) = self.target.clone() else {
@@ -316,16 +459,7 @@ impl SessionPanel {
                 if this.request != request {
                     return;
                 }
-                let mut changed = false;
-                if this.insights.as_ref() != Some(&insights) {
-                    let urls = session_prs(&insights);
-                    let listed = this.insights.as_ref().map(session_prs);
-                    this.insights = Some(insights);
-                    if listed.as_ref() != Some(&urls) {
-                        cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
-                    }
-                    changed = true;
-                }
+                let mut changed = this.show_insights(insights, worktree_path, cx);
                 if this.active_review != active_review {
                     this.active_review = active_review;
                     changed = true;
@@ -612,8 +746,13 @@ impl SessionPanel {
                 )
             },
         );
-        let stats = target.diff.filter(|diff| diff.files_changed > 0);
-        let branch = target.branch.clone().unwrap_or_else(|| "No branch".to_owned());
+        let work = self.host_work.as_ref();
+        let diff = target.diff.or_else(|| work?.diff);
+        let stats = diff.filter(|diff| diff.files_changed > 0);
+        let branch = target.branch.clone().or_else(|| work?.branch.clone()).unwrap_or_else(|| {
+            let unread = target.on_host && work.is_none();
+            if unread { "Branch not read yet" } else { "No branch" }.to_owned()
+        });
         section = section.child(
             div()
                 .debug_selector(|| "panel-changes-summary".to_owned())
@@ -947,6 +1086,8 @@ impl SessionPanel {
         let menu_url = url.to_owned();
         let is_draft = state == Some(DetailState::Draft);
         let is_open = matches!(state, Some(DetailState::Open | DetailState::Draft) | None);
+        // A host's folder is not archived from here.
+        let can_archive = !self.on_host();
         let more = Button::new(SharedString::from(format!("pr-menu-{index}")))
             .ghost()
             .xsmall()
@@ -986,11 +1127,13 @@ impl SessionPanel {
                         WatchOption::MergeWhenReady,
                         watch.merge_when_ready,
                     ))
-                    .item(toggle(
-                        "Auto-archive on merge or close",
-                        WatchOption::AutoArchive,
-                        watch.auto_archive,
-                    ))
+                    .when(can_archive || watch.auto_archive, |menu| {
+                        menu.item(toggle(
+                            "Auto-archive on merge or close",
+                            WatchOption::AutoArchive,
+                            watch.auto_archive,
+                        ))
+                    })
                     .separator()
                     .item(
                         item(
@@ -1352,7 +1495,7 @@ impl SessionPanel {
     }
 
     fn render_body(&self, insights: &Insights, cx: &mut Context<Self>) -> AnyElement {
-        let home = home_dir().to_string_lossy().into_owned();
+        let home = insights.machine.home.clone();
         let now = now_ms();
         let mut body = div().id("session-panel-body").flex_1().overflow_y_scroll().pb_3();
 
@@ -1630,11 +1773,30 @@ impl Render for SessionPanel {
                     .child(title.unwrap_or_else(|| target.label.clone())),
             )
             .child(div().truncate().text_size(px(11.)).text_color(theme::overlay()).child(session));
-        let body = match self.insights.clone() {
-            Some(insights) => self.render_body(&insights, cx),
-            None => Self::empty("Reading the session…").into_any_element(),
+        let error = self.host_error.clone();
+        // The ticket, branch and pull requests do not depend on the transcript.
+        let basics = || {
+            let host = self.host.as_ref().filter(|_| error.is_some())?;
+            Some((host.basics)(&self.target.as_ref()?.request))
         };
-        panel.child(header).child(body)
+        let body = match self.insights.clone().or_else(basics) {
+            Some(insights) => Some(self.render_body(&insights, cx)),
+            None if error.is_some() => None,
+            None => Some(Self::empty("Reading the session…").into_any_element()),
+        };
+        panel
+            .child(header)
+            .children(error.map(|error| {
+                div()
+                    .debug_selector(|| "panel-host-error".to_owned())
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(theme::yellow())
+                    .child(error)
+            }))
+            .children(body)
     }
 }
 
@@ -1712,6 +1874,7 @@ mod tests {
                 agent_kind: None,
                 session_id: None,
             },
+            on_host: false,
             label: "ws".into(),
             pr_url: Some(linked.clone()),
             issue: Some(linked_issue.clone()),
@@ -1847,6 +2010,7 @@ mod tests {
         };
         let target = Target {
             request: request.clone(),
+            on_host: false,
             label: "Claude".into(),
             pr_url: None,
             issue: None,
@@ -1929,6 +2093,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some("sess-1".into()),
             },
+            on_host: false,
             label: "Claude".into(),
             pr_url: None,
             issue: None,
@@ -2048,6 +2213,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: None,
             },
+            on_host: false,
             label: "Claude".into(),
             pr_url: None,
             issue: None,
@@ -2193,6 +2359,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some("sess-1".into()),
             },
+            on_host: false,
             label: "Claude".into(),
             pr_url: None,
             issue: None,
@@ -2286,6 +2453,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some("sess-inst".into()),
             },
+            on_host: false,
             label: "Claude".into(),
             pr_url: None,
             issue: None,
@@ -2375,5 +2543,120 @@ mod tests {
         let changes = cx.debug_bounds("panel-changes-section").expect("Changes is drawn");
         assert!(instructions.bottom() <= changes.origin.y);
         assert!(cx.debug_bounds("panel-plan-0").is_some());
+    }
+
+    /// A slow host is asked once at a time, is left alone while the panel is
+    /// hidden, and one out of reach says so without losing what was read.
+    #[gpui_kit::test]
+    fn a_host_is_asked_only_while_shown_and_its_trouble_is_said(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service =
+            Service::new(dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        let (asked, reachable) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+        let read = {
+            let history = History::default();
+            let gone = |name: &str| dir.path().join("none").join(name);
+            let service = Mutex::new(Service::new(gone("a"), gone("b"), gone("c")));
+            move |request: &Request| service.lock().insights(history.aggregator(), request)
+        };
+        let read = Arc::new(read);
+        let basics = read.clone();
+        let git_answers = Arc::new(AtomicBool::new(true));
+        let work = git_answers.clone();
+        let host = PanelHost {
+            insights: {
+                let (asked, reachable) = (asked.clone(), reachable.clone());
+                Arc::new(move |request| {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    match reachable.load(Ordering::Relaxed) {
+                        true => Ok(read(request)),
+                        false => Err("box is unreachable".to_owned()),
+                    }
+                })
+            },
+            basics: Arc::new(move |request| basics(request)),
+            work: Arc::new(move || match work.load(Ordering::Relaxed) {
+                true => Ok(HostWork { branch: Some("feature".into()), diff: None }),
+                false => Err("git took too long".to_owned()),
+            }),
+        };
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            let paths = Paths::new(dir.path().join("data"));
+            SessionPanel::new(History::default(), Arc::new(Mutex::new(service)), paths, cx)
+        });
+        let target = Target {
+            request: Request {
+                workspace_path: "ssh://box/srv/app".into(),
+                agent_kind: None,
+                session_id: None,
+            },
+            on_host: true,
+            label: "app".into(),
+            pr_url: None,
+            issue: None,
+            branch: None,
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| {
+            panel.set_host(Some(host));
+            panel.set_target(Some(target.clone()), cx);
+            panel.refresh_now(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "not asked again before it answers");
+        assert!(cx.debug_bounds("panel-changes-summary").is_some());
+        assert_eq!(
+            panel.read_with(cx, |p, _| p.host_work().cloned()).unwrap().branch.as_deref(),
+            Some("feature")
+        );
+
+        reachable.store(false, Ordering::Relaxed);
+        cx.executor().advance_clock(POLL);
+        cx.run_until_parked();
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        assert!(cx.debug_bounds("panel-host-error").is_some());
+        assert!(cx.debug_bounds("panel-changes-summary").is_some(), "what was read stays");
+
+        panel.update(cx, |panel, _| panel.hide());
+        cx.executor().advance_clock(POLL * 3);
+        cx.run_until_parked();
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "a hidden panel asks nothing");
+
+        reachable.store(true, Ordering::Relaxed);
+        panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
+        cx.run_until_parked();
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        assert!(cx.debug_bounds("panel-host-error").is_none());
+
+        // Git alone not answering takes nothing away.
+        let branch = |cx: &mut gpui_kit::VisualTestContext| {
+            panel.read_with(cx, |p, _| p.host_work().and_then(|work| work.branch.clone()))
+        };
+        git_answers.store(false, Ordering::Relaxed);
+        panel.update(cx, |panel, cx| {
+            panel.host_work_asked = None;
+            panel.refresh_now(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(branch(cx).as_deref(), Some("feature"));
+
+        // The session alone not being read leaves the folder's branch.
+        git_answers.store(true, Ordering::Relaxed);
+        reachable.store(false, Ordering::Relaxed);
+        panel.update(cx, |panel, cx| {
+            let mut other = panel.target.clone().unwrap();
+            other.request.workspace_path = "ssh://box/srv/other".into();
+            panel.set_target(Some(other), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(branch(cx).as_deref(), Some("feature"));
+        assert!(cx.debug_bounds("panel-host-error").is_some());
+        assert!(cx.debug_bounds("panel-changes-summary").is_some());
     }
 }

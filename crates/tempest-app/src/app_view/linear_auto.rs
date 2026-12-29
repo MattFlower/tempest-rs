@@ -520,10 +520,9 @@ impl PendingLinearLaunch {
     }
 
     /// Bring what is on record of it up to date. One that is not on record
-    /// stays so: only [`Self::record_new`] sees to its mark. Nothing is written
-    /// then, as the file can be one that cannot be read now, with others in it.
+    /// stays so: only [`Self::record_new`] sees to its mark.
     fn record(&self, paths: &Paths) -> io::Result<()> {
-        update_pending_launches_if(paths, |map| {
+        update_pending_launches_if_changed(paths, |map| {
             let Some(on_record) = map.get_mut(&self.worktree_path) else {
                 return false;
             };
@@ -718,31 +717,73 @@ fn pending_launches_path(paths: &Paths) -> PathBuf {
     paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
-fn try_load_pending_launches_unlocked(
-    paths: &Paths,
-) -> io::Result<BTreeMap<String, PendingLinearLaunch>> {
+#[derive(Default)]
+struct PendingLaunchesFile {
+    launches: BTreeMap<String, PendingLinearLaunch>,
+    /// Entries this version does not understand, kept verbatim so writes never
+    /// drop them while readable launches can still be added, updated and
+    /// removed normally.
+    unreadable: BTreeMap<String, serde_json::Value>,
+}
+
+/// Read the waiting launches on disk. Only a missing file counts as empty;
+/// any read error, invalid JSON or non-object root is an error so a write
+/// never replaces what it could not read. Individual entries this version does
+/// not understand are kept verbatim in `unreadable`.
+fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFile> {
     let path = pending_launches_path(paths);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(PendingLaunchesFile::default());
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not read {PENDING_LAUNCHES_FILE}: {error}"),
+            ));
+        }
     };
-    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(&bytes) else {
-        return Ok(BTreeMap::new());
+    let entries = match serde_json::from_slice(&bytes) {
+        Ok(serde_json::Value::Object(entries)) => entries,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PENDING_LAUNCHES_FILE} is not a JSON object"),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PENDING_LAUNCHES_FILE} is not valid JSON: {error}"),
+            ));
+        }
     };
-    Ok(entries
-        .into_iter()
-        .filter_map(|(k, v)| Some((k, PendingLinearLaunch::from_json(&v)?)))
-        .collect())
+    let mut file = PendingLaunchesFile::default();
+    for (key, value) in entries {
+        match PendingLinearLaunch::from_json(&value) {
+            Some(launch) => {
+                file.launches.insert(key, launch);
+            }
+            None => {
+                file.unreadable.insert(key, value);
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn read_pending_launches(paths: &Paths) -> io::Result<PendingLaunchesFile> {
+    let _guard = PENDING_LAUNCH_LOCK.lock();
+    read_pending_launches_unlocked(paths)
 }
 
 fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
-    try_load_pending_launches_unlocked(paths).unwrap_or_default()
+    read_pending_launches_unlocked(paths).map(|file| file.launches).unwrap_or_default()
 }
 
 fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
-    let _guard = PENDING_LAUNCH_LOCK.lock();
-    load_pending_launches_unlocked(paths)
+    read_pending_launches(paths).map(|file| file.launches).unwrap_or_default()
 }
 
 /// A worktree on a host that a launch is on record for.
@@ -784,42 +825,43 @@ impl LaunchesOnRecord {
     }
 }
 
-/// Change which launches are on record. After an error it is as it was.
-fn update_pending_launches(
-    paths: &Paths,
-    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
-) -> io::Result<()> {
-    update_pending_launches_if(paths, |map| {
-        f(map);
-        true
-    })
-}
-
-/// Change which launches are on record if `f` says anything changed.
-/// After an error (including when the file exists and cannot be read) it is
-/// left as it was.
-fn update_pending_launches_if(
+/// Change which launches are on record, writing only when `f` returns `true`.
+/// Refuses to write if the existing file cannot be read or is not a JSON
+/// object, preserves any entries this version does not understand, and leaves
+/// the file as it was after an error.
+fn update_pending_launches_if_changed(
     paths: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>) -> bool,
 ) -> io::Result<()> {
     let _guard = PENDING_LAUNCH_LOCK.lock();
-    let mut map = try_load_pending_launches_unlocked(paths)?;
+    let mut file = read_pending_launches_unlocked(paths)?;
     let marks = |map: &BTreeMap<String, PendingLinearLaunch>| -> HashSet<uuid::Uuid> {
         map.values().filter_map(|launch| launch.state.mark()).collect()
     };
-    let before = marks(&map);
-    if !f(&mut map) {
+    let before = marks(&file.launches);
+    if !f(&mut file.launches) {
         return Ok(());
     }
-    let after = marks(&map);
-    if map.is_empty() {
+    if file.launches.keys().any(|key| file.unreadable.contains_key(key)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{PENDING_LAUNCHES_FILE} has an entry that cannot be read"),
+        ));
+    }
+    let after = marks(&file.launches);
+    if file.launches.is_empty() && file.unreadable.is_empty() {
         match std::fs::remove_file(pending_launches_path(paths)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     } else {
-        let obj: serde_json::Map<String, serde_json::Value> =
-            map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
+        let mut obj = serde_json::Map::new();
+        for (k, v) in file.unreadable {
+            obj.insert(k, v);
+        }
+        for (k, v) in file.launches {
+            obj.insert(k, v.to_json());
+        }
         let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
         write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes)?;
     }
@@ -829,15 +871,26 @@ fn update_pending_launches_if(
     Ok(())
 }
 
+/// Change which launches are on record. After an error it is as it was.
+fn update_pending_launches(
+    paths: &Paths,
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
+) -> io::Result<()> {
+    update_pending_launches_if_changed(paths, |map| {
+        f(map);
+        true
+    })
+}
+
 /// Take a launch off the record. If that cannot be written, a later run looks
 /// at its worktree again.
 fn drop_launch(paths: &Paths, worktree_path: &str) {
-    let _ = update_pending_launches_if(paths, |map| map.remove(worktree_path).is_some());
+    let _ = update_pending_launches_if_changed(paths, |map| map.remove(worktree_path).is_some());
 }
 
 /// Drop the record of a launch, unless its agent has yet to be started.
 pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
-    let _ = update_pending_launches_if(paths, |map| {
+    let _ = update_pending_launches_if_changed(paths, |map| {
         let before = map.len();
         map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
         map.len() != before
@@ -1038,6 +1091,8 @@ struct PickedUpTicket {
     /// Where it is when it is on a host.
     on_host: Option<KeptOnHost>,
     detail: IssueDetail,
+    /// When the ticket was saved as its worktree's, unless that failed.
+    linked_at: Option<Instant>,
     tab: PaneTab,
     first_prompt: Option<String>,
     warning: Option<String>,
@@ -1121,12 +1176,13 @@ impl AppCore {
     /// `repo_id`. A repository that changed its tracker counts those it took
     /// from the one before, and does not take a ticket of the same identifier
     /// while it is still working on one: most likely it is a copy.
+    #[cfg(test)]
     pub(super) fn active_ticket_identifiers(&self, repo_id: &str) -> HashSet<String> {
         self.ticket_worktrees(repo_id).into_iter().map(|(_, id)| id).collect()
     }
 
-    /// The worktrees of `repo_id` that are linked to a ticket, by path, each
-    /// with the ticket's uppercase identifier.
+    /// The worktrees of `repo_id` that are linked to a ticket, by path (each
+    /// once), with the ticket's uppercase identifier.
     fn ticket_worktrees(&self, repo_id: &str) -> Vec<(String, String)> {
         let here = self.worktrees.get(repo_id).into_iter().flatten().map(|wt| wt.path.clone());
         let on_hosts = self
@@ -1134,7 +1190,9 @@ impl AppCore {
             .iter()
             .filter(|repo| repo.id == repo_id)
             .flat_map(|repo| self.worktrees_on_hosts(&repo.path));
+        let mut seen = HashSet::new();
         here.chain(on_hosts)
+            .filter(|path| seen.insert(path.clone()))
             .filter_map(|path| self.linked_ticket_id(&path).map(|id| (path, id)))
             .collect()
     }
@@ -1145,14 +1203,29 @@ impl AppCore {
     }
 
     /// How many of a repository's places for tickets are taken, to be shown.
-    /// As pickup does, this counts a worktree on a host that is not listed yet
-    /// while a launch is on record for it.
+    /// Each worktree linked to a ticket takes one place, even when two have
+    /// tickets with the same identifier. As pickup does, this counts a
+    /// worktree on a host that is not listed yet while a launch is on record
+    /// for it, and counts one that is both listed and on record once.
     pub(super) fn taken_ticket_places(&self, repo: &SourceRepo) -> usize {
-        let mut taken = self.active_ticket_identifiers(&repo.id);
+        self.taken_ticket_places_in(&repo.id, &repo.path)
+    }
+
+    fn taken_ticket_places_in(&self, repo_id: &str, repo_path: &str) -> usize {
+        let linked = self.ticket_worktrees(repo_id);
+        self.taken_ticket_places_with(repo_path, &linked)
+    }
+
+    fn taken_ticket_places_with(&self, repo_path: &str, linked: &[(String, String)]) -> usize {
+        let mut taken: HashSet<&str> = linked.iter().map(|(path, _)| path.as_str()).collect();
         let on_record = self.linear_auto.on_record.launches.iter().filter(|launch| {
-            launch.repo_path == repo.path && self.is_seen_to(&launch.repo_path, launch.started)
+            launch.repo_path == repo_path && self.is_seen_to(&launch.repo_path, launch.started)
         });
-        taken.extend(on_record.filter_map(|launch| self.linked_ticket_id(&launch.worktree_path)));
+        taken.extend(
+            on_record
+                .filter(|launch| self.linked_ticket_id(&launch.worktree_path).is_some())
+                .map(|launch| launch.worktree_path.as_str()),
+        );
         taken.len()
     }
 
@@ -1587,12 +1660,14 @@ impl AppCore {
         let now = Instant::now();
         let linked = self.ticket_worktrees(&repo.id);
         let active_links: HashSet<String> = linked.iter().map(|(_, id)| id.clone()).collect();
+        let active_worktrees = linked.len();
         let max_concurrent = linear_cfg.effective_max_concurrent();
         let global_cap =
             tempest_core::fan_out::effective_agent_cap(self.config.max_concurrent_agents);
         let active_agents = self.active_agent_count();
+        let taken_places = self.taken_ticket_places_with(&repo.path, &linked);
         let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-        status.active_count = active_links.len();
+        status.active_count = taken_places;
         status.max_concurrent = max_concurrent;
         if status.stop_skipping(|ticket| ticket.is_due(now) || ticket.is_begun_in(&linked)) {
             cx.notify();
@@ -1621,7 +1696,7 @@ impl AppCore {
             return;
         }
 
-        if active_links.len() >= max_concurrent && !needs_pending_check {
+        if active_worktrees >= max_concurrent && !needs_pending_check {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             status.last_checked_ms = Some(now_ms());
             if status.check_error.is_some() {
@@ -1654,7 +1729,7 @@ impl AppCore {
         let repo_room = if self.auto_pickup_disabled() {
             0
         } else {
-            max_concurrent.saturating_sub(active_links.len())
+            max_concurrent.saturating_sub(active_worktrees)
         };
         let slots = repo_room.min(global_room);
         // The global limit on active agents, not this repository's own cap,
@@ -1716,12 +1791,20 @@ impl AppCore {
             // Read before the hosts' worktrees are: a record goes once its
             // worktree is among those, so it is in one or the other.
             let from = paths.clone();
-            let launches = cx
+            let (launches, launches_unreadable) = cx
                 .background_executor()
                 .spawn(async move {
-                    let launches = load_pending_launches(&from).into_values();
-                    let with_state = launches.map(|launch| (launch.is_started(&from), launch));
-                    with_state.collect::<Vec<_>>()
+                    match read_pending_launches(&from) {
+                        Ok(file) => {
+                            let with_state = file
+                                .launches
+                                .into_values()
+                                .map(|launch| (launch.is_started(&from), launch))
+                                .collect::<Vec<_>>();
+                            (with_state, false)
+                        }
+                        Err(_) => (Vec::new(), true),
+                    }
                 })
                 .await;
             let Ok(ticket_hosts) = this.update(cx, |this, _| {
@@ -1762,7 +1845,7 @@ impl AppCore {
                     let mut recovered = Vec::new();
                     let mut started_on_hosts = Vec::new();
                     let mut settled = Vec::new();
-                    let mut has_remaining_pending = false;
+                    let mut has_remaining_pending = launches_unreadable;
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
@@ -2084,12 +2167,25 @@ impl AppCore {
                     };
 
                     // Helper to collect live ticket links from `issue-links.json`,
-                    // keyed by canonicalized path and ignoring stale links whose
-                    // worktree directories were deleted outside Tempest.
-                    let canon = |p: &str| {
-                        std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p))
+                    // keyed by canonicalized local path or exact `ssh://` host
+                    // path (so single- and double-slash remote paths stay
+                    // distinct), ignoring stale links whose worktree directories
+                    // were deleted outside Tempest.
+                    #[derive(PartialEq, Eq, Hash)]
+                    enum LinkPath {
+                        Here(PathBuf),
+                        OnHost(String),
+                    }
+                    let link_key = |p: &str| {
+                        if is_on_host(p) {
+                            LinkPath::OnHost(p.to_owned())
+                        } else {
+                            LinkPath::Here(
+                                std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)),
+                            )
+                        }
                     };
-                    let load_live_disk_links = || -> HashMap<std::path::PathBuf, Ticket> {
+                    let load_live_disk_links = || -> HashMap<LinkPath, Ticket> {
                         IssueLinkStore::load(&paths)
                             .all()
                             .iter()
@@ -2101,7 +2197,7 @@ impl AppCore {
                                 }
                             })
                             .filter_map(|(wt_path, link)| {
-                                Some((canon(wt_path), Ticket::linked(link)?))
+                                Some((link_key(wt_path), Ticket::linked(link)?))
                             })
                             .collect()
                     };
@@ -2112,20 +2208,26 @@ impl AppCore {
                     // whatever its identifier.
                     let server =
                         candidates.first().and_then(|first| ticket_server(tracker, &first.url));
-                    let taken_ids =
-                        |links: &HashMap<std::path::PathBuf, Ticket>, own: &[String]| {
-                            let here = own.iter().filter_map(|path| links.get(&canon(path)));
-                            links
-                                .values()
-                                .filter(|link| link.tracker == tracker && link.server == server)
-                                .chain(here)
-                                .map(|link| link.id.clone())
-                                .collect::<HashSet<_>>()
-                        };
+                    let taken_ids = |links: &HashMap<LinkPath, Ticket>, own: &[String]| {
+                        let here = own.iter().filter_map(|path| links.get(&link_key(path)));
+                        links
+                            .values()
+                            .filter(|link| link.tracker == tracker && link.server == server)
+                            .chain(here)
+                            .map(|link| link.id.clone())
+                            .collect::<HashSet<_>>()
+                    };
                     // The repository's worktrees, here and on hosts.
                     let own_paths = |here: &[Worktree]| -> Vec<String> {
                         let here = here.iter().map(|wt| wt.path.clone());
                         here.chain(ticket_hosts.own_worktrees()).collect()
+                    };
+                    let taken_places = |links: &HashMap<LinkPath, Ticket>, own: &[String]| {
+                        own.iter()
+                            .map(|path| link_key(path))
+                            .filter(|key| links.contains_key(key))
+                            .collect::<HashSet<_>>()
+                            .len()
                     };
                     let mut known_ids = active_links;
                     known_ids.extend(taken_ids(&load_live_disk_links(), &[]));
@@ -2190,9 +2292,7 @@ impl AppCore {
                         if known_ids.contains(&id_upper) {
                             continue;
                         }
-                        let repo_active_count =
-                            own.iter().filter(|path| live_links.contains_key(&canon(path))).count();
-                        if repo_active_count >= max_concurrent {
+                        if taken_places(&live_links, &own) >= max_concurrent {
                             break;
                         }
 
@@ -2379,11 +2479,7 @@ impl AppCore {
                             if taken_ids(&live_links_now, &own).contains(&id_upper) {
                                 return Some(CreateAttempt::CopyLinked);
                             }
-                            let repo_active_now = own
-                                .iter()
-                                .filter(|path| live_links_now.contains_key(&canon(path)))
-                                .count();
-                            (repo_active_now >= max_concurrent)
+                            (taken_places(&live_links_now, &own) >= max_concurrent)
                                 .then_some(CreateAttempt::CapacityFull)
                         };
                         let make_here =
@@ -2721,6 +2817,10 @@ impl AppCore {
 
                         picked.push(PickedUpTicket {
                             worktree_path,
+                            linked_at: match &created {
+                                TicketWorktree::Here(made) => made.linked_at,
+                                TicketWorktree::OnHost(made) => made.linked_at,
+                            },
                             on_host: match created {
                                 TicketWorktree::Here(_) => None,
                                 TicketWorktree::OnHost(made) => Some(made.kept),
@@ -2821,7 +2921,10 @@ impl AppCore {
                         this.keep_on_host(&item.worktree_path, kept, cx);
                         whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
-                    this.issue_links.insert(item.worktree_path.clone(), item.detail.to_linked());
+                    if let Some(at) = item.linked_at {
+                        let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
+                        this.issue_links.insert_as_of(path, issue, at);
+                    }
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
@@ -2833,7 +2936,8 @@ impl AppCore {
                     last_picked = Some(label);
                 }
 
-                let active_count = this.active_ticket_identifiers(&outcome.repo_id).len();
+                let active_count =
+                    this.taken_ticket_places_in(&outcome.repo_id, &outcome.repo_path);
                 let max_concurrent = this
                     .repo_settings
                     .get(&outcome.repo_path)
@@ -2967,6 +3071,7 @@ mod tests {
     use super::LinearAutoToggleState;
     use crate::app_view::AppView;
     use crate::app_view::dialogs::{Dialog, DialogState};
+    use crate::app_view::issue_links::IssueLinksOnDisk;
     use crate::app_view::test_support::{
         app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
@@ -3305,6 +3410,235 @@ mod tests {
         assert_eq!(poll(&view, &repo, 2, cx), None);
         assert_eq!(state(&fake, "TEM-2"), "In Progress");
         assert_eq!(made(cx).len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_or_corrupt_pending_launches_file_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let file = super::pending_launches_path(&paths);
+        let marks_dir = dir.path().join(super::UNSTARTED_DIR);
+        let marks = || std::fs::read_dir(&marks_dir).unwrap().count();
+        let make_launch = |path: &str, label: &str| super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: path.into(),
+            issue_label: label.into(),
+            issue_title: "Task".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            state: super::LaunchState::Unstarted,
+        };
+
+        let mut first = make_launch("ssh://box/1", "TEM-1");
+        first.record_new(&paths).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        assert_eq!(marks(), 1);
+
+        // 1. Mode 000: recording another launch, updating, or dropping fails
+        //    without replacing the file or removing the first launch's mark.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o000);
+            let enforced = std::fs::read(&file).is_err();
+            if enforced {
+                let mut second = make_launch("ssh://box/2", "TEM-2");
+                let err = second.record_new(&paths).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(second.state, super::LaunchState::Unstarted);
+                assert_eq!(marks(), 1);
+
+                assert_eq!(
+                    first.record(&paths).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                super::drop_launch(&paths, &first.worktree_path);
+                super::forget_started_launch(&paths, &first.worktree_path);
+                assert_eq!(marks(), 1);
+            }
+            set_mode(0o600);
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert_eq!(super::load_pending_launches(&paths).len(), 1);
+        }
+
+        // 2. Invalid JSON, empty file, and non-object JSON all refuse writes
+        //    and leave the existing bytes untouched.
+        for bad in ["{not valid json", "", "[]", "null"] {
+            std::fs::write(&file, bad).unwrap();
+            let mut second = make_launch("ssh://box/2", "TEM-2");
+            let err = second.record_new(&paths).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad:?}: {err}");
+            assert_eq!(second.state, super::LaunchState::Unstarted);
+            assert_eq!(marks(), 1);
+
+            assert_eq!(first.record(&paths).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            super::drop_launch(&paths, &first.worktree_path);
+            super::forget_started_launch(&paths, &first.worktree_path);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+            assert_eq!(marks(), 1);
+        }
+
+        // 3. One entry not understood (e.g. a future agent kind) is preserved
+        //    verbatim across writes while readable launches can still be read,
+        //    added, updated, and removed cleanly (and cannot overwrite the
+        //    unreadable entry on key collision).
+        let mut with_unknown: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&original).unwrap();
+        let mut unknown = first.to_json();
+        unknown["worktreePath"] = json!("ssh://box/future");
+        unknown["agentKind"] = json!("future_agent");
+        with_unknown.insert("ssh://box/future".into(), unknown.clone());
+        let with_unknown_text =
+            serde_json::to_string_pretty(&serde_json::Value::Object(with_unknown)).unwrap();
+        std::fs::write(&file, &with_unknown_text).unwrap();
+
+        assert_eq!(
+            super::load_pending_launches(&paths).keys().collect::<Vec<_>>(),
+            ["ssh://box/1"]
+        );
+        assert_eq!(super::LaunchesOnRecord::read(&paths).worktrees(), ["ssh://box/1"]);
+
+        // Key collision with an unreadable entry is refused.
+        let mut colliding = make_launch("ssh://box/future", "TEM-X");
+        let err = colliding.record_new(&paths).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(colliding.state, super::LaunchState::Unstarted);
+        assert_eq!(marks(), 1);
+
+        // Recording another launch keeps both readable and unreadable entries.
+        let mut second = make_launch("ssh://box/2", "TEM-2");
+        second.record_new(&paths).unwrap();
+        assert_eq!(marks(), 2);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["ssh://box/future"], unknown);
+        assert!(raw.get("ssh://box/1").is_some());
+        assert!(raw.get("ssh://box/2").is_some());
+
+        // A started host launch can be forgotten cleanly, and dropping the
+        // remaining readable launch cleans up its mark while keeping the file
+        // with the unreadable entry intact.
+        first.note_started(&paths);
+        super::forget_started_launch(&paths, &first.worktree_path);
+        assert_eq!(
+            super::load_pending_launches(&paths).keys().collect::<Vec<_>>(),
+            ["ssh://box/2"]
+        );
+        super::drop_launch(&paths, &second.worktree_path);
+        assert_eq!(marks(), 0);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw, json!({ "ssh://box/future": unknown }));
+    }
+
+    #[gpui_kit::test]
+    fn waiting_launches_are_kept_when_their_file_cannot_be_read_during_pickup(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        add_issue(&fake, "TEM-2", "Fix it", &[]);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let file = super::pending_launches_path(&paths);
+
+        let waiting = json!({
+            &scratch.worktree: {
+                "tracker": "linear",
+                "repoId": repo.id,
+                "repoPath": repo.path,
+                "worktreePath": scratch.worktree,
+                "issueLabel": "TEM-1",
+                "issueTitle": "Waiting task",
+                "agentKind": "claude",
+                "prompt": "RECOVERED_PROMPT_FOR_TEM_1",
+            }
+        });
+        let waiting_text = waiting.to_string();
+        std::fs::write(&file, &waiting_text).unwrap();
+
+        // 1. Unreadable file (mode 000) in a writable folder: TEM-2 is given
+        //    back, the user is told, and TEM-1 is still in the file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o000);
+            let enforced = std::fs::read(&file).is_err();
+            if enforced {
+                let (error, _) = poll_for_error(&view, &repo, 2, cx);
+                let error = error.expect("the user is told");
+                assert!(error.contains("could not read linear-pending-launches.json"), "{error}");
+                assert_eq!(
+                    (state(&fake, "TEM-2").as_str(), fake.attachment_claim_id("TEM-2")),
+                    ("Todo", None)
+                );
+                view.read_with(cx, |app, cx| {
+                    assert!(
+                        app.core.read(cx).linear_auto.has_pending_launches.contains(&repo.path),
+                        "unreadable file keeps pending recovery armed"
+                    );
+                });
+            }
+            set_mode(0o600);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), waiting_text);
+        }
+
+        // 2. Invalid JSON: TEM-2 is given back and the file is left alone.
+        std::fs::write(&file, "{not json").unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("the user is told");
+        assert!(error.contains("linear-pending-launches.json is not valid JSON"), "{error}");
+        assert_eq!(state(&fake, "TEM-2"), "Todo");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
+
+        // 3. One entry not understood: the readable waiting launch (TEM-1) is
+        //    recovered and removed cleanly so it will not launch a second time,
+        //    TEM-2 is picked up, and the unreadable entry is preserved verbatim.
+        let mut partial = waiting.clone();
+        let unknown = json!({ "repoId": repo.id, "agentKind": "future_agent" });
+        partial["/unknown"] = unknown.clone();
+        std::fs::write(&file, partial.to_string()).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept, json!({ "/unknown": unknown }));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.first_prompts.values().any(|p| p.contains("RECOVERED_PROMPT_FOR_TEM_1")),
+                "readable TEM-1 should resume beside an unknown entry"
+            );
+        });
+
+        // A subsequent poll does not relaunch TEM-1 now that its entry was removed.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.first_prompts.clear());
+        });
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                !core.first_prompts.values().any(|p| p.contains("RECOVERED_PROMPT_FOR_TEM_1")),
+                "TEM-1 must not be relaunched once dropped"
+            );
+        });
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept, json!({ "/unknown": unknown }));
     }
 
     #[test]
@@ -6386,6 +6720,54 @@ mod tests {
             assert_eq!(active.into_iter().collect::<Vec<_>>(), ["TEM-2"]);
         });
         assert_eq!(state(&fake, "TEM-3"), "Todo");
+
+        // 4. While the next is deleted, another process links its path to another
+        //    ticket, which a refresh reads. That link is not the deleted one's.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = core.read_with(cx, |core, _| core.issue_links.keys().next().unwrap().clone());
+        let another = ticket("TEM-5", "me/task").to_linked();
+        let [next, made, read] =
+            ["links.json", "made", "read"].map(|name| Path::new(&home).join(name));
+        std::fs::write(&next, json!({ &path: another }).to_string()).unwrap();
+        let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
+        let hook = format!(
+            "#!/bin/sh\n[ \"$1\" = prepared ] && grep -q refs/heads/ || exit 0\n\
+             cp {} {} && touch {}\n\
+             for i in $(seq 500); do [ -e {} ] && exit 0; sleep 0.02; done\n",
+            quoted(&next),
+            quoted(&paths.issue_links_file()),
+            quoted(&made),
+            quoted(&read),
+        );
+        let hooks = Path::new(&home).join("tempest/repos/app/.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let file = hooks.join("reference-transaction");
+        std::fs::write(&file, hook).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&file, mode).unwrap();
+        let refresh = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !made.exists() {
+                assert!(started.elapsed().as_secs() < 30, "nothing was linked");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let late = IssueLinksOnDisk::read(&paths);
+            std::fs::write(read, "").unwrap();
+            late
+        });
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        let branch = core.read_with(cx, |core, _| {
+            core.host_folders.find(&path).unwrap().branch.clone().unwrap()
+        });
+        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        eventually(cx, "the ticket is done", |_| state(&fake, "TEM-2") == "Done");
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            assert_eq!(core.issue_links.get(&path), None);
+            core.issue_links.show(refresh.join().unwrap());
+            assert_eq!(core.issue_links.get(&path), Some(&another));
+        });
     }
 
     /// A Jujutsu repository with a `.git` folder is cloned with git for a
@@ -7084,7 +7466,7 @@ mod tests {
             view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
         };
         let load_links = |core: &mut super::AppCore| {
-            core.issue_links = IssueLinkStore::load(&paths).all().clone();
+            core.issue_links.show(IssueLinksOnDisk::read(&paths));
         };
 
         // 1. Its agent was started, or that cannot be found out: it takes up the
@@ -7159,14 +7541,14 @@ mod tests {
         leave_launches(&paths, &[there], &made_from);
         let loaded = crate::app_view::load(paths.clone(), false);
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.issue_links = loaded.issue_links);
+            app.core.update(cx, |core, _| core.issue_links.show(loaded.issue_links));
         });
         assert_eq!(show(loaded.launches_on_record, cx), 1);
         // 2. One here is in the list of worktrees for as long as it is there.
         leave_launches(&paths, &[there, ("/gone", "TEM-2", &repo, false)], &made_from);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
             });
         });
         assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 1);
@@ -7176,6 +7558,119 @@ mod tests {
         //    its link.
         super::forget_started_launch(&paths, there.0);
         assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_that_comes_in_late_undoes_no_link(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+
+        // 1. One that began before a ticket was taken leaves its place taken.
+        add_issue(&fake, "TEM-7", "Fix it", &[]);
+        let before = (super::LaunchesOnRecord::read(&paths), IssueLinksOnDisk::read(&paths));
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        core.update(cx, |core, cx| {
+            assert_eq!(core.taken_ticket_places(&repo), 1);
+            core.show_launches_on_record(before.0, cx);
+            core.issue_links.show(before.1);
+            assert_eq!(core.taken_ticket_places(&repo), 1);
+        });
+
+        // 2. One that began while its worktree was being archived does not bring
+        //    the link back.
+        let (path, between) = core.update(cx, |core, cx| {
+            let path = core.issue_links.keys().next().expect("the ticket's worktree").clone();
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == path);
+            let worktree = worktree.unwrap().clone();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+            (path, IssueLinksOnDisk::read(&core.paths))
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(between);
+            assert!(!core.issue_links.contains_key(&path));
+        });
+
+        //    One that began later has the link of a worktree made at that path
+        //    while the tracker was still being told.
+        add_issue(&fake, "TEM-8", "Fix it", &[]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        let (path, issue, worktree) = core.read_with(cx, |core, _| {
+            let (path, issue) = core.issue_links.iter().next().expect("the ticket's worktree");
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == *path);
+            (path.clone(), issue.clone(), worktree.unwrap().clone())
+        });
+        let (late, read_later) = std::sync::mpsc::channel();
+        let (disk, at, again) = (paths.clone(), path.clone(), issue.clone());
+        fake.before_answering("query IssueWithStates(", move || {
+            IssueLinkStore::update(&disk, |links| links.set(&at, again)).unwrap();
+            late.send(IssueLinksOnDisk::read(&disk)).unwrap();
+        });
+        core.update(cx, |core, cx| {
+            // Nothing else is to ask the tracker.
+            core.repo_settings.clear();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(read_later.try_recv().expect("the tracker was asked"));
+            assert_eq!(core.issue_links.get(&path), Some(&issue));
+        });
+
+        //    One that could not be saved as a worktree's is not shown as that.
+        add_issue(&fake, "TEM-9", "Fix it", &[]);
+        core.update(cx, |core, _| core.issue_links = Default::default());
+        std::fs::write(paths.issue_links_file(), "{corrupt").unwrap();
+        poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(state(&fake, "TEM-9"), "In Progress");
+        core.read_with(cx, |core, _| assert!(core.issue_links.is_empty()));
+        std::fs::remove_file(paths.issue_links_file()).unwrap();
+
+        // 3. Nor that of a worktree that is gone from its host, also when it was
+        //    back before the link was off the disk.
+        let path = "ssh://box/home/me/task";
+        for comes_in_before in [true, false] {
+            leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+            let mut between = core.update(cx, |core, cx| {
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.forget_host_issues(&[path.to_owned()], cx);
+                assert!(!core.issue_links.contains_key(path));
+                let mut between = Some(IssueLinksOnDisk::read(&paths));
+                if comes_in_before {
+                    core.issue_links.show(between.take().unwrap());
+                    assert!(core.issue_links.contains_key(path));
+                }
+                between
+            });
+            eventually(cx, "it is off the disk", |_| {
+                IssueLinkStore::load(&paths).get(path).is_none()
+            });
+            cx.run_until_parked();
+            core.update(cx, |core, _| {
+                between.take().map(|late| core.issue_links.show(late));
+                assert!(!core.issue_links.contains_key(path), "{comes_in_before}");
+            });
+        }
+        //    One made there since is for another ticket, which stays.
+        leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+        core.update(cx, |core, _| core.issue_links.show(IssueLinksOnDisk::read(&paths)));
+        let another = ticket("TEM-2", "me/task").to_linked();
+        IssueLinkStore::update(&paths, |links| links.set(path, another.clone())).unwrap();
+        let late = core.update(cx, |core, cx| {
+            core.forget_host_issues(&[path.to_owned()], cx);
+            IssueLinksOnDisk::read(&paths)
+        });
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            core.issue_links.show(late);
+            assert_eq!(core.issue_links.get(path), Some(&another));
+        });
     }
 
     #[gpui_kit::test]
@@ -7208,7 +7703,7 @@ mod tests {
                     core.host_folders.folders.clear();
                     core.host_folders.repos.clear();
                     core.linear_auto.recovered_on_startup.clear();
-                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.issue_links.show(IssueLinksOnDisk::read(&paths));
                     core.notice.clear();
                 });
             });
@@ -7233,7 +7728,7 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.folders.clear();
-                core.issue_links.clear();
+                core.issue_links = Default::default();
             });
         });
         let _ = IssueLinkStore::update(&paths, |links| links.remove(&made.path)).unwrap();
@@ -7246,7 +7741,7 @@ mod tests {
         let read_again = |cx: &mut gpui_kit::VisualTestContext| {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
-                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.issue_links.show(IssueLinksOnDisk::read(&paths));
                     core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
                     core.taken_ticket_places(&repo)
                 })
@@ -8711,8 +9206,8 @@ mod tests {
         };
         keep_from_saying_what_it_runs(&home);
         let (_fake, repo) = connect(&view, cx);
-        // The hosts, where herdr-core's first and second answer to which there are
-        // are these, and how often it was asked.
+        // The hosts, where herdr-core's first answer to which there are is the first
+        // of these and every later one the second, and how often it was asked.
         let hosts_told = |answers: [Option<Spoilt>; 2],
                           mac: &((String, String), HostOs),
                           cx: &mut gpui_kit::VisualTestContext| {
@@ -8722,12 +9217,13 @@ mod tests {
                 let is_list = method == "machine.list";
                 is_list
                     .then(|| counted.fetch_add(1, Ordering::Relaxed))
-                    .and_then(|before| answers.get(before).copied().flatten())
+                    .and_then(|before| answers[before.min(1)])
             });
             let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
             let hosts = view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
                     core.host_folders.set_takes_work("box", true);
+                    core.host_folders.set_takes_work("far", true);
                     core.host_folders.set_takes_work("mac", true);
                     let runner: RunnerOn = Box::new(|machine| panic!("{machine} is not asked"));
                     TicketHosts::new(TicketHostsParts {
@@ -8752,6 +9248,9 @@ mod tests {
         const EMPTY_NAME: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":""}]}"#);
         const EMPTY_NAME_WITH_TARGET: Spoilt =
             Spoilt::Replaced(r#"{"machines":[{"name":"","target":"me@box"}]}"#);
+        const BLANK_NAME: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":" ","target":"me@box","state":"connected"}]}"#,
+        );
         const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
         // They can be read, but not whether they are connected.
         const BOX_STATELESS: Spoilt =
@@ -8764,6 +9263,12 @@ mod tests {
         const BOX_UNREACHABLE: Spoilt = Spoilt::Replaced(
             r#"{"machines":[{"name":"box","target":"me@box","state":"unreachable"}]}"#,
         );
+        const BOX_LISTED_TWICE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"box","target":"me@box","state":"connected"}
+            ]}"#,
+        );
         const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
         const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
         const MAC_AND_BOX_UNREAD: Spoilt = Spoilt::Replaced(
@@ -8772,12 +9277,39 @@ mod tests {
                 {"name":"box"}
             ]}"#,
         );
+        // One of the two is connected, and then the other.
+        const BOX_NOT_FAR: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"connected"},
+                {"name":"far","target":"me@far","state":"unreachable"}
+            ]}"#,
+        );
+        const FAR_NOT_BOX: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"far","target":"me@far","state":"connected"}
+            ]}"#,
+        );
+        const MAC: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"connected"}]}"#,
+        );
+        const MAC_STATELESS: Spoilt =
+            Spoilt::Replaced(r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1"}]}"#);
+        const MAC_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"mac"}]}"#);
+        // The name leads to another machine.
+        const MAC_REPLACED: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m2","state":"connected"}]}"#,
+        );
+        const MAC_UNREACHABLE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"unreachable"}]}"#,
+        );
         let not_said = "herdr-core did not say which hosts are connected";
         let none_will_do = "no connected Linux host takes new worktrees (Settings → SSH Hosts)";
         let no_system = "box did not say which operating system it runs";
+        let mac_no_system = "mac did not say which operating system it runs";
         let mac = (("me@mac".to_owned(), "m1".to_owned()), HostOs::MacOs);
-        // Asked for once to see which hosts there are, and again to see which
-        // machine the name of each leads to.
+        // Asked for to see which hosts there are, and again once one of them was
+        // asked what it runs: what is said last counts.
         for (answers, why) in [
             ([Some(Spoilt::Lost), None], not_said),
             ([None, Some(Spoilt::Lost)], not_said),
@@ -8790,6 +9322,7 @@ mod tests {
             ([Some(EMPTY_NAME), None], not_said),
             ([Some(EMPTY_NAME_WITH_TARGET), None], not_said),
             ([None, Some(EMPTY_NAME_WITH_TARGET)], not_said),
+            ([Some(BLANK_NAME), None], not_said),
             ([Some(BOX_STATELESS), None], not_said),
             ([Some(BOX_IN_A_NEW_STATE), None], not_said),
             // Another host can be read, but will not do.
@@ -8800,18 +9333,45 @@ mod tests {
             // It is said that this one is not connected.
             ([Some(BOX_UNREACHABLE), None], none_will_do),
             ([Some(NOBODY), None], none_will_do),
-            // The second answer is read as the first is. The host is asked what it
-            // runs only if it is still said to be connected.
+            // The second answer is read as the first is. That the host did not say
+            // what it runs only matters if it is still said to be connected.
             ([None, None], no_system),
             ([None, Some(BOX_STATELESS)], not_said),
             ([None, Some(BOX_IN_A_NEW_STATE)], not_said),
             ([None, Some(BOX_UNREACHABLE)], none_will_do),
             ([None, Some(NOBODY)], none_will_do),
+            ([Some(BOX_LISTED_TWICE); 2], no_system),
+            // One that connected meanwhile is asked too.
+            (
+                [Some(BOX_NOT_FAR), Some(FAR_NOT_BOX)],
+                "far did not say which operating system it runs",
+            ),
+            // One that is known not to run Linux is not the one it waits for.
+            ([Some(MAC), Some(MAC_STATELESS)], none_will_do),
+            // Another machine of that name may be, and is asked if it is connected.
+            ([Some(MAC), Some(MAC_REPLACED)], mac_no_system),
+            ([Some(MAC), Some(MAC_UNREAD)], not_said),
         ] {
             let (hosts, asked) = hosts_told(answers, &mac, cx);
             asked.store(0, Ordering::Relaxed);
             let waits = hosts.place(&[HostOs::Linux]).err();
             assert_eq!(waits.as_deref(), Some(why), "{answers:?}");
+        }
+        // One that would do is not used, or asked for anything more, once it is not
+        // said to be connected any more.
+        let linux = (mac.0.clone(), HostOs::Linux);
+        for (then, why) in [
+            (MAC_UNREACHABLE, none_will_do),
+            (NOBODY, none_will_do),
+            (MAC_STATELESS, not_said),
+            (MAC_UNREAD, not_said),
+            (MAC_REPLACED, mac_no_system),
+            (Spoilt::Lost, not_said),
+        ] {
+            let (hosts, asked) = hosts_told([Some(MAC), Some(then)], &linux, cx);
+            asked.store(0, Ordering::Relaxed);
+            let waits = hosts.place(&[HostOs::Linux]).err();
+            assert_eq!(waits.as_deref(), Some(why), "{then:?}");
         }
 
         // Nor is a host taken for removed, and an agent that waits to be started
@@ -8823,6 +9383,7 @@ mod tests {
             (NAMELESS, false),
             (EMPTY_NAME, false),
             (EMPTY_NAME_WITH_TARGET, false),
+            (BLANK_NAME, false),
             (BOX_STATELESS, false),
             (VPS_UNREAD, true),
             (NOBODY, true),
@@ -8833,6 +9394,76 @@ mod tests {
             let removed = "there is no SSH host called box any more".to_owned();
             assert_eq!(found.ok(), is_removed.then_some(Some(removed)), "{answer:?}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_goes_to_a_host_that_connected_while_it_was_being_placed(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tempest_control::placement::HcRunner;
+        use tempest_hc::Spoilt;
+
+        use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, _home)) = linux_host("cw", &scratch, &view, cx) else {
+            return;
+        };
+        let _vps = host.add_machine("vps");
+        let (_fake, repo) = connect(&view, cx);
+        let machines = host.client.machines().unwrap();
+        let linux = |machine: &tempest_hc::Machine| {
+            let identity = (machine.target.clone(), machine.id.clone());
+            (machine.name.clone(), (identity, HostOs::Linux))
+        };
+        let systems: std::collections::HashMap<_, _> = machines.iter().map(linux).collect();
+        let only_connected = |name: &str| {
+            let told = machines.iter().map(|machine| {
+                let state = if machine.name == name { "connected" } else { "unreachable" };
+                let (name, target, id) = (&machine.name, &machine.target, &machine.id);
+                json!({ "name": name, "target": target, "id": id, "state": state })
+            });
+            let answer = json!({ "machines": told.collect::<Vec<_>>() });
+            Spoilt::Replaced(answer.to_string().leak())
+        };
+        // `box` is connected when herdr-core is first asked, and `vps` from then on.
+        let answers = [only_connected("box"), only_connected("vps")];
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let socket = host.local_core.spoiling_answers(move |method| {
+            let is_list = method == "machine.list";
+            is_list.then(|| answers[counted.fetch_add(1, Ordering::Relaxed).min(1)])
+        });
+        let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+        let runs_on = client.clone();
+        let runner: RunnerOn = Box::new(move |machine| {
+            Box::new(HcRunner { client: runs_on.clone(), machine: machine.to_owned() })
+        });
+        let hosts = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.host_folders.set_takes_work("vps", true);
+                TicketHosts::new(TicketHostsParts {
+                    core: Some((client, runner)),
+                    manager: core.manager.clone().unwrap(),
+                    paths: core.paths.clone(),
+                    config: core.config.placement.clone().unwrap_or_default(),
+                    folders: core.host_folders.clone(),
+                    allowed: Default::default(),
+                    repo: repo.clone(),
+                    agent: AgentKind::Claude,
+                    systems,
+                    own: Vec::new(),
+                    made_clones: core.made_clones.clone(),
+                })
+            })
+        });
+        asked.store(0, Ordering::Relaxed);
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let issue = ticket("TEM-1", "me/task");
+        let made = make_on_linux(&hosts, place, &issue).unwrap_or_else(|why| panic!("{why}"));
+        assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
     }
 
     #[gpui_kit::test]
@@ -9036,5 +9667,209 @@ mod tests {
         });
         assert!(!probed.exists(), "host login shell was never invoked");
         assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing was cloned on host");
+    }
+
+    #[gpui_kit::test]
+    fn two_worktrees_with_the_same_ticket_id_count_as_two_places(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        let linear_tem7 = ticket("TEM-7", "me/tem-7-linear");
+        let mut ptrack_tem7 = ticket("TEM-7", "me/tem-7-ptrack");
+        ptrack_tem7.source = tempest_core::issue::IssueSource::Ptrack;
+        ptrack_tem7.url = "https://ptrack.example.test/issue/TEM-7".to_owned();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let manager = core.manager.clone().unwrap();
+                let mut manager = manager.lock();
+                let wt1 = manager
+                    .create_worktree_from_issue(
+                        &repo.id,
+                        Some("tem-7-linear"),
+                        Some("me/tem-7-linear"),
+                        &linear_tem7,
+                    )
+                    .unwrap();
+                let wt2 = manager
+                    .create_worktree_from_issue(
+                        &repo.id,
+                        Some("tem-7-ptrack"),
+                        Some("me/tem-7-ptrack"),
+                        &ptrack_tem7,
+                    )
+                    .unwrap();
+                core.issue_links.insert(wt1.worktree.path.clone(), linear_tem7.to_linked());
+                core.issue_links.insert(wt2.worktree.path.clone(), ptrack_tem7.to_linked());
+                core.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
+            });
+        });
+
+        for id in ["TEM-7", "TEM-8", "TEM-9"] {
+            add_issue(&fake, id, "Fix it", &[]);
+        }
+
+        // Both worktrees count as taken places, while the identifier set keeps
+        // TEM-7 once for skipping copies.
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.taken_ticket_places(&repo), 2);
+            assert_eq!(core.active_ticket_identifiers(&repo.id), ["TEM-7".to_owned()].into());
+        });
+
+        // 1. At capacity (2/2), pickup stops at its first check without asking
+        //    the tracker, both on startup recovery and on later polls.
+        for recovered in [false, true] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    if recovered {
+                        core.linear_auto.recovered_on_startup.insert(repo.path.clone());
+                    } else {
+                        core.linear_auto.recovered_on_startup.remove(&repo.path);
+                    }
+                    // Even with the global agent cap full, a repo at its own
+                    // limit is not waiting on the global cap.
+                    core.config.max_concurrent_agents = Some(1);
+                    core.hosted.insert("t1".into(), hosted_agent(Some("working")));
+                });
+            });
+            assert_eq!(poll(&view, &repo, 2, cx), None, "recovered: {recovered}");
+            assert!(
+                fake.requests().is_empty(),
+                "tracker should not be queried at 2/2 (recovered: {recovered})"
+            );
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let status = &core.linear_auto.status[&repo.path];
+                assert_eq!(status.active_count, 2);
+                assert_eq!(status.waiting, None);
+            });
+        }
+
+        // 2. With room for 3, there is only 1 free place: TEM-7 is still
+        //    skipped, TEM-8 is taken, and TEM-9 stays Todo.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.max_concurrent_agents = None;
+                core.hosted.clear();
+            });
+        });
+        assert_eq!(poll(&view, &repo, 3, cx), None);
+        assert_eq!(state(&fake, "TEM-7"), "Todo");
+        assert_eq!(state(&fake, "TEM-8"), "In Progress");
+        assert_eq!(state(&fake, "TEM-9"), "Todo");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.taken_ticket_places(&repo), 3);
+            assert_eq!(core.linear_auto.status[&repo.path].active_count, 3);
+        });
+
+        // 3. A host worktree that is both listed and on record counts once,
+        //    while a distinct unlisted host worktree with the same ticket ID
+        //    counts as its own place.
+        let listed_host = "ssh://box/home/me/wt-host-listed";
+        let unlisted_host = "ssh://box/home/me/wt-host-unlisted";
+        leave_launches(
+            &paths,
+            &[(listed_host, "TEM-7", &repo, true), (unlisted_host, "TEM-7", &repo, true)],
+            &MadeFrom::default(),
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.repos.push(HostRepo {
+                    machine: "box".into(),
+                    name: "app".into(),
+                    path: "/home/me/app".into(),
+                    local_repo: Some(repo.path.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.folders.push(tempest_core::hosts::HostFolder {
+                    machine: "box".into(),
+                    path: "/home/me/wt-host-listed".into(),
+                    name: "wt-host-listed".into(),
+                    repo: Some("/home/me/app".into()),
+                    branch: Some("me/tem-7".into()),
+                });
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                // 3 local (TEM-7, TEM-7, TEM-8) + 1 listed host (counted once
+                // despite also being on record) + 1 unlisted host on record = 5.
+                assert_eq!(core.taken_ticket_places(&repo), 5);
+            });
+        });
+
+        // 4. Two local worktrees linked to the very same Linear ticket also
+        //    count as two places.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                for path in
+                    core.worktrees[&repo.id].iter().map(|wt| wt.path.clone()).collect::<Vec<_>>()
+                {
+                    if core.issue_links.contains_key(&path) {
+                        core.issue_links.insert(path, linear_tem7.to_linked());
+                    }
+                }
+                assert_eq!(core.active_ticket_identifiers(&repo.id), ["TEM-7".to_owned()].into());
+                assert_eq!(core.taken_ticket_places(&repo), 5);
+            });
+        });
+
+        // 5. A single-slash host path and a network-share double-slash host
+        //    path are distinct in pickup's live capacity check too.
+        let single_slash = "ssh://box/server/share/task";
+        let double_slash = "ssh://box//server/share/task";
+        leave_launches(
+            &paths,
+            &[(single_slash, "TEM-10", &repo, true), (double_slash, "TEM-11", &repo, true)],
+            &MadeFrom::default(),
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.folders.clear();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                assert_eq!(core.taken_ticket_places(&repo), 5);
+            });
+        });
+        assert_eq!(poll(&view, &repo, 5, cx), None);
+        assert_eq!(state(&fake, "TEM-9"), "Todo");
+
+        // And when only the single-slash host path is linked, the unlinked
+        // double-slash host path does not borrow its link or take a place.
+        let _ = std::fs::remove_file(super::pending_launches_path(&paths));
+        IssueLinkStore::update(&paths, |links| {
+            links.remove(double_slash);
+        })
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.folders.push(tempest_core::hosts::HostFolder {
+                    machine: "box".into(),
+                    path: "/server/share/task".into(),
+                    name: "task-single".into(),
+                    repo: Some("/home/me/app".into()),
+                    branch: Some("me/tem-10".into()),
+                });
+                core.host_folders.folders.push(tempest_core::hosts::HostFolder {
+                    machine: "box".into(),
+                    path: "//server/share/task".into(),
+                    name: "task-double".into(),
+                    repo: Some("/home/me/app".into()),
+                    branch: Some("me/other".into()),
+                });
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                assert_eq!(core.taken_ticket_places(&repo), 4);
+            });
+        });
+        assert_eq!(poll(&view, &repo, 5, cx), None);
+        assert_eq!(state(&fake, "TEM-9"), "In Progress");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.taken_ticket_places(&repo), 5);
+            assert_eq!(core.linear_auto.status[&repo.path].active_count, 5);
+        });
     }
 }

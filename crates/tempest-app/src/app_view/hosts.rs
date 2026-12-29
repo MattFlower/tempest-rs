@@ -2,10 +2,11 @@
 //! on them that the user works in, and the terminals, agents, files and Git
 //! views that run there. A folder on a host is a worktree whose path is
 //! `ssh://<machine>/<path there>` (`tempest_core::hosts`); local-only features
-//! (scripts, pull requests, Find in Files, the Session panel) are refused there.
+//! (`LOCAL_ONLY`) are refused there.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ use tempest_core::agents::{
 use tempest_core::config::{McpToolConfig, PathResolver};
 use tempest_core::host_helpers::{
     HostHelpersStatus, describe_install_source, helpers_cache_dir, resolve_helper_binaries,
+    validate_remote_session_id,
 };
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees;
@@ -39,6 +41,7 @@ use tempest_core::placement::{
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
+use tempest_history::HostSession;
 use tempest_term::hosted::{OpenSpec, SessionHost};
 use tempest_term::{TermSize, TerminalEvent};
 
@@ -48,6 +51,7 @@ use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::host_repos::{BoundHcRunner, HcRunner};
 use super::{AppView, TerminalView, TerminalViewEvent};
+use crate::session_panel::{HostWork, PanelHost};
 use crate::{host_fs, theme};
 
 /// UI state of `tempest` and `tempest-hook` helper binaries on one SSH host.
@@ -143,10 +147,9 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 13] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 13] = [
+const LOCAL_ONLY: [&str; 12] = [
     "change-review.run",
     "change-review.show-last",
-    "session-panel.toggle",
     // Checks the pull request out into a new worktree on this Mac.
     "pr.review",
     "replace-in-files",
@@ -202,6 +205,39 @@ fn add_failure(error: &tempest_hc::HcError, target: &str) -> (String, bool) {
 }
 
 impl AppCore {
+    /// The sessions in a worktree on a host, and how to ask that host.
+    pub(super) fn host_session(&self, worktree: &str) -> Option<HostSession> {
+        let (machine, folder) = hosts::parse_host_path(worktree)?;
+        let known = self.machines.iter().find(|known| known.name == machine);
+        let known = known.map(|known| format!("{}\0{}", known.target, known.id));
+        let files = host_fs::HostFs::new(self.host.as_ref()?.client().clone(), machine);
+        Some(HostSession {
+            machine: machine.to_owned(),
+            identity: format!("{machine}\0{}", known.unwrap_or_default()),
+            folder: folder.to_owned(),
+            service: self.remote_insights.clone(),
+            check_id: validate_remote_session_id,
+            run: Arc::new(move |script, args| files.run_script(script, args)),
+        })
+    }
+
+    /// What the Session panel asks about a worktree on a host.
+    pub(super) fn panel_host(&self, worktree: &str) -> Option<PanelHost> {
+        let session = self.host_session(worktree)?;
+        let client = self.host.as_ref()?.client().clone();
+        let git = host_fs::RemoteGit::new(client, &session.machine, &session.folder);
+        let work = move || {
+            let (branch, diff) = git.branch_and_changes()?;
+            Ok(HostWork { branch, diff })
+        };
+        let basics = session.clone();
+        Some(PanelHost {
+            insights: Arc::new(move |request| session.insights(request)),
+            basics: Arc::new(move |request| basics.basics(request)),
+            work: Arc::new(work),
+        })
+    }
+
     /// Take a host for one that said it runs Linux, whatever it does run.
     #[cfg(test)]
     pub(super) fn pretend_linux(&mut self, machine: &str, home: &str) {
@@ -387,29 +423,40 @@ impl AppCore {
     /// that was `generation` (`host_generation`). It counts for nothing once that
     /// one is given up, even if it is still open: it would bring back what
     /// [`Self::forget_machines_answer`] did away with. Nor once that one has
-    /// closed, which can be before `session_host_lost` hears of it. Returns
-    /// whether there is an answer to go by.
+    /// closed, which can be before `session_host_lost` hears of it: then agent
+    /// forwards stop at once too. Returns whether there is an answer to go by.
     pub(super) fn take_machines_answer(
         &mut self,
         generation: u64,
         answer: Result<Vec<Machine>, tempest_hc::HcError>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let is_current = !self.reconnecting
-            && self.host_generation == generation
-            && self.host.as_ref().is_some_and(SessionHost::is_connected);
-        match answer {
-            Ok(machines) if is_current => {
-                self.apply_machines_update(machines, cx);
-                true
-            }
-            // A call can find that out before the connection is marked closed.
-            Err(tempest_hc::HcError::Disconnected) if self.host_generation == generation => {
-                self.forget_machines_answer(cx);
-                false
-            }
-            _ => false,
+        if self.host_generation != generation {
+            return false;
         }
+        let is_up = !self.reconnecting && self.host.as_ref().is_some_and(SessionHost::is_connected);
+        match answer {
+            Ok(machines) if is_up => {
+                self.apply_machines_update(machines, cx);
+                return true;
+            }
+            // The call found that the connection has ended.
+            Err(tempest_hc::HcError::Disconnected) => {
+                self.forget_machines_answer(cx);
+                self.machines_unverified(cx);
+            }
+            _ if !is_up => self.machines_unverified(cx),
+            // It was only slow, or refused to say.
+            _ => {}
+        }
+        false
+    }
+
+    /// herdr-core cannot be asked which hosts are connected: agent forwards stop,
+    /// also those still starting, until a regular look is answered.
+    pub(super) fn machines_unverified(&mut self, cx: &mut Context<Self>) {
+        self.machines_verified = false;
+        self.supervise_agent_forwards(cx);
     }
 
     /// [`Self::take_machines_answer`] for the regular look, which also tells
@@ -443,9 +490,8 @@ impl AppCore {
                 if host.is_none() {
                     // No herdr-core: no host can be said to be connected.
                     let alive = this.update(cx, |this, cx| {
-                        this.machines_verified = false;
                         this.forget_machines_answer(cx);
-                        this.supervise_agent_forwards(cx);
+                        this.machines_unverified(cx);
                     });
                     if alive.is_err() {
                         return;
@@ -2225,7 +2271,8 @@ impl AppView {
                 &view,
                 &path,
                 scripts_repo,
-            ));
+            ))
+            .child(self.session_panel_button("host-toolbar-session-panel", cx));
         Some(
             div()
                 .h(px(30.))
@@ -3526,23 +3573,12 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         let forward_agent =
             !machine.via && core.host_folders.forward_agent_for(&name, &machine.target);
         let (agent_view, agent_machine) = (view.clone(), name.clone());
-        let agent_hint = match (forward_agent, core.agent_forward_status(&name)) {
-            (false, _) if machine.via => {
-                "Only for hosts reached with ssh, not through a command".to_owned()
-            }
-            (false, _) => {
-                "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)"
-                    .to_owned()
-            }
-            (true, Some(super::agent_forwards::AgentForwardStatus::Active)) => {
-                "Forwarding · git there can use this Mac's SSH keys".to_owned()
-            }
-            (true, Some(super::agent_forwards::AgentForwardStatus::Failed(why))) => {
-                format!("Not forwarding: {why}")
-            }
-            (true, _) if machine.is_connected() => "Starting…".to_owned(),
-            (true, _) => "Forwarded again when the host connects".to_owned(),
-        };
+        let agent_hint = super::agent_forwards::settings_hint(
+            machine,
+            forward_agent,
+            core.agent_forward_status(&name),
+            core.machines_verified,
+        );
         let agent_row = div()
             .pl(px(15.))
             .flex()

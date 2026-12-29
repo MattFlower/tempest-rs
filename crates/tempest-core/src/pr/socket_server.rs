@@ -621,14 +621,34 @@ impl PrSocketServer {
     /// for it, gets the event from that thread. If no client receives it, it is
     /// buffered for the next one that subscribes for `workspace`.
     pub fn send_event(&self, workspace: &str, event: &str, data: &str) {
+        self.send_event_if(workspace, event, data, || true);
+    }
+
+    /// [`Self::send_event`], unless `wanted` answers no. It is asked under the
+    /// lock that [`Self::clear_workspace`] takes: once it answers no and the
+    /// workspace is then cleared, no such event is left for a later client. It
+    /// must not block.
+    pub fn send_event_if(
+        &self,
+        workspace: &str,
+        event: &str,
+        data: &str,
+        wanted: impl FnOnce() -> bool,
+    ) {
         #[cfg(unix)]
         {
             let frame = format_sse(event, data);
-            self.sse.lock().unwrap_or_else(|e| e.into_inner()).queue_event(workspace, frame);
+            {
+                let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+                if !wanted() {
+                    return;
+                }
+                guard.queue_event(workspace, frame);
+            }
             deliver_queued(&self.sse, workspace);
         }
         #[cfg(not(unix))]
-        let _ = (workspace, event, data);
+        let _ = (workspace, event, data, wanted);
     }
 
     /// Drop any buffered events and disconnect SSE clients for `workspace`
@@ -1492,6 +1512,25 @@ mod tests {
         wait_until("the connection is done with", || Arc::strong_count(&server.sse) == 3);
 
         assert!(server.sse.lock().unwrap().pending.is_empty());
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn an_event_is_sent_only_if_it_is_still_wanted_once_the_registry_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        for (data, wanted) in [("unwanted", false), ("wanted", true)] {
+            server.send_event_if(workspace, "new_comment", data, || {
+                assert!(server.sse.try_lock().is_err(), "a clear could come in between");
+                wanted
+            });
+        }
+        let mut reader = subscribe(&sock_path, workspace);
+        read_headers(&mut reader);
+        assert_eq!(next_event(&mut reader).unwrap(), "wanted");
         server.stop_and_wait();
     }
 

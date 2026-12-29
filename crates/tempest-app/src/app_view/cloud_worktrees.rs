@@ -498,12 +498,6 @@ impl AppView {
         self.selected.as_deref().filter(|path| cloud_worktrees::is_cloud_path(path))
     }
 
-    /// Whether the selected worktree's files are elsewhere: on a host, or
-    /// with a cloud session.
-    pub(super) fn selected_is_elsewhere(&self) -> bool {
-        self.selected.as_deref().is_some_and(|path| !cloud_worktrees::is_local_path(path))
-    }
-
     /// Whether a command cannot be carried out for the selected worktree
     /// because it is a cloud session; says so if it cannot.
     pub(super) fn refused_on_cloud(&mut self, command_id: &str, cx: &mut Context<Self>) -> bool {

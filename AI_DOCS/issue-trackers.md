@@ -123,9 +123,11 @@ only: a worktree someone asks for is made where they asked.
   for that, before it is said that no host will do. So is herdr-core, if it did not
   list the hosts, or listed one that could be the one and that this version
   cannot read, or whose connection state is missing or not one it knows
-  (`candidates_in`, `Machine::connection`). It is asked again before each host is
-  asked what it runs, and that answer is read in the same way
-  (`TicketHosts::connected`). The label is checked again on
+  (`candidates_in`, `Machine::connection`). A host can take a while to say what it
+  runs, so herdr-core is asked again after each, until its answer has no connected
+  host that was not asked yet. That last answer is the one that counts
+  (`TicketHosts::place`): a host that connected meanwhile is asked too, and one
+  that was lost is neither chosen nor blamed. The label is checked again on
   the claimed issue (`TicketTarget::suits`, which accepts a ticket without
   system labels placed on a host), which is given back if it changed.
 - **A worktree on a host is a ticket's like any other**: its `ssh://` path is the
@@ -218,6 +220,13 @@ only: a worktree someone asks for is made where they asked.
   disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, at
   the end of a poll, and when `list_started_launches` drops a record. A poll does
   not go by this copy: it can be a few seconds old.
+- **A reading of the disk can come in late**, after a link was added or removed.
+  `IssueLinks` (`issue_links.rs`) is the copy in memory of `issue-links.json`. A
+  change is made there as of when it was on disk (`linked_at`, `link_moved_at`,
+  `unlinked_at`), and not at all if it could not be saved. What was read or
+  changed later stays, and `show` leaves the paths changed since a reading was
+  begun as they are. `remove` only hides a link ahead of that, as when a worktree
+  is set aside to be archived.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared
@@ -407,7 +416,11 @@ place that makes a prompt from an issue does three things:
   (`PendingLinearLaunch::record`). Once its agent has actually started,
   `PendingLinearLaunch::note_started` records it as `started: true` (without
   needing a mark) so a quit before `hosts.json` is saved does not lose the
-  worktree from the sidebar. Later writes
+  worktree from the sidebar. Updating `linear-pending-launches.json` reads it
+  strictly (`read_pending_launches_unlocked`): only a missing file counts as
+  empty, so an unreadable file or invalid JSON refuses the write instead of
+  replacing waiting launches, and individual entries this version cannot read
+  are preserved verbatim across writes instead of being dropped. Later writes
   may fail: what is on record then still says that the images are to be got, or
   the script to be run.
 

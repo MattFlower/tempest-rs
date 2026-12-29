@@ -23,6 +23,7 @@ use tempest_core::line_changes::{
 };
 use tempest_core::vcs::committed_content;
 use tempest_core::vcs::git_changes::FileDiff;
+use tempest_history::HostSession;
 use tempest_history::insights::service::{Baseline, Request, Service};
 
 use super::{Content, EditorView, FileStore};
@@ -36,6 +37,9 @@ pub struct SessionBaselineContext {
     pub request: Request,
     pub history: History,
     pub service: Arc<Mutex<Service>>,
+    /// The session when the file is on an SSH host; it is read through the
+    /// connection the file is, which is replaced when herdr-core restarts.
+    pub host: Option<HostSession>,
 }
 
 /// Where the file's change-marker baseline currently stands.
@@ -220,13 +224,35 @@ impl EditorView {
                     match session {
                         Some(session) => {
                             let file_path = path.to_string_lossy().into_owned();
-                            let found = session.service.lock().file_baseline(
-                                session.history.aggregator(),
-                                &session.request,
-                                &file_path,
-                                &config,
-                                &PathResolver::default(),
-                            );
+                            let found = match &store {
+                                FileStore::Remote { host, remote_path } => {
+                                    let of_session = session.host.as_ref().and_then(|reader| {
+                                        let files = host.clone();
+                                        let reader = HostSession {
+                                            run: Arc::new(move |script, args| {
+                                                files.run_script(script, args)
+                                            }),
+                                            ..reader.clone()
+                                        };
+                                        reader.session_start(&session.request, remote_path, || {
+                                            Some(host.read_file(remote_path).ok()?.0)
+                                        })
+                                    });
+                                    match of_session {
+                                        Some(content) => Baseline::SessionStart(content),
+                                        None => host
+                                            .committed_content(remote_path)
+                                            .map_or(Baseline::Unknown, Baseline::Commit),
+                                    }
+                                }
+                                FileStore::Local(_) => session.service.lock().file_baseline(
+                                    session.history.aggregator(),
+                                    &session.request,
+                                    &file_path,
+                                    &config,
+                                    &PathResolver::default(),
+                                ),
+                            };
                             match found {
                                 Baseline::SessionStart(content) => BaselineState::Ready {
                                     content,
@@ -925,6 +951,7 @@ mod tests {
             },
             history: Default::default(),
             service: Arc::new(Mutex::new(service)),
+            host: None,
         };
         (file, ctx)
     }
@@ -1080,6 +1107,7 @@ mod tests {
             },
             history: Default::default(),
             service: Arc::new(Mutex::new(service)),
+            host: None,
         };
 
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
@@ -1125,6 +1153,7 @@ mod tests {
             },
             history: Default::default(),
             service: Arc::new(Mutex::new(service)),
+            host: None,
         };
 
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
@@ -1198,6 +1227,7 @@ mod tests {
                 root.join("codex"),
                 root.join("brain"),
             ))),
+            host: None,
         };
         view.update(cx, |v, cx| v.set_session_baseline(session_b, cx));
         assert!(view.read_with(cx, |v, _| v.changes_request > before_gen));

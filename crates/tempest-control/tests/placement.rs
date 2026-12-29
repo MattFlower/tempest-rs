@@ -317,6 +317,8 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
     };
     const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
     const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
+    const EMPTY_NAME: Spoilt =
+        Spoilt::Replaced(r#"{"machines":[{"name":"","target":"box","state":"connected"}]}"#);
     const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
     const BOX_STATELESS: Spoilt =
         Spoilt::Replaced(r#"{"machines":[{"name":"box","target":"me@box"}]}"#);
@@ -327,6 +329,7 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
         // A list with a host in it that cannot be read, and may be the one.
         ("box", BOX_UNREAD, "is known to have room (not every host could be listed), so"),
         ("nameless", NAMELESS, "is known to have room (not every host could be listed), so"),
+        ("empty", EMPTY_NAME, "is known to have room (not every host could be listed), so"),
         // Nor is it known of this one whether it is connected.
         ("stateless", BOX_STATELESS, "is known to have room (not every host could be listed), so"),
         // This one does not take new worktrees.

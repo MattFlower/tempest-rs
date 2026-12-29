@@ -24,10 +24,11 @@ them and the repositories those turned out to be, in `hosts.json` beside
 the settings.
 
 An answer without a list in it is an error, like no answer: it does not say that
-there are no machines. A machine in it that this version cannot read does not
-keep the others from being used, so `machines` leaves it out. Where it matters
-that a machine is not there, ask with `machine_list`, which says what was left
-out, and look it up with `MachineList::named`.
+there are no machines. A machine in it that this version cannot read, or whose
+name is empty, does not keep the others from being used, so `machines` leaves it
+out. Where it matters that a machine is not there, ask with `machine_list`, which
+says what was left out, and look it up with `MachineList::named`: one left out
+without a name may be any machine that is not there.
 
 ## A folder on a host is a worktree
 

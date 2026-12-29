@@ -399,9 +399,13 @@ place that makes a prompt from an issue does three things:
   the images, and both it and the user are told. Either way the poll takes no
   other ticket, whose launch could not be recorded either. On a host the launch
   is only recorded with its mark in `linear-unstarted-launches/`, and nothing
-  later adds one that is not there (`PendingLinearLaunch::record`). Later writes
-  may fail: what is on record then still says that the images are to be got, or
-  the script to be run.
+  later adds one that is not there (`PendingLinearLaunch::record`). Updating
+  `linear-pending-launches.json` reads it strictly (`read_pending_launches_unlocked`):
+  only a missing file counts as empty, so an unreadable file or invalid JSON
+  refuses the write instead of replacing waiting launches, and individual
+  entries this version cannot read are preserved verbatim across writes instead
+  of being dropped. Later writes may fail: what is on record then still says
+  that the images are to be got, or the script to be run.
 
 ## Testing
 

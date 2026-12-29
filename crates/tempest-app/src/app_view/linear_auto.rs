@@ -487,17 +487,14 @@ impl PendingLinearLaunch {
     }
 
     /// Bring what is on record of it up to date. One that is not on record
-    /// stays so: only [`Self::record_new`] sees to its mark. Nothing is written
-    /// then, as the file can be one that cannot be read now, with others in it.
+    /// stays so: only [`Self::record_new`] sees to its mark.
     fn record(&self, paths: &Paths) -> io::Result<()> {
-        if !load_pending_launches(paths).contains_key(&self.worktree_path) {
-            return Ok(());
-        }
-        update_pending_launches(paths, |map| {
-            // It can have been taken off the record since.
-            if let Some(on_record) = map.get_mut(&self.worktree_path) {
-                on_record.clone_from(self);
-            }
+        update_pending_launches_if_changed(paths, |map| {
+            let Some(on_record) = map.get_mut(&self.worktree_path) else {
+                return false;
+            };
+            on_record.clone_from(self);
+            true
         })
     }
 
@@ -650,23 +647,73 @@ fn pending_launches_path(paths: &Paths) -> PathBuf {
     paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
-fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
+#[derive(Default)]
+struct PendingLaunchesFile {
+    launches: BTreeMap<String, PendingLinearLaunch>,
+    /// Entries this version does not understand, kept verbatim so writes never
+    /// drop them while readable launches can still be added, updated and
+    /// removed normally.
+    unreadable: BTreeMap<String, serde_json::Value>,
+}
+
+/// Read the waiting launches on disk. Only a missing file counts as empty;
+/// any read error, invalid JSON or non-object root is an error so a write
+/// never replaces what it could not read. Individual entries this version does
+/// not understand are kept verbatim in `unreadable`.
+fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFile> {
     let path = pending_launches_path(paths);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return BTreeMap::new();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(PendingLaunchesFile::default());
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not read {PENDING_LAUNCHES_FILE}: {error}"),
+            ));
+        }
     };
-    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(&bytes) else {
-        return BTreeMap::new();
+    let entries = match serde_json::from_slice(&bytes) {
+        Ok(serde_json::Value::Object(entries)) => entries,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PENDING_LAUNCHES_FILE} is not a JSON object"),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PENDING_LAUNCHES_FILE} is not valid JSON: {error}"),
+            ));
+        }
     };
-    entries
-        .into_iter()
-        .filter_map(|(k, v)| Some((k, PendingLinearLaunch::from_json(&v)?)))
-        .collect()
+    let mut file = PendingLaunchesFile::default();
+    for (key, value) in entries {
+        match PendingLinearLaunch::from_json(&value) {
+            Some(launch) => {
+                file.launches.insert(key, launch);
+            }
+            None => {
+                file.unreadable.insert(key, value);
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn read_pending_launches(paths: &Paths) -> io::Result<PendingLaunchesFile> {
+    let _guard = PENDING_LAUNCH_LOCK.lock();
+    read_pending_launches_unlocked(paths)
+}
+
+fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
+    read_pending_launches_unlocked(paths).map(|file| file.launches).unwrap_or_default()
 }
 
 fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
-    let _guard = PENDING_LAUNCH_LOCK.lock();
-    load_pending_launches_unlocked(paths)
+    read_pending_launches(paths).map(|file| file.launches).unwrap_or_default()
 }
 
 /// A worktree on a host that a launch is on record for.
@@ -708,27 +755,43 @@ impl LaunchesOnRecord {
     }
 }
 
-/// Change which launches are on record. After an error it is as it was.
-fn update_pending_launches(
+/// Change which launches are on record, writing only when `f` returns `true`.
+/// Refuses to write if the existing file cannot be read or is not a JSON
+/// object, preserves any entries this version does not understand, and leaves
+/// the file as it was after an error.
+fn update_pending_launches_if_changed(
     paths: &Paths,
-    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>) -> bool,
 ) -> io::Result<()> {
     let _guard = PENDING_LAUNCH_LOCK.lock();
-    let mut map = load_pending_launches_unlocked(paths);
+    let mut file = read_pending_launches_unlocked(paths)?;
     let marks = |map: &BTreeMap<String, PendingLinearLaunch>| -> HashSet<uuid::Uuid> {
         map.values().filter_map(|launch| launch.unstarted).collect()
     };
-    let before = marks(&map);
-    f(&mut map);
-    let after = marks(&map);
-    if map.is_empty() {
+    let before = marks(&file.launches);
+    if !f(&mut file.launches) {
+        return Ok(());
+    }
+    if file.launches.keys().any(|key| file.unreadable.contains_key(key)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{PENDING_LAUNCHES_FILE} has an entry that cannot be read"),
+        ));
+    }
+    let after = marks(&file.launches);
+    if file.launches.is_empty() && file.unreadable.is_empty() {
         match std::fs::remove_file(pending_launches_path(paths)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     } else {
-        let obj: serde_json::Map<String, serde_json::Value> =
-            map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
+        let mut obj = serde_json::Map::new();
+        for (k, v) in file.unreadable {
+            obj.insert(k, v);
+        }
+        for (k, v) in file.launches {
+            obj.insert(k, v.to_json());
+        }
         let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
         write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes)?;
     }
@@ -738,12 +801,21 @@ fn update_pending_launches(
     Ok(())
 }
 
+/// Change which launches are on record. After an error it is as it was.
+fn update_pending_launches(
+    paths: &Paths,
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
+) -> io::Result<()> {
+    update_pending_launches_if_changed(paths, |map| {
+        f(map);
+        true
+    })
+}
+
 /// Take a launch off the record. If that cannot be written, a later run looks
 /// at its worktree again.
 fn drop_launch(paths: &Paths, worktree_path: &str) {
-    let _ = update_pending_launches(paths, |map| {
-        map.remove(worktree_path);
-    });
+    let _ = update_pending_launches_if_changed(paths, |map| map.remove(worktree_path).is_some());
 }
 
 /// Take note that the agent in a worktree was started. The record of one on a
@@ -758,8 +830,10 @@ fn note_started(paths: &Paths, worktree_path: &str) {
 
 /// Drop the record of a launch, unless its agent has yet to be started.
 pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
-    let _ = update_pending_launches(paths, |map| {
+    let _ = update_pending_launches_if_changed(paths, |map| {
+        let before = map.len();
         map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
+        map.len() != before
     });
 }
 
@@ -1635,12 +1709,20 @@ impl AppCore {
             // Read before the hosts' worktrees are: a record goes once its
             // worktree is among those, so it is in one or the other.
             let from = paths.clone();
-            let launches = cx
+            let (launches, launches_unreadable) = cx
                 .background_executor()
                 .spawn(async move {
-                    let launches = load_pending_launches(&from).into_values();
-                    let with_state = launches.map(|launch| (launch.is_started(&from), launch));
-                    with_state.collect::<Vec<_>>()
+                    match read_pending_launches(&from) {
+                        Ok(file) => {
+                            let with_state = file
+                                .launches
+                                .into_values()
+                                .map(|launch| (launch.is_started(&from), launch))
+                                .collect::<Vec<_>>();
+                            (with_state, false)
+                        }
+                        Err(_) => (Vec::new(), true),
+                    }
                 })
                 .await;
             let Ok(ticket_hosts) = this.update(cx, |this, _| {
@@ -1681,7 +1763,7 @@ impl AppCore {
                     let mut recovered = Vec::new();
                     let mut started_on_hosts = Vec::new();
                     let mut settled = Vec::new();
-                    let mut has_remaining_pending = false;
+                    let mut has_remaining_pending = launches_unreadable;
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
@@ -3202,6 +3284,235 @@ mod tests {
         assert_eq!(poll(&view, &repo, 2, cx), None);
         assert_eq!(state(&fake, "TEM-2"), "In Progress");
         assert_eq!(made(cx).len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_or_corrupt_pending_launches_file_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let file = super::pending_launches_path(&paths);
+        let marks_dir = dir.path().join(super::UNSTARTED_DIR);
+        let marks = || std::fs::read_dir(&marks_dir).unwrap().count();
+        let make_launch = |path: &str, label: &str| super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: path.into(),
+            issue_label: label.into(),
+            issue_title: "Task".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            unstarted: None,
+        };
+
+        let mut first = make_launch("ssh://box/1", "TEM-1");
+        first.record_new(&paths).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        assert_eq!(marks(), 1);
+
+        // 1. Mode 000: recording another launch, updating, or dropping fails
+        //    without replacing the file or removing the first launch's mark.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o000);
+            let enforced = std::fs::read(&file).is_err();
+            if enforced {
+                let mut second = make_launch("ssh://box/2", "TEM-2");
+                let err = second.record_new(&paths).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(second.unstarted, None);
+                assert_eq!(marks(), 1);
+
+                assert_eq!(
+                    first.record(&paths).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                super::drop_launch(&paths, &first.worktree_path);
+                super::forget_started_launch(&paths, &first.worktree_path);
+                assert_eq!(marks(), 1);
+            }
+            set_mode(0o600);
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert_eq!(super::load_pending_launches(&paths).len(), 1);
+        }
+
+        // 2. Invalid JSON, empty file, and non-object JSON all refuse writes
+        //    and leave the existing bytes untouched.
+        for bad in ["{not valid json", "", "[]", "null"] {
+            std::fs::write(&file, bad).unwrap();
+            let mut second = make_launch("ssh://box/2", "TEM-2");
+            let err = second.record_new(&paths).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad:?}: {err}");
+            assert_eq!(second.unstarted, None);
+            assert_eq!(marks(), 1);
+
+            assert_eq!(first.record(&paths).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            super::drop_launch(&paths, &first.worktree_path);
+            super::forget_started_launch(&paths, &first.worktree_path);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+            assert_eq!(marks(), 1);
+        }
+
+        // 3. One entry not understood (e.g. a future agent kind) is preserved
+        //    verbatim across writes while readable launches can still be read,
+        //    added, updated, and removed cleanly (and cannot overwrite the
+        //    unreadable entry on key collision).
+        let mut with_unknown: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&original).unwrap();
+        let mut unknown = first.to_json();
+        unknown["worktreePath"] = json!("ssh://box/future");
+        unknown["agentKind"] = json!("future_agent");
+        with_unknown.insert("ssh://box/future".into(), unknown.clone());
+        let with_unknown_text =
+            serde_json::to_string_pretty(&serde_json::Value::Object(with_unknown)).unwrap();
+        std::fs::write(&file, &with_unknown_text).unwrap();
+
+        assert_eq!(
+            super::load_pending_launches(&paths).keys().collect::<Vec<_>>(),
+            ["ssh://box/1"]
+        );
+        assert_eq!(super::LaunchesOnRecord::read(&paths).worktrees(), ["ssh://box/1"]);
+
+        // Key collision with an unreadable entry is refused.
+        let mut colliding = make_launch("ssh://box/future", "TEM-X");
+        let err = colliding.record_new(&paths).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(colliding.unstarted, None);
+        assert_eq!(marks(), 1);
+
+        // Recording another launch keeps both readable and unreadable entries.
+        let mut second = make_launch("ssh://box/2", "TEM-2");
+        second.record_new(&paths).unwrap();
+        assert_eq!(marks(), 2);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["ssh://box/future"], unknown);
+        assert!(raw.get("ssh://box/1").is_some());
+        assert!(raw.get("ssh://box/2").is_some());
+
+        // A started host launch can be forgotten cleanly, and dropping the
+        // remaining readable launch cleans up its mark while keeping the file
+        // with the unreadable entry intact.
+        super::note_started(&paths, &first.worktree_path);
+        super::forget_started_launch(&paths, &first.worktree_path);
+        assert_eq!(
+            super::load_pending_launches(&paths).keys().collect::<Vec<_>>(),
+            ["ssh://box/2"]
+        );
+        super::drop_launch(&paths, &second.worktree_path);
+        assert_eq!(marks(), 0);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw, json!({ "ssh://box/future": unknown }));
+    }
+
+    #[gpui_kit::test]
+    fn waiting_launches_are_kept_when_their_file_cannot_be_read_during_pickup(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        add_issue(&fake, "TEM-2", "Fix it", &[]);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let file = super::pending_launches_path(&paths);
+
+        let waiting = json!({
+            &scratch.worktree: {
+                "tracker": "linear",
+                "repoId": repo.id,
+                "repoPath": repo.path,
+                "worktreePath": scratch.worktree,
+                "issueLabel": "TEM-1",
+                "issueTitle": "Waiting task",
+                "agentKind": "claude",
+                "prompt": "RECOVERED_PROMPT_FOR_TEM_1",
+            }
+        });
+        let waiting_text = waiting.to_string();
+        std::fs::write(&file, &waiting_text).unwrap();
+
+        // 1. Unreadable file (mode 000) in a writable folder: TEM-2 is given
+        //    back, the user is told, and TEM-1 is still in the file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(0o000);
+            let enforced = std::fs::read(&file).is_err();
+            if enforced {
+                let (error, _) = poll_for_error(&view, &repo, 2, cx);
+                let error = error.expect("the user is told");
+                assert!(error.contains("could not read linear-pending-launches.json"), "{error}");
+                assert_eq!(
+                    (state(&fake, "TEM-2").as_str(), fake.attachment_claim_id("TEM-2")),
+                    ("Todo", None)
+                );
+                view.read_with(cx, |app, cx| {
+                    assert!(
+                        app.core.read(cx).linear_auto.has_pending_launches.contains(&repo.path),
+                        "unreadable file keeps pending recovery armed"
+                    );
+                });
+            }
+            set_mode(0o600);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), waiting_text);
+        }
+
+        // 2. Invalid JSON: TEM-2 is given back and the file is left alone.
+        std::fs::write(&file, "{not json").unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("the user is told");
+        assert!(error.contains("linear-pending-launches.json is not valid JSON"), "{error}");
+        assert_eq!(state(&fake, "TEM-2"), "Todo");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
+
+        // 3. One entry not understood: the readable waiting launch (TEM-1) is
+        //    recovered and removed cleanly so it will not launch a second time,
+        //    TEM-2 is picked up, and the unreadable entry is preserved verbatim.
+        let mut partial = waiting.clone();
+        let unknown = json!({ "repoId": repo.id, "agentKind": "future_agent" });
+        partial["/unknown"] = unknown.clone();
+        std::fs::write(&file, partial.to_string()).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept, json!({ "/unknown": unknown }));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.first_prompts.values().any(|p| p.contains("RECOVERED_PROMPT_FOR_TEM_1")),
+                "readable TEM-1 should resume beside an unknown entry"
+            );
+        });
+
+        // A subsequent poll does not relaunch TEM-1 now that its entry was removed.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.first_prompts.clear());
+        });
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                !core.first_prompts.values().any(|p| p.contains("RECOVERED_PROMPT_FOR_TEM_1")),
+                "TEM-1 must not be relaunched once dropped"
+            );
+        });
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept, json!({ "/unknown": unknown }));
     }
 
     #[test]

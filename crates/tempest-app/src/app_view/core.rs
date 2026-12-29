@@ -7,7 +7,7 @@
 //! duplicating background timers, watchers, sockets, or file writers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use tempest_core::config::{
     AppConfig, AutomaticHosts, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
 };
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
+use tempest_core::pr::review::PushTarget;
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
 use tempest_core::types::{AgentKind, PaneTabKind};
@@ -94,9 +95,40 @@ pub(super) enum SidebarInfoUpdate {
         created_at_ms: Option<i64>,
         last_modified_at_ms: Option<i64>,
     },
-    /// The repositories on GitHub (`owner/repo`, in lower case) that the
-    /// worktree's branch is pushed to.
-    BranchRepos(Vec<String>),
+    /// The worktree's branch and where it is pushed to.
+    PushedBranch(PushedBranch),
+}
+
+/// The branch a worktree's work is on, and where it is pushed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PushedBranch {
+    /// In Jujutsu the bookmark of the change before when the current one is empty
+    /// and has none, as after `jj new`: a pull request is opened from that one.
+    pub(super) name: Option<String>,
+    pub(super) to: PushTarget,
+}
+
+impl PushedBranch {
+    const UNREAD: Self = Self { name: None, to: PushTarget::Unread };
+
+    pub(super) fn read(
+        tools: &tempest_core::pr::Tools,
+        folder: &Path,
+        shown: Option<&str>,
+    ) -> Self {
+        let name = shown.map(str::to_owned).or_else(|| {
+            let is_jj = folder.join(".jj").is_dir();
+            is_jj
+                .then(|| {
+                    tempest_core::pr::current_head(tools, folder, tempest_core::types::VcsType::Jj)
+                })
+                .flatten()
+        });
+        let to = name.as_deref().map_or(PushTarget::Unread, |branch| {
+            tempest_core::pr::review::push_target(tools, folder, branch)
+        });
+        Self { name, to }
+    }
 }
 
 /// What `targets` have to say of each worktree, and of the repositories its
@@ -113,17 +145,12 @@ fn read_sidebar_targets(
             let (created_at_ms, last_modified_at_ms) = target.timestamps();
             let entry = SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms };
             infos.push((path.clone(), entry));
-            infos.push((path, SidebarInfoUpdate::BranchRepos(Vec::new())));
+            infos.push((path, SidebarInfoUpdate::PushedBranch(PushedBranch::UNREAD)));
             continue;
         };
-        let folder = std::path::Path::new(&path);
-        let slugs = info
-            .bookmark_name
-            .as_deref()
-            .and_then(|branch| tempest_core::pr::review::branch_slugs(tools, folder, branch))
-            .unwrap_or_default();
+        let branch = PushedBranch::read(tools, Path::new(&path), info.bookmark_name.as_deref());
         infos.push((path.clone(), SidebarInfoUpdate::Full(info)));
-        infos.push((path, SidebarInfoUpdate::BranchRepos(slugs)));
+        infos.push((path, SidebarInfoUpdate::PushedBranch(branch)));
     }
     infos
 }
@@ -504,9 +531,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
-    /// The GitHub repositories each worktree's branch is pushed to, by the
-    /// worktree's path: read with the branches in `sidebar_info`.
-    pub(super) branch_repos: HashMap<String, Vec<String>>,
+    /// Each worktree's branch and where it is pushed to, by the worktree's path:
+    /// read with `sidebar_info`.
+    pub(super) pushed_branches: HashMap<String, PushedBranch>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -1242,7 +1269,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
-            branch_repos: HashMap::new(),
+            pushed_branches: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -3665,6 +3692,7 @@ impl AppCore {
                     this.apply_colocated(&repos);
                     this.apply_worktree_changes(changes, cx);
                     this.apply_sidebar_infos(scan_gen, infos);
+                    this.let_go_of_others_prs(cx);
                     // Runs end and survivors appear without the app's doing.
                     this.refresh_gardening(cx);
                     this.show_launches_on_record(on_record, cx);
@@ -4566,8 +4594,8 @@ impl AppCore {
         };
         for (path, entry) in infos {
             let entry = match entry {
-                SidebarInfoUpdate::BranchRepos(slugs) => {
-                    self.branch_repos.insert(path, slugs);
+                SidebarInfoUpdate::PushedBranch(branch) => {
+                    self.pushed_branches.insert(path, branch);
                     continue;
                 }
                 entry => entry,
@@ -4589,7 +4617,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
-                SidebarInfoUpdate::BranchRepos(_) => {}
+                SidebarInfoUpdate::PushedBranch(_) => {}
             }
         }
     }
@@ -4674,6 +4702,7 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.apply_sidebar_infos(scan_gen, infos);
+                this.let_go_of_others_prs(cx);
                 cx.notify();
             });
         })

@@ -45,19 +45,21 @@ use crate::pr_review_view::{
 };
 
 /// Said instead of showing the pull request that a branch of the same name has.
-const PUSHED_ELSEWHERE: &str = "No pull request found for this branch. It is pushed to another repository than origin, which has no pull request from it.";
+const PUSHED_ELSEWHERE: &str =
+    "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
 /// Whether `found`, a pull request into `origin` from a branch of this one's name,
-/// is from this one, which is pushed to `pushed_to` if that is known. Pushed to a
-/// fork, it can only be one from there.
+/// is from this one, which is pushed to `pushed_to` if that is known. One from
+/// a fork is only when that is where it goes.
 fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
     pushed_to.is_none_or(|slugs| {
-        slugs.contains(&origin.to_lowercase())
-            || (found.is_cross_repository
-                && slugs
-                    .iter()
-                    .filter_map(|slug| slug.split_once('/'))
-                    .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner)))
+        if !found.is_cross_repository {
+            return slugs.contains(&origin.to_lowercase());
+        }
+        slugs
+            .iter()
+            .filter_map(|slug| slug.split_once('/'))
+            .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
     })
 }
 
@@ -220,7 +222,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
+        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone(), linked: true };
         let key = super::pr_watch::pr_key(&url);
         self.core.update(cx, |core, cx| {
             core.remember_pr(worktree_path, pr, cx);
@@ -521,7 +523,11 @@ impl AppView {
                                 },
                             );
                         }
-                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        core.remember_pr(
+                            &worktree.path,
+                            OpenPrState { bookmark_name, pr_url, linked: true },
+                            cx,
+                        );
                         // Asked about now, so that what Settings has new pull
                         // requests watched for starts at once.
                         core.poll_pr_or_queue(url, cx);
@@ -600,7 +606,11 @@ impl AppView {
                         && known.as_deref().is_none_or(|url| core.pr_is_done(url))
                     {
                         let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
-                        let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
+                        let pr = OpenPrState {
+                            bookmark_name,
+                            pr_url: detail.url.clone(),
+                            linked: false,
+                        };
                         core.remember_pr(&worktree.path, pr, cx);
                     }
                     if !core.pr_watch.get(&key).dismissed
@@ -663,7 +673,11 @@ impl AppView {
                     this.open_in_browser_tab(&pr_url, window, cx);
                     let key = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
-                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        core.remember_pr(
+                            &worktree.path,
+                            OpenPrState { bookmark_name, pr_url, linked: false },
+                            cx,
+                        );
                         if !core.pr_statuses.contains_key(&key) && !core.pr_work.is_polling(&key) {
                             core.poll_pr_or_queue(key, cx);
                         }
@@ -3444,6 +3458,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
+        let found = |is_cross_repository: bool, owner: &str| {
+            let raw = serde_json::json!({
+                "headRepositoryOwner": { "login": owner },
+                "isCrossRepository": is_cross_repository,
+            });
+            pr::detail::transform(&raw, Default::default())
+        };
+        let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
+        assert!(is_its(found(false, "Acme"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme"), "me/demo"));
+        assert!(is_its(found(true, "Me"), "me/demo"));
+        assert!(!is_its(found(true, "Alice"), "me/demo"));
+        assert!(!is_its(found(true, "Alice"), "acme/demo"), "into it, not from it");
+        assert!(!is_of_branch(&found(true, "Me"), "acme/demo", Some(&[])), "not known");
+        assert!(is_of_branch(&found(true, "Me"), "acme/demo", None), "could not be read");
+    }
+
+    #[test]
     fn a_pull_request_found_for_a_branch_left_meanwhile_is_dropped() {
         // Still on the branch: what was found is kept, with the branch.
         let found = for_head_still_there(|| Some("topic".to_owned()), |head| Some(head.len()));
@@ -4518,6 +4551,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 12,
             deletions: 3,
             changed_files: 2,

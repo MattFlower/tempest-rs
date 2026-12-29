@@ -413,15 +413,37 @@ fn peer_matches_current_uid(stream: &std::os::unix::net::UnixStream) -> bool {
         let my_uid = unsafe { libc::geteuid() };
         euid == my_uid
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+        let mut len: libc::socklen_t = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `getsockopt(SO_PEERCRED)` writes a `ucred` for a connected Unix socket.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        // SAFETY: `geteuid()` has no invariants.
+        let my_uid = unsafe { libc::geteuid() };
+        cred.uid == my_uid
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = stream.as_raw_fd();
         true
     }
 }
 
-/// Query kernel-verified peer PID (`LOCAL_PEERPID`) and walk its process ancestry
-/// off the main thread so `AppView` can bind callers to their owning Tempest terminal.
+/// Query kernel-verified peer PID (`LOCAL_PEERPID` on macOS, `SO_PEERCRED` on Linux)
+/// and walk its process ancestry off the main thread so `AppView` can bind callers
+/// to their owning Tempest terminal.
 #[cfg(unix)]
 fn peer_ancestry_of(stream: &std::os::unix::net::UnixStream) -> Vec<u32> {
     #[cfg(target_os = "macos")]
@@ -458,11 +480,53 @@ fn peer_ancestry_of(stream: &std::os::unix::net::UnixStream) -> Vec<u32> {
         }
         ancestry
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+        let mut len: libc::socklen_t = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `getsockopt(SO_PEERCRED)` writes a `ucred` for a connected Unix socket.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || cred.pid <= 0 {
+            return Vec::new();
+        }
+        let mut ancestry = Vec::with_capacity(8);
+        let mut cur = cred.pid;
+        for _ in 0..32 {
+            if cur <= 0 || ancestry.contains(&(cur as u32)) {
+                break;
+            }
+            ancestry.push(cur as u32);
+            match parent_pid_linux(cur) {
+                Some(ppid) if ppid > 1 && ppid != cur => cur = ppid,
+                _ => break,
+            }
+        }
+        ancestry
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = stream;
         Vec::new()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn parent_pid_linux(pid: libc::pid_t) -> Option<libc::pid_t> {
+    // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...`.
+    // Because `<comm>` may contain spaces or parentheses, slice after the last `)`.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let ppid = after_comm.split_whitespace().nth(1)?.parse::<libc::pid_t>().ok()?;
+    (ppid > 0).then_some(ppid)
 }
 
 #[cfg(target_os = "macos")]
@@ -672,7 +736,7 @@ mod tests {
         let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let my_pid = std::process::id();
         let responder = std::thread::spawn(move || {
             let incoming = futures::executor::block_on(async {
@@ -680,7 +744,7 @@ mod tests {
                 rx.next().await.unwrap()
             });
             assert!(matches!(incoming.request, BrowserRequest::Tabs {}));
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 assert_eq!(incoming.peer_ancestry.first().copied(), Some(my_pid));
             }

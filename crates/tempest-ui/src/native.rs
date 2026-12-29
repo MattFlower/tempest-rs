@@ -210,7 +210,26 @@ pub mod login_item {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub mod login_item {
+    use tempest_core::companion::{Registration, linux_service};
+
+    pub fn status(plist: &str) -> Registration {
+        linux_service::status(plist)
+    }
+
+    pub fn register(plist: &str) -> Result<Registration, String> {
+        linux_service::register(plist)
+    }
+
+    pub fn unregister(plist: &str) -> Result<(), String> {
+        linux_service::unregister(plist)
+    }
+
+    pub fn open_login_items_settings() {}
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub mod login_item {
     use tempest_core::companion::Registration;
 
@@ -219,7 +238,7 @@ pub mod login_item {
     }
 
     pub fn register(_plist: &str) -> Result<Registration, String> {
-        Err("The phone daemon runs only on macOS".into())
+        Err("The phone daemon is not supported on this platform".into())
     }
 
     pub fn unregister(_plist: &str) -> Result<(), String> {

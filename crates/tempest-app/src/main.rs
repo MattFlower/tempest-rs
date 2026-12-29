@@ -192,6 +192,14 @@ fn main() {
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         match arg.as_str() {
+            "--version" | "-V" => {
+                println!(
+                    "tempest-app {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    tempest_core::config::CHANNEL
+                );
+                return;
+            }
             "--bench-echo" => bench_mode = Some(bench::Mode::BenchEcho),
             "--bench-cat" => {
                 let file = raw.next().expect("--bench-cat needs a file");

@@ -146,6 +146,28 @@ pub fn run_with_timeout(
 /// Everything above standard error is marked close-on-exec in the child just
 /// before it execs, which leaves the standard library's own pipe for
 /// reporting a failed exec working.
+/// Encode a filesystem path as a `file://` URI suitable for D-Bus
+/// `org.freedesktop.FileManager1.ShowItems`.
+#[cfg(any(not(target_os = "macos"), test))]
+fn file_uri_for_dbus(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut uri = String::from("file://");
+    for &byte in abs.as_os_str().as_bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 /// The command that opens `path` in the app the desktop gives its kind
 /// (`open` on macOS, `xdg-open` elsewhere), or with `reveal` shows it in
 /// the file manager: selected in Finder, or its folder opened elsewhere.
@@ -163,6 +185,43 @@ pub fn system_open(path: &Path, reveal: bool) -> Command {
         command.arg(folder);
         command
     }
+}
+
+/// Open `path` in the desktop's default application, or with `reveal` show it
+/// in the file manager. On Linux, `reveal` first asks
+/// `org.freedesktop.FileManager1.ShowItems` over the session bus so file
+/// managers highlight the item, falling back to `xdg-open` on its parent
+/// folder when D-Bus or no FileManager1 service is available.
+pub fn open_or_reveal(path: &Path, reveal: bool) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(not(target_os = "macos"))]
+    if reveal {
+        let uri = file_uri_for_dbus(path);
+        let dbus = Command::new("dbus-send")
+            .args([
+                "--session",
+                "--dest=org.freedesktop.FileManager1",
+                "--type=method_call",
+                "--print-reply",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("array:string:{uri}"),
+                "string:",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Ok(status) = dbus
+            && status.success()
+        {
+            return Ok(status);
+        }
+    }
+    system_open(path, reveal)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
 }
 
 #[cfg(unix)]
@@ -244,6 +303,18 @@ mod tests {
                 timed_out: false
             }
         );
+    }
+
+    #[test]
+    fn dbus_file_uri_percent_encodes_spaces_and_special_bytes() {
+        assert_eq!(
+            file_uri_for_dbus(Path::new("/home/user/my file#1 100%.txt")),
+            "file:///home/user/my%20file%231%20100%25.txt"
+        );
+    }
+
+    #[test]
+    fn large_output_does_not_deadlock() {
         // More than a pipe holds, on both streams at once.
         let ran = sh(
             "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2",

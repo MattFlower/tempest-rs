@@ -275,8 +275,20 @@ pub struct Keymap {
 
 impl Keymap {
     pub fn new(overrides: Option<&KeybindingOverrides>) -> Self {
+        Self::new_available(overrides, |_| true)
+    }
+
+    /// Build a keymap containing only commands for which `available` returns
+    /// `true`, so platform-unavailable commands do not claim or dispatch keys.
+    pub fn new_available(
+        overrides: Option<&KeybindingOverrides>,
+        available: impl Fn(&str) -> bool,
+    ) -> Self {
         let mut keymap = Keymap::default();
         for command in COMMANDS {
+            if !available(command.id) {
+                continue;
+            }
             let overridden = overrides.is_some_and(|overrides| overrides.contains_key(command.id));
             let Some(stroke) = effective_keystroke_for(command.id, overrides) else {
                 continue;
@@ -515,5 +527,12 @@ mod tests {
         let mut keymap = Keymap::new(Some(&global_on_f2));
         assert_eq!(keymap.press_in("f2", false), KeyOutcome::Run("split-pane"));
         assert_eq!(keymap.press_in("f2", true), KeyOutcome::Run("split-pane"));
+    }
+
+    #[test]
+    fn new_available_skips_unavailable_commands() {
+        let mut keymap = Keymap::new_available(None, |id| id != "new-browser");
+        assert_eq!(keymap.press("cmd+shift+b"), KeyOutcome::Unbound);
+        assert_eq!(keymap.press("cmd+d"), KeyOutcome::Run("split-pane"));
     }
 }

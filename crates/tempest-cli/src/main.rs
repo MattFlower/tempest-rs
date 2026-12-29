@@ -322,7 +322,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("mcp") {
         let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };
         let pages = paths.root().join("mcp-pages");
-        let browser = tempest_control::browser::BrowserClient::from_env(&paths, on_host, true);
+        // Embedded browser panes exist on macOS and on SSH hosts (relayed to the Mac).
+        let browser = (cfg!(target_os = "macos") || on_host)
+            .then(|| tempest_control::browser::BrowserClient::from_env(&paths, on_host, true));
         // Change Review needs the agents and the repository on this machine.
         let reviews = (!on_host).then(|| {
             tempest_control::review::Reviews::with_installed_agents(
@@ -335,7 +337,7 @@ fn main() {
             config: mcp_config,
             pages: &pages,
             host_machine,
-            browser: Some(browser),
+            browser,
             reviews,
             connect: &mut connect,
         };

@@ -106,7 +106,7 @@ fn check(
     known: Option<(InstallSource, Option<PathBuf>)>,
 ) -> ((InstallSource, Option<PathBuf>), Checked) {
     let source = known.unwrap_or_else(update::detect_install_source);
-    if !matches!(source.0, InstallSource::Direct | InstallSource::Homebrew) {
+    if !source.0.checks_for_updates() {
         let kind = source.0.clone();
         return (source, Checked::NotHere(kind));
     }
@@ -205,6 +205,7 @@ impl AppCore {
     ) {
         self.updates.checking = false;
         let homebrew = source.0 == InstallSource::Homebrew;
+        let self_updates = source.0.updates_itself();
         self.updates.source = Some(source);
         // "Check for Updates…" asked while this check ran: it answers.
         let asked = self.notice.as_deref() == Some(CHECKING);
@@ -242,7 +243,7 @@ impl AppCore {
             return;
         }
         self.updates.found = Some(release.clone());
-        if self.installs_updates_automatically() {
+        if self_updates && self.installs_updates_automatically() {
             // Agreed to in the settings: ready by the time Tempest quits.
             self.download_update(release, None, cx);
         }
@@ -251,7 +252,9 @@ impl AppCore {
 
     /// The update settings changed: start what they now ask for.
     pub(super) fn update_settings_changed(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.installs_updates_automatically()
+        let self_updates = self.updates.source.as_ref().is_some_and(|(s, _)| s.updates_itself());
+        let wanted = self_updates
+            && self.installs_updates_automatically()
             && self.updates.ready.is_none()
             && !self.updates.downloading;
         if let Some(release) = self.updates.found.clone().filter(|_| wanted) {
@@ -436,9 +439,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (ready, consequence) = {
+        let (self_updates, ready, consequence) = {
             let core = self.core.read(cx);
             (
+                core.updates.source.as_ref().is_none_or(|(s, _)| s.updates_itself()),
                 core.updates.ready.as_ref().is_some_and(|staged| staged.version == release.version),
                 core.restart_consequence(),
             )
@@ -450,6 +454,45 @@ impl AppView {
             detail.push_str(&notes);
         }
         detail.push_str("\n\n");
+        let title = format!("Tempest {} is available", release.version);
+        if !self_updates {
+            detail.push_str(
+                "Self-update is not available on this platform yet. Open the GitHub release page to download it, or re-run the install script.",
+            );
+            let answer = window.prompt(
+                gpui_kit::PromptLevel::Info,
+                &title,
+                Some(&detail),
+                &["Open Release Page", "Skip This Version", "Not Now"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(answer) = answer.await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, _, cx| {
+                    match answer {
+                        0 => {
+                            if release.page.starts_with("https://") {
+                                cx.open_url(&release.page);
+                            }
+                        }
+                        1 => {
+                            this.core.update(cx, |core, cx| {
+                                core.updates.skipped = Some(release.version.to_string());
+                                core.updates.found = None;
+                                cx.notify();
+                            });
+                            this.save_layout(cx);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         detail.push_str(if ready {
             "It is downloaded and checked. Tempest restarts to install it."
         } else {
@@ -457,7 +500,6 @@ impl AppView {
         });
         detail.push(' ');
         detail.push_str(consequence);
-        let title = format!("Tempest {} is available", release.version);
         let answers: &[&str] = if ready {
             &["Restart Now", "When I Quit", "Not Now"]
         } else {
@@ -765,6 +807,34 @@ mod tests {
             // The harness runs without herdr-core.
             assert!(core.host.is_none());
             assert!(core.restart_consequence().contains("ends every terminal"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn notify_only_release_offers_pill_and_skip_without_self_update(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                // Even with install_updates_on_quit enabled, NotifyOnly never downloads or swaps.
+                core.change_config(|c| c.install_updates_on_quit = Some(true), cx);
+                core.checked_in_background(
+                    (InstallSource::NotifyOnly, None),
+                    Checked::Newer(release("99.0.0")),
+                    cx,
+                );
+                assert!(core.updates.found.is_some(), "shown in the status bar");
+                assert!(!core.updates.downloading, "never downloads on notify-only platforms");
+                assert!(core.update_swap_on_quit().is_none(), "never swaps on quit");
+            });
+            assert!(app.render_update_pill(cx).is_some());
+        });
+        view.update_in(cx, |app, window, cx| app.ask_to_install(release("99.0.0"), window, cx));
+        cx.simulate_prompt_answer("Skip This Version");
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.updates.skipped.as_deref(), Some("99.0.0"));
+            assert!(core.updates.found.is_none());
         });
     }
 

@@ -96,11 +96,25 @@ pub trait SecretStore: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct MacKeychain {
     service: String,
+    #[cfg(not(target_os = "macos"))]
+    secret_tool_bin: std::path::PathBuf,
 }
 
 impl MacKeychain {
     pub fn new(service: impl Into<String>) -> Self {
-        Self { service: service.into() }
+        Self {
+            service: service.into(),
+            #[cfg(not(target_os = "macos"))]
+            secret_tool_bin: std::path::PathBuf::from("secret-tool"),
+        }
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    fn with_secret_tool(
+        service: impl Into<String>,
+        secret_tool_bin: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self { service: service.into(), secret_tool_bin: secret_tool_bin.into() }
     }
 
     /// Construct a Keychain store using [`env_var_service`].
@@ -149,7 +163,7 @@ impl MacKeychain {
 
         let failed =
             |detail: String| SecretError::Keychain { action, name: name.to_owned(), detail };
-        let mut child = Command::new("secret-tool")
+        let mut child = Command::new(&self.secret_tool_bin)
             .args(args)
             .args(["service", &self.service, "account", name])
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -350,5 +364,70 @@ mod tests {
         keychain.delete(name).unwrap();
         keychain.delete(name).unwrap();
         assert_eq!(keychain.get(name), Ok(None));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn secret_tool_round_trip_passes_value_on_stdin_and_classifies_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let args_log = dir.path().join("args.log");
+
+        // Stand-in `secret-tool` backed by files in `store_dir`.
+        let fake = dir.path().join("fake-secret-tool");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{args_log}"
+cmd="$1"; shift
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --label) shift 2 ;;
+        service) svc="$2"; shift 2 ;;
+        account) acc="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+file="{store_dir}/$svc.$acc"
+case "$cmd" in
+    store) cat > "$file" ;;
+    lookup) [ -f "$file" ] && cat "$file" || exit 1 ;;
+    clear) rm -f "$file" ;;
+    *) echo "unknown command $cmd" >&2; exit 2 ;;
+esac
+"#,
+            args_log = args_log.display(),
+            store_dir = store_dir.display(),
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kc = MacKeychain::with_secret_tool("tempest-test-svc", &fake);
+        assert_eq!(kc.get("API_KEY"), Ok(None));
+        kc.set("API_KEY", "s3cr3t value!").unwrap();
+        assert_eq!(kc.get("API_KEY"), Ok(Some("s3cr3t value!".to_owned())));
+        // Value must never appear in argv.
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(!logged.contains("s3cr3t"), "secret leaked into argv: {logged}");
+        assert!(kc.set("API_KEY", "bad\nline").is_err());
+        kc.delete("API_KEY").unwrap();
+        assert_eq!(kc.get("API_KEY"), Ok(None));
+
+        // Missing binary -> NoSecretService.
+        let missing = MacKeychain::with_secret_tool("svc", dir.path().join("no-such-tool"));
+        assert!(matches!(missing.get("API_KEY"), Err(SecretError::NoSecretService(_))));
+
+        // Unreachable D-Bus secret service -> NoSecretService.
+        let fail = dir.path().join("fail-secret-tool");
+        std::fs::write(
+            &fail,
+            "#!/bin/sh\necho 'Cannot autolaunch D-Bus: org.freedesktop.secrets unavailable' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let down = MacKeychain::with_secret_tool("svc", &fail);
+        assert!(matches!(down.get("API_KEY"), Err(SecretError::NoSecretService(_))));
     }
 }

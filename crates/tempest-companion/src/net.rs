@@ -57,13 +57,55 @@ pub fn may_ever_bind(address: IpAddr) -> bool {
     }
 }
 
+/// Whether `name` is an Ethernet or Wi-Fi interface on this platform (excluding
+/// virtual-machine bridges, Docker/container interfaces, AirDrop, and tunnels).
+fn is_local_network_interface(name: &str) -> bool {
+    // macOS Ethernet / Wi-Fi (`en0`, `en1`, …), also used by cross-platform tests.
+    if name.strip_prefix("en").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux traditional (`eth0`, `wlan0`) and systemd predictable names
+        // (`enp*`, `eno*`, `ens*`, `enx*`, `wlp*`, `wlo*`, `wls*`, `wlx*`).
+        // Excludes `docker*`, `br-*`, `virbr*`, `veth*`, `cni*`, `podman*`, `wg*`, `tun*`.
+        for prefix in ["eth", "wlan"] {
+            if name.strip_prefix(prefix).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                return true;
+            }
+        }
+        for prefix in ["enp", "eno", "ens", "enx", "wlp", "wlo", "wls", "wlx"] {
+            if name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `name` is a Tailscale tunnel interface on this platform.
+fn is_tailscale_interface(name: &str) -> bool {
+    if name.starts_with("utun") {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if name.starts_with("tailscale") {
+        return true;
+    }
+    false
+}
+
 /// What to listen on, given what Settings chose and the interfaces this
-/// Mac has now.
+/// machine has now.
 pub fn plan(settings: &Settings, interfaces: &[Interface]) -> Vec<Target> {
     let mut targets = vec![Target {
         address: SocketAddr::from((Ipv4Addr::LOCALHOST, settings.port)),
         network: Network::Loopback,
-        interface: "lo0".into(),
+        interface: if cfg!(target_os = "macos") { "lo0" } else { "lo" }.into(),
         index: 0,
     }];
     for interface in interfaces {
@@ -72,19 +114,18 @@ pub fn plan(settings: &Settings, interfaces: &[Interface]) -> Vec<Target> {
         }
         let network = if interface.point_to_point {
             // Of the tunnels, only Tailscale's.
-            let tailscale = interface.name.starts_with("utun") && is_tailscale(interface.address);
+            let tailscale =
+                is_tailscale_interface(&interface.name) && is_tailscale(interface.address);
             if !(settings.tailscale && tailscale) {
                 continue;
             }
             Network::Tailscale
         } else {
-            // Ethernet and Wi-Fi only (`en0`, `en1`, …): not the bridges
-            // macOS makes for virtual machines and Internet Sharing, nor
-            // AirDrop's interfaces.
-            let ethernet = interface.name.strip_prefix("en").is_some_and(|number| {
-                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-            });
-            if !(settings.local_network && ethernet && is_private(interface.address)) {
+            // Ethernet and Wi-Fi only: not VM bridges, container networks, or AirDrop.
+            if !(settings.local_network
+                && is_local_network_interface(&interface.name)
+                && is_private(interface.address))
+            {
                 continue;
             }
             Network::Local
@@ -221,6 +262,37 @@ mod tests {
         let found = interfaces();
         assert!(
             found.iter().any(|interface| interface.loopback && interface.address.is_loopback())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ethernet_wifi_and_tailscale_interfaces_exclude_containers_and_bridges() {
+        let linux_ifaces = vec![
+            Interface { loopback: true, ..interface("lo", [127, 0, 0, 1], false) },
+            interface("eth0", [192, 168, 1, 10], false),
+            interface("enp3s0", [192, 168, 1, 11], false),
+            interface("wlp2s0", [10, 0, 0, 5], false),
+            interface("tailscale0", [100, 101, 102, 103], true),
+            // Container, VM, and VPN interfaces that must never be bound.
+            interface("docker0", [172, 17, 0, 1], false),
+            interface("br-1234abcd", [172, 18, 0, 1], false),
+            interface("virbr0", [192, 168, 122, 1], false),
+            interface("veth9a1b2c", [10, 244, 0, 2], false),
+            interface("wg0", [10, 8, 0, 2], true),
+        ];
+        let settings = Settings { port: 7420, local_network: true, tailscale: true };
+        let planned: Vec<String> =
+            plan(&settings, &linux_ifaces).iter().map(|t| t.address.to_string()).collect();
+        assert_eq!(
+            planned,
+            [
+                "127.0.0.1:7420",
+                "192.168.1.10:7420",
+                "192.168.1.11:7420",
+                "10.0.0.5:7420",
+                "100.101.102.103:7420",
+            ]
         );
     }
 }

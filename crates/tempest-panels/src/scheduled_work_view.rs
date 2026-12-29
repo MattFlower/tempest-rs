@@ -898,9 +898,13 @@ impl ScheduledWorkView {
                 "Runs via macOS launchd with Tempest closed ({} channel).",
                 tempest_core::config::CHANNEL
             )
+        } else if cfg!(target_os = "linux") {
+            format!(
+                "Runs via systemd user timers with Tempest closed ({} channel).",
+                tempest_core::config::CHANNEL
+            )
         } else {
-            "Schedules are kept but do not run on this system yet: they need macOS launchd."
-                .to_owned()
+            "Schedules are kept but do not run on this system yet.".to_owned()
         };
         div()
             .flex_none()

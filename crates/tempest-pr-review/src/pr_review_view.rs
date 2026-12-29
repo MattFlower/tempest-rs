@@ -146,6 +146,8 @@ pub enum PrReviewEvent {
     SyncCheckContext,
     /// Open a file from the PR's local worktree in Tempest's editor.
     OpenFile { worktree: String, path: String, line: Option<usize>, builtin_only: bool },
+    /// Open an up-to-date local HTML file from the PR's worktree in the system browser.
+    OpenExternalHtml { worktree: String, path: String, head_oid: String },
     /// Show a Mermaid diagram (the guide's) in a browser tab.
     OpenMermaid { title: String, diagram: String },
     /// Persist the opt-in background guide pre-build setting in `config.json`.
@@ -5764,6 +5766,26 @@ impl PrReviewView {
         let markdown_offered =
             markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty();
         let html_offered = Self::html_file_offered(file);
+        let up_to_date_local = matches!(
+            &self.detail,
+            Some(Ok(detail)) if detail.local.as_ref().is_some_and(|l| l.up_to_date == Some(true))
+        );
+        let html_external_target: Option<(String, String, String)> = (!html_offered
+            && !cfg!(target_os = "macos")
+            && up_to_date_local
+            && detail_matches_diff
+            && review::is_commit_oid(&shown.head_oid)
+            && !file.binary
+            && !matches!(file.status, tempest_core::vcs::git_changes::ChangeType::Deleted)
+            && tempest_core::html_preview::is_html_path(&file.path))
+        .then(|| {
+            let wt = self.local_worktree_path()?;
+            let rel = std::path::Path::new(&file.path);
+            let safe_rel = !rel.as_os_str().is_empty()
+                && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            safe_rel.then(|| (wt, file.path.clone(), shown.head_oid.clone()))
+        })
+        .flatten();
         let rendered_markdown_now = self.rendered_preview && markdown_offered;
         let rendered_html_now = self.rendered_preview && html_offered;
         let rendered_now = rendered_markdown_now || rendered_html_now;
@@ -6224,6 +6246,23 @@ impl PrReviewView {
                                             this.toggle_rendered_preview(cx);
                                         },
                                     )),
+                                )
+                            })
+                            .when_some(html_external_target, |row, (worktree, path, head_oid)| {
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-open-html-browser",
+                                        IconName::Globe,
+                                        Some("Open in Browser"),
+                                        "Open this HTML file in your default browser",
+                                    )
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(PrReviewEvent::OpenExternalHtml {
+                                            worktree: worktree.clone(),
+                                            path: path.clone(),
+                                            head_oid: head_oid.clone(),
+                                        });
+                                    })),
                                 )
                             })
                             .when(!rendered_now, |row| row.child(
@@ -8192,6 +8231,7 @@ mod tests {
         assert!(cx.debug_bounds("markdown-diff-added").is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn html_files_render_sandboxed_across_added_deleted_and_other_files(
         cx: &mut gpui_kit::TestAppContext,
@@ -8376,6 +8416,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn modified_html_files_switch_between_after_before_and_side_by_side(
         cx: &mut gpui_kit::TestAppContext,
@@ -8550,6 +8591,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn which_git() -> String {
         for candidate in ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"] {
             if std::path::Path::new(candidate).exists() {
@@ -8559,6 +8601,7 @@ mod tests {
         "git".to_owned()
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn modified_html_deduplicates_head_fetch_and_retries_after_failure(
         cx: &mut gpui_kit::TestAppContext,
@@ -8711,6 +8754,7 @@ mod tests {
         assert!(cx.debug_bounds("html-preview-pane-after").is_some());
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn pure_renamed_html_renders_and_line_jumps_search_and_composers_leave_rendered(
         cx: &mut gpui_kit::TestAppContext,

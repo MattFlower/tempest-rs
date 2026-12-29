@@ -125,6 +125,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "pr-triage",
     "help.keymap",
     "history",
+    #[cfg(any(target_os = "macos", test))]
     "new-browser",
     "open-repo-in-browser",
     "view-pr-in-browser",
@@ -156,6 +157,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "help.keymap",
     "history",
     "pr-dashboard",
+    #[cfg(any(target_os = "macos", test))]
     "new-browser",
     "open-repo-in-browser",
     "session-panel.toggle",
@@ -245,7 +247,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-workspace-claude-settings",
 ];
 
-fn is_available(command_id: &str) -> bool {
+pub(crate) fn is_available(command_id: &str) -> bool {
     AVAILABLE_COMMANDS.contains(&command_id)
 }
 
@@ -1890,8 +1892,10 @@ impl AppView {
                 .detach();
             }
             KeyOutcome::Run(command_id) => {
-                cx.stop_propagation();
-                self.run_command(command_id, window, cx);
+                if is_available(command_id) {
+                    cx.stop_propagation();
+                    self.run_command(command_id, window, cx);
+                }
             }
         }
     }

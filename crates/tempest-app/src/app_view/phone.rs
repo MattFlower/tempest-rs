@@ -439,6 +439,17 @@ pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {
     );
     let status_view = view.clone();
     let details_view = view.clone();
+    let machine = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+    let toggle_desc = if cfg!(target_os = "macos") {
+        "Registers tempest-companion as a login item, which launchd keeps running. Turning it off stops and removes it."
+    } else {
+        "Registers tempest-companion as a systemd user service, which keeps running after you close Tempest. Turning it off stops and removes it."
+    };
+    let local_desc = if cfg!(target_os = "macos") {
+        "Listens on every network this Mac joins, not only the one it is on now: a café's, a hotel's or a conference's Wi-Fi too. It also announces itself there over Bonjour, by this Mac's name, so phones can find it. Leave it off if you use Tailscale."
+    } else {
+        "Listens on every network this computer joins, not only the one it is on now: a café's, a hotel's or a conference's Wi-Fi too. It also announces itself there over mDNS (Avahi), by this computer's name, so phones can find it. Leave it off if you use Tailscale."
+    };
     SettingPage::new("Phone")
         .icon(Icon::new(IconName::Network))
         .description(
@@ -449,10 +460,8 @@ pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {
                 .title("Phone daemon")
                 .item(
                     SettingItem::new("Let phones connect", switch)
-                        .description(
-                            "Registers tempest-companion as a login item, which launchd keeps running. Turning it off stops and removes it.",
-                        )
-                        .keywords(["phone", "companion", "mobile", "iphone", "daemon", "login item"]),
+                        .description(toggle_desc)
+                        .keywords(["phone", "companion", "mobile", "iphone", "daemon", "login item", "systemd"]),
                 )
                 .item(
                     SettingItem::render(move |_, _, cx| status_field(&status_view, cx))
@@ -462,28 +471,26 @@ pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {
         .group(
             SettingGroup::new()
                 .title("Where phones can connect")
-                .description(
-                    "Nothing but this Mac itself until you choose. Whichever you choose, a phone must be paired, and everything it sends is encrypted.",
-                )
+                .description(format!(
+                    "Nothing but {machine} itself until you choose. Whichever you choose, a phone must be paired, and everything it sends is encrypted."
+                ))
                 .item(
                     SettingItem::new("Local network", network_switch(view, true))
-                        .description(
-                            "Listens on every network this Mac joins, not only the one it is on now: a café's, a hotel's or a conference's Wi-Fi too. It also announces itself there over Bonjour, by this Mac's name, so phones can find it. Leave it off if you use Tailscale.",
-                        )
-                        .keywords(["phone", "wifi", "lan", "local network", "bonjour", "interface"]),
+                        .description(local_desc)
+                        .keywords(["phone", "wifi", "lan", "local network", "bonjour", "avahi", "interface"]),
                 )
                 .item(
                     SettingItem::new("Tailscale", network_switch(view, false))
-                        .description(
-                            "Listens on this Mac's Tailscale address, which only your own tailnet can reach, wherever the phone is. Another VPN that uses Tailscale's address range (100.64.0.0/10) is taken for it.",
-                        )
+                        .description(format!(
+                            "Listens on {machine}'s Tailscale address, which only your own tailnet can reach, wherever the phone is. Another VPN that uses Tailscale's address range (100.64.0.0/10) is taken for it."
+                        ))
                         .keywords(["phone", "tailscale", "vpn", "remote", "interface"]),
                 )
                 .item(
                     SettingItem::new("Port", port_field(view))
-                        .description(
-                            "Never forward this port from your router to the internet. To reach this Mac from outside, use Tailscale.",
-                        )
+                        .description(format!(
+                            "Never forward this port from your router to the internet. To reach {machine} from outside, use Tailscale."
+                        ))
                         .keywords(["phone", "port", "router", "forward"]),
                 )
                 .item(
@@ -925,11 +932,16 @@ fn status_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.display().to_string()))
             .unwrap_or_default();
-        return body
-            .child(note(format!(
+        let missing = if cfg!(target_os = "macos") {
+            format!(
                 "The phone daemon can be turned on only from Tempest's app bundle, which holds it and its login item (scripts/bundle.sh). This Tempest runs from {exe}."
-            )))
-            .into_any_element();
+            )
+        } else {
+            format!(
+                "The phone daemon requires tempest-companion beside tempest-app (build the full workspace with `cargo build --release`). Looking in {exe}."
+            )
+        };
+        return body.child(note(missing)).into_any_element();
     }
     let status =
         if core.phone.busy { Status::Starting } else { core.phone_status().unwrap_or(Status::Off) };

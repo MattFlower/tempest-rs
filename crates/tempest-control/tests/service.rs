@@ -62,7 +62,10 @@ impl Scratch {
         let agent = dir.path().join("fake-agent");
         std::fs::write(&agent, FAKE_AGENT).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let worktree_root = dir.path().join("worktrees");
+        std::fs::create_dir_all(&worktree_root).unwrap();
         let config = serde_json::json!({
+            "worktreeRoot": worktree_root,
             "claudePath": agent, "codexPath": agent, "claudeArgs": [], "codexArgs": [],
         });
         std::fs::write(data.join("config.json"), config.to_string()).unwrap();
@@ -300,6 +303,17 @@ fn what_cannot_be_observed_is_refused_up_front() {
     let Some(scratch) = Scratch::start() else {
         return;
     };
+    // Use a silent stand-in that never emits OSC 7501 status so the agent's
+    // activity stays deterministically "unknown" regardless of shell startup speed.
+    let silent = scratch.dir.path().join("silent-agent");
+    std::fs::write(&silent, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config_path = scratch.dir.path().join("data/config.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    cfg["claudePath"] = serde_json::json!(silent);
+    std::fs::write(&config_path, cfg.to_string()).unwrap();
+
     let mut shell = scratch.control(None);
     // Launched without the hook helper: nothing will report its turns.
     let agent = launch(&mut shell, AgentKind::Claude, None);

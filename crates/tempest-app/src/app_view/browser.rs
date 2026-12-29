@@ -37,11 +37,7 @@ struct SystemDownloadOpener;
 impl DownloadOpener for SystemDownloadOpener {
     fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String> {
         let verified = verify_download_in_root(root, name, &tempest_core::config::home_dir())?;
-        let status = tempest_core::process::system_open(&verified, reveal)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+        let status = tempest_core::process::open_or_reveal(&verified, reveal)
             .map_err(|error| format!("Could not open “{name}”: {error}"))?;
         if status.success() { Ok(()) } else { Err(format!("Could not open “{name}”.")) }
     }
@@ -1166,6 +1162,84 @@ impl AppCore {
 }
 
 impl AppView {
+    /// Open `url` in the desktop's default browser when embedded browser panes
+    /// are unavailable on this platform (live Linux builds). Returns `true` if
+    /// handled externally so callers skip opening an empty stub browser tab.
+    fn open_external_when_browser_unavailable(
+        &mut self,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cfg!(target_os = "macos") || !self.core.read(cx).live {
+            return false;
+        }
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.core.update(cx, |core, cx| {
+                core.notice = Some(
+                    "The built-in browser pane is not available on Linux yet; links open in your default browser."
+                        .to_owned(),
+                );
+                cx.notify();
+            });
+            return true;
+        }
+        // Pass the full URL (including any `file://...?query#fragment`) directly
+        // to the desktop opener so queries and fragments are preserved.
+        cx.open_url(trimmed);
+        true
+    }
+
+    /// Open a checked-out HTML file from `worktree` in the desktop's default
+    /// browser, verifying canonical containment and that the working-copy file
+    /// still matches `head_oid` byte-for-byte before launching.
+    pub(super) fn open_external_html_from_worktree(
+        &mut self,
+        worktree: String,
+        rel_path: String,
+        head_oid: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tools = self.core.read(cx).pr_tools();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let root = std::fs::canonicalize(&worktree)
+                        .map_err(|err| format!("Could not resolve worktree {worktree}: {err}"))?;
+                    let target = std::fs::canonicalize(root.join(&rel_path))
+                        .map_err(|err| format!("Could not find {rel_path} in worktree: {err}"))?;
+                    if !target.starts_with(&root) || !target.is_file() {
+                        return Err(format!(
+                            "Refusing to open {rel_path}: outside worktree or not a regular file."
+                        ));
+                    }
+                    pr::review::verify_worktree_file_matches_commit(
+                        &tools, &root, &head_oid, &rel_path,
+                    )?;
+                    let status = tempest_core::process::open_or_reveal(&target, false)
+                        .map_err(|err| format!("Could not open {rel_path} in browser: {err}"))?;
+                    if !status.success() {
+                        return Err(format!(
+                            "Could not open {rel_path} in browser (exit {status})."
+                        ));
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(msg) = outcome {
+                let _ = this.update(cx, |this, cx| {
+                    this.core.update(cx, |core, cx| {
+                        core.notice = Some(msg);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Open an address in a new browser tab of the pane in front. An
     /// empty address opens a tab waiting for one.
     pub(super) fn open_in_browser_tab(
@@ -1174,6 +1248,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_external_when_browser_unavailable(url, cx) {
+            return;
+        }
         let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             // No worktree to put a tab in: the default browser will do.
             if !url.is_empty() {
@@ -1231,6 +1308,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_external_when_browser_unavailable(url, cx) {
+            return;
+        }
         if let Some(path) = self.selected.clone() {
             // Clicking a link in the Run pane while the Git/jj view covers
             // the panes brings the panes back so the new tab is visible.
@@ -1256,6 +1336,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_external_when_browser_unavailable(url, cx) {
+            return;
+        }
         let pane_id = self
             .current_tree(cx)
             .and_then(|(_, tree)| {

@@ -217,15 +217,44 @@ fn parse_hello_reply(reply: &[u8], port: u16) -> Result<Hello, String> {
     Ok(hello)
 }
 
-/// The job launchd knows by `label` in this user's GUI domain, if any.
+/// The service manager job known by `label` (launchd on macOS, systemd user
+/// service on Linux), if any.
 pub fn launchd_job(label: &str) -> Option<LaunchdJob> {
-    crate::launchd::job(label)
+    #[cfg(target_os = "macos")]
+    {
+        crate::launchd::job(label)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::launchd::systemd::inspect_unit(&format!("{label}.service"))
+            .ok()
+            .flatten()
+            .filter(|info| info.is_loaded())
+            .map(|info| info.to_launchd_job())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = label;
+        None
+    }
 }
 
-/// Stop the job and start it again at once (`launchctl kickstart -k`),
-/// which runs whatever binary is in the bundle now.
+/// Stop the job and start it again at once (`launchctl kickstart -k` on macOS,
+/// `systemctl --user restart` on Linux), which runs whatever binary is installed now.
 pub fn restart_job(label: &str) -> Result<(), String> {
-    crate::launchd::restart_job(label)
+    #[cfg(target_os = "macos")]
+    {
+        crate::launchd::restart_job(label)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::launchd::systemd::restart_unit(&format!("{label}.service"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = label;
+        Err("Phone daemon restart is not supported on this platform".into())
+    }
 }
 
 /// Whether a running daemon should be restarted to pick up a new build:
@@ -281,6 +310,94 @@ pub enum Registration {
     /// The bundle has no such agent: the app is not running from a bundle
     /// that holds the daemon.
     NotFound,
+}
+
+/// Linux `systemd --user` registration helpers for `tempest-companion`,
+/// used by `tempest_ui::native::login_item`.
+#[cfg(target_os = "linux")]
+pub mod linux_service {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use crate::launchd;
+    use crate::launchd::systemd::{self, ServiceUnitSpec};
+
+    use super::Registration;
+
+    fn unit_name(plist: &str) -> String {
+        let label = plist.strip_suffix(".plist").unwrap_or(plist);
+        format!("{label}.service")
+    }
+
+    fn unit_path(plist: &str) -> PathBuf {
+        systemd::user_units_dir().join(unit_name(plist))
+    }
+
+    fn companion_binary() -> Option<PathBuf> {
+        let sibling = std::env::current_exe().ok()?.parent()?.join("tempest-companion");
+        sibling.is_file().then_some(sibling)
+    }
+
+    pub fn status(plist: &str) -> Registration {
+        if companion_binary().is_none() {
+            return Registration::NotFound;
+        }
+        let unit = unit_name(plist);
+        match systemd::inspect_unit(&unit) {
+            Ok(Some(info)) if info.is_loaded() && info.is_enabled_or_active() => {
+                Registration::Enabled
+            }
+            _ => Registration::NotRegistered,
+        }
+    }
+
+    pub fn register(plist: &str) -> Result<Registration, String> {
+        let binary = companion_binary().ok_or_else(|| {
+            "tempest-companion was not found beside tempest-app; build the workspace or reinstall Tempest"
+                .to_owned()
+        })?;
+        let unit = unit_name(plist);
+        let path = unit_path(plist);
+        let rendered = systemd::render_service_unit(&ServiceUnitSpec {
+            description: format!("Tempest phone companion daemon ({})", crate::config::CHANNEL),
+            service_type: "simple",
+            program_arguments: vec![binary.to_string_lossy().into_owned()],
+            environment_variables: BTreeMap::new(),
+            log_path: None,
+            restart_on_failure: true,
+            wanted_by: Some("default.target"),
+            keep_descendants: false,
+        })?;
+        let prior = std::fs::read(&path).ok();
+        launchd::write_plist_bytes(&path, rendered.as_bytes())
+            .map_err(|err| format!("Could not write systemd unit {}: {err}", path.display()))?;
+        if let Err(err) = systemd::daemon_reload().and_then(|()| systemd::enable_now(&unit)) {
+            match prior {
+                Some(bytes) => {
+                    let _ = launchd::write_plist_bytes(&path, &bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            let _ = systemd::daemon_reload();
+            return Err(err);
+        }
+        Ok(Registration::Enabled)
+    }
+
+    pub fn unregister(plist: &str) -> Result<(), String> {
+        let unit = unit_name(plist);
+        let path = unit_path(plist);
+        systemd::disable_now(&unit)?;
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|err| {
+                format!("Could not remove systemd unit {}: {err}", path.display())
+            })?;
+        }
+        systemd::daemon_reload()?;
+        Ok(())
+    }
 }
 
 /// How long a newly turned-on daemon may take to answer before it counts
@@ -391,7 +508,8 @@ impl Report {
                 words
             }
         };
-        out.push_str(&format!("launchd:  {} — {launchd}\n", self.label));
+        let manager = if cfg!(target_os = "macos") { "launchd: " } else { "systemd: " };
+        out.push_str(&format!("{manager} {} — {launchd}\n", self.label));
         out.push_str(&format!("address:  https://127.0.0.1:{}/v1\n", self.port));
         match &self.hello {
             Ok(hello) => out.push_str(&format!(

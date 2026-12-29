@@ -10,13 +10,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use crate::types::AgentKind;
-use tempest_core::config::Paths;
+use tempest_core::config::{AutomaticHosts, Paths};
 use tempest_core::host_worktrees::{HostRunner, QUICK, RunOutput};
-use tempest_core::hosts::{self, HostFolders};
+use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
     self, Candidate, MachineLoad, Placed, Placement, PlacementConfig, Snapshot, Want,
 };
-use tempest_hc::{HcClient, HcTerminal, labels};
+use tempest_hc::{HcClient, HcError, HcTerminal, MachineList, labels};
+
+/// What an [`HcRunner`] is given to.
+pub use tempest_core::{host_worktrees, hosts};
 
 /// Runs programs on a machine through herdr-core.
 pub struct HcRunner {
@@ -29,7 +32,10 @@ impl HostRunner for HcRunner {
         let out = self
             .client
             .exec_argv(Some(&self.machine), argv, cwd, &BTreeMap::new(), None, within)
-            .map_err(|error| format!("{}: {error}", self.machine))?;
+            // It can name the folder, whose path can have an address in it.
+            .map_err(|error| {
+                host_worktrees::without_secrets(&format!("{}: {error}", self.machine))
+            })?;
         let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },
@@ -86,21 +92,36 @@ pub fn host_load(client: &HcClient, machine: &str) -> Option<MachineLoad> {
     placement::parse_load(&out.text())
 }
 
-/// The hosts that could take a new worktree: connected, and set to take
-/// work, and accepted by `eligible`.
+/// The hosts that could take a new worktree: connected, set to take work,
+/// allowed for the repository, and accepted by `eligible`, which is asked last
+/// (it may have to ask the host). `Err` if herdr-core did not list them.
 pub fn candidate_hosts(
     client: &HcClient,
     host_folders: &HostFolders,
+    allowed: &AutomaticHosts,
     eligible: &dyn Fn(&str) -> bool,
-) -> Vec<String> {
-    client
-        .machines()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|machine| machine.is_connected())
-        .map(|machine| machine.name)
-        .filter(|machine| host_folders.takes_work(machine) && eligible(machine))
-        .collect()
+) -> Result<Vec<String>, HcError> {
+    Ok(candidates_in(&client.machine_list()?, host_folders, allowed, eligible).0)
+}
+
+/// The [`candidate_hosts`] among those `listed`, and whether there might be
+/// more: one that this version cannot read, or of which it is not known whether
+/// it is connected. `eligible` is not asked of the latter: that can mean asking
+/// the host, which may be out of reach and is not chosen anyway.
+pub fn candidates_in(
+    listed: &MachineList,
+    host_folders: &HostFolders,
+    allowed: &AutomaticHosts,
+    eligible: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, bool) {
+    let may_take = |machine: &str| host_folders.takes_work(machine) && allowed.allows(machine);
+    let could_be = |machine: &str| may_take(machine) && eligible(machine);
+    let connected = listed.machines.iter().filter(|machine| machine.is_connected());
+    let found = connected.map(|machine| machine.name.clone()).filter(|name| could_be(name));
+    let mut unsure = listed.machines.iter().filter(|machine| machine.connection().is_none());
+    let more = listed.unread.iter().any(|name| name.as_deref().is_none_or(could_be))
+        || unsure.any(|machine| may_take(&machine.name));
+    (found.collect(), more)
 }
 
 /// Measure this Mac and `hosts` (asked all at once) for a placement.
@@ -112,9 +133,24 @@ pub fn snapshot(
     host_folders: &HostFolders,
     hosts: &[String],
 ) -> Snapshot {
-    let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
-    let terminals = client.list(&ours).unwrap_or_default();
-    let (counts, occupied) = count_agents(&terminals);
+    let terminals = our_terminals(client).unwrap_or_default();
+    snapshot_with(&terminals, client, config, host_folders, hosts)
+}
+
+/// Tempest's terminals, whose agents a [`snapshot`] counts.
+fn our_terminals(client: &HcClient) -> Result<Vec<HcTerminal>, HcError> {
+    client.list(&BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]))
+}
+
+/// A [`snapshot`] in which the agents in `terminals` count.
+fn snapshot_with(
+    terminals: &[HcTerminal],
+    client: &HcClient,
+    config: &PlacementConfig,
+    host_folders: &HostFolders,
+    hosts: &[String],
+) -> Snapshot {
+    let (counts, occupied) = count_agents(terminals);
     let with_counts = |load: MachineLoad, machine: Option<&str>| {
         let count = counts.get(&machine.map(str::to_owned)).copied().unwrap_or_default();
         MachineLoad { working_agents: count.working, live_agents: count.live, ..load }
@@ -146,29 +182,49 @@ pub fn snapshot(
 }
 
 /// Decide where a new worktree goes and reserve its room, measuring the
-/// hosts only when this Mac turns out to be busy. `eligible` says which
-/// hosts could make this worktree at all (they keep a clone of its
-/// repository). Blocks: keep it off the main thread.
+/// hosts only when this Mac turns out to be busy. `allowed` is what the
+/// repository's settings say of the hosts, which a host asked for by name
+/// does not go by; `eligible` says which hosts could make this worktree at
+/// all (they keep a clone of its repository). Blocks: keep it off the main
+/// thread.
 pub fn place_new_worktree(
     client: &HcClient,
     paths: &Paths,
     config: &PlacementConfig,
     host_folders: &HostFolders,
+    allowed: &AutomaticHosts,
     want: &Want,
     eligible: &dyn Fn(&str) -> bool,
 ) -> Placed {
     if *want != Want::Auto {
         return placement::place(paths, &Snapshot::default(), want);
     }
-    let here = snapshot(client, config, host_folders, &[]);
-    let busy = matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) });
-    let measured = if busy {
-        let hosts = candidate_hosts(client, host_folders, eligible);
-        snapshot(client, config, host_folders, &hosts)
-    } else {
-        here
+    // Looked at and reserved in one step: another worktree made at the same
+    // time may take the last room here, and the hosts must be measured then too.
+    let terminals = our_terminals(client).unwrap_or_default();
+    let here = snapshot_with(&terminals, client, config, host_folders, &[]);
+    if let Some(placed) = placement::place_here_if_free(paths, &here) {
+        return placed;
+    }
+    let (measured, unlisted) = match client.machine_list() {
+        Ok(listed) => {
+            let (hosts, more) = candidates_in(&listed, host_folders, allowed, eligible);
+            let unlisted = more.then_some("not every host could be listed");
+            // Asking the hosts for their clones can take a while, so the agents
+            // are listed again. If they cannot be, they count as they did: with
+            // none, this Mac and the hosts would seem to have room.
+            let terminals = our_terminals(client).unwrap_or(terminals);
+            (snapshot_with(&terminals, client, config, host_folders, &hosts), unlisted)
+        }
+        // Not measured again: herdr-core may not tell of the agents either now,
+        // and this Mac would seem to have room.
+        Err(_) => (here, Some("the hosts could not be listed")),
     };
-    placement::place(paths, &measured, want)
+    let mut placed = placement::place(paths, &measured, want);
+    if let Placement::Here { busy: Some(busy) } = &mut placed.placement {
+        busy.unlisted = unlisted;
+    }
+    placed
 }
 
 /// A fan-out contestant's worktree, wherever it was made.
@@ -184,9 +240,20 @@ pub struct ContestantWorktree {
     pub include_report: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
     /// The host it is on; none for this Mac.
     pub machine: Option<String>,
+    /// The clone there that it was made from.
+    pub host_repo: Option<String>,
 }
 
 impl ContestantWorktree {
+    /// The run's prompt for the agent in it, whose repository is kept with
+    /// `vcs` here.
+    pub fn prompt(&self, vcs: tempest_core::types::VcsType, prompt: &str) -> String {
+        match self.machine {
+            Some(_) => host_worktrees::prompt_on_host(vcs, prompt.to_owned()),
+            None => prompt.to_owned(),
+        }
+    }
+
     /// One made on this Mac.
     pub fn here(created: tempest_core::worktree::CreatedWorktree) -> ContestantWorktree {
         ContestantWorktree {
@@ -199,6 +266,7 @@ impl ContestantWorktree {
             prepare_error: created.prepare_error,
             include_report: created.include_report.filter(|report| !report.is_empty()),
             machine: None,
+            host_repo: None,
         }
     }
 }
@@ -213,9 +281,9 @@ pub struct PlaceRefusal {
 
 /// Places the contestants of one fan-out run one by one, each counting
 /// the ones before it: on this Mac until it is busy, then on the host
-/// with the most room that keeps a clone of the repository and has the
-/// run's base commit (fetched once per host if need be). Asked for this
-/// Mac or a named host instead ([`ContestantPlacer::wanting`]), every
+/// with the most room that the repository's settings allow, keeps a clone of
+/// it and has the run's base commit (fetched once per host if need be). Asked
+/// for this Mac or a named host instead ([`ContestantPlacer::wanting`]), every
 /// contestant goes there.
 pub struct ContestantPlacer<'a> {
     client: &'a HcClient,
@@ -223,6 +291,7 @@ pub struct ContestantPlacer<'a> {
     config: PlacementConfig,
     want: Want,
     host_folders: HostFolders,
+    allowed: AutomaticHosts,
     repo_path: String,
     origin: Option<String>,
     base_commit: String,
@@ -235,6 +304,7 @@ impl<'a> ContestantPlacer<'a> {
         client: &'a HcClient,
         paths: &'a Paths,
         config: PlacementConfig,
+        allowed: AutomaticHosts,
         repo_path: &str,
         origin: Option<String>,
         base_commit: &str,
@@ -244,6 +314,7 @@ impl<'a> ContestantPlacer<'a> {
             paths,
             config,
             host_folders: HostFolders::load(paths),
+            allowed,
             repo_path: repo_path.to_owned(),
             origin,
             base_commit: base_commit.to_owned(),
@@ -273,13 +344,16 @@ impl<'a> ContestantPlacer<'a> {
         if let Some(known) = self.asked.borrow().get(machine) {
             return Ok(known.clone());
         }
-        let found = match self
-            .host_folders
-            .repo_for(machine, &self.repo_path, self.origin.as_deref())
-            .cloned()
-        {
+        let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
+        let known = tempest_core::host_worktrees::clone_to_use(
+            &runner,
+            &self.host_folders,
+            machine,
+            &self.repo_path,
+            self.origin.as_deref(),
+        )?;
+        let found = match known.cloned() {
             Some(repo) => {
-                let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
                 tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)?
                     .then_some(repo)
             }
@@ -350,6 +424,7 @@ impl<'a> ContestantPlacer<'a> {
             self.paths,
             &self.config,
             &self.host_folders,
+            &self.allowed,
             &self.want,
             &|machine| self.clone_on(machine).is_some(),
         );
@@ -371,7 +446,10 @@ impl<'a> ContestantPlacer<'a> {
             branch_name,
             &self.base_commit,
         )
-        .map_err(|error| format!("{machine}: {error}"))?;
+        .map_err(|error| {
+            let error = tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &error);
+            format!("{machine}: {error}")
+        })?;
         let path = hosts::host_path(&machine, &made.path).ok_or_else(|| {
             format!("{machine} made the worktree at {}, which Tempest cannot use", made.path)
         })?;
@@ -381,6 +459,9 @@ impl<'a> ContestantPlacer<'a> {
         } else {
             tempest_core::host_worktrees::run_prepare_script(&runner, prepare_script, &made.path)
                 .unwrap_or_else(Some)
+                .map(|said| {
+                    tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &said)
+                })
         };
         Ok(ContestantWorktree {
             worktree_id: path.clone(),
@@ -390,6 +471,7 @@ impl<'a> ContestantPlacer<'a> {
             prepare_error,
             include_report: None,
             machine: Some(machine),
+            host_repo: Some(repo.path.clone()),
         })
     }
 }
@@ -441,6 +523,8 @@ impl Drop for ReservationGuard {
 
 #[cfg(test)]
 mod tests {
+    use tempest_core::config::AutomaticHostsMode;
+
     use super::*;
 
     fn terminal(worktree: &str, kind: &str, state: Option<&str>, live: bool) -> HcTerminal {
@@ -466,6 +550,37 @@ mod tests {
         assert_eq!(parse_want(Some(" AUTO ")), Want::Auto);
         assert_eq!(parse_want(Some("here")), Want::Here);
         assert_eq!(parse_want(Some("box")), Want::Host("box".into()));
+    }
+
+    #[test]
+    fn a_host_that_may_not_be_connected_is_told_of_and_not_asked() {
+        let machine = |name: &str, state: &str| tempest_hc::Machine {
+            name: name.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+        let mut folders = HostFolders::default();
+        for name in ["box", "vps", "nas"] {
+            folders.set_takes_work(name, true);
+        }
+        let candidates = |other: tempest_hc::Machine, allowed: &AutomaticHosts| {
+            let machines = vec![machine("box", "connected"), other];
+            let listed = MachineList { machines, unread: Vec::new() };
+            candidates_in(&listed, &folders, allowed, &|name| {
+                assert_eq!(name, "box", "is asked");
+                true
+            })
+        };
+        let any = AutomaticHosts::default();
+        let found = |more| (vec!["box".to_owned()], more);
+        assert_eq!(candidates(machine("vps", ""), &any), found(true));
+        assert_eq!(candidates(machine("vps", "resting"), &any), found(true));
+        // It is known of these that they would not do.
+        assert_eq!(candidates(machine("nas", "unreachable"), &any), found(false));
+        assert_eq!(candidates(machine("mac", ""), &any), found(false));
+        let only_box =
+            AutomaticHosts { mode: AutomaticHostsMode::Selected, hosts: vec!["box".into()] };
+        assert_eq!(candidates(machine("vps", ""), &only_box), found(false));
     }
 
     #[test]

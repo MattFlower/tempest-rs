@@ -21,7 +21,7 @@ use crate::antigravity::transcript_paths_for;
 use crate::claude_cache::file_stamp;
 use crate::codex::{is_compressed_rollout, is_rollout_file, open_rollout};
 use crate::lru::Lru;
-use crate::provider::Aggregator;
+use crate::provider::{Aggregator, SessionMessage};
 use crate::stream::{self, Budget};
 
 const CHARS_PER_TOKEN: f64 = 4.0;
@@ -35,6 +35,7 @@ pub enum AgentKind {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +63,13 @@ pub struct ContextUsage {
     pub compactions: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Machine {
     pub hostname: String,
     pub user: String,
     pub platform: String,
+    /// The account's home folder there.
+    pub home: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +140,7 @@ pub struct Service {
     claude_dir: PathBuf,
     codex_dir: PathBuf,
     antigravity_brain: PathBuf,
+    vibe_dir: PathBuf,
     artifact_file: Option<ArtifactFile>,
     cache: Lru<CachedParse>,
     transcript_paths: HashMap<(AgentKind, String), String>,
@@ -151,11 +155,17 @@ impl Service {
             claude_dir,
             codex_dir,
             antigravity_brain,
+            vibe_dir: crate::vibe::default_vibe_home(),
             artifact_file: None,
             cache: Lru::new(MAX_CACHED),
             transcript_paths: HashMap::new(),
             misses: HashMap::new(),
         }
+    }
+
+    pub fn with_vibe_dir(mut self, vibe_dir: PathBuf) -> Self {
+        self.vibe_dir = vibe_dir;
+        self
     }
 
     pub fn with_artifact_files(mut self, artifact_file: ArtifactFile) -> Self {
@@ -177,7 +187,7 @@ impl Service {
         let acc = parsed.as_ref().and_then(|path| self.cache.get(path)).map(|entry| &entry.acc);
         let plans =
             plan_files(&self.claude_dir, &self.codex_dir, &self.antigravity_brain, request, acc);
-        build(request, path, acc, plans, self.artifact_file.as_ref())
+        build(request, path, acc, plans, self.artifact_file.as_ref(), machine().clone())
     }
 
     /// Pull request URLs recorded in a session's transcript, together with
@@ -358,6 +368,7 @@ impl Service {
                     .find(|path| path.exists())
                     .map(|path| path.to_string_lossy().into_owned())
             }
+            AgentKind::Vibe => self.find_vibe_transcript(session_id),
         };
         match &found {
             Some(path) => {
@@ -369,6 +380,11 @@ impl Service {
             }
         }
         found
+    }
+
+    fn find_vibe_transcript(&self, session_id: &str) -> Option<String> {
+        crate::vibe::resolve_session_dir(&self.vibe_dir, session_id)
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     fn find_claude_transcript(&self, session_id: &str, workspace_path: &str) -> Option<String> {
@@ -454,7 +470,11 @@ impl Service {
     /// Read a transcript, or what was added to it since it was last
     /// read. Returns the cache key to find the result under.
     fn parse(&mut self, aggregator: &Aggregator, kind: AgentKind, path: &str) -> Option<String> {
-        let (mtime, size) = file_stamp(Path::new(path))?;
+        let (mtime, size) = if kind == AgentKind::Vibe {
+            crate::vibe::transcript_stamp(Path::new(path))?
+        } else {
+            file_stamp(Path::new(path))?
+        };
         let known = self.cache.remove(path).filter(|entry| entry.kind == kind);
         if let Some(entry) =
             known.as_ref().filter(|entry| entry.size == size && entry.mtime == mtime)
@@ -525,22 +545,26 @@ impl Service {
 /// turns and take in the tool calls.
 fn ingest_messages(acc: &mut Accumulator, aggregator: &Aggregator, path: &str) {
     for message in aggregator.messages(path) {
-        match message.kind.as_str() {
-            "user" => {
-                acc.turns += 1;
-                acc.add_chars(ContextKey::User, length(&message.text));
-            }
-            "assistant" => {
-                acc.add_chars(ContextKey::Assistant, length(&message.text));
-                acc.scan_pull_requests(&message.text);
-                for call in &message.tool_calls {
-                    let raw = call.input.clone().map(Value::String).unwrap_or(Value::Null);
-                    let input = as_object(&raw).map(Value::Object).unwrap_or(raw);
-                    acc.tool_call(None, &call.tool, &input, message.timestamp.as_deref());
-                }
-            }
-            _ => {}
+        ingest_message(acc, &message);
+    }
+}
+
+pub(crate) fn ingest_message(acc: &mut Accumulator, message: &SessionMessage) {
+    match message.kind.as_str() {
+        "user" => {
+            acc.turns += 1;
+            acc.add_chars(ContextKey::User, length(&message.text));
         }
+        "assistant" => {
+            acc.add_chars(ContextKey::Assistant, length(&message.text));
+            acc.scan_pull_requests(&message.text);
+            for call in &message.tool_calls {
+                let raw = call.input.clone().map(Value::String).unwrap_or(Value::Null);
+                let input = as_object(&raw).map(Value::Object).unwrap_or(raw);
+                acc.tool_call(None, &call.tool, &input, message.timestamp.as_deref());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -615,7 +639,7 @@ pub fn context_usage(kind: Option<AgentKind>, acc: &Accumulator) -> Option<Conte
     })
 }
 
-const MAX_PLAN_TITLE_BYTES: usize = 4096;
+pub(crate) const MAX_PLAN_TITLE_BYTES: usize = 4096;
 
 /// Plan files written for this session: session-edited plan markdown files,
 /// Claude's `<claude_dir>/plans/<slug>.md`, and Antigravity's conversation
@@ -700,7 +724,12 @@ fn resolve_dir_for_match(dir: &Path) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir))
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+/// The name Claude files a folder's transcripts under.
+pub(crate) fn claude_project(folder: &str) -> String {
+    claude_project_dir_name(folder)
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -719,7 +748,7 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-fn is_session_plan_file(claude_plans: &Path, codex_plans: &Path, path: &Path) -> bool {
+pub(crate) fn is_session_plan_file(claude_plans: &Path, codex_plans: &Path, path: &Path) -> bool {
     if !is_markdown_path(path) {
         return false;
     }
@@ -742,13 +771,13 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-fn is_markdown_path(path: &Path) -> bool {
+pub(crate) fn is_markdown_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
-fn is_plan_stem(stem: &str) -> bool {
+pub(crate) fn is_plan_stem(stem: &str) -> bool {
     stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("plan"))
 }
 
@@ -868,6 +897,12 @@ fn read_plan_title(path: &Path) -> String {
     if file.take((MAX_PLAN_TITLE_BYTES + 1) as u64).read_to_end(&mut bytes).is_err() {
         return fallback;
     }
+    plan_title(bytes, fallback)
+}
+
+/// [`read_plan_title`], given the first [`MAX_PLAN_TITLE_BYTES`] of the file
+/// and one more if it has it.
+pub(crate) fn plan_title(mut bytes: Vec<u8>, fallback: String) -> String {
     if bytes.len() > MAX_PLAN_TITLE_BYTES {
         bytes.truncate(MAX_PLAN_TITLE_BYTES);
         match bytes.iter().rposition(|&b| b == b'\n') {
@@ -967,12 +1002,13 @@ fn read_plan_title(path: &Path) -> String {
     first_heading.or(frontmatter_title).unwrap_or(fallback)
 }
 
-fn build(
+pub(crate) fn build(
     request: &Request,
     transcript_path: Option<String>,
     acc: Option<&Accumulator>,
     plans: Vec<PlanFile>,
     artifact_file: Option<&ArtifactFile>,
+    machine: Machine,
 ) -> Insights {
     fn recent_first<T>(items: &mut [T], last_at: impl Fn(&T) -> &Option<String>) {
         items.sort_by(|a, b| last_at(b).cmp(last_at(a)));
@@ -1003,7 +1039,7 @@ fn build(
         session_id: request.session_id.clone(),
         transcript_path,
         title: acc.and_then(|acc| acc.title.clone()),
-        machine: machine().clone(),
+        machine,
         additional_directories: acc
             .map(|acc| {
                 acc.additional_dirs
@@ -1053,6 +1089,7 @@ fn machine() -> &'static Machine {
             hostname: hostname.strip_suffix(".local").unwrap_or(&hostname).to_owned(),
             user: std::env::var("USER").unwrap_or_default(),
             platform: format!("{system} · {}", std::env::consts::ARCH),
+            home: home_dir().to_string_lossy().into_owned(),
         }
     })
 }

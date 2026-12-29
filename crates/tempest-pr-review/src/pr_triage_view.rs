@@ -1141,6 +1141,7 @@ impl PrTriageView {
             (Some(ReviewAgentKind::Claude), "Claude"),
             (Some(ReviewAgentKind::Codex), "Codex"),
             (Some(ReviewAgentKind::Antigravity), "Antigravity"),
+            (Some(ReviewAgentKind::Vibe), "Mistral Vibe"),
         ];
 
         div()
@@ -1443,7 +1444,7 @@ impl PrTriageView {
                 explicit.display_name()
             )
         } else {
-            "No headless agent CLI (Claude, Codex, or Antigravity) was found on PATH. Install one or set its path in Settings → Programs to enable automatic triage classification.".to_owned()
+            "No headless agent CLI (Claude, Codex, Antigravity, or Mistral Vibe) was found on PATH. Install one or set its path in Settings → Programs to enable automatic triage classification.".to_owned()
         };
         div()
             .w_full()

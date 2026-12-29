@@ -229,6 +229,15 @@ Set `inactiveSchedulingPolicy` to none on agent tabs as cheap insurance
 against suspension later than the 45 s measured here, and leave other tabs
 alone.
 
+**What was built (24 Dec 2026).** Steps 3 and 4 were first built for
+screenshots only, and step 3 only reaches tabs of the worktree in front: the
+panes of any other worktree, or behind a panel, are not rendered at all. Now
+every agent action goes through `BrowserView::keep_live`: a page whose pane is
+not drawn moves to the off-screen window (`Page::park`) and a 100 ms keeper
+moves it back (`Page::return_home`) when the pane is drawn again, or 30 s after
+the last action. Painting behind the front tab remains, and spares a tab in a
+drawn pane the move.
+
 **Risks:**
 
 - **The SPI can go in any macOS update.** Then C, long, other Spaces and the

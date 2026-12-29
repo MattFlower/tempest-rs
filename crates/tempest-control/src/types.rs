@@ -3,12 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 use tempest_core::agents::PermissionMode;
+pub use tempest_core::archive_request::BusyTab;
 pub use tempest_core::fan_out::{ContestantSpec, FanOutContestant, FanOutRun};
 pub use tempest_core::types::AgentKind;
 pub use tempest_core::vcs::BaseSpec;
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// What an agent is doing, as far as Tempest can tell.
@@ -83,6 +88,10 @@ impl ActivityCapabilities {
                 ),
                 ..Default::default()
             },
+            AgentKind::Vibe if hooks_active == Some(false) => {
+                none("Mistral Vibe launched without Tempest hooks")
+            }
+            AgentKind::Vibe => all,
         }
     }
 }
@@ -130,11 +139,21 @@ pub struct ControlError {
     pub code: String,
     pub message: String,
     pub exit_code: ExitCode,
+    /// The agent that was to be started, or one of a fan-out run's, may be
+    /// running all the same. The message says so too, and which to look for.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_may_be_running: bool,
 }
 
 impl ControlError {
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
-        Self { status, code: code.to_owned(), message: message.into(), exit_code: ExitCode::Error }
+        Self {
+            status,
+            code: code.to_owned(),
+            message: message.into(),
+            exit_code: ExitCode::Error,
+            agent_may_be_running: false,
+        }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -151,6 +170,20 @@ impl ControlError {
             "tempest_not_running",
             "Could not connect to Tempest control API (is Tempest running?).",
         )
+    }
+
+    /// How `--json` and the MCP tools answer with an error.
+    pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut json = serde_json::Map::from_iter([
+            ("ok".to_owned(), false.into()),
+            ("code".to_owned(), self.code.clone().into()),
+            ("error".to_owned(), self.message.clone().into()),
+            ("exitCode".to_owned(), (self.exit_code as u8).into()),
+        ]);
+        if self.agent_may_be_running {
+            json.insert("agentMayBeRunning".to_owned(), true.into());
+        }
+        json
     }
 }
 
@@ -212,6 +245,9 @@ pub struct AgentInfo {
     /// Whether Tempest notifies when this agent finishes a turn.
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
+    /// True when this agent was launched through oMLX (`omlx-cli launch`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +261,9 @@ pub struct LaunchAgentParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Launch the agent through oMLX to use locally hosted models (claude, codex, pi, vibe).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
     /// Explicit permission mode for scheduled runs; `None` keeps interactive defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
@@ -266,6 +305,9 @@ pub struct LaunchAgentResult {
     /// Whether Tempest will notify when this agent finishes a turn.
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
+    /// True when this agent was launched through oMLX (`omlx-cli launch`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +330,9 @@ pub struct CreateWorktreeParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Launch the agent through oMLX to use locally hosted models (claude, codex, pi, vibe).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
     pub label: Option<String>,
     pub focus: bool,
     /// Whether Tempest notifies when the launched agent finishes a turn.
@@ -299,7 +344,8 @@ pub struct CreateWorktreeParams {
     pub no_header: bool,
     /// Where to make it: `auto` (or absent), `here`, or an SSH host's
     /// name. Automatic is here unless this Mac is busy and a host that
-    /// takes new worktrees, and keeps a clone of the repository, has room.
+    /// takes new worktrees, that the repository's settings allow and that
+    /// keeps a clone of it, has room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
 }
@@ -325,12 +371,56 @@ pub struct CreateWorktreeResult {
     pub title_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<LaunchAgentResult>,
+    /// Why the agent asked for could not be started. The worktree was made
+    /// all the same, and `agent` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
+    /// With a `launch_error`: it is not known whether the agent started, so it
+    /// may be running there after all. The error says which to look for.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_may_be_running: bool,
     /// The SSH host it was made on; absent when it was made on this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     /// Why it was made where it was, when that was not simply here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<String>,
+}
+
+impl CreateWorktreeResult {
+    /// The error to answer with when the agent asked for could not be
+    /// started, though the worktree is there. Its code is its own, so that a
+    /// caller can tell this from a worktree that was not made.
+    pub fn launch_failure(&self) -> Option<ControlError> {
+        let error = self.launch_error.as_ref()?;
+        let (what, next) = if self.agent_may_be_running {
+            ("it is not known whether the agent started in it", "Do not create it again")
+        } else {
+            (
+                "the agent could not be started in it",
+                "Do not create it again: launch an agent in that worktree instead",
+            )
+        };
+        // Printed, an escape sequence in it would take the rest with it.
+        let path = self.worktree.path.replace('\x1b', "\\u{1b}");
+        let message = format!(
+            "The worktree was created at {path}, but {what}. {next}. The agent's error: {error}"
+        );
+        Some(ControlError {
+            agent_may_be_running: self.agent_may_be_running,
+            ..ControlError::new(500, "agent_launch_failed", message)
+        })
+    }
+
+    /// This as JSON. With a [`launch_failure`](Self::launch_failure) it reads
+    /// as any other error does, with the worktree beside it.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or_default();
+        if let (Some(failure), Some(object)) = (self.launch_failure(), value.as_object_mut()) {
+            object.extend(failure.to_json());
+        }
+        value
+    }
 }
 
 /// What came of giving a worktree a title.
@@ -343,6 +433,25 @@ pub struct SetWorktreeTitleResult {
     pub changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// What came of asking for the caller's worktree to be archived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveWorktreeResult {
+    /// True when Tempest is archiving it, which ends the caller's own
+    /// terminal too. False when something has to be confirmed first.
+    pub archiving: bool,
+    /// The other tabs archiving would interrupt, when they are in the way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy_tabs: Vec<BusyTab>,
+    /// Whether changes that are not committed are in the way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncommitted_changes: bool,
+    /// Whether commits or stashes that only a submodule in it has are in the way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub submodule_commits: bool,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,8 +705,9 @@ pub struct FanOutParams {
     pub from_agent_id: Option<String>,
     pub no_header: bool,
     /// Where the contestants go: `auto` (or absent) spreads them over this
-    /// Mac and the SSH hosts that take new worktrees; `here` keeps them
-    /// all on this Mac; an SSH host's name puts them all on that host.
+    /// Mac and the SSH hosts that take new worktrees and that the
+    /// repository's settings allow; `here` keeps them all on this Mac; an
+    /// SSH host's name puts them all on that host.
     pub place: Option<String>,
 }
 

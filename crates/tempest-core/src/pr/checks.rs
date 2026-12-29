@@ -245,7 +245,8 @@ pub fn strip_ansi_and_control(raw: &str) -> String {
                     let allow_bel = b[i] == b']';
                     i += 1;
                     while i < b.len() {
-                        if allow_bel && b[i] == 0x07 {
+                        // CAN and SUB cancel one, as in a terminal.
+                        if allow_bel && b[i] == 0x07 || matches!(b[i], 0x18 | 0x1a) {
                             i += 1;
                             break;
                         }
@@ -1478,6 +1479,13 @@ mod tests {
         assert_eq!(strip_ansi_and_control(raw), "ERROR\nclick\tok\n");
         // Malformed/truncated escapes adjacent to multibyte UTF-8 must never panic.
         assert_eq!(strip_ansi_and_control("\x1bé\x1b(é\x1b[31é\x1b]0;é\x07ok\x1b"), "éééok");
+        // What follows a cancelled one stays.
+        for start in ["\x1b[3", "\x1b]0;é", "\x1bPé", "\x1bXé", "\x1b^é", "\x1b_é"] {
+            for cancel in ["\x18", "\x1a"] {
+                let raw = format!("checkout: {start}1{cancel}disk full");
+                assert_eq!(strip_ansi_and_control(&raw), "checkout: disk full", "{raw:?}");
+            }
+        }
     }
 
     #[test]

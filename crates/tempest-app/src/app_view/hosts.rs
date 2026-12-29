@@ -2,9 +2,11 @@
 //! on them that the user works in, and the terminals, agents, files and Git
 //! views that run there. A folder on a host is a worktree whose path is
 //! `ssh://<machine>/<path there>` (`tempest_core::hosts`); local-only features
-//! (scripts, pull requests, Find in Files, the Session panel) are refused there.
+//! (`LOCAL_ONLY`) are refused there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -21,13 +23,16 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
 use parking_lot::Mutex;
 use tempest_core::agents::{
-    GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs,
-    MCP_TOOLS_ENV,
+    CHANGE_REVIEW_ENV, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+    HostAgentArgs, MCP_TOOLS_ENV,
 };
 use tempest_core::config::{McpToolConfig, PathResolver};
 use tempest_core::host_helpers::{
     HostHelpersStatus, describe_install_source, helpers_cache_dir, resolve_helper_binaries,
+    validate_remote_session_id,
 };
+use tempest_core::host_os::HostOs;
+use tempest_core::host_worktrees;
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
 use tempest_core::placement::{
@@ -36,14 +41,17 @@ use tempest_core::placement::{
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
-use tempest_term::hosted::OpenSpec;
+use tempest_history::HostSession;
+use tempest_term::hosted::{OpenSpec, SessionHost};
 use tempest_term::{TermSize, TerminalEvent};
 
 use super::agents;
 use super::chrome::tab_icon;
 use super::core::AppCore;
 use super::dialogs::Dialog;
+use super::host_repos::{BoundHcRunner, HcRunner};
 use super::{AppView, TerminalView, TerminalViewEvent};
+use crate::session_panel::{HostWork, PanelHost};
 use crate::{host_fs, theme};
 
 /// UI state of `tempest` and `tempest-hook` helper binaries on one SSH host.
@@ -61,6 +69,11 @@ impl HostHelperUiState {
             Self::Status(status) => Some(status),
             _ => None,
         }
+    }
+
+    /// What the host runs, as its helpers' check found.
+    pub(super) fn os(&self) -> Option<HostOs> {
+        self.status().and_then(HostHelpersStatus::os)
     }
 
     pub(super) fn remote_home(&self) -> Option<&str> {
@@ -96,6 +109,7 @@ fn configured_key_names(config: &tempest_core::config::AppConfig) -> Vec<String>
         &config.codex_env_var_names,
         &config.pi_env_var_names,
         &config.antigravity_env_var_names,
+        &config.vibe_env_var_names,
     ]
     .into_iter()
     .flatten()
@@ -116,7 +130,7 @@ const ASK_WITHIN: Duration = Duration::from_secs(20);
 
 /// What can be opened in a folder on a host: what runs there, and the
 /// views that need nothing of the folder's files.
-const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
+const HOST_ITEMS: [(&str, PaneTabKind, bool); 13] = [
     ("Terminal", PaneTabKind::Shell, false),
     ("Claude", PaneTabKind::Claude, false),
     ("Claude (Continue)", PaneTabKind::Claude, true),
@@ -126,15 +140,16 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
     ("Codex (Continue)", PaneTabKind::Codex, true),
     ("Antigravity", PaneTabKind::Antigravity, false),
     ("Antigravity (Continue)", PaneTabKind::Antigravity, true),
+    ("Mistral Vibe", PaneTabKind::Vibe, false),
+    ("Mistral Vibe (Continue)", PaneTabKind::Vibe, true),
     ("Browser", PaneTabKind::Browser, false),
     ("Chat History", PaneTabKind::HistoryViewer, false),
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 9] = [
+const LOCAL_ONLY: [&str; 12] = [
     "change-review.run",
     "change-review.show-last",
-    "session-panel.toggle",
     // Checks the pull request out into a new worktree on this Mac.
     "pr.review",
     "replace-in-files",
@@ -142,6 +157,10 @@ const LOCAL_ONLY: [&str; 9] = [
     "open-workspace-claude-settings",
     "fan-out.start",
     "worktree.move-to-host",
+    "new-claude-omlx",
+    "new-pi-omlx",
+    "new-codex-omlx",
+    "new-vibe-omlx",
 ];
 
 fn state_color(machine: Option<&Machine>) -> Hsla {
@@ -159,7 +178,10 @@ pub(super) fn state_words(machine: &Machine) -> String {
         "connected" => "Connected".to_owned(),
         "connecting" => "Connecting…".to_owned(),
         "needs_login" => "Needs a password or a code".to_owned(),
-        _ => machine.why.clone().unwrap_or_else(|| "Out of reach".to_owned()),
+        _ => {
+            let why = machine.why.as_deref().map(tempest_core::hosts::shown_reason);
+            why.unwrap_or_else(|| "Out of reach".to_owned())
+        }
     }
 }
 
@@ -181,11 +203,74 @@ fn add_failure(error: &tempest_hc::HcError, target: &str) -> (String, bool) {
         ),
         Some("already_added") => (format!("{target} is already one of the hosts."), false),
         Some("name_taken") => ("Another host already has that name.".to_owned(), false),
-        _ => (error.to_string(), false),
+        _ => (tempest_core::hosts::shown_reason(&error.to_string()), false),
     }
 }
 
 impl AppCore {
+    /// The sessions in a worktree on a host, and how to ask that host.
+    pub(super) fn host_session(&self, worktree: &str) -> Option<HostSession> {
+        let (machine, folder) = hosts::parse_host_path(worktree)?;
+        let known = self.machines.iter().find(|known| known.name == machine);
+        let known = known.map(|known| format!("{}\0{}", known.target, known.id));
+        let files = host_fs::HostFs::new(self.host.as_ref()?.client().clone(), machine);
+        Some(HostSession {
+            machine: machine.to_owned(),
+            identity: format!("{machine}\0{}", known.unwrap_or_default()),
+            folder: folder.to_owned(),
+            service: self.remote_insights.clone(),
+            check_id: validate_remote_session_id,
+            run: Arc::new(move |script, args| files.run_script(script, args)),
+        })
+    }
+
+    /// What the Session panel asks about a worktree on a host.
+    pub(super) fn panel_host(&self, worktree: &str) -> Option<PanelHost> {
+        let session = self.host_session(worktree)?;
+        let client = self.host.as_ref()?.client().clone();
+        let git = host_fs::RemoteGit::new(client, &session.machine, &session.folder);
+        let work = move || {
+            let (branch, diff) = git.branch_and_changes()?;
+            Ok(HostWork { branch, diff })
+        };
+        let basics = session.clone();
+        Some(PanelHost {
+            insights: Arc::new(move |request| session.insights(request)),
+            basics: Arc::new(move |request| basics.basics(request)),
+            work: Arc::new(work),
+        })
+    }
+
+    /// Take a host for one that said it runs Linux, whatever it does run.
+    #[cfg(test)]
+    pub(super) fn pretend_linux(&mut self, machine: &str, home: &str) {
+        let target = tempest_core::host_helpers::HostTarget::LinuxX86_64;
+        let status = HostHelpersStatus::Missing { target, home: home.to_owned() };
+        self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
+    }
+
+    /// Take a host for one that runs a different POSIX system from this machine
+    /// (Linux on macOS, macOS on Linux), whatever it does run.
+    #[cfg(test)]
+    pub(super) fn pretend_other_os(&mut self, machine: &str, home: &str) {
+        let target = if cfg!(target_os = "macos") {
+            tempest_core::host_helpers::HostTarget::LinuxX86_64
+        } else {
+            tempest_core::host_helpers::HostTarget::DarwinAarch64
+        };
+        let status = HostHelpersStatus::Missing { target, home: home.to_owned() };
+        self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
+    }
+
+    /// Take a host for one that runs the same system as this machine.
+    #[cfg(test)]
+    pub(super) fn pretend_local(&mut self, machine: &str, home: &str) {
+        let target = tempest_core::host_helpers::HostTarget::local()
+            .unwrap_or(tempest_core::host_helpers::HostTarget::DarwinAarch64);
+        let status = HostHelpersStatus::Missing { target, home: home.to_owned() };
+        self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
+    }
+
     /// The paths of the folders on hosts, as worktrees.
     pub(super) fn host_worktree_paths(&self) -> Vec<String> {
         self.host_folders.folders.iter().map(HostFolder::worktree_path).collect()
@@ -219,6 +304,7 @@ impl AppCore {
     /// updates `self.machines`, and runs full reconnect recovery for any newly
     /// connected machine.
     pub(super) fn apply_machines_update(&mut self, machines: Vec<Machine>, cx: &mut Context<Self>) {
+        self.machines_answered(cx);
         let mut revoked = Vec::new();
         let mut agent_revoked = Vec::new();
         for machine in &machines {
@@ -318,6 +404,92 @@ impl AppCore {
         cx.notify();
     }
 
+    /// For how long Automatic chooses a host by what herdr-core said of its
+    /// machines: over a look that fails or is slow to be answered, but not for as
+    /// long as a call may wait for its answer.
+    pub(super) const MACHINES_RECENT_FOR: Duration = Duration::from_secs(10);
+
+    /// herdr-core has just said which machines it has a line to: Automatic goes
+    /// by that until it has said nothing more for [`Self::MACHINES_RECENT_FOR`].
+    pub(super) fn machines_answered(&mut self, cx: &mut Context<Self>) {
+        let lapse = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::MACHINES_RECENT_FOR).await;
+            let _ = this.update(cx, |this, cx| this.forget_machines_answer(cx));
+        });
+        if self.machines_recent.replace(lapse).is_none() {
+            cx.notify();
+        }
+    }
+
+    /// Nobody can say now which machines there is a line to.
+    pub(super) fn forget_machines_answer(&mut self, cx: &mut Context<Self>) {
+        if self.machines_recent.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Whether herdr-core said not long ago which machines there is a line to,
+    /// and the connection it did so over is still up. That can have closed
+    /// before `session_host_lost` hears of it.
+    pub(super) fn knows_connections(&self) -> bool {
+        self.machines_recent.is_some() && self.host.as_ref().is_none_or(SessionHost::is_connected)
+    }
+
+    /// Take what herdr-core said when asked for its machines over the connection
+    /// that was `generation` (`host_generation`). It counts for nothing once that
+    /// one is given up, even if it is still open: it would bring back what
+    /// [`Self::forget_machines_answer`] did away with. Nor once that one has
+    /// closed, which can be before `session_host_lost` hears of it: then agent
+    /// forwards stop at once too. Returns whether there is an answer to go by.
+    pub(super) fn take_machines_answer(
+        &mut self,
+        generation: u64,
+        answer: Result<Vec<Machine>, tempest_hc::HcError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.host_generation != generation {
+            return false;
+        }
+        let is_up = !self.reconnecting && self.host.as_ref().is_some_and(SessionHost::is_connected);
+        match answer {
+            Ok(machines) if is_up => {
+                self.apply_machines_update(machines, cx);
+                return true;
+            }
+            // The call found that the connection has ended.
+            Err(tempest_hc::HcError::Disconnected) => {
+                self.forget_machines_answer(cx);
+                self.machines_unverified(cx);
+            }
+            _ if !is_up => self.machines_unverified(cx),
+            // It was only slow, or refused to say.
+            _ => {}
+        }
+        false
+    }
+
+    /// herdr-core cannot be asked which hosts are connected: agent forwards stop,
+    /// also those still starting, until a regular look is answered.
+    pub(super) fn machines_unverified(&mut self, cx: &mut Context<Self>) {
+        self.machines_verified = false;
+        self.supervise_agent_forwards(cx);
+    }
+
+    /// [`Self::take_machines_answer`] for the regular look, which also tells
+    /// whether herdr-core can be asked. One over a connection that another has
+    /// replaced says nothing of that.
+    pub(super) fn take_polled_machines(
+        &mut self,
+        generation: u64,
+        answer: Result<Vec<Machine>, tempest_hc::HcError>,
+        cx: &mut Context<Self>,
+    ) {
+        let taken = self.take_machines_answer(generation, answer, cx);
+        if self.host_generation == generation {
+            self.machines_verified = taken;
+        }
+    }
+
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each. Runs once per process on `AppCore`.
     pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
@@ -326,30 +498,29 @@ impl AppCore {
             loop {
                 // The connection of the moment: after herdr-core has been
                 // reconnected to, the one from before answers nothing.
-                let Ok(host) = this.update(cx, |this, _| this.host.clone()) else {
+                let Ok((host, generation)) =
+                    this.update(cx, |this, _| (this.host.clone(), this.host_generation))
+                else {
                     return;
                 };
                 if host.is_none() {
                     // No herdr-core: no host can be said to be connected.
                     let alive = this.update(cx, |this, cx| {
-                        this.machines_verified = false;
-                        this.supervise_agent_forwards(cx);
+                        this.forget_machines_answer(cx);
+                        this.machines_unverified(cx);
                     });
                     if alive.is_err() {
                         return;
                     }
                 }
                 if let Some(host) = host {
-                    let machines = cx
+                    let answer = cx
                         .background_executor()
                         .spawn(async move { host.client().machines() })
                         .await;
                     ticks = ticks.wrapping_add(1);
                     let alive = this.update(cx, |this, cx| {
-                        this.machines_verified = machines.is_ok();
-                        if let Ok(machines) = machines {
-                            this.apply_machines_update(machines, cx);
-                        }
+                        this.take_polled_machines(generation, answer, cx);
                         this.supervise_agent_forwards(cx);
                         // Worktrees made or removed on a host outside
                         // Tempest: a window asks its git for them.
@@ -472,13 +643,12 @@ impl AppCore {
         let Some(host) = self.host.clone() else {
             return;
         };
+        let generation = self.host_generation;
         cx.spawn(async move |this, cx| {
-            let machines =
+            let answer =
                 cx.background_executor().spawn(async move { host.client().machines() }).await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(machines) = machines {
-                    this.apply_machines_update(machines, cx);
-                }
+                this.take_machines_answer(generation, answer, cx);
             });
         })
         .detach();
@@ -586,6 +756,16 @@ impl AppCore {
         self.save_host_folders_with_feedback(None, cx);
     }
 
+    /// Save `host_folders` off the main thread, and do `then` there once they
+    /// are on disk. It is not done if they could not be saved.
+    pub(super) fn save_host_folders_then(
+        &mut self,
+        then: impl FnOnce() + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_host_folders(None, then, cx);
+    }
+
     /// Save `host_folders` off the main thread. When `forward_keys_change` is
     /// `Some((machine, enabled))` and saving fails, surfaces a visible notice
     /// (and rolls back an attempted enable; a failed disable stays off in
@@ -595,11 +775,20 @@ impl AppCore {
         forward_keys_change: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) {
+        self.write_host_folders(forward_keys_change, || {}, cx);
+    }
+
+    fn write_host_folders(
+        &mut self,
+        forward_keys_change: Option<(String, bool)>,
+        then: impl FnOnce() + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         // Each save writes the whole file, on another thread. They are
         // numbered so that an earlier one, arriving late, does not put
-        // back what a later one took out.
+        // back what a later one took out. Tests have several such files.
         static ASKED: AtomicU64 = AtomicU64::new(0);
-        static WRITTEN: Mutex<u64> = Mutex::new(0);
+        static WRITTEN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
         let number = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
         let (folders, paths) = (self.host_folders.clone(), self.paths.clone());
         cx.spawn(async move |this, cx| {
@@ -607,16 +796,14 @@ impl AppCore {
                 .background_executor()
                 .spawn(async move {
                     let mut written = WRITTEN.lock();
-                    if *written > number {
-                        return Ok(());
+                    let written_here = written.entry(paths.root().to_owned()).or_default();
+                    if *written_here <= number {
+                        folders.save(&paths).map_err(|error| error.to_string())?;
+                        *written_here = number;
                     }
-                    match folders.save(&paths) {
-                        Ok(()) => {
-                            *written = number;
-                            Ok(())
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
+                    drop(written);
+                    then();
+                    Ok::<_, String>(())
                 })
                 .await;
             if let Err(error) = saved {
@@ -708,17 +895,22 @@ impl AppCore {
                 if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(&self.config)) {
                     env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
                 }
+                // For the agents started from this shell with `tempest`.
+                let review = self.config.change_review.unwrap_or_default();
+                env.insert(CHANGE_REVIEW_ENV.to_owned(), review.key().to_owned());
                 ("shell", Vec::new(), env, BTreeMap::new())
             }
             PaneTabKind::Claude
             | PaneTabKind::Codex
             | PaneTabKind::Pi
-            | PaneTabKind::Antigravity => {
+            | PaneTabKind::Antigravity
+            | PaneTabKind::Vibe => {
                 let kind = match tab.kind {
                     PaneTabKind::Claude => "claude",
                     PaneTabKind::Codex => "codex",
                     PaneTabKind::Pi => "pi",
-                    _ => "antigravity",
+                    PaneTabKind::Antigravity => "antigravity",
+                    _ => "vibe",
                 };
                 let current_epoch = self.host_launch_epoch.get(machine).copied().unwrap_or(0);
                 // Confirmed alive on the host by an authoritative lookup: attach
@@ -847,6 +1039,7 @@ impl AppCore {
                     let tab_id = tab.id.clone();
                     let resume = tab.resume || tab.session_id.is_some();
                     let session_id = tab.session_id.clone();
+                    let use_omlx = tab.use_omlx;
                     let prompt = self.first_prompts.get(&launch_key).cloned();
                     let config = self.config.clone();
                     let approved_target = move_binding_check
@@ -967,8 +1160,16 @@ impl AppCore {
                                         .map(|k| k as &dyn tempest_core::secrets::SecretStore),
                                     known_helpers,
                                 };
-                                host_fs::prepare_host_agent_launch(host.client(), &req)
-                                    .map(PrepOutcome::Launch)
+                                host_fs::prepare_host_agent_launch_with(
+                                    host.client(),
+                                    &req,
+                                    &host_fs::HostAgentOptions {
+                                        use_omlx,
+                                        approved_target: approved_target.as_deref(),
+                                        ..Default::default()
+                                    },
+                                )
+                                .map(PrepOutcome::Launch)
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
@@ -1193,7 +1394,7 @@ impl AppView {
         if self.selected_host().is_none() || !LOCAL_ONLY.contains(&command_id) {
             return false;
         }
-        self.notice = Some(
+        self.notice.set(
             "Not available yet for a folder on another machine: its files are not here.".to_owned(),
         );
         cx.notify();
@@ -1264,7 +1465,7 @@ impl AppView {
             )
         };
         let Some(host) = host else {
-            self.notice = Some("herdr-core (hc) is not running.".to_owned());
+            self.notice.set("herdr-core (hc) is not running.".to_owned());
             cx.notify();
             return;
         };
@@ -1276,14 +1477,12 @@ impl AppView {
             return;
         };
         let Some(target) = status.target() else {
-            self.notice =
-                Some(format!("Tempest has no prebuilt helpers for {machine}'s platform."));
+            self.notice.set(format!("Tempest has no prebuilt helpers for {machine}'s platform."));
             cx.notify();
             return;
         };
         let Some(approved_target) = approved_target else {
-            self.notice =
-                Some(format!("Cannot install helpers on {machine}: SSH target is unknown."));
+            self.notice.set(format!("Cannot install helpers on {machine}: SSH target is unknown."));
             cx.notify();
             return;
         };
@@ -1339,13 +1538,13 @@ impl AppView {
                         true
                     });
                     if !approved {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Cancelled helper installation for {machine}: its SSH target changed."
                         ));
                         cx.notify();
                         return false;
                     }
-                    this.notice = Some(format!("Installing Tempest helpers on {machine}…"));
+                    this.notice.set(format!("Installing Tempest helpers on {machine}…"));
                     cx.notify();
                     true
                 })
@@ -1419,7 +1618,7 @@ impl AppView {
                     Some(msg)
                 });
                 if let Some(msg) = notice {
-                    this.notice = Some(msg);
+                    this.notice.set(msg);
                     cx.notify();
                 }
             });
@@ -1448,7 +1647,7 @@ impl AppView {
             return;
         }
         let Some(target) = target else {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Cannot forward your SSH agent to {machine}: its SSH target is unknown."
             ));
             cx.notify();
@@ -1499,8 +1698,8 @@ impl AppView {
                 let socket = match resolved {
                     Ok(socket) => socket,
                     Err(error) => {
-                        this.notice =
-                            Some(format!("Could not forward your SSH agent to {machine}: {error}"));
+                        this.notice
+                            .set(format!("Could not forward your SSH agent to {machine}: {error}"));
                         cx.notify();
                         return;
                     }
@@ -1513,7 +1712,7 @@ impl AppView {
                     true
                 });
                 if !ok {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Did not forward your SSH agent to {machine}: its SSH target changed."
                     ));
                 }
@@ -1551,7 +1750,7 @@ impl AppView {
             return;
         }
         let Some(target) = target else {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Cannot enable Keychain key forwarding for {machine}: host target is unknown."
             ));
             cx.notify();
@@ -1559,7 +1758,7 @@ impl AppView {
         };
         let detail = if names.is_empty() {
             format!(
-                "No Keychain environment variables are configured in Settings → Environment yet. If you allow this, any variables you add there later will be sent in the environment of Codex, Pi, and Antigravity agents launched on {machine} ({target}).\n\nOnly enable this for a machine you trust."
+                "No Keychain environment variables are configured in Settings → Environment yet. If you allow this, any variables you add there later will be sent in the environment of Claude, Codex, Pi, Antigravity, and Mistral Vibe agents launched on {machine} ({target}).\n\nOnly enable this for a machine you trust."
             )
         } else {
             format!(
@@ -1589,7 +1788,7 @@ impl AppView {
                         true
                     });
                     if !ok {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Did not enable Keychain forwarding for {machine}: its SSH target changed."
                         ));
                         cx.notify();
@@ -1752,18 +1951,21 @@ impl AppView {
             _ => (IconName::Folder, folder.path.clone()),
         };
         let remove_tip = match &folder.repo {
-            Some(_) if folder.is_main_checkout() => "Remove this repository from the sidebar",
+            Some(_) if self.core.read(cx).host_folders.is_main_checkout(folder) => {
+                "Remove this repository from the sidebar"
+            }
             Some(_) => "Delete this worktree",
             None => "Remove from the sidebar",
         };
         let machine_tag = tagged.then(|| folder.machine.clone());
         let selected = self.selected.as_deref() == Some(path.as_str());
-        let (activity, open_prs) = {
+        let (activity, open_prs, linked_issue) = {
             let core = self.core.read(cx);
             (
                 core.worktree_activity(&path)
                     .filter(|activity| *activity != tempest_core::attention::Activity::Idle),
                 core.sidebar_open_prs(&path),
+                core.issue_links.get(&path).cloned(),
             )
         };
         let group = SharedString::from(format!("host-folder-{path}"));
@@ -1877,7 +2079,10 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(Icon::new(under.0).with_size(px(10.)))
-                            .child(div().truncate().child(under.1)),
+                            .child(div().flex_1().min_w_0().truncate().child(under.1))
+                            .children(linked_issue.map(|issue| {
+                                self.render_sidebar_issue_tag(&path, &path, &issue, cx)
+                            })),
                     )
                     .children(self.render_sidebar_expanded_prs(&path, &path, &open_prs, cx)),
             )
@@ -2082,7 +2287,8 @@ impl AppView {
                 &view,
                 &path,
                 scripts_repo,
-            ));
+            ))
+            .child(self.session_panel_button("host-toolbar-session-panel", cx));
         Some(
             div()
                 .h(px(30.))
@@ -2217,7 +2423,7 @@ impl AppView {
     /// offered; anything ssh takes as a destination can be typed.
     pub(super) fn open_add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.core.read(cx).host.is_none() {
-            self.notice = Some(
+            self.notice.set(
                 "Hosts need herdr-core (hc), which keeps terminals running here and there. It is not running."
                     .to_owned(),
             );
@@ -2364,7 +2570,7 @@ impl AppView {
                 .await;
             let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
             let (true, home) = home else { return };
-            if !home.starts_with('/') || !home.ends_with('/') {
+            if !hosts::is_full_path_there(&home) || !home.ends_with('/') {
                 return;
             }
             let _ = path.update_in(cx, |path, window, cx| {
@@ -2386,12 +2592,29 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path = hosts::typed_path_there(&path);
         if hosts::host_path(&machine, &path).is_none() {
-            return self.fail_dialog("Give the folder's full path on that machine, from /", cx);
+            return self.fail_dialog(
+                "Give the folder's full path on that machine, from / (or C:/ on Windows)",
+                cx,
+            );
         }
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
         };
+        // The other paths kept there are for the machine they are on alone.
+        let bound = BoundHcRunner::new(
+            HcRunner { host: host.clone(), machine: machine.clone() },
+            &self.core.read(cx).machines,
+        );
+        let folders = &self.core.read(cx).host_folders;
+        let alike = folders.alike(&machine, &path);
+        let known: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
+        // A main checkout before a worktree.
+        let mut copies: Vec<&HostFolder> =
+            folders.of(&machine).filter(|folder| folder.repo.is_some()).collect();
+        copies.sort_by_key(|folder| !folder.is_main_checkout());
+        let copies: Vec<String> = copies.iter().map(|folder| folder.path.clone()).collect();
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -2402,14 +2625,39 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
-                    let line = format!("test -d {}", tempest_core::agents::shell_quote(&looked));
-                    host.client().exec(Some(&asked), &line, None, ASK_WITHIN)
+                    let line = hosts::find_folder_line(&looked, &alike);
+                    let client = host.client();
+                    let ran = client
+                        .exec(Some(&asked), &line, None, ASK_WITHIN)
+                        .map_err(|error| error.to_string())?;
+                    // Asked of the shell of Git for Windows, if it has no other.
+                    if client.known_windows(&asked).is_some() && hosts::is_git_shell_path(&looked) {
+                        return Err(format!(
+                            "{asked} runs Windows: give the folder's path from its drive, C:/…"
+                        ));
+                    }
+                    if !ran.succeeded() {
+                        return Err(format!("{asked} has no folder {looked}"));
+                    }
+                    let found = hosts::found_folder(&looked, &ran.text());
+                    if known.contains(&found) || copies.is_empty() {
+                        return Ok((found.clone(), found));
+                    }
+                    // A working copy that is there by the path of a link to it.
+                    let kept = host_worktrees::kept_main(&bound?, &copies, &found)?;
+                    Ok((found, kept))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok(ran) if ran.succeeded() => {
+                Ok((found, kept)) => {
                     let added = this.core.update(cx, |core, cx| {
-                        let worktree = core.host_folders.add(&machine, &path)?;
+                        // Another window can have taken it out meanwhile.
+                        let is_kept = |folder: &HostFolder| folder.path == kept;
+                        let path = match core.host_folders.of(&machine).any(is_kept) {
+                            true => &kept,
+                            false => &found,
+                        };
+                        let worktree = core.host_folders.add(&machine, path)?;
                         core.save_host_folders(cx);
                         cx.notify();
                         Some(worktree)
@@ -2422,8 +2670,7 @@ impl AppView {
                     // If it is a repository, its worktrees are listed too.
                     this.sync_host_repos(&machine, true, window, cx);
                 }
-                Ok(_) => this.fail_dialog(format!("{machine} has no folder {path}"), cx),
-                Err(error) => this.fail_dialog(error.to_string(), cx),
+                Err(error) => this.fail_dialog(error, cx),
             });
         })
         .detach();
@@ -2439,10 +2686,11 @@ impl AppView {
     ) {
         // A repository's working copy: the main checkout takes the
         // repository out of the sidebar, a worktree is deleted there.
-        if let Some(folder) = self.core.read(cx).host_folders.find(path).cloned()
+        let folders = &self.core.read(cx).host_folders;
+        if let Some(folder) = folders.find(path).cloned()
             && let Some(repo) = folder.repo.clone()
         {
-            return if folder.is_main_checkout() {
+            return if folders.is_main_checkout(&folder) {
                 self.remove_host_repo(&folder.machine, &repo, window, cx)
             } else {
                 self.remove_host_worktree(path, window, cx)
@@ -2493,7 +2741,7 @@ impl AppView {
         // Its terminals can be ended only while there is a line to the
         // host: taken out now, they would run on there with no tab.
         if running > 0 && !reachable && known_machine {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "{} is out of reach, so the terminals of this folder cannot be closed. Remove it once the host is connected.",
                 machine.unwrap_or_default()
             ));
@@ -2537,7 +2785,7 @@ impl AppView {
                         .into_iter()
                         .any(|(id, _, rev)| approved_dirty.get(&id) != Some(&rev));
                     if unapproved {
-                        this.notice = Some(
+                        this.notice.set(
                             "Folder not removed: unsaved changes were made while confirming."
                                 .to_owned(),
                         );
@@ -2606,6 +2854,7 @@ impl AppView {
             core.file_lists.remove(path);
             core.sidebar_info.remove(path);
             core.forget_pr_worktree_state(path);
+            core.unbind_pr_watches_for_worktree(path, cx);
             // Its scripts end with it.
             core.forget_run_pane(path, cx);
             core.on_worktree_forgotten_forwards(path, cx);
@@ -2681,7 +2930,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = dialled {
-                    this.notice = Some(error.to_string());
+                    this.notice.set(error.to_string());
                 }
                 this.core.update(cx, |core, cx| core.refresh_machines(cx));
             });
@@ -2747,7 +2996,7 @@ impl AppView {
                 .unwrap_or(true);
             if unapproved {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(
+                    this.notice.set(
                         "Host not removed: unsaved changes were made while confirming.".to_owned(),
                     );
                     cx.notify();
@@ -2776,7 +3025,7 @@ impl AppView {
                 if let Err(error) = removed
                     && error.kind() != Some("machine_unknown")
                 {
-                    this.notice = Some(error.to_string());
+                    this.notice.set(error.to_string());
                     cx.notify();
                     return;
                 }
@@ -2841,6 +3090,7 @@ impl AppView {
                         core.file_trees.remove(path);
                         core.file_lists.remove(path);
                         core.forget_pr_worktree_state(path);
+                        core.unbind_pr_watches_for_worktree(path, cx);
                         core.forget_run_pane(path, cx);
                         if let Some(session) = &mut core.session {
                             session.forget_worktree(path);
@@ -2854,6 +3104,7 @@ impl AppView {
                             });
                         }
                     }
+                    core.forget_host_issues(&all_paths, cx);
                     core.host_folders.remove_machine(&machine);
                     if let Some(lsp) = core.lsp.clone() {
                         let stop_machine = machine.clone();
@@ -2875,7 +3126,7 @@ impl AppView {
                     (torn_down_paths, retained_dirty, other_affected, next)
                 });
                 if retained_dirty {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Removed {machine}, but kept tabs with new unsaved edits open so you can copy or save them."
                     ));
                 }
@@ -2963,7 +3214,7 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPa
             SettingGroup::new()
                 .title("When this Mac is busy")
                 .description(
-                    "A new worktree is made on a host that takes new worktrees instead of here, when this Mac is over either limit and the host is not. New Worktree says where it will go, and lets you choose.",
+                    "A new worktree is made on a host that takes new worktrees instead of here, when this Mac is over either limit and the host is not. New Worktree says where it will go, and lets you choose. A repository can be kept to some of the hosts, or to this Mac, in Repository Settings (right-click it in the sidebar).",
                 )
                 .item(
                     SettingItem::new(
@@ -3338,23 +3589,12 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         let forward_agent =
             !machine.via && core.host_folders.forward_agent_for(&name, &machine.target);
         let (agent_view, agent_machine) = (view.clone(), name.clone());
-        let agent_hint = match (forward_agent, core.agent_forward_status(&name)) {
-            (false, _) if machine.via => {
-                "Only for hosts reached with ssh, not through a command".to_owned()
-            }
-            (false, _) => {
-                "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)"
-                    .to_owned()
-            }
-            (true, Some(super::agent_forwards::AgentForwardStatus::Active)) => {
-                "Forwarding · git there can use this Mac's SSH keys".to_owned()
-            }
-            (true, Some(super::agent_forwards::AgentForwardStatus::Failed(why))) => {
-                format!("Not forwarding: {why}")
-            }
-            (true, _) if machine.is_connected() => "Starting…".to_owned(),
-            (true, _) => "Forwarded again when the host connects".to_owned(),
-        };
+        let agent_hint = super::agent_forwards::settings_hint(
+            machine,
+            forward_agent,
+            core.agent_forward_status(&name),
+            core.machines_verified,
+        );
         let agent_row = div()
             .pl(px(15.))
             .flex()
@@ -3381,6 +3621,12 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .child(agent_hint),
             );
         let takes_work = core.host_folders.takes_work(&name);
+        let work_label = match core.ticket_label_of(&name) {
+            Some(label) => {
+                format!("Take new worktrees when this Mac is busy, and tickets labelled {label}")
+            }
+            None => "Take new worktrees and tickets when this Mac is busy".to_owned(),
+        };
         let (work_view, work_machine) = (view.clone(), name.clone());
         let work_row = div()
             .pl(px(15.))
@@ -3391,7 +3637,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 Checkbox::new(SharedString::from(format!("host-takes-work-{name}")))
                     .small()
                     .checked(takes_work)
-                    .label("Take new worktrees when this Mac is busy")
+                    .label(work_label)
                     .on_click(move |_, _, cx| {
                         let _ = work_view.update(cx, |this, cx| {
                             this.core.update(cx, |core, cx| {
@@ -3531,6 +3777,12 @@ mod tests {
         assert!(!install);
         assert!(said.contains("Connection refused"), "{said}");
         assert!(!add_failure(&refused("already_added"), "vps").1);
+        let error = tempest_hc::HcError::Refused {
+            kind: "unreachable".into(),
+            message: "no answer from https://sam:demo-pass@proxy.test/".into(),
+        };
+        let (said, _) = add_failure(&error, "vps");
+        assert!(said.contains("proxy.test") && !said.contains("demo-pass"), "{said}");
     }
 
     #[gpui_kit::test]
@@ -3576,11 +3828,11 @@ mod tests {
             app.run_command("replace-in-files", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             assert!(app.find.is_none());
-            app.notice = None;
+            app.notice.clear();
             app.run_command("pr.review", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             // Opening a pull request is not: its form opens.
-            app.notice = None;
+            app.notice.clear();
             app.run_command("pr.create", window, cx);
             assert!(app.notice.is_none());
             assert!(matches!(
@@ -3590,7 +3842,7 @@ mod tests {
             app.dialog = None;
             // Scripts are not: they are found and run there. Without
             // herdr-core, running one says so.
-            app.notice = None;
+            app.notice.clear();
             app.run_command("run-script", window, cx);
             assert!(app.notice.is_none());
             assert!(app.palette.is_some());
@@ -3607,7 +3859,7 @@ mod tests {
             assert!(app.core.read(cx).notice.as_deref().is_some_and(|n| n.contains("herdr-core")));
             assert!(!app.core.read(cx).run_panes.contains_key(&path));
             // Without herdr-core, Git says so rather than opening a broken view.
-            app.notice = None;
+            app.notice.clear();
             app.run_command("vcs-view", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("herdr-core")));
             assert!(!app.vcs_mode.contains(&path));
@@ -3750,6 +4002,88 @@ mod tests {
         assert_eq!(state_words(&machine("connected", None)), "Connected");
         assert_eq!(state_words(&machine("unreachable", Some("no route"))), "no route");
         assert_eq!(state_words(&machine("unreachable", None)), "Out of reach");
+        let said = state_words(&machine("unreachable", Some("https://sam:demo-pass@proxy.test/")));
+        assert!(said.contains("proxy.test") && !said.contains("demo-pass"), "{said}");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_on_windows_is_added_once_whatever_its_capitals(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("capitals") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        // What stands in for Windows: Git's shell there, which finds `C:/` in a
+        // scratch folder.
+        let there = tempfile::tempdir().unwrap();
+        for folder in ["C:/Users/Me/App", "C:/Users/Me/Old", "Shared/App", "git/bin"] {
+            std::fs::create_dir_all(there.path().join(folder)).unwrap();
+        }
+        if !there.path().join("C:/users").exists() {
+            eprintln!("skipped: this disk tells capitals apart");
+            return;
+        }
+        let shell = there.path().join("git/bin/sh.exe");
+        let script = format!(
+            "#!/bin/sh\nuname() {{ echo MINGW64_NT-10.0; }}\ncd '{}'\neval \"$2\"\n",
+            there.path().display()
+        );
+        std::fs::write(&shell, script).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let windows = tempest_hc::WindowsMachine {
+            arch: "x86_64".into(),
+            home: "C:/Users/Me".into(),
+            git_root: Some(there.path().join("git").to_string_lossy().into_owned()),
+        };
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                // As an earlier Tempest added it.
+                core.host_folders.add(&host.machine, "C:/users/me/old").unwrap();
+            });
+        });
+        // Add Folder with `typed`: the folders then listed, and the one gone to.
+        let add = |typed: &str, cx: &mut gpui_kit::VisualTestContext| {
+            // Forgotten each time git is to run in the folder, as nothing on
+            // this Mac can be started in `C:/`.
+            host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+            view.update_in(cx, |app, window, cx| {
+                app.open_add_host_folder(&host.machine, window, cx);
+                app.submit_add_host_folder(host.machine.clone(), typed.to_owned(), window, cx);
+            });
+            eventually(cx, "the machine has answered", |cx| {
+                view.read_with(cx, |app, _| app.dialog.as_ref().is_none_or(|state| !state.busy))
+            });
+            view.read_with(cx, |app, cx| {
+                let failed = app.dialog.as_ref().map(|state| &state.error);
+                assert!(failed.is_none(), "{typed}: {failed:?}");
+                let folders = &app.core.read(cx).host_folders;
+                let paths: Vec<_> = folders.of(&host.machine).map(|f| f.path.clone()).collect();
+                let (_, gone_to) = hosts::parse_host_path(app.current_tree(cx).unwrap().0).unwrap();
+                (paths, gone_to.to_owned())
+            })
+        };
+        let (old, app) = ("C:/users/me/old", "C:/Users/Me/App");
+        for typed in ["c:\\users\\me\\app", "C:\\Users\\Me\\App\\", "C:/USERS/ME/APP"] {
+            assert_eq!(add(typed, cx), (vec![old.into(), app.into()], app.into()), "{typed}");
+        }
+        assert_eq!(add("C:\\Users\\Me\\Old", cx), (vec![old.into(), app.into()], old.into()));
+        // On a network share: `//` is `/` on this Mac.
+        let share = format!("/{}", there.path().display());
+        let shared = format!("{share}/Shared/App");
+        for typed in ["shared/app", "Shared/App/", "SHARED/APP"] {
+            let (listed, gone_to) = add(&format!("{share}/{typed}"), cx);
+            assert_eq!(listed, [old, app, &shared], "{typed}");
+            assert_eq!(gone_to, shared, "{typed}");
+        }
     }
 
     #[gpui_kit::test]
@@ -4588,9 +4922,9 @@ mod tests {
         // Queue overflow (> 16 distinct pages while one is in flight) sets a
         // visible notice rather than dropping silently.
         view.update(cx, |app, cx| {
-            app.notice = None;
+            app.notice.clear();
             app.core.update(cx, |core, cx| {
-                core.notice = None;
+                core.notice.clear();
                 let state = core
                     .remote_show
                     .entry(agent_term_id.clone())
@@ -4613,7 +4947,7 @@ mod tests {
                     );
                 }
             });
-            let notice = app.notice.clone().or_else(|| app.core.read(cx).notice.clone());
+            let notice = app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text());
             assert!(
                 notice.as_deref().is_some_and(|n| n.contains("more than 16 pages")),
                 "expected overflow notice, got {:?}",
@@ -4643,13 +4977,13 @@ mod tests {
                     m.target = "untrusted@other-host.example".into();
                 }
             }
-            app.notice = None;
-            app.core.update(cx, |core, _| core.notice = None);
+            app.notice.clear();
+            app.core.update(cx, |core, _| core.notice.clear());
             app.apply_machines_update(rebound, None, cx);
             assert!(!app.forward_keys_allowed(&host.machine, cx));
             assert!(!app.core.read(cx).host_folders.forward_keys(&host.machine));
             assert!(app.core.read(cx).host_launch_epoch[&host.machine] > epoch_before);
-            let notice = app.notice.clone().or_else(|| app.core.read(cx).notice.clone());
+            let notice = app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text());
             assert!(
                 notice.as_deref().is_some_and(|n| n.contains("SSH target changed")),
                 "expected target-change revocation notice, got {:?}",

@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, Focusable, SharedString, WeakEntity, Window, div, px,
 };
-use tempest_core::config::AppConfig;
+use tempest_core::config::{AppConfig, IssueTracker};
 use tempest_linear::oauth::{SIGN_IN_TIMEOUT, SignIn};
 use tempest_linear::{Connection, Credentials, LinearClient};
 
@@ -60,7 +60,7 @@ impl LinearSettings {
 
 impl AppCore {
     fn linear_client(&self) -> LinearClient {
-        self.linear.client().clone()
+        self.trackers.linear.client().clone()
     }
 
     /// Look at the kept sign-in again (Keychain, so off this thread).
@@ -142,7 +142,7 @@ impl AppCore {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = writable;
                         this.linear_settings.claude_mcp_server = None;
-                        this.linear_auto.teams = None;
+                        this.linear_auto.teams.linear = None;
                     }
                     // Cancelling says nothing more.
                     Err(tempest_linear::Error::SignIn(message))
@@ -203,9 +203,9 @@ impl AppCore {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = true;
                         this.linear_settings.claude_mcp_server = None;
-                        this.linear_auto.teams = None;
+                        this.linear_auto.teams.linear = None;
                     }
-                    Err(tempest_linear::Error::SignInExpired(_)) => {
+                    Err(tempest_linear::Error::SignInExpired(..)) => {
                         this.linear_settings.error =
                             Some("Linear did not accept that key.".to_owned())
                     }
@@ -259,7 +259,7 @@ impl AppCore {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = true;
                         this.linear_settings.claude_mcp_server = server;
-                        this.linear_auto.teams = None;
+                        this.linear_auto.teams.linear = None;
                     }
                     Err(error) => this.linear_settings.error = Some(error.to_string()),
                 }
@@ -292,7 +292,7 @@ impl AppCore {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = false;
                         this.linear_settings.claude_mcp_server = None;
-                        this.linear_auto.teams = None;
+                        this.linear_auto.teams.linear = None;
                     }
                     Err(error) => this.linear_settings.error = Some(error.to_string()),
                 }
@@ -318,13 +318,14 @@ pub(super) fn claude_server_input(
     })
 }
 
-/// Global additional custom instructions for automatically picked-up Linear tickets.
+/// Global additional custom instructions for tickets picked up from `tracker`.
 pub(super) fn instructions_input(
+    tracker: IssueTracker,
     config: &AppConfig,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> Entity<TextareaState> {
-    let initial = config.linear_auto_pickup_instructions.clone().unwrap_or_default();
+    let initial = config.auto_pickup_instructions(tracker).unwrap_or_default().to_owned();
     let input = cx.new(|cx| {
         let mut state = TextareaState::new(window, cx).placeholder(
             "e.g. Run tempest review before committing, or open a draft PR when done.",
@@ -336,7 +337,7 @@ pub(super) fn instructions_input(
     });
     cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
         if matches!(event, InputEvent::Blur) {
-            this.save_linear_instructions(cx);
+            this.save_pickup_instructions(cx);
         }
     })
     .detach();
@@ -344,8 +345,7 @@ pub(super) fn instructions_input(
 }
 
 pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
-    let (account_view, key_view, claude_view, auto_view, instructions_view) =
-        (view.clone(), view.clone(), view.clone(), view.clone(), view.clone());
+    let (account_view, key_view, claude_view) = (view.clone(), view.clone(), view.clone());
     SettingPage::new("Linear")
         .icon(Icon::new(IconName::CircleDot))
         .description(
@@ -385,43 +385,60 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                     ]),
                 ),
         )
-        .group(
-            SettingGroup::new()
-                .title("Automatic ticket pickup")
-                .description(
-                    "Configure status names, concurrency limits, per-repository instructions, and automatic pickup in Repository Settings (right-click a repository in the sidebar).",
-                )
-                .item(
-                    SettingItem::render(move |_, _, cx| auto_pickup_field(&auto_view, cx))
-                        .keywords([
-                            "linear",
-                            "auto",
-                            "automatic",
-                            "pickup",
-                            "tickets",
-                            "status",
-                            "workflow",
-                            "pr",
-                            "pull request",
-                        ]),
-                )
-                .item(
-                    SettingItem::render(move |_, _, cx| {
-                        instructions_field(&instructions_view, cx)
-                    })
-                    .keywords([
-                        "linear",
-                        "auto",
-                        "automatic",
-                        "automatic ticket pickup",
-                        "pickup",
-                        "worktree",
-                        "additional instructions",
-                        "extra instructions",
-                        "custom instructions",
-                        "prompt",
-                    ]),
-                ),
+        .group(auto_pickup_group(view, IssueTracker::Linear))
+}
+
+/// Automatic pickup from `tracker`: the repositories that have it on, and what
+/// their agents are told.
+pub(super) fn auto_pickup_group(view: &WeakEntity<AppView>, tracker: IssueTracker) -> SettingGroup {
+    let (auto_view, instructions_view) = (view.clone(), view.clone());
+    let (reader, writer) = (view.clone(), view.clone());
+    let everywhere = SettingField::switch(
+        move |cx| {
+            reader.upgrade().is_none_or(|app| !app.read(cx).core.read(cx).auto_pickup_disabled())
+        },
+        move |on, cx| {
+            let _ = writer.update(cx, |app, cx| app.set_auto_pickup_enabled(on, cx));
+        },
+    );
+    SettingGroup::new()
+        .title("Automatic ticket pickup")
+        .description(
+            "Choose a repository's tracker, and configure status names, concurrency limits, per-repository instructions, and automatic pickup in Repository Settings (right-click a repository in the sidebar). A ticket labelled macos, linux or windows is only taken where that system runs: on this Mac, or on a connected host that takes new worktrees (Settings → SSH Hosts).",
+        )
+        .item(
+            SettingItem::new("Enable automatic ticket pickup globally", everywhere).description(
+                "The same switch as the lightning icon in the title bar. When off, no repository picks up tickets, from Linear or ptrack, whatever its own settings say. Agents already working on a ticket carry on.",
+            ),
+        )
+        .item(
+            SettingItem::render(move |_, _, cx| auto_pickup_field(&auto_view, tracker, cx))
+                .keywords([
+                    tracker.key(),
+                    "auto",
+                    "automatic",
+                    "pickup",
+                    "tickets",
+                    "status",
+                    "workflow",
+                    "pr",
+                    "pull request",
+                ]),
+        )
+        .item(
+            SettingItem::render(move |_, _, cx| instructions_field(&instructions_view, tracker, cx))
+                .keywords([
+                    tracker.key(),
+                    "auto",
+                    "automatic",
+                    "automatic ticket pickup",
+                    "pickup",
+                    "worktree",
+                    "additional instructions",
+                    "extra instructions",
+                    "custom instructions",
+                    "prompt",
+                ]),
         )
 }
 
@@ -591,13 +608,14 @@ fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     body.into_any_element()
 }
 
-fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+fn auto_pickup_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App) -> AnyElement {
     let Some(app) = view.upgrade() else {
         return div().into_any_element();
     };
     let core_entity = app.read(cx).core.clone();
     let core = core_entity.read(cx);
-    let paused = core.linear_auto.paused;
+    let disabled = core.auto_pickup_disabled();
+    let paused = core.linear_auto.paused[tracker];
 
     let enabled_repos: Vec<_> = core
         .repos
@@ -606,10 +624,11 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             let cfg = core
                 .repo_settings
                 .get(&repo.path)
-                .and_then(|s| s.linear.as_ref())
-                .filter(|c| c.is_auto_pickup_enabled())?
+                .and_then(tempest_core::config::RepoSettings::auto_pickup)
+                .filter(|(chosen, _)| *chosen == tracker)?
+                .1
                 .clone();
-            let active = core.active_linear_identifiers(&repo.id).len();
+            let active = core.taken_ticket_places(repo);
             let status = core.linear_auto.status.get(&repo.path).cloned();
             let in_flight = core.linear_auto.in_flight_repos.contains(&repo.path);
             Some((repo.clone(), cfg, active, status, in_flight))
@@ -617,39 +636,46 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         .collect();
 
     if enabled_repos.is_empty() {
-        return note("No repositories have automatic Linear ticket pickup enabled yet.")
-            .into_any_element();
+        return note(format!(
+            "No repositories have automatic {tracker} ticket pickup enabled yet."
+        ))
+        .into_any_element();
     }
 
     let toggle_view = view.clone();
+    let key = tracker.key();
     let mut body = div().w_full().flex().flex_col().gap_2().child(
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .child(note(if paused {
+            .child(note(if disabled {
+                "Automatic ticket pickup is turned off for every repository."
+            } else if paused {
                 "Automatic ticket pickup is paused."
             } else {
                 "Checking enabled repositories every minute and whenever a worktree is archived."
             }))
-            .child(
-                Button::new("linear-auto-pause-toggle")
-                    .debug_selector(|| "linear-auto-pause-toggle".to_owned())
-                    .outline()
-                    .xsmall()
-                    .label(if paused { "Resume" } else { "Pause" })
-                    .on_click(move |_, _, cx| {
-                        let _ = toggle_view.update(cx, |app, cx| {
-                            if paused {
-                                app.save_linear_instructions(cx);
-                            }
-                            app.core.update(cx, |core, cx| {
-                                core.set_linear_auto_paused(!paused, cx);
+            .when(!disabled, |row| {
+                row.child(
+                    Button::new("auto-pause-toggle")
+                        .debug_selector(move || format!("{key}-auto-pause-toggle"))
+                        .outline()
+                        .xsmall()
+                        .label(if paused { "Resume" } else { "Pause" })
+                        .on_click(move |_, _, cx| {
+                            let _ = toggle_view.update(cx, |app, cx| {
+                                if paused {
+                                    app.save_pickup_instructions(cx);
+                                }
+                                app.core.update(cx, |core, cx| {
+                                    core.set_auto_pickup_paused(tracker, !paused, cx);
+                                });
                             });
-                        });
-                    }),
-            ),
+                        }),
+                )
+            }),
     );
 
     for (idx, (repo, cfg, active, status, in_flight)) in enabled_repos.into_iter().enumerate() {
@@ -675,7 +701,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         if has_repo_instructions {
             summary.push_str(" · Custom instructions");
         }
-        let error = status.as_ref().and_then(|s| s.last_error.clone());
+        let error = status.as_ref().and_then(|s| s.error_text());
         let waiting = status.as_ref().and_then(|s| s.waiting.clone());
         let repo_for_settings = repo.clone();
         let settings_view = view.clone();
@@ -712,29 +738,29 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                                 .child(format!("{active}/{max} active")),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("linear-auto-settings-{idx}")))
-                                .debug_selector(move || format!("linear-auto-settings-{idx}"))
+                            Button::new(SharedString::from(format!("auto-settings-{idx}")))
+                                .debug_selector(move || format!("{key}-auto-settings-{idx}"))
                                 .outline()
                                 .xsmall()
                                 .label("Settings…")
                                 .on_click(move |_, window, cx| {
                                     let repo = repo_for_settings.clone();
                                     let _ = settings_view.update(cx, |app, cx| {
-                                        app.save_linear_instructions(cx);
+                                        app.save_pickup_instructions(cx);
                                         app.open_repo_settings(repo, window, cx);
                                     });
                                 }),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("linear-auto-check-{idx}")))
+                            Button::new(SharedString::from(format!("auto-check-{idx}")))
                                 .outline()
                                 .xsmall()
-                                .disabled(paused || in_flight)
+                                .disabled(disabled || paused || in_flight)
                                 .label(if in_flight { "Checking…" } else { "Check Now" })
                                 .on_click(move |_, _, cx| {
                                     let path = repo_path.clone();
                                     let _ = check_view.update(cx, |app, cx| {
-                                        app.save_linear_instructions(cx);
+                                        app.save_pickup_instructions(cx);
                                         app.core.update(cx, |core, cx| {
                                             core.trigger_linear_pickup_for_repo(&path, true, cx);
                                         });
@@ -757,11 +783,11 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     body.into_any_element()
 }
 
-fn instructions_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+fn instructions_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App) -> AnyElement {
     let Some(app) = view.upgrade() else {
         return div().into_any_element();
     };
-    let Some(input) = app.read(cx).linear_instructions_input.clone() else {
+    let Some(input) = app.read(cx).pickup_instructions_inputs[tracker].clone() else {
         return div().into_any_element();
     };
     div()
@@ -775,12 +801,12 @@ fn instructions_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .child("Additional instructions"),
         )
-        .child(note(
-            "Appended to the initial agent prompt for every Linear ticket picked up automatically across all repositories, before any repository-specific instructions in Repository Settings.",
-        ))
+        .child(note(format!(
+            "Appended to the initial agent prompt for every {tracker} ticket picked up automatically across all repositories, before any repository-specific instructions in Repository Settings.",
+        )))
         .child(
             div()
-                .debug_selector(|| "linear-global-instructions".to_owned())
+                .debug_selector(move || format!("{}-global-instructions", tracker.key()))
                 .h(px(100.))
                 .rounded_md()
                 .border_1()
@@ -880,13 +906,43 @@ fn claude_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
 }
 
 impl AppView {
-    pub(super) fn save_linear_instructions(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.linear_instructions_input.clone() else {
-            return;
-        };
-        let next = tempest_core::issue::sanitize_instructions(&input.read(cx).value());
-        if next != self.core.read(cx).config.linear_auto_pickup_instructions {
-            self.change_config(|config| config.linear_auto_pickup_instructions = next, cx);
+    /// Switch automatic ticket pickup on or off for every repository.
+    pub(super) fn set_auto_pickup_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        // The first tickets go by what is typed in Settings. Once it is closed
+        // its inputs can be older than what another window kept.
+        if enabled && self.settings_open {
+            self.save_pickup_instructions(cx);
+        }
+        self.change_config(|config| config.auto_pickup_disabled = (!enabled).then_some(true), cx);
+    }
+
+    /// Keep what is typed as each tracker's instructions for automatic pickup.
+    pub(super) fn save_pickup_instructions(&mut self, cx: &mut Context<Self>) {
+        for tracker in IssueTracker::ALL {
+            let Some(input) = &self.pickup_instructions_inputs[tracker] else {
+                continue;
+            };
+            let next = tempest_core::issue::sanitize_instructions(&input.read(cx).value());
+            if next.as_deref() != self.core.read(cx).config.auto_pickup_instructions(tracker) {
+                self.change_config(|config| config.set_auto_pickup_instructions(tracker, next), cx);
+            }
+        }
+    }
+
+    /// Show the instructions as they are kept: another window may have
+    /// changed them since Settings was last open.
+    pub(super) fn show_pickup_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tracker in IssueTracker::ALL {
+            let Some(input) = self.pickup_instructions_inputs[tracker].clone() else {
+                continue;
+            };
+            let kept =
+                |text: &str| tempest_core::issue::sanitize_instructions(text).unwrap_or_default();
+            let expected = self.core.read(cx).config.auto_pickup_instructions(tracker);
+            let expected = kept(expected.unwrap_or_default());
+            if kept(&input.read(cx).value()) != expected {
+                input.update(cx, |input, cx| input.set_value(expected, window, cx));
+            }
         }
     }
 
@@ -915,7 +971,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let auth = self.core.read(cx).linear.client().auth().clone();
+        let auth = self.core.read(cx).trackers.linear.client().auth().clone();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
                 .background_executor()
@@ -970,7 +1026,7 @@ mod tests {
         let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.linear = LinearIssueProvider::new(LinearClient::new(auth));
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(auth));
                 core.linear_redirect_port = 0;
                 // The person approves in the browser.
                 let fake = fake.clone();
@@ -1076,7 +1132,7 @@ mod tests {
             app.run_command("open-settings", window, cx);
         });
         let input = view.read_with(cx, |app, _| {
-            app.linear_instructions_input.clone().expect("linear instructions textarea")
+            app.pickup_instructions_inputs.linear.clone().expect("linear instructions textarea")
         });
 
         let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
@@ -1238,7 +1294,7 @@ mod tests {
         );
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
                     auth,
                     runner.clone(),
                 ));

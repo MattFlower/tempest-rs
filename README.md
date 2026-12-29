@@ -95,6 +95,9 @@ busy a new worktree can start on a host instead.
   draws Mermaid diagrams, and an image viewer.
 - **Tools for agents**: the `tempest` command line and MCP tools let agents
   show you pages, markdown and diagrams, and launch and talk to each other.
+- **Computer use**: turn it on in Settings → Computer Use, and agents can
+  read, click and type in the Mac apps you choose, behind the windows you are
+  working in. You see who is using what, and can stop it at once.
 - **Find anything**: ⌘P for files, ⌘⇧P for commands, ⌘⇧F to search the
   worktree. Every shortcut can be changed, chords included.
 - **Scripts**: scripts from your repository's settings, `package.json`, Maven

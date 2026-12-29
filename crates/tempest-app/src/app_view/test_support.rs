@@ -1,13 +1,17 @@
 //! The app on a scratch repository, for tests that drive it.
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
 use tempest_core::config::{Paths, save_repo_paths};
+use tempest_term::hosted::SessionHost;
 
 use super::AppView;
+use crate::host_fs::test_support::ScratchHost;
 
 pub(super) fn git(dir: &Path, args: &[&str]) {
     let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
@@ -149,7 +153,31 @@ pub(crate) struct Scratch {
 pub(super) fn app_on_repo(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
-    app_on_repo_with_root(cx, false)
+    app_on_repo_with_root(cx, false, |_| {})
+}
+
+/// Same as [`app_on_repo`], on a Jujutsu repository: one with a `.git` folder
+/// beside `.jj` if `colocated`. None without `jj`.
+pub(super) fn app_on_jj_repo(
+    cx: &mut TestAppContext,
+    colocated: bool,
+) -> Option<(Scratch, Entity<AppView>, &mut VisualTestContext)> {
+    if tempest_core::config::PathResolver::default().resolve("jj", None).is_err() {
+        eprintln!("skipped: jj is not installed");
+        return None;
+    }
+    Some(app_on_repo_with_root(cx, false, |repo| {
+        if !colocated {
+            std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        }
+        let how = if colocated { "--colocate" } else { "--no-colocate" };
+        let done = std::process::Command::new("jj")
+            .args(["--quiet", "git", "init", how, "."])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    }))
 }
 
 /// Same as [`app_on_repo`], wrapped in GPUI Kit's production `Root` so
@@ -157,12 +185,13 @@ pub(super) fn app_on_repo(
 pub(crate) fn app_on_repo_in_root(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
-    app_on_repo_with_root(cx, true)
+    app_on_repo_with_root(cx, true, |_| {})
 }
 
 fn app_on_repo_with_root(
     cx: &mut TestAppContext,
     in_root: bool,
+    set_up: impl FnOnce(&Path),
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.bind_keys(crate::browser_view::key_bindings()));
@@ -175,6 +204,7 @@ fn app_on_repo_with_root(
     let (config, repo) = (root.join("config"), root.join("repo"));
     std::fs::create_dir_all(&config).unwrap();
     copy_dir_all(template_repo(), &repo);
+    set_up(&repo);
     std::fs::write(
         config.join("config.json"),
         r#"{"worktreeRoot":"/tmp","defaultPaneKind":"shell","editor":"monaco"}"#,
@@ -228,4 +258,134 @@ pub(super) fn add_second_worktree(
         })
     });
     wt_path
+}
+
+/// Open `notes.txt` of a worktree in the built-in editor and type in it.
+pub(super) fn edit_unsaved(
+    view: &Entity<AppView>,
+    worktree: &str,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::editor_view::EditorView> {
+    let file = std::path::Path::new(worktree).join("notes.txt").to_string_lossy().into_owned();
+    view.update_in(cx, |app, window, cx| {
+        app.select_worktree(worktree, window, cx);
+        app.open_file(&file, None, None, window, cx);
+    });
+    let mut editor = None;
+    eventually(cx, "the file is open", |cx| {
+        editor = view.read_with(cx, |app, cx| {
+            let editors = &app.core.read(cx).editors;
+            editors.values().find(|editor| editor.read(cx).is_ready()).cloned()
+        });
+        editor.is_some()
+    });
+    let editor = editor.unwrap();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_text_for_test("typed and not saved\n", window, cx);
+    });
+    editor
+}
+
+/// Give the scratch repository an archive script.
+pub(super) fn set_archive_script(
+    scratch: &Scratch,
+    script: &str,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) {
+    let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
+    let mut manager = manager.lock();
+    let repo = scratch.repo.to_string_lossy();
+    let mut settings = manager.repo_settings(&repo);
+    settings.archive_script = script.to_owned();
+    manager.save_repo_settings(&repo, &settings).unwrap();
+}
+
+/// A host that says it runs Linux, with a stand-in `claude` that writes
+/// down what it was started with, and the repository's remote.
+pub(super) fn linux_host(
+    name: &str,
+    scratch: &Scratch,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) -> Option<(ScratchHost, String)> {
+    let Some(host) = ScratchHost::start_with_isolated_home(name) else {
+        eprintln!("skipped: hc is not installed");
+        return None;
+    };
+    let home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .args.tmp && mv .args.tmp .args\nsleep 60\n";
+    std::fs::write(&claude, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&claude, mode).unwrap();
+    for profile in [".profile", ".zprofile", ".bash_profile"] {
+        let line = format!("PATH={}:$PATH; export PATH\n", bin.display());
+        std::fs::write(home.join(profile), line).unwrap();
+    }
+    let bare = scratch.repo.parent().unwrap().join("remote.git");
+    git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+    git(&scratch.repo, &["remote", "add", "origin", "git@example.test:team/app.git"]);
+    let rewrite =
+        format!("[url \"{}\"]\n\tinsteadOf = git@example.test:team/app.git\n", bare.display());
+    std::fs::write(home.join(".gitconfig"), rewrite).unwrap();
+
+    let home = home.display().to_string();
+    let machines = host.client.machines().unwrap();
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, cx| {
+            core.host = Some(SessionHost::from_client(host.client.clone()));
+            core.machines = machines;
+            core.machines_answered(cx);
+            core.pretend_linux("box", &home);
+        })
+    });
+    Some((host, home))
+}
+
+/// Like [`linux_host`], except `box` reports a POSIX operating system other
+/// than the machine running the tests (Linux on macOS, macOS on Linux), so
+/// tickets labelled for that system must route to the host rather than run locally.
+pub(super) fn other_os_host(
+    name: &str,
+    scratch: &Scratch,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) -> Option<(ScratchHost, String)> {
+    let (host, home) = linux_host(name, scratch, view, cx)?;
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| {
+            core.pretend_other_os("box", &home);
+        })
+    });
+    Some((host, home))
+}
+
+/// A herdr-core that says nothing, connected to for as long as the stream is
+/// kept.
+pub(super) fn core_that_is_up() -> (SessionHost, UnixStream) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("hc.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let greeted = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut hello = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut hello).unwrap();
+        stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+        stream
+    });
+    let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+    (SessionHost::from_client(client), greeted.join().unwrap())
+}
+
+/// A herdr-core that hung up: whatever it is asked fails at once.
+pub(super) fn core_that_hung_up() -> SessionHost {
+    let (host, stream) = core_that_is_up();
+    drop(stream);
+    while host.is_connected() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    host
 }

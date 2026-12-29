@@ -7,23 +7,30 @@
 //! [`WorktreeManager::sidebar_targets`], then call
 //! [`SidebarTarget::info`] on each.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder, home_dir,
-    load_repo_paths, save_repo_paths,
+    AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
+    load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::types::VcsType;
+use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
+use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
-    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
-    detect_vcs_type, path_created_ms,
+    BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, SubmoduleWork, Tool, VcsError,
+    VcsProvider, detect_vcs, detect_vcs_type, path_created_ms,
 };
 use crate::worktree_include::{
     CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
@@ -31,6 +38,270 @@ use crate::worktree_include::{
     snapshot_git_worktree_dirs,
 };
 use crate::worktree_titles::{self, TitleOutcome, TitleSource};
+
+/// A pull request that a worktree was checked out from, persisted in
+/// `pr-checkouts.json` keyed by worktree path so both Git and Jujutsu checkouts
+/// (including fork PRs, non-`origin` remotes, custom names, and CLI/MCP
+/// creations) retain their exact pull request target across restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrCheckoutLink {
+    /// Repository slug (`owner/repo`) the pull request belongs to.
+    pub repo_slug: String,
+    pub number: u64,
+    pub url: String,
+    /// Local branch checked out for the PR (Git: `tempest/pr-…`; Jujutsu: `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Verified commit OID of the fetched pull request head.
+    pub head_oid: String,
+}
+
+/// Persistent mapping from worktree paths to the pull request they were checked
+/// out from (`pr-checkouts.json`). Uses a locked, fail-closed read-modify-write
+/// cycle so CLI, MCP, and app processes never clobber each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrCheckoutStore {
+    file: PathBuf,
+    links: BTreeMap<String, PrCheckoutLink>,
+}
+
+struct PrCheckoutFileLock {
+    _file: fs::File,
+}
+
+impl PrCheckoutFileLock {
+    fn acquire(target_file: &Path) -> io::Result<Self> {
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut lock_name = target_file.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrCheckoutFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl PrCheckoutStore {
+    /// Load for read-only display. Returns an empty map if the file is missing
+    /// or unreadable; mutations must use [`Self::update`] / [`Self::update_if_changed`]
+    /// so a corrupt or unreadable file is never overwritten with an empty map.
+    pub fn load(paths: &Paths) -> Self {
+        Self::load_from(paths.pr_checkouts_file())
+    }
+
+    pub fn load_from(file: PathBuf) -> Self {
+        Self::try_load_from(file.clone()).unwrap_or_else(|_| Self { file, links: BTreeMap::new() })
+    }
+
+    pub fn try_load_from(file: PathBuf) -> Result<Self, String> {
+        let raw = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { file, links: BTreeMap::new() });
+            }
+            Err(error) => return Err(format!("could not read {}: {error}", file.display())),
+        };
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("corrupt {}: {error}", file.display()))?;
+        let Some(map) = parsed.as_object() else {
+            return Err(format!("corrupt {}: expected JSON object", file.display()));
+        };
+        let mut links = BTreeMap::new();
+        for (path, value) in map {
+            let link =
+                serde_json::from_value::<PrCheckoutLink>(value.clone()).map_err(|error| {
+                    format!("corrupt entry for {path:?} in {}: {error}", file.display())
+                })?;
+            links.insert(path.clone(), link);
+        }
+        Ok(Self { file, links })
+    }
+
+    pub fn update_if_changed(
+        paths: &Paths,
+        f: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<bool, String> {
+        let file = paths.pr_checkouts_file();
+        let _lock = PrCheckoutFileLock::acquire(&file)
+            .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
+        let mut store = Self::try_load_from(file)?;
+        let changed = f(&mut store);
+        if changed {
+            store
+                .save()
+                .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
+        }
+        Ok(changed)
+    }
+
+    pub fn update<R>(paths: &Paths, f: impl FnOnce(&mut Self) -> R) -> Result<R, String> {
+        let file = paths.pr_checkouts_file();
+        let _lock = PrCheckoutFileLock::acquire(&file)
+            .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
+        let mut store = Self::try_load_from(file)?;
+        let out = f(&mut store);
+        store
+            .save()
+            .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
+        Ok(out)
+    }
+
+    pub fn get(&self, worktree_path: &str) -> Option<&PrCheckoutLink> {
+        self.links.get(worktree_path)
+    }
+
+    pub fn all(&self) -> &BTreeMap<String, PrCheckoutLink> {
+        &self.links
+    }
+
+    pub fn set(&mut self, worktree_path: &str, link: PrCheckoutLink) {
+        self.links.insert(worktree_path.to_owned(), link);
+    }
+
+    pub fn remove(&mut self, worktree_path: &str) -> bool {
+        self.links.remove(worktree_path).is_some()
+    }
+
+    pub fn migrate(&mut self, old_path: &str, new_path: &str) -> bool {
+        let Some(link) = self.links.remove(old_path) else {
+            return false;
+        };
+        self.links.insert(new_path.to_owned(), link);
+        true
+    }
+
+    fn save(&self) -> io::Result<()> {
+        write_atomic(&self.file, &to_pretty_json(&self.links))
+    }
+}
+
+/// The remote a repository here is known by: `origin`, or the only one it has.
+fn origin_name(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
+    let names = git.output(&["remote"], Path::new(repo_path)).map_err(|error| error.to_string())?;
+    if names.code != 0 {
+        return Err(format!("git remote failed: {}", without_sign_ins(names.stderr.trim())));
+    }
+    let names: Vec<&str> =
+        names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
+    Ok(match names[..] {
+        _ if names.contains(&"origin") => Some("origin".to_owned()),
+        [only] => Some(only.to_owned()),
+        _ => None,
+    })
+}
+
+/// [`WorktreeManager::read_origin_url`] without the manager, whose lock is
+/// held for as long as a worktree is being made.
+pub fn read_origin_url(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
+    let Some(remote) = origin_name(git, repo_path)? else {
+        return Ok(None);
+    };
+    // As configured, not as `insteadOf` rewrites it.
+    let key = format!("remote.{remote}.url");
+    let url = git
+        .output(&["config", "--null", "--get-all", &key], Path::new(repo_path))
+        .map_err(|error| error.to_string())?;
+    // 1 is for one that is not set.
+    if !matches!(url.code, 0 | 1) {
+        return Err(format!("git config failed: {}", without_sign_ins(url.stderr.trim())));
+    }
+    let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
+    Ok(url.filter(|url| !url.is_empty()))
+}
+
+/// Where a worktree on a host starts for one that starts from a bookmark here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartOnHost {
+    /// The branch of the remote's that it is. `jj` calls one that is only
+    /// there `name@remote`.
+    pub branch: String,
+    /// Whether the remote is known here to have it.
+    pub is_on_remote: bool,
+    /// Whether the remote is known here to have all that the bookmark has.
+    pub is_pushed: bool,
+}
+
+impl StartOnHost {
+    pub fn of_bookmark(tools: &crate::pr::Tools, repo_path: &str, bookmark: &str) -> Self {
+        let Ok(Some(remote)) = origin_name(&tools.git, repo_path) else {
+            return Self { branch: bookmark.to_owned(), is_on_remote: false, is_pushed: false };
+        };
+        let of_remote = bookmark.strip_suffix(&format!("@{remote}"));
+        let branch = of_remote.unwrap_or(bookmark);
+        let there = format!("refs/remotes/{remote}/{branch}");
+        let git = |args: &[&str]| {
+            tools.git.output(args, Path::new(repo_path)).is_ok_and(|said| said.code == 0)
+        };
+        let is_on_remote = git(&["show-ref", "--verify", "--quiet", &there]);
+        let has_all = || {
+            // One that cannot be asked about may have more.
+            bookmark_commits(&tools.jj, repo_path, branch).is_some_and(|commits| {
+                commits.iter().all(|commit| git(&["merge-base", "--is-ancestor", commit, &there]))
+            })
+        };
+        Self {
+            branch: branch.to_owned(),
+            is_on_remote,
+            is_pushed: is_on_remote && (of_remote.is_some() || has_all()),
+        }
+    }
+}
+
+/// The commits the bookmark `name` is at here: none when only a remote has it,
+/// more than one when it is in conflict. `jj` is asked, as git's own branch
+/// stays behind when the bookmark is moved in another workspace. None when `jj`
+/// could not tell.
+fn bookmark_commits(jj: &Tool, repo_path: &str, name: &str) -> Option<Vec<String>> {
+    let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let revset = format!("bookmarks(exact:\"{name}\")");
+    let args = [
+        "--no-pager",
+        "--color=never",
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        &revset,
+        "-T",
+        r#"commit_id ++ "\n""#,
+    ];
+    let said = jj.output(&args, Path::new(repo_path)).ok().filter(|said| said.code == 0)?;
+    Some(said.stdout.lines().map(str::to_owned).collect())
+}
+
+/// Whether there is a `.git` beside the `.jj` of a repository kept with `vcs`.
+fn is_colocated(vcs: VcsType, repo_path: &str) -> bool {
+    vcs == VcsType::Jj && Path::new(repo_path).join(".git").exists()
+}
 
 /// A repository in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +312,21 @@ pub struct SourceRepo {
     pub name: String,
     pub is_expanded: bool,
     pub vcs_type: VcsType,
+    /// Whether there is a `.git` beside a Jujutsu repository's `.jj`.
+    #[serde(default)]
+    pub is_colocated: bool,
+}
+
+impl SourceRepo {
+    /// Whether it can have worktrees on SSH hosts, where all is plain Git: a
+    /// host clones it from its remote. A Jujutsu repository without a `.git`
+    /// folder has nothing git here could read that remote from.
+    pub fn can_have_host_worktrees(&self) -> bool {
+        match self.vcs_type {
+            VcsType::Git => true,
+            VcsType::Jj => self.is_colocated,
+        }
+    }
 }
 
 /// A working copy of a repository: the repository itself ("default"), or a
@@ -212,6 +498,12 @@ impl SidebarTarget {
         })
     }
 
+    /// What would stop archiving the worktree with [`UnsavedWork::KeepIf`], as
+    /// it is now, without holding the manager's lock.
+    pub fn work_to_lose(&self, would_lose: &WouldLose) -> Result<Option<&'static str>, VcsError> {
+        work_to_lose(self.provider.as_ref(), Path::new(&self.worktree_path), would_lose)
+    }
+
     /// Diff stats against a specific base commit, without holding the manager's lock.
     pub fn diff_stats_from(&self, base_commit: &str) -> Result<DiffStats, VcsError> {
         self.provider.diff_stats_from(Path::new(&self.worktree_path), base_commit)
@@ -226,6 +518,27 @@ impl SidebarTarget {
     pub fn has_uncommitted_changes(&self) -> Result<bool, VcsError> {
         self.provider.has_uncommitted_changes(Path::new(&self.worktree_path))
     }
+
+    /// Whether a submodule or other repository in it has commits, stashes, or
+    /// uncommitted changes in an ignored repository that would be lost with it.
+    pub fn submodule_work(&self) -> Result<SubmoduleWork, VcsError> {
+        self.provider.submodule_work(Path::new(&self.worktree_path))
+    }
+
+    /// Whether a submodule in it has commits or stashes that would be lost with it.
+    pub fn has_commits_only_in_submodules(&self) -> Result<bool, VcsError> {
+        self.provider.has_commits_only_in_submodules(Path::new(&self.worktree_path))
+    }
+
+    /// What would be lost with the worktree, but for what it was agreed to lose.
+    pub fn work_not_agreed_to(
+        &self,
+        changes: bool,
+        submodules: bool,
+    ) -> Result<Option<VcsError>, VcsError> {
+        let path = Path::new(&self.worktree_path);
+        work_not_agreed_to(self.provider.as_ref(), path, changes, submodules)
+    }
 }
 
 /// Policy controlling whether and how a repository's prepare script runs
@@ -237,6 +550,9 @@ pub enum PreparePolicy {
     RunConfigured,
     /// Never run the prepare script (noninteractive pull-request checkout).
     Skip,
+    /// Do not run the prepare script here; the caller runs it itself afterwards
+    /// (for example once an automatic pickup launch is recorded on disk).
+    Defer,
     /// Run the prepare script only if the repository's currently configured
     /// script still matches `expected` verbatim (interactive PR checkout after
     /// the user approved that exact script snapshot). If it changed in the
@@ -265,6 +581,9 @@ pub struct CreatedWorktree {
     /// Non-fatal setup warnings (for example a bookmark creation or link
     /// persistence error).
     pub warnings: Vec<String>,
+    /// When the issue it was made from was saved in `issue-links.json`; `None`
+    /// for one made without, or when that failed.
+    pub linked_at: Option<Instant>,
 }
 
 impl CreatedWorktree {
@@ -301,12 +620,118 @@ pub struct ArchivedWorktree {
     pub issue_link_error: Option<String>,
     /// The issue that was linked to this worktree before archiving, if any.
     pub removed_issue_link: Option<crate::issue::LinkedIssue>,
+    /// When `issue-links.json` had no issue for it any more. One that is there
+    /// later is that of a worktree made at the same path since.
+    pub unlinked_at: Option<Instant>,
+    /// Part of its directory could not be deleted. It is no worktree any more.
+    pub leftover: Option<String>,
+}
+
+/// What archiving does about work in the worktree that would be lost.
+#[derive(Default)]
+pub enum UnsavedWork {
+    /// It was agreed to lose what is true here, by somebody who was told of
+    /// it. Anything else stops the archive as with `Keep`.
+    Discard {
+        /// Uncommitted changes.
+        changes: bool,
+        /// Commits and stashes of a submodule ([`SUBMODULE_COMMITS`]).
+        submodules: bool,
+    },
+    /// Nobody agreed to lose it: uncommitted changes stop the archive, also
+    /// ones that turn up while the archive script runs.
+    #[default]
+    Keep,
+    /// As `Keep`, but what would be lost is for this to say: in Jujutsu the
+    /// uncommitted changes can be the pull request that is done
+    /// ([`crate::pr::watch::archive_blocker`]).
+    KeepIf(WouldLose),
+}
+
+impl UnsavedWork {
+    /// Whether it was agreed to lose uncommitted changes, and a submodule's commits.
+    pub fn agreed(&self) -> (bool, bool) {
+        match self {
+            UnsavedWork::Discard { changes, submodules } => (*changes, *submodules),
+            UnsavedWork::Keep | UnsavedWork::KeepIf(_) => (false, false),
+        }
+    }
+}
+
+/// Why removing the worktree at a path would lose work, if it would.
+pub type WouldLose = Box<dyn Fn(&Path) -> Option<&'static str> + Send>;
+
+/// Whether archiving runs the repository's archive script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveScript {
+    #[default]
+    Run,
+    /// The archive was stopped after it and now goes on. Run again, it would
+    /// do its work twice, or write once more what stopped the archive.
+    Skip,
+}
+
+/// Why a worktree was not archived. It is still there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotArchived {
+    /// It has work that would be lost, and nobody agreed to lose it.
+    WouldLoseWork {
+        /// What is in the way, such as [`UNCOMMITTED_CHANGES`].
+        why: &'static str,
+        /// The archive script ran before this was found, and may be behind it.
+        script_ran: bool,
+    },
+    /// Other worktrees are in its folder, as this says to the user. That is
+    /// looked for once the archive script has run, which may have made them.
+    HoldsOthers(String),
+    Failed(VcsError),
+}
+
+impl NotArchived {
+    pub fn new(error: VcsError, script_ran: bool) -> NotArchived {
+        let why = match error.0.as_str() {
+            crate::vcs::DIRTY_WORKTREE_ERROR => UNCOMMITTED_CHANGES,
+            crate::vcs::SUBMODULE_COMMITS_ERROR => SUBMODULE_COMMITS,
+            _ => return NotArchived::Failed(error),
+        };
+        NotArchived::WouldLoseWork { why, script_ran }
+    }
+
+    /// That the archive script may be behind what keeps a worktree, to be said
+    /// after it: one that leaves files there on purpose does so every time.
+    pub fn script_hint(&self) -> &'static str {
+        match self {
+            NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true } => {
+                " Its archive script may have written them."
+            }
+            NotArchived::WouldLoseWork { script_ran: true, .. } => {
+                " Its archive script may be the reason."
+            }
+            _ => "",
+        }
+    }
+}
+
+impl From<VcsError> for NotArchived {
+    fn from(error: VcsError) -> NotArchived {
+        NotArchived::Failed(error)
+    }
+}
+
+impl From<NotArchived> for VcsError {
+    fn from(kept: NotArchived) -> VcsError {
+        match kept {
+            NotArchived::WouldLoseWork { .. } => VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR),
+            NotArchived::HoldsOthers(why) => VcsError::new(why),
+            NotArchived::Failed(error) => error,
+        }
+    }
 }
 
 enum ArchiveBranch {
     Keep,
     Current,
-    Expected(String),
+    Expected(BranchAt),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +742,11 @@ pub struct RenamedWorktree {
     pub new_path: String,
     /// Updating `issue-links.json` failed. The worktree is renamed all the same.
     pub issue_link_error: Option<String>,
+    /// The issue that is linked to it, if any.
+    pub moved_issue_link: Option<crate::issue::LinkedIssue>,
+    /// When that was at the new path in `issue-links.json`; `None` if it could
+    /// not be moved there.
+    pub link_moved_at: Option<Instant>,
     /// The title could not be moved with it. The worktree is renamed all
     /// the same.
     pub title_error: Option<String>,
@@ -325,7 +755,7 @@ pub struct RenamedWorktree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptResult {
     pub exit_code: i32,
-    /// stdout followed by stderr, trimmed.
+    /// What it wrote to stdout and stderr, in the order it did, trimmed.
     pub output: String,
 }
 
@@ -379,26 +809,521 @@ pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
 
 /// Run a script with the user's login shell and collect what it printed.
 pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
-    let output = Command::new(crate::shell::login_shell())
-        .args(["-l", "-c", script])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-            ScriptResult {
-                exit_code: output.status.code().unwrap_or(-1),
-                output: text.trim().to_owned(),
-            }
-        }
+    let run = || {
+        // One pipe for both: an address can be written partly to each, and its
+        // sign-in is only found in the whole.
+        let (mut said, to_us) = io::pipe()?;
+        let mut child = Command::new(crate::shell::login_shell())
+            .args(["-l", "-c", script])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(to_us.try_clone()?)
+            .stderr(to_us)
+            .spawn()?;
+        let mut output = Vec::new();
+        let read = said.read_to_end(&mut output);
+        let status = child.wait()?;
+        read.map(|_| (status, output))
+    };
+    match run() {
+        Ok((status, output)) => ScriptResult {
+            exit_code: status.code().unwrap_or(-1),
+            output: String::from_utf8_lossy(&output).trim().to_owned(),
+        },
         Err(error) => ScriptResult { exit_code: 1, output: error.to_string() },
     }
 }
 
+/// What a worktree may have in it that goes with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// Anything, uncommitted changes as well.
+    Forced,
+    /// Submodules, but no uncommitted changes, nor commits that are nowhere else.
+    Clean,
+    /// Submodules, and any commits in them, but no uncommitted changes.
+    CleanButCommits,
+    /// None of these.
+    Unforced,
+}
+
+impl Removal {
+    /// For "Keep this one", which leaves alone what Git does not remove.
+    fn checked(allow_dirty: bool, lose_commits: bool) -> Self {
+        match (allow_dirty, lose_commits) {
+            (true, _) => Removal::Forced,
+            (false, true) => Removal::CleanButCommits,
+            (false, false) => Removal::Unforced,
+        }
+    }
+}
+
+/// Why archiving a worktree would lose work, going by [`UnsavedWork::KeepIf`].
+fn work_to_lose(
+    provider: &dyn VcsProvider,
+    path: &Path,
+    would_lose: &WouldLose,
+) -> Result<Option<&'static str>, VcsError> {
+    if is_gone(path) {
+        return Ok(None);
+    }
+    // What Jujutsu calls changed can be the pull request itself, except for
+    // what it has not taken into any commit.
+    if provider.vcs_type() == VcsType::Jj && provider.has_changes_in_no_commit(path)? {
+        return Ok(Some(UNCOMMITTED_CHANGES));
+    }
+    let work = provider.submodule_work(path)?;
+    if work.uncommitted {
+        return Ok(Some(UNCOMMITTED_CHANGES));
+    }
+    if work.commits {
+        return Ok(Some(SUBMODULE_COMMITS));
+    }
+    // Last, as every look at a Jujutsu worktree takes the files as they are
+    // into its commit: this is the one that is checked.
+    Ok(would_lose(path))
+}
+
+/// What is in a worktree that would be lost with it, except for what it was
+/// agreed to lose.
+fn work_not_agreed_to(
+    provider: &dyn VcsProvider,
+    path: &Path,
+    changes: bool,
+    submodules: bool,
+) -> Result<Option<VcsError>, VcsError> {
+    if is_gone(path) {
+        return Ok(None);
+    }
+    if !changes && provider.has_uncommitted_changes(path)? {
+        return Ok(Some(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
+    }
+    if !changes || !submodules {
+        let work = provider.submodule_work_for(path, !changes, !submodules)?;
+        if !changes && work.uncommitted {
+            return Ok(Some(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
+        }
+        if !submodules && work.commits {
+            return Ok(Some(VcsError::new(crate::vcs::SUBMODULE_COMMITS_ERROR)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether nothing is at `path` any more, as after a script that removed it.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+/// That a script failed and what it said, to be shown ([`without_secrets_in_output`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    format!("{kind} script failed (exit {}):\n{}", result.exit_code, result.output)
+    let said = without_secrets_in_output(&result.output);
+    format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
+}
+
+/// Run a repository's prepare script in `cwd`, unless `script` is blank.
+/// Returns the redacted failure message if it exited non-zero.
+pub fn prepare_worktree(script: &str, cwd: &Path) -> Option<String> {
+    if script.trim().is_empty() {
+        return None;
+    }
+    let result = run_script(script, cwd);
+    (result.exit_code != 0).then(|| script_failure("Prepare", &result))
+}
+
+/// Run a repository's prepare script in `cwd` under an exclusive per-worktree
+/// lock file under `paths.root()/linear-prepare-locks/`. On Unix, the script
+/// runs in its own process group while inheriting the locked file descriptor,
+/// so if Tempest quits mid-script and restarts while the earlier script (or
+/// its children) is still running, the next run stops that process group and
+/// waits for the lock before starting the script again.
+///
+/// Returns `Ok(None)` on success (or blank script), `Ok(Some(warning))` if the
+/// script ran and exited non-zero, or `Err(why)` if an earlier run could not
+/// be stopped or the lock could not be acquired.
+pub fn prepare_worktree_exclusive(
+    paths: &Paths,
+    script: &str,
+    cwd: &Path,
+) -> Result<Option<String>, String> {
+    if script.trim().is_empty() {
+        return Ok(None);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        Ok(prepare_worktree(script, cwd))
+    }
+    #[cfg(unix)]
+    {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let locks_dir = paths.root().join("linear-prepare-locks");
+        std::fs::create_dir_all(&locks_dir)
+            .map_err(|err| format!("could not create prepare lock directory: {err}"))?;
+        let _ = std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o700));
+        let key = hex::encode(Sha256::digest(cwd.to_string_lossy().as_bytes()));
+        let lock_path = locks_dir.join(format!("{key}.lock"));
+
+        let lock_file = loop {
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|err| format!("could not open prepare lock file: {err}"))?;
+            let lock_fd = lock_file.as_raw_fd();
+
+            let fd_meta = lock_file
+                .metadata()
+                .map_err(|err| format!("could not stat prepare lock file: {err}"))?;
+            let (lock_dev, lock_ino) = (fd_meta.dev(), fd_meta.ino());
+
+            let try_lock = || -> io::Result<bool> {
+                let rc = unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(true);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock { Ok(false) } else { Err(err) }
+            };
+
+            if !try_lock().map_err(|err| format!("could not lock prepare script: {err}"))? {
+                // An earlier prepare script (cut off when Tempest quit) is still
+                // running in this worktree. Wait briefly for its pre_exec pwrite
+                // if it only just forked, verify that a process in that group
+                // actually holds this lock inode (so a stale PGID reused by an
+                // unrelated job is never signalled), then stop it and wait for
+                // the lock to clear.
+                use std::os::unix::fs::FileExt;
+                let own_pgid = unsafe { libc::getpgrp() };
+                let read_pgid = || -> Option<i32> {
+                    let mut buf = [0u8; 32];
+                    let n = lock_file.read_at(&mut buf, 0).ok()?;
+                    std::str::from_utf8(&buf[..n])
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .filter(|&pgid| pgid > 1 && pgid != own_pgid)
+                };
+                let mut pgid = read_pgid();
+                let wait_for_pid = Instant::now() + Duration::from_millis(500);
+                while pgid.is_none() && Instant::now() < wait_for_pid {
+                    if try_lock().map_err(|err| format!("could not lock prepare script: {err}"))? {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    pgid = read_pgid();
+                }
+                let mut acquired =
+                    try_lock().map_err(|err| format!("could not lock prepare script: {err}"))?;
+                if !acquired {
+                    if let Some(pgid) =
+                        pgid.filter(|&pgid| pgrp_holds_lock_inode(pgid, lock_dev, lock_ino))
+                    {
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGTERM);
+                        }
+                        let term_deadline = Instant::now() + Duration::from_secs(2);
+                        while !acquired && Instant::now() < term_deadline {
+                            std::thread::sleep(Duration::from_millis(50));
+                            acquired = try_lock()
+                                .map_err(|err| format!("could not lock prepare script: {err}"))?;
+                            if !acquired && !pgrp_holds_lock_inode(pgid, lock_dev, lock_ino) {
+                                break;
+                            }
+                        }
+                        if !acquired && pgrp_holds_lock_inode(pgid, lock_dev, lock_ino) {
+                            unsafe {
+                                libc::kill(-pgid, libc::SIGKILL);
+                            }
+                            let kill_deadline = Instant::now() + Duration::from_secs(3);
+                            while !acquired && Instant::now() < kill_deadline {
+                                std::thread::sleep(Duration::from_millis(50));
+                                acquired = try_lock().map_err(|err| {
+                                    format!("could not lock prepare script: {err}")
+                                })?;
+                                if !acquired && !pgrp_holds_lock_inode(pgid, lock_dev, lock_ino) {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !acquired && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(50));
+                            acquired = try_lock()
+                                .map_err(|err| format!("could not lock prepare script: {err}"))?;
+                        }
+                    }
+                }
+                if !acquired {
+                    return Err(
+                        "an earlier prepare script is still running in this worktree and could not be stopped"
+                            .to_owned(),
+                    );
+                }
+            }
+
+            // Re-open if the lock file was unlinked while we waited to acquire it.
+            let path_matches = std::fs::metadata(&lock_path)
+                .map(|m| m.dev() == lock_dev && m.ino() == lock_ino)
+                .unwrap_or(false);
+            if path_matches {
+                break lock_file;
+            }
+        };
+        let lock_fd = lock_file.as_raw_fd();
+
+        // Clear any stale PGID before spawning the new script.
+        let _ = lock_file.set_len(0);
+
+        let run = || -> io::Result<(std::process::ExitStatus, Vec<u8>, i32)> {
+            let (mut said, to_us) = io::pipe()?;
+            let mut cmd = Command::new(crate::shell::login_shell());
+            cmd.args(["-l", "-c", script])
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .stdout(to_us.try_clone()?)
+                .stderr(to_us)
+                .process_group(0);
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Inherit the locked file description across exec so the
+                    // child and all its descendants hold the flock until exit.
+                    if libc::fcntl(lock_fd, libc::F_SETFD, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // Write child PID (== PGID due to process_group(0)) using
+                    // only async-signal-safe syscalls.
+                    let mut pid = libc::getpid() as u64;
+                    let mut buf = [0u8; 24];
+                    let mut pos = buf.len();
+                    if pid == 0 {
+                        pos -= 1;
+                        buf[pos] = b'0';
+                    } else {
+                        while pid > 0 {
+                            pos -= 1;
+                            buf[pos] = b'0' + (pid % 10) as u8;
+                            pid /= 10;
+                        }
+                    }
+                    let slice = &buf[pos..];
+                    let _ = libc::ftruncate(lock_fd, 0);
+                    let _ = libc::pwrite(lock_fd, slice.as_ptr().cast(), slice.len(), 0);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn()?;
+            // Drop `cmd` immediately so our copies of the pipe write ends close
+            // and `said.read_to_end` observes EOF as soon as the child exits.
+            drop(cmd);
+            let child_pgid = child.id() as i32;
+            let mut output = Vec::new();
+            let read = said.read_to_end(&mut output);
+            let status = child.wait()?;
+            read.map(|_| (status, output, child_pgid))
+        };
+
+        let result = match run() {
+            Ok((status, output, child_pgid)) => {
+                // Only unlink the lock file if no process remains in the
+                // script's process group (e.g. a detached background child
+                // that still holds the lock inode).
+                let pgid_gone = child_pgid <= 1
+                    || (unsafe { libc::kill(-child_pgid, 0) } == -1
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
+                if pgid_gone {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                ScriptResult {
+                    exit_code: status.code().unwrap_or(-1),
+                    output: String::from_utf8_lossy(&output).trim().to_owned(),
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&lock_path);
+                ScriptResult { exit_code: 1, output: error.to_string() }
+            }
+        };
+        drop(lock_file);
+        Ok((result.exit_code != 0).then(|| script_failure("Prepare", &result)))
+    }
+}
+
+/// Whether any live process in process group `pgid` currently holds an open
+/// file descriptor to the lock file `(lock_dev, lock_ino)`. Prevents recovery
+/// from signalling a stale PGID that was reused by an unrelated user job after
+/// a descendant detached into another process group while keeping the lock fd.
+#[cfg(unix)]
+fn pgrp_holds_lock_inode(pgid: i32, lock_dev: u64, lock_ino: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+        #[repr(C)]
+        struct ProcFileInfo {
+            fi_openflags: u32,
+            fi_status: u32,
+            fi_offset: libc::off_t,
+            fi_type: i32,
+            fi_guardflags: u32,
+        }
+        #[repr(C)]
+        struct VnodeFdInfo {
+            pfi: ProcFileInfo,
+            pvi: libc::vnode_info,
+        }
+
+        let pid_size = std::mem::size_of::<libc::pid_t>();
+        // `proc_listpgrppids` returns a count of PIDs (unlike `proc_listpids`,
+        // which returns bytes), while `buffersize` is in bytes.
+        let needed = unsafe { libc::proc_listpgrppids(pgid, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return false;
+        }
+        let mut pids = vec![0 as libc::pid_t; (needed as usize) + 16];
+        let filled = unsafe {
+            libc::proc_listpgrppids(
+                pgid,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * pid_size) as libc::c_int,
+            )
+        };
+        if filled <= 0 {
+            return false;
+        }
+        let pid_count = (filled as usize).min(pids.len());
+        let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let vnode_size = std::mem::size_of::<VnodeFdInfo>() as libc::c_int;
+        for &pid in &pids[..pid_count] {
+            if pid <= 0 {
+                continue;
+            }
+            let fds_needed = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+            };
+            if fds_needed <= 0 {
+                continue;
+            }
+            let mut fds = vec![
+                // SAFETY: `proc_fdinfo` is plain data.
+                unsafe { std::mem::zeroed::<libc::proc_fdinfo>() };
+                (fds_needed as usize / fd_size) + 16
+            ];
+            let fds_filled = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    (fds.len() * fd_size) as libc::c_int,
+                )
+            };
+            if fds_filled <= 0 {
+                continue;
+            }
+            for fd in &fds[..(fds_filled as usize / fd_size)] {
+                if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                    continue;
+                }
+                // SAFETY: `VnodeFdInfo` matches `struct vnode_fdinfo` in
+                // `<sys/proc_info.h>` and is plain data filled by `proc_pidfdinfo`.
+                let mut vnode: VnodeFdInfo = unsafe { std::mem::zeroed() };
+                let got = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid,
+                        fd.proc_fd,
+                        PROC_PIDFDVNODEINFO,
+                        (&mut vnode as *mut VnodeFdInfo).cast(),
+                        vnode_size,
+                    )
+                };
+                if got == vnode_size
+                    && (vnode.pvi.vi_stat.vst_dev as libc::dev_t as u64) == lock_dev
+                    && vnode.pvi.vi_stat.vst_ino == lock_ino
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else { continue };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let stat_path = entry.path().join("stat");
+            let Ok(stat) = std::fs::read_to_string(stat_path) else { continue };
+            // Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...`
+            let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                continue;
+            };
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next();
+            let _ppid = fields.next();
+            let Some(pgrp) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if pgrp != pgid {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else { continue };
+            for fd in fds.flatten() {
+                if let Ok(meta) = std::fs::metadata(fd.path())
+                    && meta.dev() == lock_dev
+                    && meta.ino() == lock_ino
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pgid, lock_dev, lock_ino);
+        false
+    }
+}
+
+/// Create a Jujutsu bookmark named `branch` at `@` in `cwd`. Returns a
+/// non-fatal warning string (with credentials redacted) if `jj` fails.
+pub fn create_jj_bookmark(
+    jj_path: Option<String>,
+    resolver: PathResolver,
+    cwd: &Path,
+    branch: &str,
+) -> Option<String> {
+    let jj = Tool::new("jj", jj_path, resolver);
+    match jj.output(&["bookmark", "create", "-r", "@", "--", branch], cwd) {
+        Ok(output) if output.code == 0 => None,
+        Ok(output) => {
+            let detail = without_secrets_in_output(output.stderr.trim());
+            Some(if detail.is_empty() {
+                format!("Could not create Jujutsu bookmark '{branch}' (exit {}).", output.code)
+            } else {
+                format!("Could not create Jujutsu bookmark '{branch}': {detail}")
+            })
+        }
+        Err(error) => {
+            let detail = without_secrets_in_output(&error.to_string());
+            Some(format!("Could not create Jujutsu bookmark '{branch}': {detail}"))
+        }
+    }
 }
 
 struct RepoEntry {
@@ -416,6 +1341,16 @@ pub struct WorktreeManager {
     /// Repositories in `repos.json` that could not be opened this time.
     unopened: Vec<String>,
     remote_repos_cache: HashMap<String, Vec<String>>,
+}
+
+/// The address git fetches from, of those it printed as the values of a
+/// remote's `url` (`config --null --get-all`): the first, or the first after
+/// an empty one, which starts the list over. None for one of several lines: its
+/// first alone would be another remote's.
+pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
+    let values: Vec<&str> = printed.split_terminator('\0').collect();
+    let url = values.rsplit(|value| value.is_empty()).next()?.first()?;
+    (!url.contains('\n')).then(|| (*url).to_owned())
 }
 
 /// Whether a worktree may be called this: one plain directory name.
@@ -498,7 +1433,12 @@ impl WorktreeManager {
             return Ok(entry.repo.clone());
         }
         let repo = self.add_repo_internal(normalized, true)?;
-        self.persist_repo_list()?;
+        if let Err(error) = self.persist_repo_list() {
+            // Not kept when it could not be saved: adding it again would
+            // find it here and save nothing.
+            self.repos.pop();
+            return Err(error);
+        }
         Ok(repo)
     }
 
@@ -515,6 +1455,7 @@ impl WorktreeManager {
             name: repo_path.rsplit('/').next().unwrap_or(repo_path).to_owned(),
             is_expanded,
             vcs_type: provider.vcs_type(),
+            is_colocated: is_colocated(provider.vcs_type(), repo_path),
         };
         let worktrees = self.list_worktrees(&repo, provider.as_ref())?;
         self.repos.push(RepoEntry { repo: repo.clone(), provider, worktrees });
@@ -527,83 +1468,6 @@ impl WorktreeManager {
             self.remote_repos_cache.remove(&entry.repo.path);
         }
         self.persist_repo_list()
-    }
-
-    /// Clone `url` to `local_path` (a leading `~` is expanded) and add it.
-    pub fn clone_repo(
-        &mut self,
-        vcs_type: VcsType,
-        url: &str,
-        local_path: &str,
-        colocate: bool,
-    ) -> Result<SourceRepo, VcsError> {
-        let home = home_dir();
-        let target = match local_path.strip_prefix('~') {
-            Some("") => home,
-            Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
-            _ => PathBuf::from(local_path),
-        };
-        // One place, said in full: a relative path would be one thing to
-        // us and another to the tool, and a `..` in it could name a
-        // directory that is already someone's.
-        let plain = target.is_absolute()
-            && target.components().all(|part| {
-                matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_))
-            })
-            && target.file_name().is_some();
-        if !plain {
-            return Err(VcsError::new(format!(
-                "Give the whole path of a new folder, without “..”: {}",
-                target.display()
-            )));
-        }
-        if url.trim().is_empty() || url.starts_with('-') {
-            return Err(VcsError::new("That is not a repository's address"));
-        }
-        if target.exists() {
-            return Err(VcsError::new(format!("Path already exists: {}", target.display())));
-        }
-        let parent = target.parent().unwrap_or(Path::new("/"));
-        std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
-
-        // Cloned beside where it is to go, under a name of our own, and
-        // moved there when it is whole. A clone that fails leaves nothing
-        // of ours behind, and nothing that was there is ever removed.
-        let staging =
-            parent.join(format!(".tempest-clone-{}-{}", std::process::id(), crate::time::now_ms()));
-        let staging_str = staging.to_string_lossy().into_owned();
-        let (tool, args): (Tool, Vec<&str>) = match vcs_type {
-            VcsType::Jj => {
-                let flag = if colocate { "--colocate" } else { "--no-colocate" };
-                let tool = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
-                (tool, vec!["git", "clone", flag, "--", url, &staging_str])
-            }
-            VcsType::Git => {
-                let tool = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
-                (tool, vec!["clone", "--", url, &staging_str])
-            }
-        };
-        let output = tool.output(&args, parent)?;
-        if output.code != 0 {
-            let _ = std::fs::remove_dir_all(&staging);
-            let detail = if output.stderr.is_empty() { output.stdout } else { output.stderr };
-            return Err(VcsError::new(format!(
-                "Clone failed (exit {}):\n{}",
-                output.code,
-                detail.trim()
-            )));
-        }
-        // Not over anything that has appeared there meanwhile.
-        if target.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(VcsError::new(format!("Path already exists: {}", target.display())));
-        }
-        if let Err(error) = std::fs::rename(&staging, &target) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(VcsError::new(format!("Could not put the clone in place: {error}")));
-        }
-        let target_str = target.to_string_lossy().into_owned();
-        self.add_repo(&target_str)
     }
 
     fn persist_repo_list(&self) -> Result<(), VcsError> {
@@ -635,21 +1499,47 @@ impl WorktreeManager {
         Ok(entries
             .into_iter()
             .filter(|entry| entry.path.exists())
-            .map(|entry| {
-                let path = entry.path.to_string_lossy().into_owned();
-                Worktree {
+            .filter_map(|entry| {
+                // One whose path is not valid UTF-8 is left out: a path is
+                // kept as text here, which could be another worktree's.
+                let path = entry.path.to_str()?.to_owned();
+                Some(Worktree {
                     id: stable_id(&path),
                     name: entry.name,
                     title: titles.remove(&path).map(|title| title.title),
                     path,
                     repo_path: repo.path.clone(),
-                }
+                })
             })
             .collect())
     }
 
     pub fn worktrees(&self, repo_id: &str) -> Vec<Worktree> {
         self.entry(repo_id).map(|entry| entry.worktrees.clone()).unwrap_or_default()
+    }
+
+    /// All worktree paths associated with `repo_id`, including cached entries
+    /// and any worktrees still registered in VCS metadata whose directories are
+    /// currently offline or missing on disk. Those whose path is not valid
+    /// UTF-8 are left out, as they are from [`Self::worktrees`].
+    pub fn all_repo_worktree_paths(&self, repo_id: &str) -> Vec<String> {
+        let Some(entry) = self.entry(repo_id) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<String> = entry.worktrees.iter().map(|w| w.path.clone()).collect();
+        if !paths.contains(&entry.repo.path) {
+            paths.push(entry.repo.path.clone());
+        }
+        let root = self.worktree_root(&entry.repo.path);
+        if let Ok(vcs_paths) = entry.provider.all_worktree_paths(&root) {
+            for path in vcs_paths {
+                let Some(path) = path.to_str() else { continue };
+                if !paths.iter().any(|known| known == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        paths
     }
 
     pub fn all_worktrees(&self) -> Vec<Worktree> {
@@ -678,6 +1568,14 @@ impl WorktreeManager {
     pub fn branch_options(&self, repo_id: &str) -> Vec<crate::vcs::BranchOption> {
         self.entry(repo_id)
             .and_then(|entry| entry.provider.list_branch_options().ok())
+            .unwrap_or_default()
+    }
+
+    /// Every local branch or bookmark, checked out or not: the names a new one
+    /// cannot take. Empty if they cannot be listed.
+    pub fn local_branches(&self, repo_id: &str) -> Vec<String> {
+        self.entry(repo_id)
+            .and_then(|entry| entry.provider.local_branches().ok())
             .unwrap_or_default()
     }
 
@@ -944,7 +1842,8 @@ impl WorktreeManager {
                 .open_child(OsStr::new(name))
                 .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
         });
-        let created = self.finish_created_worktree(
+        let vcs_type = provider.vcs_type();
+        let mut created = self.finish_created_worktree(
             repo_id,
             &repo_path,
             provider,
@@ -957,6 +1856,20 @@ impl WorktreeManager {
             pre_existing_gitdirs,
             options,
         );
+        if !review.repo_slug.is_empty() && review.number > 0 {
+            let link = PrCheckoutLink {
+                repo_slug: review.repo_slug.clone(),
+                number: review.number,
+                url: review.url.clone(),
+                branch: (vcs_type == VcsType::Git).then(|| review.branch.clone()),
+                head_oid: review.head_oid.clone(),
+            };
+            if let Err(error) = PrCheckoutStore::update(&self.paths, |links| {
+                links.set(&created.worktree.path, link);
+            }) {
+                created.warnings.push(format!("Could not save PR checkout link: {error}"));
+            }
+        }
         drop(reserved_dst);
         Ok(created)
     }
@@ -978,9 +1891,9 @@ impl WorktreeManager {
     ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
         // A worktree once at this path, removed without Tempest, may have
-        // left its title behind; it is not this one's. Should that fail the
-        // old title shows, which is not worth failing the worktree over.
+        // left its title or PR checkout link behind; it is not this one's.
         let _ = worktree_titles::remove(&self.paths, &path);
+        let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| links.remove(&path));
         let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
@@ -1065,6 +1978,7 @@ impl WorktreeManager {
         let mut warnings = Vec::new();
         let (prepare_error, prepare_skipped) = match &options.prepare {
             PreparePolicy::Skip => (None, has_prepare),
+            PreparePolicy::Defer => (None, false),
             PreparePolicy::RunConfigured => {
                 if !has_prepare {
                     (None, false)
@@ -1096,7 +2010,14 @@ impl WorktreeManager {
                 }
             }
         };
-        CreatedWorktree { worktree, include_report, prepare_error, prepare_skipped, warnings }
+        CreatedWorktree {
+            worktree,
+            include_report,
+            prepare_error,
+            prepare_skipped,
+            warnings,
+            linked_at: None,
+        }
     }
 
     /// Create a worktree for a tracked issue on a new branch named from the
@@ -1108,45 +2029,57 @@ impl WorktreeManager {
         branch_override: Option<&str>,
         issue: &crate::issue::IssueDetail,
     ) -> Result<CreatedWorktree, VcsError> {
+        self.create_worktree_from_issue_with_options(
+            repo_id,
+            name_override,
+            branch_override,
+            issue,
+            CreateWorktreeOptions::default(),
+        )
+    }
+
+    /// Like [`Self::create_worktree_from_issue`], with explicit post-creation
+    /// options (for example [`PreparePolicy::Defer`] so automatic pickup can
+    /// record the launch before running the prepare script).
+    pub fn create_worktree_from_issue_with_options(
+        &mut self,
+        repo_id: &str,
+        name_override: Option<&str>,
+        branch_override: Option<&str>,
+        issue: &crate::issue::IssueDetail,
+        options: CreateWorktreeOptions,
+    ) -> Result<CreatedWorktree, VcsError> {
         let default_name = issue.worktree_name();
         let name = name_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_name);
         let default_branch = issue.branch_name();
         let branch =
             branch_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_branch);
+        let defer_prepare = options.prepare == PreparePolicy::Defer;
         let vcs_type = self.entry(repo_id).map(|e| e.provider.vcs_type());
-        let mut created = self.create_worktree(repo_id, name, Some(branch), false)?;
+        let mut created =
+            self.create_worktree_with_options(repo_id, name, Some(branch), false, options)?;
         // For Jujutsu workspaces, create a local bookmark matching the issue
-        // branch name at `@` (flags must precede `--`). Report any failure as
-        // a non-fatal warning rather than failing worktree creation.
-        if vcs_type == Some(VcsType::Jj) {
-            let jj = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
-            match jj.output(
-                &["bookmark", "create", "-r", "@", "--", branch],
+        // branch name at `@` (flags must precede `--`). When preparation is
+        // deferred, the caller creates the bookmark after the prepare script
+        // finishes so a script that runs `jj new` receives the bookmark on the
+        // new `@`, matching eager creation.
+        if vcs_type == Some(VcsType::Jj)
+            && !defer_prepare
+            && let Some(warning) = create_jj_bookmark(
+                self.config.jj_path.clone(),
+                self.resolver.clone(),
                 Path::new(&created.worktree.path),
-            ) {
-                Ok(output) if output.code == 0 => {}
-                Ok(output) => {
-                    let detail = output.stderr.trim();
-                    created.warnings.push(if detail.is_empty() {
-                        format!(
-                            "Could not create Jujutsu bookmark '{branch}' (exit {}).",
-                            output.code
-                        )
-                    } else {
-                        format!("Could not create Jujutsu bookmark '{branch}': {detail}")
-                    });
-                }
-                Err(error) => {
-                    created
-                        .warnings
-                        .push(format!("Could not create Jujutsu bookmark '{branch}': {error}"));
-                }
-            }
+                branch,
+            )
+        {
+            created.warnings.push(warning);
         }
-        if let Err(error) = crate::issue::IssueLinkStore::update(&self.paths, |links| {
+        let linked = crate::issue::IssueLinkStore::update(&self.paths, |links| {
             links.set(&created.worktree.path, issue.to_linked());
-        }) {
-            created.warnings.push(format!("Could not save issue link: {error}"));
+        });
+        match linked {
+            Ok(()) => created.linked_at = Some(Instant::now()),
+            Err(error) => created.warnings.push(format!("Could not save issue link: {error}")),
         }
         Ok(created)
     }
@@ -1291,8 +2224,10 @@ impl WorktreeManager {
         // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
         let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
+        let mut moved_issue_link = None;
         let issue_link_error =
             crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
+                moved_issue_link = links.get(&worktree.path).cloned();
                 links.migrate(&worktree.path, &new_path)
             })
             .err()
@@ -1302,6 +2237,10 @@ impl WorktreeManager {
                     new_path, worktree.path
                 )
             });
+        let link_moved_at = issue_link_error.is_none().then(Instant::now);
+        let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| {
+            links.migrate(&worktree.path, &new_path)
+        });
 
         let entry = &mut self.repos[repo_index];
         entry.worktrees[index] = renamed.clone();
@@ -1311,6 +2250,8 @@ impl WorktreeManager {
             old_path: worktree.path,
             new_path,
             issue_link_error,
+            moved_issue_link,
+            link_moved_at,
             title_error,
         })
     }
@@ -1333,17 +2274,145 @@ impl WorktreeManager {
     /// the worktree is still exclusively on that exact deletable branch or
     /// bookmark immediately before removal. If the worktree switched refs (or
     /// the ref became protected), both refs are kept and a notice is returned
-    /// on [`ArchivedWorktree::branch_delete_error`].
+    /// on [`ArchivedWorktree::branch_delete_error`]. So is a branch that is no
+    /// longer where it was seen: with [`UnsavedWork::KeepIf`] that is where it
+    /// is when the check is made, otherwise where `expected_branch` says.
+    /// `work` says whether the worktree may be removed with uncommitted changes
+    /// in it; that is looked at after the archive script, right before the
+    /// removal.
     pub fn archive_worktree_deleting_branch(
         &mut self,
         worktree_id: &str,
-        expected_branch: Option<&str>,
-    ) -> Result<ArchivedWorktree, VcsError> {
-        let policy = match expected_branch {
-            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
-            None => ArchiveBranch::Keep,
+        expected_branch: Option<&BranchAt>,
+        work: &UnsavedWork,
+        script: ArchiveScript,
+    ) -> Result<ArchivedWorktree, NotArchived> {
+        let mut expected_branch = expected_branch.cloned();
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        let worktree = &entry.worktrees[index];
+        let script_ran = self.run_archive_script(worktree, script)?;
+        // Before changes are looked for: where Git does not ignore the folder
+        // it is in, a worktree counts as one, and could be agreed to be lost.
+        self.refuse_if_it_holds_others(worktree)?;
+        let removal = match work {
+            UnsavedWork::Discard { changes, submodules } => {
+                let path = Path::new(&worktree.path);
+                if let Some(error) =
+                    work_not_agreed_to(entry.provider.as_ref(), path, *changes, *submodules)?
+                {
+                    return Err(NotArchived::new(error, script_ran));
+                }
+                match (*changes, *submodules) {
+                    (true, _) => Removal::Forced,
+                    (false, true) => Removal::CleanButCommits,
+                    (false, false) => Removal::Clean,
+                }
+            }
+            UnsavedWork::Keep => Removal::Clean,
+            UnsavedWork::KeepIf(would_lose) => {
+                let provider = entry.provider.as_ref();
+                let path = Path::new(&worktree.path);
+                // Before the check, so that a commit the check did not see is
+                // one the branch has moved to.
+                if let Some(branch) = &mut expected_branch
+                    && let Some(at) = provider.branch_target(&branch.name)?
+                {
+                    branch.at = at;
+                }
+                if let Some(why) = work_to_lose(provider, path, would_lose)? {
+                    return Err(NotArchived::WouldLoseWork { why, script_ran });
+                }
+                match provider.vcs_type() {
+                    VcsType::Jj => Removal::Forced,
+                    VcsType::Git => Removal::Clean,
+                }
+            }
         };
-        self.archive_worktree_with_policy(worktree_id, policy, true, None)
+        let policy = expected_branch.map_or(ArchiveBranch::Keep, ArchiveBranch::Expected);
+        self.commit_archive_worktree_with_policy(worktree_id, policy, removal, None, script_ran)
+    }
+
+    /// Run the repository's archive script in a worktree of it, if it has
+    /// one. Returns whether it has run, now or before.
+    fn run_archive_script(
+        &self,
+        worktree: &Worktree,
+        script: ArchiveScript,
+    ) -> Result<bool, VcsError> {
+        let command = self.repo_settings.get(&worktree.repo_path).archive_script;
+        if command.trim().is_empty() {
+            return Ok(false);
+        }
+        if script == ArchiveScript::Skip {
+            return Ok(true);
+        }
+        let result = run_script(&command, Path::new(&worktree.path));
+        if result.exit_code != 0 {
+            return Err(VcsError::new(script_failure("Archive", &result)));
+        }
+        Ok(true)
+    }
+
+    /// Refuse to remove a worktree that others are in the folder of: they would
+    /// go with it, and their uncommitted work. Goes by what Git and Jujutsu list
+    /// now, as the archive script or a command still running can have made one.
+    fn refuse_if_it_holds_others(&self, worktree: &Worktree) -> Result<(), NotArchived> {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let folder = real(Path::new(&worktree.path));
+        let mut inside = std::collections::BTreeSet::new();
+        for entry in &self.repos {
+            let listed = entry.provider.all_worktree_paths(&self.worktree_root(&entry.repo.path));
+            let paths = match listed {
+                Ok(paths) => paths,
+                Err(error) if entry.repo.path == worktree.repo_path => return Err(error.into()),
+                // Another repository that cannot be read does not keep this
+                // one's worktrees from being archived. What it had still counts.
+                Err(_) => entry.worktrees.iter().map(|it| PathBuf::from(&it.path)).collect(),
+            };
+            for path in paths.iter().filter(|path| !is_gone(path)) {
+                if let Ok(within) = real(path).strip_prefix(&folder)
+                    && within != Path::new("")
+                {
+                    inside.insert(within.to_owned());
+                }
+            }
+        }
+        if inside.is_empty() {
+            return Ok(());
+        }
+        // In quotes and escaped, so that any name can be told, also one of spaces
+        // or with a line break. Redact the full path before stripping the outer
+        // folder so an address scheme that starts above the nested worktree is
+        // still recognised.
+        let folder_hidden = without_secrets_in_path(&folder.display().to_string());
+        let shown = |within: &PathBuf| {
+            let full = folder.join(within);
+            let full_name = full.display().to_string();
+            let full_hidden = without_secrets_in_path(&full_name);
+            if full_hidden == full_name {
+                return format!("{within:?}");
+            }
+            let rel = Path::new(&full_hidden)
+                .strip_prefix(&folder_hidden)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty());
+            match rel {
+                Some(rel) => format!("{:?}", rel.display().to_string()),
+                None => format!("{:?}", "…"),
+            }
+        };
+        let inside: Vec<String> = inside.iter().map(shown).collect();
+        // The outer one's name only where it would not be shown as it is.
+        let name = match &worktree.name {
+            name if crate::issue::one_line(name) == *name => name.clone(),
+            name => format!("{name:?}"),
+        };
+        Err(NotArchived::HoldsOthers(format!(
+            "Kept {name}: it holds other worktrees ({}).",
+            inside.join(", ")
+        )))
     }
 
     /// Return whether `worktree_id` currently has uncommitted changes according
@@ -1356,15 +2425,29 @@ impl WorktreeManager {
         entry.provider.has_uncommitted_changes(path)
     }
 
+    /// Whether a submodule in `worktree_id` has commits or stashes that would be
+    /// lost with it.
+    pub fn worktree_has_commits_only_in_submodules(
+        &self,
+        worktree_id: &str,
+    ) -> Result<bool, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        entry.provider.has_commits_only_in_submodules(Path::new(&entry.worktrees[index].path))
+    }
+
     /// Phase 1 of checked Keep deletion: verifies `expected_identity`, runs the
     /// repository's archive script (if configured), and re-verifies identity
     /// afterwards WITHOUT removing the worktree yet. This lets the caller
     /// re-establish agent/editor quiescence before Phase 2 commits removal.
+    /// Returns whether an archive script has run, now or before.
     pub fn prepare_archive_worktree_checked(
         &self,
         worktree_id: &str,
         expected_identity: &crate::fan_out::WorktreeIdentity,
-    ) -> Result<(), VcsError> {
+        script: ArchiveScript,
+    ) -> Result<bool, NotArchived> {
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let worktree = &self.repos[repo_index].worktrees[index];
@@ -1373,44 +2456,45 @@ impl WorktreeManager {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: a different directory now exists at that path.",
                 worktree.name
-            )));
+            ))
+            .into());
         }
-        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
-        if !archive.trim().is_empty() {
-            let result = run_script(&archive, path);
-            if result.exit_code != 0 {
-                return Err(VcsError::new(script_failure("Archive", &result)));
-            }
-        }
+        let script_ran = self.run_archive_script(worktree, script)?;
+        self.refuse_if_it_holds_others(worktree)?;
         if !expected_identity.matches(path) {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
                 worktree.name
-            )));
+            ))
+            .into());
         }
-        Ok(())
+        Ok(script_ran)
     }
 
     /// Phase 2 of checked Keep deletion: re-verifies `expected_identity`, checks
-    /// clean status when `allow_dirty` is `false`, removes the worktree via
-    /// `provider.archive_worktree_checked`, and deletes `expected_branch` if
-    /// still exclusively checked out.
+    /// clean status when `allow_dirty` is `false`, removes the worktree, and deletes
+    /// `expected_branch` if still exclusively checked out. `lose_commits` says that
+    /// it was agreed to lose those of submodules ([`SUBMODULE_COMMITS`]), which are
+    /// not looked for either if `allow_dirty`. `script_ran` is what Phase 1 returned.
     pub fn commit_archive_worktree_checked(
         &mut self,
         worktree_id: &str,
-        expected_branch: Option<&str>,
+        expected_branch: Option<&BranchAt>,
         allow_dirty: bool,
+        lose_commits: bool,
         expected_identity: &crate::fan_out::WorktreeIdentity,
-    ) -> Result<ArchivedWorktree, VcsError> {
+        script_ran: bool,
+    ) -> Result<ArchivedWorktree, NotArchived> {
         let policy = match expected_branch {
-            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            Some(branch) => ArchiveBranch::Expected(branch.clone()),
             None => ArchiveBranch::Keep,
         };
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
-            allow_dirty,
+            Removal::checked(allow_dirty, lose_commits),
             Some(expected_identity),
+            script_ran,
         )
     }
 
@@ -1423,12 +2507,12 @@ impl WorktreeManager {
     pub fn archive_worktree_checked(
         &mut self,
         worktree_id: &str,
-        expected_branch: Option<&str>,
+        expected_branch: Option<&BranchAt>,
         allow_dirty: bool,
         expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
     ) -> Result<ArchivedWorktree, VcsError> {
         let policy = match expected_branch {
-            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            Some(branch) => ArchiveBranch::Expected(branch.clone()),
             None => ArchiveBranch::Keep,
         };
         self.archive_worktree_with_policy(worktree_id, policy, allow_dirty, expected_identity)
@@ -1454,28 +2538,26 @@ impl WorktreeManager {
             )));
         }
 
-        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
-        if !archive.trim().is_empty() {
-            let result = run_script(&archive, path);
-            if result.exit_code != 0 {
-                return Err(VcsError::new(script_failure("Archive", &result)));
-            }
-        }
+        let script_ran = self.run_archive_script(&worktree, ArchiveScript::Run)?;
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
-            allow_dirty,
+            Removal::checked(allow_dirty, false),
             expected_identity,
+            script_ran,
         )
+        .map_err(VcsError::from)
     }
 
     fn commit_archive_worktree_with_policy(
         &mut self,
         worktree_id: &str,
         policy: ArchiveBranch,
-        allow_dirty: bool,
+        removal: Removal,
         expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
-    ) -> Result<ArchivedWorktree, VcsError> {
+        script_ran: bool,
+    ) -> Result<ArchivedWorktree, NotArchived> {
+        let kept = |error| NotArchived::new(error, script_ran);
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let entry = &self.repos[repo_index];
@@ -1492,38 +2574,68 @@ impl WorktreeManager {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
                 worktree.name
-            )));
+            ))
+            .into());
         }
-        if !allow_dirty && provider.has_uncommitted_changes(path)? {
-            return Err(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR));
+        // Nothing is left to lose of a directory that is gone, and nothing
+        // can be asked about it.
+        let removal = if is_gone(path) { Removal::Forced } else { removal };
+        if removal != Removal::Forced && provider.has_uncommitted_changes(path)? {
+            return Err(kept(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
         }
         // Re-check the branch right before removing the worktree, since its
         // directory will no longer exist afterwards and the archive script or
         // another terminal may have changed it.
         let (branch_to_delete, stale_notice) = match policy {
             ArchiveBranch::Keep => (None, None),
-            ArchiveBranch::Current => {
-                let current =
-                    (worktree.name != "default").then(|| provider.deletable_branch(path)).flatten();
-                (current, None)
-            }
+            ArchiveBranch::Current => (self.deletable_branch(&worktree.path), None),
             ArchiveBranch::Expected(expected) => {
                 let current =
                     (worktree.name != "default").then(|| provider.deletable_branch(path)).flatten();
-                if current.as_deref() == Some(expected.as_str()) {
+                if current.as_ref() == Some(&expected.name) {
                     (Some(expected), None)
                 } else {
                     (
                         None,
                         Some(format!(
-                            "Archived {}, but kept {kind} “{expected}” because the worktree is no longer exclusively on it (or it is now protected).",
-                            worktree.name
+                            "Archived {}, but kept {kind} “{}” because the worktree is no longer exclusively on it (or it is now protected).",
+                            worktree.name, expected.name
                         )),
                     )
                 }
             }
         };
-        provider.archive_worktree_checked(&worktree.name, path, allow_dirty)?;
+        let is_listed = || {
+            let listed = self.list_worktrees(&entry.repo, provider.as_ref());
+            listed.map(|listed| listed.iter().any(|it| it.path == worktree.path))
+        };
+        let was_listed = matches!(is_listed(), Ok(true));
+        let mut leftover = None;
+        // The last check, as one can be made at any time until the removal.
+        self.refuse_if_it_holds_others(&worktree)?;
+        let removed = match removal {
+            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path, false),
+            Removal::CleanButCommits => provider.archive_clean_worktree(&worktree.name, path, true),
+            Removal::Forced | Removal::Unforced => {
+                let forced = removal == Removal::Forced;
+                provider.archive_worktree_checked(&worktree.name, path, forced)
+            }
+        };
+        if let Err(error) = removed {
+            // The VCS drops a worktree also when it cannot delete all of its
+            // directory. What is left is no worktree to go on working in.
+            if !was_listed || !matches!(is_listed(), Ok(false)) {
+                return Err(kept(error));
+            }
+            leftover = (!is_gone(path)).then(|| {
+                format!(
+                    "Archived {}, but part of its folder could not be deleted. It is still at {}: {}",
+                    worktree.name,
+                    worktree.path,
+                    error.0.trim()
+                )
+            });
+        }
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         let mut removed_issue_link = None;
         let issue_link_error =
@@ -1538,29 +2650,43 @@ impl WorktreeManager {
                     worktree.name, worktree.path
                 )
             });
+        // Before its branch is deleted, which can take a while.
+        let unlinked_at = issue_link_error.is_none().then(Instant::now);
         // Should this fail, the entry is cleared when a worktree is next
         // made at this path.
         let _ = worktree_titles::remove(&self.paths, &worktree.path);
+        let _ =
+            PrCheckoutStore::update_if_changed(&self.paths, |links| links.remove(&worktree.path));
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
             Some(branch) => provider.delete_branch(&branch).err().map(|error| {
                 format!(
-                    "Archived {}, but could not delete {kind} “{branch}”: {}",
+                    "Archived {}, but could not delete {kind} “{}”: {}",
                     worktree.name,
+                    branch.name,
                     error.0.trim()
                 )
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link })
+        Ok(ArchivedWorktree {
+            branch_delete_error,
+            issue_link_error,
+            removed_issue_link,
+            unlinked_at,
+            leftover,
+        })
     }
 
-    /// Ask the VCS again which worktrees a repository has.
+    /// Ask the VCS again which worktrees a repository has, and look again
+    /// whether it is colocated: that can be turned on and off.
     pub fn refresh_worktrees(&mut self, repo_id: &str) -> Vec<Worktree> {
         let Some(index) = self.repos.iter().position(|entry| entry.repo.id == repo_id) else {
             return Vec::new();
         };
+        let repo = &mut self.repos[index].repo;
+        repo.is_colocated = is_colocated(repo.vcs_type, &repo.path);
         let entry = &self.repos[index];
         if let Ok(worktrees) = self.list_worktrees(&entry.repo, entry.provider.as_ref()) {
             self.repos[index].worktrees = worktrees;
@@ -1576,6 +2702,94 @@ impl WorktreeManager {
         };
         self.list_worktrees(&entry.repo, entry.provider.as_ref())
             .unwrap_or_else(|_| entry.worktrees.clone())
+    }
+
+    /// Where a new worktree named `name` of `repo_id` will be created on disk.
+    pub fn planned_worktree_path(&self, repo_id: &str, name: &str) -> Option<String> {
+        let entry = self.entry(repo_id)?;
+        Some(self.worktree_root(&entry.repo.path).join(name).to_string_lossy().into_owned())
+    }
+
+    /// Remove a newly created local worktree whose launch was never recorded,
+    /// without running the repository's archive script (its prepare script
+    /// never ran either). Does nothing if `path` is not a non-default worktree
+    /// of `repo_id`, or if it has been replaced by a worktree on another
+    /// branch/bookmark or with user edits.
+    pub fn discard_unprepared_worktree(
+        &mut self,
+        repo_id: &str,
+        path: &str,
+        expected_branch: &str,
+    ) -> Result<bool, VcsError> {
+        if !self.is_worktree_at(repo_id, path) {
+            return Ok(false);
+        }
+        let refreshed = self.refresh_worktrees(repo_id);
+        let target = Path::new(path);
+        let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+        let Some(wt) = refreshed.into_iter().find(|wt| {
+            wt.path == path
+                || Path::new(&wt.path).canonicalize().map(|p| p == target_canon).unwrap_or(false)
+        }) else {
+            return Ok(false);
+        };
+        if wt.name == "default" {
+            return Ok(false);
+        }
+        let Some(entry) = self.entry(repo_id) else {
+            return Ok(false);
+        };
+        let provider = entry.provider.clone();
+        let wt_path = Path::new(&wt.path);
+        let branch_policy = match provider.vcs_type() {
+            VcsType::Git => {
+                // Only remove if this worktree is still on the exact branch
+                // pickup created; a replacement worktree on another branch
+                // must never be touched.
+                let Some(current) = provider.deletable_branch(wt_path) else {
+                    return Ok(false);
+                };
+                if current != expected_branch {
+                    return Ok(false);
+                }
+                let at = provider.branch_target(&current)?.unwrap_or_default();
+                ArchiveBranch::Expected(BranchAt { name: current, at })
+            }
+            VcsType::Jj => {
+                let current = provider.deletable_branch(wt_path);
+                if let Some(name) = &current
+                    && name != expected_branch
+                {
+                    return Ok(false);
+                }
+                if provider.has_changes_in_no_commit(wt_path)? {
+                    return Ok(false);
+                }
+                match current {
+                    Some(name) => {
+                        let at = provider.branch_target(&name)?.unwrap_or_default();
+                        ArchiveBranch::Expected(BranchAt { name, at })
+                    }
+                    None => ArchiveBranch::Keep,
+                }
+            }
+        };
+        self.commit_archive_worktree_with_policy(
+            &wt.id,
+            branch_policy,
+            Removal::Forced,
+            None,
+            false,
+        )?;
+        Ok(true)
+    }
+
+    /// Whether a worktree of a repository is at `path` itself, and not a link
+    /// or something else that was put there since it was made.
+    pub fn is_worktree_at(&self, repo_id: &str, path: &str) -> bool {
+        let path = Path::new(path);
+        path.symlink_metadata().is_ok_and(|found| found.is_dir())
+            && self.entry(repo_id).is_some_and(|entry| entry.provider.is_worktree_at(path))
     }
 
     /// Refresh every repository and return the ones whose set of worktrees
@@ -1636,32 +2850,13 @@ impl WorktreeManager {
     /// The address of a Git repository's `origin` (or of its only
     /// remote), which is what another machine would clone it from.
     pub fn origin_url(&self, repo_path: &str) -> Option<String> {
-        let git = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
-        let names = git.output(&["remote"], Path::new(repo_path)).ok()?;
-        let names: Vec<&str> =
-            names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
-        let remote = if names.contains(&"origin") {
-            "origin"
-        } else if names.len() == 1 {
-            names[0]
-        } else {
-            return None;
-        };
-        // As configured, not as `insteadOf` rewrites it.
-        let key = format!("remote.{remote}.url");
-        let url = git.output(&["config", "--get", &key], Path::new(repo_path)).ok()?;
-        (url.code == 0)
-            .then(|| url.stdout.lines().next().unwrap_or_default().trim().to_owned())
-            .filter(|url| !url.is_empty())
+        self.read_origin_url(repo_path).ok().flatten()
     }
 
-    /// [`Self::origin_url`] for every Git repository, by its path.
-    pub fn origin_urls(&self) -> Vec<(String, String)> {
-        self.repos
-            .iter()
-            .filter(|entry| entry.repo.vcs_type == VcsType::Git)
-            .filter_map(|entry| Some((entry.repo.path.clone(), self.origin_url(&entry.repo.path)?)))
-            .collect()
+    /// [`Self::origin_url`], or why git could not tell.
+    pub fn read_origin_url(&self, repo_path: &str) -> Result<Option<String>, String> {
+        let git = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
+        read_origin_url(&git, repo_path)
     }
 
     fn provider_for_worktree(&self, worktree_path: &str) -> Option<(&Worktree, &RepoEntry)> {
@@ -1676,14 +2871,24 @@ impl WorktreeManager {
         entry.provider.bookmark_name(Path::new(&worktree.path)).ok()?
     }
 
+    /// One worktree, to ask its VCS about without the manager's lock.
+    pub fn sidebar_target(&self, worktree_path: &str) -> Option<SidebarTarget> {
+        let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
+        let provider = entry.provider.clone();
+        Some(SidebarTarget { worktree_path: worktree.path.clone(), provider })
+    }
+
     /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
-    /// archiving `worktree_path`, or `None` if there is none or it is protected.
-    pub fn deletable_branch(&self, worktree_path: &str) -> Option<String> {
+    /// archiving `worktree_path`, and where it is now, or `None` if there is
+    /// none or it is protected.
+    pub fn deletable_branch(&self, worktree_path: &str) -> Option<BranchAt> {
         let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
         if worktree.name == "default" {
             return None;
         }
-        entry.provider.deletable_branch(Path::new(&worktree.path))
+        let name = entry.provider.deletable_branch(Path::new(&worktree.path))?;
+        let at = entry.provider.branch_target(&name).ok()??;
+        Some(BranchAt { name, at })
     }
 
     /// The repository path and branch of a worktree that is on a branch.
@@ -1858,6 +3063,24 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_that_could_not_be_saved_is_saved_when_added_again() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let repo_path = repo_path.to_str().unwrap();
+        let mut manager = fixture.manager();
+        // A folder where the list goes: it cannot be written.
+        let list = fixture.paths.repos_file();
+        std::fs::create_dir_all(list.join("in the way")).unwrap();
+        assert!(manager.add_repo(repo_path).is_err());
+        assert!(manager.repos().is_empty());
+
+        std::fs::remove_dir_all(&list).unwrap();
+        let repo = manager.add_repo(repo_path).unwrap();
+        assert_eq!(manager.repos().len(), 1);
+        assert_eq!(fixture.manager().repos()[0].id, repo.id, "it is there at the next launch");
+    }
+
+    #[test]
     fn worktree_lifecycle_with_scripts() {
         let fixture = Fixture::new();
         let repo_path = git_repo(&fixture.root, "app");
@@ -1964,18 +3187,685 @@ mod tests {
         assert!(error.0.starts_with("Archive script failed (exit 1)"), "{error}");
         assert!(keep.exists());
         std::fs::remove_file(&keep).unwrap();
+        let archived = manager.archive_worktree(&renamed.worktree.id, false).unwrap();
+        assert!(archived.unlinked_at.is_some());
         assert_eq!(
-            manager.archive_worktree(&renamed.worktree.id, false).unwrap(),
+            archived,
             ArchivedWorktree {
                 branch_delete_error: None,
                 issue_link_error: None,
                 removed_issue_link: None,
+                unlinked_at: archived.unlinked_at,
+                leftover: None,
             }
         );
         assert!(!Path::new(&renamed.new_path).exists());
         assert!(!previews.join(&renamed.worktree.id).exists());
         assert!(worktree_titles::load(&fixture.paths).is_empty(), "and goes with it");
         assert_eq!(names(&manager.worktrees(&repo.id)), ["default"]);
+    }
+
+    /// A manager on a new repository whose archive script is `script`, and a
+    /// worktree of it.
+    fn to_archive(
+        fixture: &Fixture,
+        repo_path: &Path,
+        script: &str,
+    ) -> (WorktreeManager, Worktree) {
+        let mut manager = fixture.manager();
+        let repo_path = repo_path.to_str().unwrap();
+        let repo = manager.add_repo(repo_path).unwrap();
+        let settings = RepoSettings { archive_script: script.into(), ..Default::default() };
+        manager.save_repo_settings(repo_path, &settings).unwrap();
+        let worktree = manager.create_worktree(&repo.id, "done", None, false).unwrap().worktree;
+        (manager, worktree)
+    }
+
+    #[test]
+    fn what_turns_up_while_the_archive_script_runs_is_not_deleted_unasked() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "echo hello > handoff.txt");
+        let handoff = Path::new(&worktree.path).join("handoff.txt");
+        let would_lose = |why, script_ran| Err(NotArchived::WouldLoseWork { why, script_ran });
+
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let done = manager.deletable_branch(&worktree.path).unwrap();
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            Some(&done),
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true));
+        assert_eq!(std::fs::read_to_string(&handoff).unwrap(), "hello\n");
+        assert_eq!(names(&manager.worktrees(&stable_id(&worktree.repo_path))), ["default", "done"]);
+        assert_eq!(deletable(&manager, &worktree).as_deref(), Some("done"));
+
+        // What only the caller knows of stops it just as late.
+        let written = handoff.clone();
+        let ask = UnsavedWork::KeepIf(Box::new(move |_| written.exists().then_some("it is not")));
+        std::fs::remove_file(&handoff).unwrap();
+        let kept =
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &ask, ArchiveScript::Run);
+        assert_eq!(kept, would_lose("it is not", true));
+        let content = UnsavedWork::KeepIf(Box::new(|_| None));
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &content,
+            ArchiveScript::Run,
+        );
+        assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true), "git's changes always count");
+
+        // Going on after that, the script is not run again.
+        std::fs::write(&handoff, "looked at\n").unwrap();
+        let on = ArchiveScript::Skip;
+        let kept =
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, on);
+        assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true));
+        assert_eq!(std::fs::read_to_string(&handoff).unwrap(), "looked at\n");
+        std::fs::remove_file(&handoff).unwrap();
+        manager
+            .archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, on)
+            .unwrap();
+        assert!(!Path::new(&worktree.path).exists());
+    }
+
+    /// The branch that may be deleted with a worktree.
+    fn deletable(manager: &WorktreeManager, worktree: &Worktree) -> Option<String> {
+        manager.deletable_branch(&worktree.path).map(|branch| branch.name)
+    }
+
+    #[test]
+    fn a_branch_with_a_commit_made_after_the_check_is_kept() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let commit = "git commit -q --allow-empty -m";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, &format!("{commit} script"));
+        let repo_id = stable_id(&worktree.repo_path);
+        let last = |branch: &str| {
+            let out = std::process::Command::new("git")
+                .args(["log", "-1", "--format=%s", branch, "--"])
+                .current_dir(&repo_path)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        // The check passes, and only then something else commits.
+        let seen = manager.deletable_branch(&worktree.path).unwrap();
+        let work = UnsavedWork::KeepIf(Box::new(move |path| {
+            sh(path, &format!("{commit} late"));
+            None
+        }));
+        let archived = manager
+            .archive_worktree_deleting_branch(&worktree.id, Some(&seen), &work, ArchiveScript::Run)
+            .unwrap();
+        assert!(!Path::new(&worktree.path).exists());
+        let notice = archived.branch_delete_error.expect("the user is told");
+        assert!(notice.contains("“done”") && notice.contains("may have new commits"), "{notice}");
+        assert_eq!(last("done"), "late");
+
+        // What the check did see goes, also when the script made it.
+        let checked = manager.create_worktree(&repo_id, "checked", None, false).unwrap().worktree;
+        let seen = manager.deletable_branch(&checked.path).unwrap();
+        let work = UnsavedWork::KeepIf(Box::new(|_| None));
+        let archived = manager
+            .archive_worktree_deleting_branch(&checked.id, Some(&seen), &work, ArchiveScript::Run)
+            .unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!git_branch_exists(&repo_path, "checked"));
+
+        // From a dialog, it is what the branch had when the dialog looked.
+        let asked = manager.create_worktree(&repo_id, "asked", None, false).unwrap().worktree;
+        let seen = manager.deletable_branch(&asked.path).unwrap();
+        let archived = manager
+            .archive_worktree_deleting_branch(
+                &asked.id,
+                Some(&seen),
+                &UnsavedWork::Discard { changes: true, submodules: true },
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(archived.branch_delete_error.is_some());
+        assert_eq!(last("asked"), "script");
+    }
+
+    #[test]
+    fn a_worktree_with_nothing_to_lose_is_archived_without_asking() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        // One that removes the directory itself leaves nothing to look at.
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "rm -rf \"$PWD\"");
+        manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert_eq!(names(&manager.worktrees(&stable_id(&worktree.repo_path))), ["default"]);
+
+        // Without a script, what is found was there before.
+        let settings = RepoSettings::default();
+        manager.save_repo_settings(&worktree.repo_path, &settings).unwrap();
+        let repo_id = stable_id(&worktree.repo_path);
+        let mut make = |name: &str| manager.create_worktree(&repo_id, name, None, false).unwrap();
+        let (clean, changed) = (make("clean").worktree, make("changed").worktree);
+        std::fs::write(Path::new(&changed.path).join("new.txt"), "new").unwrap();
+        let mut archive = |id: &str| {
+            manager.archive_worktree_deleting_branch(
+                id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
+        archive(&clean.id).unwrap();
+        assert!(!Path::new(&clean.path).exists());
+        let kept = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(archive(&changed.id), Err(kept));
+        assert!(Path::new(&changed.path).join("new.txt").exists());
+    }
+
+    #[test]
+    fn a_worktree_with_submodules_is_archived_unless_one_has_changes() {
+        let fixture = Fixture::new();
+        let library = git_repo(&fixture.root, "library");
+        let repo_path = git_repo(&fixture.root, "app");
+        let allow = "git -c protocol.file.allow=always submodule --quiet";
+        sh(
+            &repo_path,
+            &format!(
+                "{allow} add '{}' lib && git config -f .gitmodules submodule.lib.ignore all \
+                 && git add .gitmodules && git commit -q -m lib",
+                library.display()
+            ),
+        );
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        sh(path, &format!("{allow} update --init"));
+
+        // "Keep this one" says what is stashed in one, of which `git status` says
+        // nothing. The rest it leaves to Git, which keeps one with submodules.
+        sh(&path.join("lib"), "echo stashed > file.txt && git add . && git stash -q");
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let mut keep_this_one = || {
+            let id = &worktree.id;
+            manager.commit_archive_worktree_checked(id, None, false, false, &identity, false)
+        };
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        assert_eq!(keep_this_one(), Err(kept));
+        sh(&path.join("lib"), "git stash drop -q");
+        let refused = keep_this_one().map_err(VcsError::from).unwrap_err();
+        assert!(refused.0.contains("submodules"), "{refused:?}");
+
+        let mut archive = || {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
+
+        // `git status` says nothing of it: the repository has it ignored.
+        std::fs::write(path.join("lib/new.txt"), "new").unwrap();
+        let kept = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(archive(), Err(kept));
+        assert!(path.join("lib/new.txt").exists());
+
+        // Nor of a commit on a branch of its own, or a stash.
+        std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        let lib = path.join("lib");
+        for (make, drop) in [
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own && git checkout -q -",
+                "git branch -q -D own",
+            ),
+            ("echo more >> file.txt && git stash -q", "git stash drop -q"),
+            // A tag of the user's own is no copy, nor is what was fetched from here.
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own && git tag own \
+                 && git checkout -q - && git branch -q -D own",
+                "git tag -d own > /dev/null",
+            ),
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own \
+                 && git fetch -q . own:other && git checkout -q -",
+                "git branch -q -D own other",
+            ),
+        ] {
+            sh(&lib, make);
+            sh(path, "test -z \"$(git status --porcelain --ignore-submodules=none)\"");
+            assert_eq!(archive(), Err(kept.clone()), "{make}");
+            assert!(lib.join(".git").exists());
+            sh(&lib, drop);
+        }
+
+        // Agreeing to lose uncommitted changes is not agreeing to lose commits.
+        sh(&lib, "git checkout -q -b own && git commit -q --allow-empty -m own");
+        std::fs::write(path.join("lib/new.txt"), "new").unwrap();
+        let mut discard = |changes, submodules| {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Discard { changes, submodules },
+                ArchiveScript::Run,
+            )
+        };
+        assert_eq!(discard(true, false), Err(kept.clone()));
+        let changed = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(discard(false, true), Err(changed));
+        std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        sh(&lib, "git checkout -q - && git branch -q -D own");
+
+        // A repository can be committed without `.gitmodules` listing it.
+        sh(path, "git clone -q lib unlisted && git add unlisted 2> /dev/null");
+        sh(path, "git commit -q -m unlisted");
+
+        // It is still found when the submodule's directory is gone.
+        sh(&lib, "git checkout -q -b own && git commit -q --allow-empty -m own");
+        std::fs::rename(&lib, path.join("moved")).unwrap();
+        let only_there = |provider: &dyn VcsProvider| provider.has_commits_only_in_submodules(path);
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        assert_eq!(only_there(provider.as_ref()), Ok(true));
+        std::fs::rename(path.join("moved"), &lib).unwrap();
+        sh(&lib, "git checkout -q - && git branch -q -D own");
+        std::fs::rename(&lib, path.join("moved")).unwrap();
+        assert_eq!(only_there(provider.as_ref()), Ok(false));
+        std::fs::rename(path.join("moved"), &lib).unwrap();
+
+        // Git removes no worktree with a submodule in it unless forced.
+        let mut archive = || {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
+        archive().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stash_in_a_repository_that_is_ignored_keeps_a_clean_worktree() {
+        let fixture = Fixture::new();
+        let library = git_repo(&fixture.root, "library");
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        // A submodule, until a commit took it out.
+        let make = format!(
+            "git clone -q '{}' vendor/own && git add vendor 2> /dev/null && git commit -q -m own \
+             && git rm -q --cached vendor/own && echo vendor/ > .gitignore && git add .gitignore \
+             && git commit -q -m out",
+            library.display()
+        );
+        sh(path, &make);
+        let own = path.join("vendor/own");
+        sh(&own, "echo stashed > file.txt && git stash -q");
+
+        // Git itself would delete it, and unforced: it is no submodule any more.
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        for work in [
+            UnsavedWork::Keep,
+            UnsavedWork::KeepIf(Box::new(|_| None)),
+            UnsavedWork::Discard { changes: false, submodules: false },
+            UnsavedWork::Discard { changes: true, submodules: false },
+        ] {
+            let archived = manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &work,
+                ArchiveScript::Run,
+            );
+            assert_eq!(archived, Err(kept.clone()));
+        }
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        let mut keep_this_one = |lose_commits| {
+            let id = &worktree.id;
+            manager.commit_archive_worktree_checked(id, None, false, lose_commits, &identity, false)
+        };
+        assert_eq!(keep_this_one(false), Err(kept));
+        // Agreeing to lose it is not agreeing to lose changes, however late.
+        let changed = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        std::fs::write(path.join("draft.txt"), "draft").unwrap();
+        assert_eq!(keep_this_one(true), Err(changed));
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        let late = provider.archive_clean_worktree(&worktree.name, path, true).unwrap_err();
+        assert_eq!(late.0, crate::vcs::DIRTY_WORKTREE_ERROR);
+        std::fs::remove_file(path.join("draft.txt")).unwrap();
+        assert!(own.join(".git").exists());
+
+        let told = UnsavedWork::Discard { changes: false, submodules: true };
+        manager
+            .archive_worktree_deleting_branch(&worktree.id, None, &told, ArchiveScript::Run)
+            .unwrap();
+        assert!(!path.exists());
+
+        // One with nothing of its own goes without a question.
+        let repo_id = stable_id(&worktree.repo_path);
+        let other = manager.create_worktree(&repo_id, "other", None, false).unwrap().worktree;
+        sh(Path::new(&other.path), &make);
+        let keep = UnsavedWork::Keep;
+        manager
+            .archive_worktree_deleting_branch(&other.id, None, &keep, ArchiveScript::Run)
+            .unwrap();
+        assert!(!Path::new(&other.path).exists());
+
+        // An uncommitted edit in an ignored repository keeps the worktree even
+        // during automatic archiving, and agreeing to lose only a stash does
+        // not discard the edit.
+        let edited = manager.create_worktree(&repo_id, "edited", None, false).unwrap().worktree;
+        let edited_path = Path::new(&edited.path);
+        sh(edited_path, &make);
+        let edited_own = edited_path.join("vendor/own");
+        sh(&edited_own, "echo stashed > file.txt && git stash -q");
+        std::fs::write(edited_own.join("file.txt"), "edited\n").unwrap();
+        assert!(!manager.worktree_has_uncommitted_changes(&edited.id).unwrap());
+
+        for (work, expected) in [
+            (UnsavedWork::Keep, UNCOMMITTED_CHANGES),
+            (UnsavedWork::KeepIf(Box::new(|_| None)), UNCOMMITTED_CHANGES),
+            (UnsavedWork::Discard { changes: false, submodules: true }, UNCOMMITTED_CHANGES),
+            (UnsavedWork::Discard { changes: true, submodules: false }, SUBMODULE_COMMITS),
+        ] {
+            let archived = manager.archive_worktree_deleting_branch(
+                &edited.id,
+                None,
+                &work,
+                ArchiveScript::Run,
+            );
+            assert_eq!(
+                archived,
+                Err(NotArchived::WouldLoseWork { why: expected, script_ran: false })
+            );
+        }
+        assert!(edited_own.join("file.txt").exists());
+        manager
+            .archive_worktree_deleting_branch(
+                &edited.id,
+                None,
+                &UnsavedWork::Discard { changes: true, submodules: true },
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(!edited_path.exists());
+    }
+
+    #[test]
+    fn a_worktree_git_removes_only_in_part_is_archived() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        // A file in a directory that may not be written to cannot be deleted.
+        sh(path, "mkdir stuck && echo x > stuck/file && git add . && git commit -q -m stuck");
+        sh(path, "chmod 555 stuck");
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        let at = provider.branch_target("done").unwrap().unwrap();
+        let archived = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            Some(&BranchAt { name: "done".to_owned(), at }),
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        sh(path, "chmod 755 stuck");
+        let archived = archived.unwrap();
+        let leftover = archived.leftover.expect("the user is told");
+        assert!(leftover.contains(&worktree.path), "{leftover}");
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(path.join("stuck/file").exists());
+        let repo_id = stable_id(&worktree.repo_path);
+        assert_eq!(names(&manager.worktrees(&repo_id)), ["default"]);
+        assert_eq!(names(&manager.refresh_worktrees(&repo_id)), ["default"]);
+
+        // One that could not be removed at all is still there, and kept.
+        let locked = manager.create_worktree(&repo_id, "locked", None, false).unwrap().worktree;
+        sh(Path::new(&locked.path), "git worktree lock .");
+        let kept = manager.archive_worktree_deleting_branch(
+            &locked.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert!(matches!(kept, Err(NotArchived::Failed(_))), "{kept:?}");
+        assert_eq!(names(&manager.worktrees(&repo_id)), ["default", "locked"]);
+    }
+
+    #[test]
+    fn a_jj_worktree_that_is_the_pull_request_is_archived_unless_more_turns_up() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo one > file.txt && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        // Larger than Jujutsu takes in by itself, so no commit has it.
+        let script = "head -c 2000000 /dev/zero > large.bin";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, script);
+        let path = Path::new(&worktree.path);
+        std::fs::write(path.join("work.txt"), "in the pull request\n").unwrap();
+        assert!(manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let in_the_pull_request = UnsavedWork::KeepIf(Box::new(|_| None));
+
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &in_the_pull_request,
+            ArchiveScript::Run,
+        );
+        let late = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true };
+        assert_eq!(kept, Err(late));
+        assert!(path.join("large.bin").exists());
+        // It is found before the next attempt as well.
+        let would_lose = |manager: &WorktreeManager| {
+            let target = manager.sidebar_target(&worktree.path).unwrap();
+            target.work_to_lose(&(Box::new(|_: &Path| None) as WouldLose)).unwrap()
+        };
+        assert_eq!(would_lose(&manager), Some(UNCOMMITTED_CHANGES));
+
+        manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
+        std::fs::remove_file(path.join("large.bin")).unwrap();
+        assert_eq!(would_lose(&manager), None);
+        sh(path, "jj --quiet bookmark create topic -r @");
+        let topic = manager.deletable_branch(&worktree.path).unwrap();
+        // An edit makes the bookmark's commit anew, but does not move it.
+        std::fs::write(path.join("work.txt"), "edited\n").unwrap();
+        let archived = manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                Some(&topic),
+                &in_the_pull_request,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!jj_local_bookmarks(&repo_path).contains(&"topic".to_owned()));
+        assert!(!path.exists());
+    }
+
+    /// Why a worktree is kept that holds the one at `inner`.
+    fn holds_another(worktree: &Worktree, inner: &str) -> NotArchived {
+        NotArchived::HoldsOthers(format!(
+            "Kept {}: it holds other worktrees ({inner:?}).",
+            worktree.name
+        ))
+    }
+
+    #[test]
+    fn a_worktree_made_inside_while_the_archive_script_runs_is_not_deleted_with_it() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        std::fs::write(repo_path.join(".gitignore"), ".claude/\n").unwrap();
+        sh(&repo_path, "git add .gitignore && git commit -q -m ignore");
+        let script = "git worktree add -q .claude/worktrees/child \
+                      && echo work > .claude/worktrees/child/work.txt";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, script);
+        let path = Path::new(&worktree.path);
+        let work = path.join(".claude/worktrees/child/work.txt");
+        let kept = holds_another(&worktree, ".claude/worktrees/child");
+        let (run, skip) = (ArchiveScript::Run, ArchiveScript::Skip);
+        let done = manager.deletable_branch(&worktree.path).unwrap();
+
+        // Git says nothing of it: it is in a folder that is ignored.
+        let mut archive = |work: &UnsavedWork, script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, Some(&done), work, script)
+        };
+        assert_eq!(archive(&UnsavedWork::Keep, run), Err(kept.clone()));
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "work\n");
+        // Agreeing to lose changes is not agreeing to lose a worktree.
+        let mut archive = |work: &UnsavedWork, script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, Some(&done), work, script)
+        };
+        assert_eq!(
+            archive(&UnsavedWork::Discard { changes: true, submodules: true }, skip),
+            Err(kept.clone())
+        );
+        let nothing_lost = UnsavedWork::KeepIf(Box::new(|_| None));
+        assert_eq!(archive(&nothing_lost, skip), Err(kept.clone()));
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        let checked = manager.prepare_archive_worktree_checked(&worktree.id, &identity, skip);
+        assert_eq!(checked, Err(kept.clone()));
+        let checked = manager.commit_archive_worktree_checked(
+            &worktree.id,
+            None,
+            true,
+            true,
+            &identity,
+            true,
+        );
+        assert_eq!(checked, Err(kept));
+        assert!(work.exists());
+        assert_eq!(manager.deletable_branch(&worktree.path), Some(done));
+
+        // Git still lists one whose folder is gone. Nothing of it can be lost.
+        std::fs::remove_dir_all(path.join(".claude/worktrees/child")).unwrap();
+        manager
+            .archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, skip)
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_worktree_made_inside_is_named_and_not_taken_for_changes() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let library = git_repo(&fixture.root, "library");
+        // Not ignored, so `git status` calls the folder it is in untracked. Its
+        // name has a line break in it, which is not to be one in what is said.
+        let script = format!(
+            "git -C '{}' worktree add -q --detach \"$PWD/deps/library\n2\"",
+            library.display()
+        );
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, &script);
+        manager.add_repo(library.to_str().unwrap()).unwrap();
+
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        let NotArchived::HoldsOthers(why) = kept.unwrap_err() else {
+            panic!("it is not taken for changes");
+        };
+        assert_eq!(why, r#"Kept done: it holds other worktrees ("deps/library\n2")."#);
+        assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
+        // One that fails, as this one does now that the folder is there, is not
+        // taken for one that ran, whatever it says.
+        let says = "echo Kept done: it holds other worktrees; exit 1";
+        let settings = RepoSettings { archive_script: says.into(), ..Default::default() };
+        manager.save_repo_settings(&worktree.repo_path, &settings).unwrap();
+        let identity =
+            crate::fan_out::WorktreeIdentity::capture(Path::new(&worktree.path)).unwrap();
+        let failed =
+            manager.prepare_archive_worktree_checked(&worktree.id, &identity, ArchiveScript::Run);
+        assert!(matches!(failed, Err(NotArchived::Failed(_))), "{failed:?}");
+
+        manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
+        let kept = manager.archive_worktree(&worktree.id, false).unwrap_err();
+        assert_eq!(kept.0, why);
+        assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
+        // Not told from one named "done" if it were shown as it is.
+        let spaced = Worktree { name: "done ".into(), ..worktree };
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&spaced) else {
+            panic!("it is still there");
+        };
+        assert!(why.starts_with(r#"Kept "done ": it holds"#), "{why}");
+        // A folder can be named like an address with a sign-in in it.
+        let add = r"git worktree add -q --detach";
+        let folder = r"https:\/\/user:example-password@host/child";
+        sh(&library, &format!("{add} '{}/{folder}'", spaced.path));
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&spaced) else {
+            panic!("both are there");
+        };
+        assert!(why.contains("@host/child") && !why.contains("example-password"), "{why}");
+
+        // The address scheme can start in the outer worktree's own path.
+        let outer = fixture.root.join("https:/forge.test/project");
+        sh(&repo_path, &format!("git worktree add -q --detach '{}'", outer.display()));
+        let nested = outer.join("deps/library?token=demo");
+        sh(&library, &format!("git worktree add -q --detach '{}'", nested.display()));
+        let outer_wt = Worktree {
+            path: outer.to_string_lossy().into_owned(),
+            name: "project".into(),
+            ..spaced
+        };
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&outer_wt)
+        else {
+            panic!("nested worktree under scheme-prefixed outer path is there");
+        };
+        assert!(why.contains("deps/library?…") && !why.contains("demo"), "{why}");
+    }
+
+    #[test]
+    fn a_jj_workspace_made_inside_while_the_archive_script_runs_is_not_deleted_with_it() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo .claude/ > .gitignore && jj --quiet describe -m first && jj --quiet new",
+        );
+        if !jj_records_roots(&repo_path) {
+            eprintln!("skipped: jj is too old to say where workspaces are");
+            return;
+        }
+        let script = "mkdir -p .claude/worktrees \
+                      && jj --quiet workspace add .claude/worktrees/child --name child \
+                      && echo work > .claude/worktrees/child/work.txt";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, script);
+        let path = Path::new(&worktree.path);
+        let mut archive = |script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, script)
+        };
+
+        let kept = Err(holds_another(&worktree, ".claude/worktrees/child"));
+        assert_eq!(archive(ArchiveScript::Run), kept);
+        assert!(path.join(".claude/worktrees/child/work.txt").exists());
+
+        // Jujutsu no longer knows of it, so it is a folder that is ignored.
+        sh(&repo_path, "jj --quiet workspace forget child");
+        archive(ArchiveScript::Skip).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1985,16 +3875,40 @@ mod tests {
         let repo_path = repo_path.to_str().unwrap();
         let mut manager = fixture.manager();
         let repo = manager.add_repo(repo_path).unwrap();
-        let settings =
-            RepoSettings { prepare_script: "echo broken >&2; exit 7".into(), ..Default::default() };
+        let script = "echo broken: https://build:s3cret@forge.test/app.git >&2; exit 7";
+        let settings = RepoSettings { prepare_script: script.into(), ..Default::default() };
         manager.save_repo_settings(repo_path, &settings).unwrap();
 
         let created = manager.create_worktree(&repo.id, "w", None, false).unwrap();
+        // Agents are told too, so not of a sign-in it named.
         assert_eq!(
             created.prepare_error.as_deref(),
-            Some("Prepare script failed (exit 7):\nbroken")
+            Some("Prepare script failed (exit 7):\nbroken: https://…@forge.test/app.git")
         );
         assert!(Path::new(&created.worktree.path).exists());
+
+        // One it wrote partly to stderr and partly to stdout, or as JSON has it.
+        let script = r#"printf 'no https://build:' >&2; echo s3cret@forge.test/app.git
+            printf '%s\n' '{"a\/b":1}' '{"url":"https:\/\/build:s3cret@forge.test\/app.git"}' >&2
+            exit 7"#;
+        let failed = script_failure("Archive", &run_script(script, &fixture.root));
+        assert_eq!(
+            failed,
+            "Archive script failed (exit 7):\nno https://…@forge.test/app.git\n\
+             {\"a\\/b\":1}\n{\"url\":\"https://…@forge.test/app.git\"}"
+        );
+        // What is not an address stays as it is, and so does one with nothing to hide.
+        for (said, shown) in [
+            (r"'s/a\/b/c/' for https:\/\/me:x@a.test\/b", r"'s/a\/b/c/' for https://…@a.test/b"),
+            (r"'s/a\/b/c/' for https:\/\/a.test\/b", r"'s/a\/b/c/' for https:\/\/a.test\/b"),
+            (r"https:\\/\\/me:x@a.test", "https://…@a.test"),
+            // As on a host, nor is its query shown, or what looks like a token in it.
+            ("no https://a.test/b?access_token=s3cret", "no https://a.test/b?…"),
+            (r"no https:\/\/a.test\/b?access_token=s3cret", "no https://a.test/b?…"),
+            ("no https://a.test/a1b2c3d4e5f6a7b8c9d0/b", "no https://a.test/…/b"),
+        ] {
+            assert_eq!(without_secrets_in_output(said), shown);
+        }
     }
 
     #[test]
@@ -2012,6 +3926,34 @@ mod tests {
         assert_eq!(changes[0].0, repo.id);
         assert_eq!(names(&changes[0].1), ["default", "elsewhere"]);
         assert!(manager.check_for_worktree_changes().is_empty());
+    }
+
+    #[test]
+    fn what_was_put_in_a_worktrees_place_is_not_taken_for_it() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let add = |name: &str| {
+            let path = fixture.root.join(name);
+            sh(&repo_path, &format!("git worktree add -q -b {name} '{}'", path.display()));
+            path
+        };
+        let (path, sibling) = (add("one"), add("two"));
+        let is_there = || manager.is_worktree_at(&repo.id, path.to_str().unwrap());
+        assert!(is_there());
+
+        std::fs::rename(&path, fixture.root.join("moved")).unwrap();
+        assert!(!is_there(), "nothing is there");
+        std::os::unix::fs::symlink(&sibling, &path).unwrap();
+        assert!(!is_there(), "a link to another worktree");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!is_there(), "a plain folder");
+        std::fs::remove_dir(&path).unwrap();
+        let another = git_repo(&fixture.root, "another");
+        std::fs::rename(another, &path).unwrap();
+        assert!(!is_there(), "another repository");
     }
 
     #[test]
@@ -2033,48 +3975,13 @@ mod tests {
     }
 
     #[test]
-    fn github_links_and_cloning() {
+    fn github_links() {
         let fixture = Fixture::new();
-        let upstream = git_repo(&fixture.root, "upstream");
+        git_repo(&fixture.root, "upstream");
+        let target = fixture.root.join("app");
+        sh(&fixture.root, "git clone -q upstream app");
         let mut manager = fixture.manager();
-
-        let target = fixture.root.join("clones/app");
-        let repo = manager
-            .clone_repo(VcsType::Git, upstream.to_str().unwrap(), target.to_str().unwrap(), false)
-            .unwrap();
-        assert_eq!(repo.path, target.to_str().unwrap());
-        let again = manager.clone_repo(
-            VcsType::Git,
-            upstream.to_str().unwrap(),
-            target.to_str().unwrap(),
-            false,
-        );
-        assert!(again.unwrap_err().0.starts_with("Path already exists"));
-        let missing = fixture.root.join("clones/missing");
-        let failed =
-            manager.clone_repo(VcsType::Git, "/no/such/repo", missing.to_str().unwrap(), false);
-        assert!(failed.unwrap_err().0.starts_with("Clone failed (exit "));
-        assert!(!missing.exists());
-        // Nothing of ours is left beside it either.
-        let leftovers = std::fs::read_dir(missing.parent().unwrap())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tempest-clone-"))
-            .count();
-        assert_eq!(leftovers, 0);
-        // A place said in part, or by way of `..`, is refused before
-        // anything is made or removed: what is there stays.
-        let kept = missing.parent().unwrap().join("kept");
-        std::fs::create_dir_all(&kept).unwrap();
-        std::fs::write(kept.join("file"), "mine").unwrap();
-        for place in ["relative/copy".to_owned(), format!("{}/x/..", kept.display())] {
-            let refused = manager.clone_repo(VcsType::Git, "/no/such/repo", &place, false);
-            assert!(refused.unwrap_err().0.starts_with("Give the whole path"), "{place}");
-        }
-        let refused =
-            manager.clone_repo(VcsType::Git, "--upload-pack=x", missing.to_str().unwrap(), false);
-        assert_eq!(refused.unwrap_err().0, "That is not a repository's address");
-        assert_eq!(std::fs::read_to_string(kept.join("file")).unwrap(), "mine");
+        let repo = manager.add_repo(target.to_str().unwrap()).unwrap();
 
         sh(&target, "git remote set-url origin git@github.com:Owner/App.git");
         assert_eq!(manager.remote_repos(&repo.path), ["Owner/App"]);
@@ -2143,10 +4050,7 @@ mod tests {
             Path::new(&ws_delete.worktree.path),
             "echo work > work.txt && git add . && git commit -q -m unmerged",
         );
-        assert_eq!(
-            manager.deletable_branch(&ws_delete.worktree.path).as_deref(),
-            Some("delete-me")
-        );
+        assert_eq!(deletable(&manager, &ws_delete.worktree).as_deref(), Some("delete-me"));
         let archived = manager.archive_worktree(&ws_delete.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(!Path::new(&ws_delete.worktree.path).exists());
@@ -2180,9 +4084,15 @@ mod tests {
         // preserves both branches and reports why the confirmed one was kept.
         let ws_switched =
             manager.create_worktree(&repo.id, "switch-ws", Some("branch-a"), false).unwrap();
+        let branch_a = manager.deletable_branch(&ws_switched.worktree.path).unwrap();
         sh(Path::new(&ws_switched.worktree.path), "git checkout -q -b branch-b");
         let archived = manager
-            .archive_worktree_deleting_branch(&ws_switched.worktree.id, Some("branch-a"))
+            .archive_worktree_deleting_branch(
+                &ws_switched.worktree.id,
+                Some(&branch_a),
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
             .unwrap();
         assert!(!Path::new(&ws_switched.worktree.path).exists());
         assert!(git_branch_exists(&repo_path, "branch-a"), "confirmed branch was kept");
@@ -2231,6 +4141,29 @@ mod tests {
     }
 
     #[test]
+    fn jj_worktree_starts_from_unpushed_commits_and_copies_ignored_files() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        // Nothing here is immutable, as in a repository with unpushed commits.
+        sh(
+            &repo_path,
+            "jj --quiet git init . && printf '.env\\n' > .gitignore && printf '.env\\n' > .worktreeinclude && echo one > file.txt && jj --quiet describe -m unpushed && jj --quiet new && echo TOKEN=hello > .env",
+        );
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        let created = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+        assert!(Path::new(&created.worktree.path).join("file.txt").exists());
+        let report = created.include_report.as_ref().expect("include report present");
+        assert_eq!(report.copied, [".env"], "{report:?}");
+    }
+
+    #[test]
     fn archiving_jj_worktree_forgets_bookmark_when_requested() {
         if !has("jj") {
             eprintln!("skipped: jj is not installed");
@@ -2255,7 +4188,7 @@ mod tests {
         // Worktree with a bookmark: forgotten when requested, kept when not.
         let forget_ws = manager.create_worktree(&repo.id, "forget-me", None, false).unwrap();
         sh(Path::new(&forget_ws.worktree.path), "jj --quiet bookmark create topic-a -r @");
-        assert_eq!(manager.deletable_branch(&forget_ws.worktree.path).as_deref(), Some("topic-a"));
+        assert_eq!(deletable(&manager, &forget_ws.worktree).as_deref(), Some("topic-a"));
         let archived = manager.archive_worktree(&forget_ws.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(!jj_local_bookmarks(&repo_path).contains(&"topic-a".to_owned()));
@@ -2381,15 +4314,27 @@ mod tests {
         );
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&created.worktree.path), Some(&detail.to_linked()));
+        assert!(created.linked_at.is_some());
 
         // Renaming moves the issue link with the worktree.
         let renamed = manager.rename_worktree(&created.worktree.id, "issue-42-renamed").unwrap();
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&created.worktree.path), None);
         assert_eq!(links.get(&renamed.new_path), Some(&detail.to_linked()));
+        assert_eq!(renamed.moved_issue_link, Some(detail.to_linked()));
+        assert!(renamed.link_moved_at > created.linked_at);
 
-        // Archiving removes the issue link.
-        manager.archive_worktree(&renamed.worktree.id, true).unwrap();
+        // Archiving removes the issue link, and tells when: before the branch is
+        // deleted, which takes a while here.
+        let hook = repo_path.join(".git/hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\n[ \"$1\" != prepared ] || ! grep -q refs/heads/ || sleep 0.2\n";
+        std::fs::write(&hook, script).unwrap();
+        sh(&repo_path, "chmod +x .git/hooks/reference-transaction");
+        let archived = manager.archive_worktree(&renamed.worktree.id, true).unwrap();
+        let since = archived.unlinked_at.expect("it has no link any more").elapsed();
+        assert!(since >= std::time::Duration::from_millis(200), "{since:?}");
+        std::fs::remove_file(&hook).unwrap();
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&renamed.new_path), None);
 
@@ -2405,12 +4350,14 @@ mod tests {
             "rename must surface issue-link persistence failure: {:?}",
             renamed2.issue_link_error
         );
+        assert_eq!(renamed2.link_moved_at, None);
         let archived2 = manager.archive_worktree(&renamed2.worktree.id, true).unwrap();
         assert!(
             archived2.issue_link_error.as_deref().is_some_and(|e| e.contains("corrupt")),
             "archive must surface issue-link persistence failure: {:?}",
             archived2.issue_link_error
         );
+        assert_eq!(archived2.unlinked_at, None);
     }
 
     fn git_rev_parse(repo: &Path, rev: &str) -> String {
@@ -2468,6 +4415,28 @@ mod tests {
             manager.branch_name(&created.worktree.path).as_deref(),
             Some("issue-17-fix-bookmark-order")
         );
+    }
+
+    #[test]
+    fn a_repository_is_known_by_the_address_git_fetches_from() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let repo = repo_path.display().to_string();
+        let manager = fixture.manager();
+        assert_eq!(manager.origin_url(&repo), None);
+        sh(&repo_path, "git remote add origin git@a.test:team/app.git");
+        sh(&repo_path, "git remote set-url --add origin git@b.test:mirror/app.git");
+        assert_eq!(manager.origin_url(&repo).as_deref(), Some("git@a.test:team/app.git"));
+
+        // That git could not tell is not the same as having none.
+        assert_eq!(manager.read_origin_url(&repo), Ok(manager.origin_url(&repo)));
+        let config = repo_path.join(".git/config");
+        let good = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{good}[remote")).unwrap();
+        let error = manager.read_origin_url(&repo).unwrap_err();
+        assert!(error.contains("bad config"), "{error}");
+        assert_eq!(manager.origin_url(&repo), None);
+        assert!(manager.read_origin_url("/nonexistent/app").is_err());
     }
 
     #[test]
@@ -2844,6 +4813,10 @@ mod tests {
             branch: "tempest/pr-99".to_owned(),
             start_point: head_oid.clone(),
             head_oid,
+            repo_slug: "owner/app".to_owned(),
+            number: 99,
+            title: "Preexisting PR".to_owned(),
+            state: Some(crate::pr::review::DetailState::Open),
             url: "https://github.com/owner/app/pull/99".to_owned(),
         };
         let pr_created = manager
@@ -2986,5 +4959,345 @@ mod tests {
         let reloaded = crate::config::RepoSettingsStore::load(&paths);
         assert_eq!(reloaded.get("/repo/a"), initial_a);
         assert_eq!(reloaded.get("/repo/b"), settings_b);
+    }
+
+    #[test]
+    fn pr_checkout_store_persists_migrates_cleans_and_fails_closed() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let head_oid = git_rev_parse(&repo_path, "HEAD");
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let review = crate::pr::review::ReviewBranch {
+            worktree_name: "pr-58-indicator".to_owned(),
+            branch: "tempest/pr-upstream-58".to_owned(),
+            start_point: head_oid.clone(),
+            head_oid: head_oid.clone(),
+            repo_slug: "org/upstream".to_owned(),
+            number: 58,
+            title: "Indicator".to_owned(),
+            state: None,
+            url: "https://github.com/org/upstream/pull/58".to_owned(),
+        };
+
+        let created = manager
+            .create_worktree_from_pr(
+                &repo.id,
+                Some("custom-review"),
+                &review,
+                CreateWorktreeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(review.state, None);
+        let store = PrCheckoutStore::load(&fixture.paths);
+        let link = store.get(&created.worktree.path).expect("PR checkout link persisted");
+        assert_eq!(link.repo_slug, "org/upstream");
+        assert_eq!(link.number, 58);
+        assert_eq!(link.url, "https://github.com/org/upstream/pull/58");
+        assert_eq!(link.branch.as_deref(), Some("tempest/pr-upstream-58"));
+        assert_eq!(link.head_oid, head_oid);
+
+        let renamed = manager.rename_worktree(&created.worktree.id, "renamed-review").unwrap();
+        let store = PrCheckoutStore::load(&fixture.paths);
+        assert_eq!(store.get(&created.worktree.path), None);
+        assert_eq!(
+            store.get(&renamed.worktree.path).map(|l| (l.repo_slug.as_str(), l.number)),
+            Some(("org/upstream", 58))
+        );
+
+        manager.archive_worktree(&renamed.worktree.id, false).unwrap();
+        let store = PrCheckoutStore::load(&fixture.paths);
+        assert_eq!(store.get(&renamed.worktree.path), None);
+
+        // Corrupt JSON must fail closed on update instead of overwriting.
+        std::fs::write(fixture.paths.pr_checkouts_file(), "{corrupt").unwrap();
+        let err = PrCheckoutStore::update(&fixture.paths, |s| {
+            s.set(
+                "/wt/x",
+                PrCheckoutLink {
+                    repo_slug: "o/r".into(),
+                    number: 1,
+                    url: "https://github.com/o/r/pull/1".into(),
+                    branch: Some("tempest/pr-1".into()),
+                    head_oid: "0123456789abcdef0123".into(),
+                },
+            );
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(fixture.paths.pr_checkouts_file()).unwrap(), "{corrupt");
+    }
+
+    #[test]
+    fn all_repo_worktree_paths_includes_offline_git_worktrees() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let created = manager.create_worktree(&repo.id, "offline-wt", None, false).unwrap();
+        let offline_path = created.worktree.path.clone();
+
+        // Simulate an unmounted/offline volume where the linked worktree
+        // directory disappears without running `git worktree prune`.
+        std::fs::remove_dir_all(&offline_path).unwrap();
+        let listed = manager.refresh_worktrees(&repo.id);
+        assert!(
+            !listed.iter().any(|wt| wt.path == offline_path),
+            "missing worktree should be omitted from active worktree list"
+        );
+
+        let all_paths = manager.all_repo_worktree_paths(&repo.id);
+        assert!(
+            all_paths.contains(&offline_path),
+            "all_repo_worktree_paths should still include offline linked worktree: {all_paths:?}"
+        );
+    }
+
+    #[test]
+    fn a_worktree_whose_path_is_not_utf8_does_not_pass_for_another() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        // A Mac's disk takes no such name, so a stand-in for git lists them:
+        // byte FF, then the character that is put in place of such a byte, and
+        // the same for two whose folders are missing.
+        let real = fixture.root.join("wt-\u{fffd}");
+        std::fs::create_dir(&real).unwrap();
+        let git = fixture.root.join("listing-git");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' worktree list '*) ;; *) exec git \"$@\" ;; esac\n\
+             printf 'worktree %s\\0\\0' '{app}'\n\
+             printf 'worktree {root}/wt-\\377\\0\\0worktree {root}/wt-\\357\\277\\275\\0\\0'\n\
+             printf 'worktree {root}/off-\\377\\0\\0worktree {root}/off\\0\\0'\n",
+            app = repo_path.display(),
+            root = fixture.root.display(),
+        );
+        std::fs::write(&git, script).unwrap();
+        std::fs::set_permissions(&git, PermissionsExt::from_mode(0o755)).unwrap();
+        let config = json!({ "worktreeRoot": fixture.root.join("worktrees"), "gitPath": git });
+        std::fs::write(fixture.paths.config_file(), config.to_string()).unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let listed: Vec<String> =
+            manager.worktrees(&repo.id).into_iter().map(|worktree| worktree.path).collect();
+        let [app, real, off] = [repo_path, real, fixture.root.join("off")]
+            .map(|path| path.to_str().unwrap().to_owned());
+        assert_eq!(listed, [app.clone(), real.clone()]);
+        assert_eq!(manager.all_repo_worktree_paths(&repo.id), [app, real, off]);
+    }
+
+    #[test]
+    fn a_bookmark_is_looked_for_on_the_remote_a_host_would_clone() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo = git_repo(&fixture.root, "app");
+        sh(&repo, "jj --quiet git init --colocate .");
+        let tools = crate::pr::Tools::new(&AppConfig::default(), &resolver());
+        let start = |bookmark: &str| {
+            let start = StartOnHost::of_bookmark(&tools, repo.to_str().unwrap(), bookmark);
+            (start.branch, start.is_on_remote, start.is_pushed)
+        };
+        let of =
+            |branch: &str, on_remote: bool, pushed: bool| (branch.to_owned(), on_remote, pushed);
+        assert_eq!(start("topic"), of("topic", false, false), "no remote");
+        // The only remote, whatever it is called.
+        sh(&repo, "git remote add upstream git@a.test:team/app.git");
+        sh(&repo, "git update-ref refs/remotes/upstream/topic HEAD");
+        assert_eq!(start("topic"), of("topic", true, true), "only the remote has it");
+        assert_eq!(start("topic@upstream"), of("topic", true, true));
+        assert_eq!(start("mine"), of("mine", false, false));
+
+        // It is here too, and then gets a commit in another workspace, which
+        // git's own branch does not follow.
+        sh(&repo, "jj --quiet bookmark set topic -r 'topic@upstream'");
+        assert_eq!(start("topic"), of("topic", true, true));
+        sh(&repo, "jj --quiet workspace add ../elsewhere");
+        let elsewhere = repo.parent().unwrap().join("elsewhere");
+        let user = "--config=user.name=t --config=user.email=t@example.com";
+        sh(&elsewhere, &format!("jj --quiet {user} new topic -m more"));
+        sh(&elsewhere, &format!("jj --quiet {user} bookmark set topic -r @"));
+        assert_eq!(start("topic"), of("topic", true, false), "it has more here");
+        assert_eq!(start("topic@upstream"), of("topic", true, true), "what was pushed is meant");
+
+        // One of a remote that hosts do not clone.
+        sh(&repo, "git remote add origin git@a.test:me/app.git");
+        assert_eq!(start("topic@upstream"), of("topic@upstream", false, false));
+        assert_eq!(start("topic"), of("topic", false, false));
+    }
+
+    #[test]
+    fn add_repo_on_jj_repo_includes_default_worktree() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let mut manager = fixture.manager();
+
+        for (dir_name, init_cmd) in [
+            ("jj-colocated", "jj --quiet git init --colocate ."),
+            ("jj-noncolocated", "jj --quiet git init --no-colocate ."),
+        ] {
+            let repo_dir = fixture.root.join(dir_name);
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            sh(&repo_dir, init_cmd);
+
+            let repo_path = repo_dir.to_str().unwrap();
+            let repo = manager.add_repo(repo_path).unwrap();
+            assert_eq!(repo.vcs_type, VcsType::Jj);
+            // Only one that git can read has a remote for a host to clone.
+            let colocated = dir_name == "jj-colocated";
+            assert_eq!(repo.can_have_host_worktrees(), colocated, "{dir_name}");
+            sh(&repo_dir, "jj --quiet git remote add origin git@a.test:team/app.git");
+            assert_eq!(manager.origin_url(repo_path).is_some(), colocated, "{dir_name}");
+
+            let initial = manager.worktrees(&repo.id);
+            let initial_summary: Vec<(&str, &str)> =
+                initial.iter().map(|w| (w.name.as_str(), w.path.as_str())).collect();
+            assert_eq!(
+                initial_summary,
+                [("default", repo_path)],
+                "{dir_name}: newly added jj repository must include its default worktree"
+            );
+
+            let created = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+            assert!(Path::new(&created.worktree.path).join(".jj").exists(), "{dir_name}");
+            let refreshed = manager.refresh_worktrees(&repo.id);
+            let names: Vec<&str> = refreshed.iter().map(|w| w.name.as_str()).collect();
+            assert!(
+                names.contains(&"default") && names.contains(&created.worktree.name.as_str()),
+                "{dir_name}: refreshed jj worktrees should include both default and new workspace: {names:?}"
+            );
+
+            // Turned on or off since it was added.
+            let turn = if colocated { "disable" } else { "enable" };
+            sh(&repo_dir, &format!("jj --quiet git colocation {turn}"));
+            manager.refresh_worktrees(&repo.id);
+            assert_eq!(manager.repos().last().unwrap().can_have_host_worktrees(), !colocated);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_worktree_exclusive_stops_earlier_cut_off_script_before_rerunning() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("config"));
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let started = dir.path().join("started");
+        let after = dir.path().join("after");
+
+        // Start a long-running prepare script on another thread (simulating a
+        // script that kept running after Tempest quit).
+        let paths_bg = paths.clone();
+        let wt_bg = wt.clone();
+        let started_bg = started.clone();
+        let after_bg = after.clone();
+        let first = std::thread::spawn(move || {
+            let script = format!(
+                "touch '{}' && sleep 60 && touch '{}'",
+                started_bg.display(),
+                after_bg.display()
+            );
+            prepare_worktree_exclusive(&paths_bg, &script, &wt_bg)
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "first script never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // A second prepare call stops the earlier process group before running.
+        let ran = dir.path().join("second-ran");
+        let res = prepare_worktree_exclusive(&paths, &format!("touch '{}'", ran.display()), &wt);
+        assert_eq!(res, Ok(None));
+        assert!(ran.exists(), "second script ran after stopping the first");
+        let first_res = first.join().unwrap();
+        assert!(first_res.is_ok());
+        assert!(!after.exists(), "first script was stopped before finishing sleep 60");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_worktree_exclusive_does_not_signal_reused_unrelated_process_group() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("config"));
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        // Spawn an unrelated process in its own process group (does NOT hold the lock).
+        let mut unrelated = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let unrelated_pgid = unrelated.id();
+
+        // Hold the worktree prepare lock ourselves (simulating a detached
+        // descendant in another process group), while recording the unrelated
+        // PGID in the lock file (simulating PGID reuse after the original group exited).
+        let locks_dir = paths.root().join("linear-prepare-locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let key = hex::encode(Sha256::digest(wt.to_string_lossy().as_bytes()));
+        let lock_path = locks_dir.join(format!("{key}.lock"));
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        write!(held, "{unrelated_pgid}").unwrap();
+        held.flush().unwrap();
+
+        let err = prepare_worktree_exclusive(&paths, "true", &wt).unwrap_err();
+        assert!(err.contains("could not be stopped"), "{err}");
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process group must not be signalled"
+        );
+
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_jj_bookmark_redacts_credentials_from_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_jj = dir.path().join("fake-jj");
+        std::fs::write(
+            &fake_jj,
+            "#!/bin/sh\necho 'cannot open https://alice:sample-password@git.example/repo' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let warning = create_jj_bookmark(
+            Some(fake_jj.to_string_lossy().into_owned()),
+            PathResolver::with_search_path(""),
+            dir.path(),
+            "tem-142",
+        )
+        .expect("non-zero exit produces a warning");
+        assert!(!warning.contains("sample-password"), "credential leaked in warning: {warning}");
+        assert!(warning.contains("git.example/repo"), "useful context kept: {warning}");
     }
 }

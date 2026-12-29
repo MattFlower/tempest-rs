@@ -16,6 +16,7 @@
 //! worktrees made back to back therefore see each other.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -196,10 +197,28 @@ pub fn local_load() -> Option<MachineLoad> {
 }
 
 /// Prints a machine's `uptime` line and, on a line of its own, how many
-/// cores it has. POSIX `sh`; works on Linux and macOS.
-pub const LOAD_SCRIPT: &str = "\
+/// cores it has. POSIX `sh`; works on Linux, macOS and in Git for Windows.
+///
+/// Windows has no load average: how many of its processors were kept busy over
+/// one second stands in for it. What waits for one is not counted there, so
+/// when next to none is idle, one more than there are is said: a machine with
+/// nothing to spare is over the usual limit of one for each.
+pub const LOAD_SCRIPT: &str = r#"case $(uname -s) in
+MINGW*|MSYS*|CYGWIN*)
+  { head -n 1 /proc/stat; sleep 1; head -n 1 /proc/stat; } |
+    awk -v cores="$NUMBER_OF_PROCESSORS" '
+      { was_busy = busy; was = all; busy = $2 + $3 + $4; all = busy + $5 }
+      END {
+        if (NR < 2 || all <= was) exit 1
+        share = (busy - was_busy) / (all - was)
+        load = share * cores
+        if (share > 0.95) load = cores + 1
+        printf "load average: %.2f\n%d\n", load, cores
+      }'
+  exit ;;
+esac
 LC_ALL=C uptime
-getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo 1";
+getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo 1"#;
 
 /// Read what [`LOAD_SCRIPT`] printed. Agents are not counted.
 pub fn parse_load(text: &str) -> Option<MachineLoad> {
@@ -228,12 +247,40 @@ pub struct Candidate {
     pub limits: Limits,
 }
 
+/// Why a new worktree stays on this Mac though the Mac is busy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusyHere {
+    /// Why this Mac counts as busy.
+    pub because: String,
+    /// The hosts that take work but whose load could not be read. They may
+    /// well have room; the other hosts have none.
+    pub unread: Vec<String>,
+    /// Why there may be hosts that were not measured, if there may be. Whoever
+    /// asked which there are says so: [`choose`] is only given those found.
+    pub unlisted: Option<&'static str>,
+}
+
+impl BusyHere {
+    /// What is wrong with the hosts, to follow "no host that …".
+    pub fn no_room(&self) -> String {
+        let unread = self.unread.split_last().map(|(last, others)| match others {
+            [] => format!("the load of {last} could not be read"),
+            others => format!("the load of {} and {last} could not be read", others.join(", ")),
+        });
+        let why: Vec<String> = unread.into_iter().chain(self.unlisted.map(str::to_owned)).collect();
+        if why.is_empty() {
+            return "has room".to_owned();
+        }
+        format!("is known to have room ({})", why.join(", and "))
+    }
+}
+
 /// Where a new worktree should be made.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Placement {
-    /// On this Mac. `busy` says why it would rather not have been, when
-    /// it is busy and no host could take the work.
-    Here { busy: Option<String> },
+    /// On this Mac. `busy` is there when it would rather not have been: it
+    /// is busy, and no host is known to have room.
+    Here { busy: Option<BusyHere> },
     /// On a host. `because` says why this Mac was passed over; none when
     /// the host was asked for by name.
     Host { machine: String, because: Option<String> },
@@ -257,7 +304,19 @@ pub fn choose(
     let Some(because) = local.and_then(|load| load.busy_reason(local_limits)) else {
         return Placement::Here { busy: None };
     };
-    let free = candidates
+    match roomiest(candidates) {
+        Some(machine) => Placement::Host { machine: machine.to_owned(), because: Some(because) },
+        None => {
+            let unread = candidates.iter().filter(|candidate| candidate.load.is_none());
+            let unread = unread.map(|candidate| candidate.machine.clone()).collect();
+            Placement::Here { busy: Some(BusyHere { because, unread, unlisted: None }) }
+        }
+    }
+}
+
+/// The host with the most room, of those that are not busy.
+fn roomiest(candidates: &[Candidate]) -> Option<&str> {
+    candidates
         .iter()
         .filter_map(|candidate| Some((candidate, candidate.load?)))
         .filter(|(candidate, load)| load.busy_reason(&candidate.limits).is_none())
@@ -266,13 +325,8 @@ pub fn choose(
                 .total_cmp(&b.utilization(&b_host.limits))
                 .then(a.committed_live().cmp(&b.committed_live()))
                 .then(a_host.machine.cmp(&b_host.machine))
-        });
-    match free {
-        Some((candidate, _)) => {
-            Placement::Host { machine: candidate.machine.clone(), because: Some(because) }
-        }
-        None => Placement::Here { busy: Some(because) },
-    }
+        })
+        .map(|(candidate, _)| candidate.machine.as_str())
 }
 
 // --- Reservations ---
@@ -283,6 +337,8 @@ pub const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 
 const RESERVATIONS_FILE: &str = "placement-reservations.json";
 const RESERVATIONS_LOCK: &str = ".placement-reservations.lock";
+/// How often letting a reservation go is tried again while the lock is held.
+const RELEASE_RETRY: Duration = Duration::from_millis(100);
 const MAX_RESERVATIONS_BYTES: usize = 1024 * 1024;
 
 /// One placement not yet seen through.
@@ -386,16 +442,12 @@ fn decide(counted: &Snapshot, want: &Want) -> Placement {
     }
 }
 
-/// The snapshot with the reservations now on file counted, for showing.
+/// The snapshot with the reservations now on file counted, for showing. Not
+/// to be decided on: [`place`] and the like count them themselves.
 pub fn counted(paths: &Paths, snapshot: &Snapshot) -> Snapshot {
     let mut ledger = load_ledger(paths);
     prune(&mut ledger, &snapshot.occupied, crate::time::now_ms());
     with_reservations(snapshot, &ledger)
-}
-
-/// What [`place`] would choose now, without reserving anything.
-pub fn preview(paths: &Paths, snapshot: &Snapshot) -> Placement {
-    decide(&counted(paths, snapshot), &Want::Auto)
 }
 
 /// A placement, and the reservation that holds its machine's room.
@@ -411,13 +463,45 @@ pub struct Placed {
 /// processes have made, and write this one down before anyone else
 /// chooses. Blocks briefly on a lock: keep it off the main thread.
 pub fn place(paths: &Paths, snapshot: &Snapshot, want: &Want) -> Placed {
+    let decided = reserve(paths, snapshot, |counted| Some(decide(counted, want)));
+    decided.expect("a placement is always decided on")
+}
+
+/// Choose a host for work that this Mac cannot do, however busy this Mac
+/// is, and write it down as [`place`] does. None when every host in the
+/// snapshot is busy or could not be measured.
+pub fn place_on_host(paths: &Paths, snapshot: &Snapshot) -> Option<Placed> {
+    reserve(paths, snapshot, |counted| {
+        let machine = roomiest(&counted.hosts)?.to_owned();
+        Some(Placement::Host { machine, because: None })
+    })
+}
+
+/// Reserve room on this Mac if it is not busy, counting the reservations on
+/// file. Returns `None` without writing a reservation when this Mac is over
+/// its limits.
+pub fn place_here_if_free(paths: &Paths, snapshot: &Snapshot) -> Option<Placed> {
+    reserve(paths, snapshot, |counted| match decide(counted, &Want::Auto) {
+        here @ Placement::Here { busy: None } => Some(here),
+        _ => None,
+    })
+}
+
+/// Decide on `snapshot` with the reservations on file counted, and write
+/// down what was decided, if anything was.
+fn reserve(
+    paths: &Paths,
+    snapshot: &Snapshot,
+    decide: impl FnOnce(&Snapshot) -> Option<Placement>,
+) -> Option<Placed> {
     let Ok(_lock) = crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) else {
-        return Placed { placement: decide(&counted(paths, snapshot), want), reservation: None };
+        let placement = decide(&counted(paths, snapshot))?;
+        return Some(Placed { placement, reservation: None });
     };
     let now = crate::time::now_ms();
     let mut ledger = load_ledger(paths);
     prune(&mut ledger, &snapshot.occupied, now);
-    let placement = decide(&with_reservations(snapshot, &ledger), want);
+    let placement = decide(&with_reservations(snapshot, &ledger))?;
     let id = uuid::Uuid::new_v4().to_string();
     ledger.entries.push(Reservation {
         id: id.clone(),
@@ -426,7 +510,7 @@ pub fn place(paths: &Paths, snapshot: &Snapshot, want: &Want) -> Placed {
         at_ms: now,
     });
     let reservation = save_ledger(paths, &ledger).ok().map(|()| id);
-    Placed { placement, reservation }
+    Some(Placed { placement, reservation })
 }
 
 /// Name the worktree made for a reservation, so that it is let go once an
@@ -444,12 +528,55 @@ pub fn attach(paths: &Paths, reservation: &str, worktree: &str) {
 
 /// Let a reservation go: its worktree was not made after all.
 pub fn release(paths: &Paths, reservation: &str) {
-    let Ok(_lock) = crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) else {
-        return;
-    };
+    release_those(paths, &|entry| entry.id == reservation);
+}
+
+/// Let go what a worktree that was deleted still held, as one no agent was
+/// seen in does.
+pub fn release_worktree(paths: &Paths, worktree: &str) {
+    release_those(paths, &|entry| entry.worktree.as_deref() == Some(worktree));
+}
+
+/// Let go of the reservations that `let_go` picks. When another process holds the
+/// lock for longer than is waited here, a thread goes on trying, so that they
+/// are not counted until they run out. It ends with this process.
+fn release_those(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
+    match crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) {
+        Ok(_lock) => remove_entries(paths, let_go),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            // Which they are is settled now: by the time the lock is free, a
+            // worktree can have been made again where one was deleted, and its
+            // reservation is not to be let go.
+            let picked = load_ledger(paths).entries.into_iter().filter(let_go);
+            let ids: Vec<String> = picked.map(|entry| entry.id).collect();
+            if ids.is_empty() {
+                return;
+            }
+            let paths = paths.clone();
+            std::thread::spawn(move || {
+                // After that they have run out.
+                let until = Instant::now() + Duration::from_millis(RESERVATION_TTL_MS);
+                while Instant::now() < until {
+                    std::thread::sleep(RELEASE_RETRY);
+                    match crate::fan_out::try_acquire_private_lock(&paths, RESERVATIONS_LOCK) {
+                        Ok(_lock) => {
+                            return remove_entries(&paths, &|entry| ids.contains(&entry.id));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+        Err(_) => {}
+    }
+}
+
+/// Take entries out of the ledger, whose lock the caller holds.
+fn remove_entries(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
     let mut ledger = load_ledger(paths);
     let before = ledger.entries.len();
-    ledger.entries.retain(|entry| entry.id != reservation);
+    ledger.entries.retain(|entry| !let_go(entry));
     if ledger.entries.len() != before {
         let _ = save_ledger(paths, &ledger);
     }
@@ -592,14 +719,44 @@ mod tests {
                 because: Some("load 20.0 on 8 cores".into())
             }
         );
-        // Busy, and every host is busy or cannot be asked: here, saying so.
+        // Busy, and every host is busy or cannot be asked: here, saying so,
+        // and which could not be asked.
+        let stays = |because: &str, unread: &[&str]| Placement::Here {
+            busy: Some(BusyHere {
+                because: because.into(),
+                unread: unread.iter().map(|machine| (*machine).to_owned()).collect(),
+                unlisted: None,
+            }),
+        };
         assert_eq!(
             choose(Some(load(1.0, 8, 5)), &here, &hosts[2..]),
-            Placement::Here { busy: Some("5 agents working".into()) }
+            stays("5 agents working", &["silent"])
         );
         assert_eq!(
-            choose(Some(load(20.0, 8, 0)), &here, &[]),
-            Placement::Here { busy: Some("load 20.0 on 8 cores".into()) }
+            choose(Some(load(20.0, 8, 0)), &here, &hosts[2..3]),
+            stays("load 20.0 on 8 cores", &[])
+        );
+        assert_eq!(choose(Some(load(20.0, 8, 0)), &here, &[]), stays("load 20.0 on 8 cores", &[]));
+    }
+
+    #[test]
+    fn a_host_that_could_not_be_measured_is_not_said_to_be_full() {
+        let busy = |unread: &[&str], unlisted| {
+            let unread = unread.iter().map(|machine| (*machine).to_owned()).collect();
+            BusyHere { because: "5 agents working".into(), unread, unlisted }
+        };
+        let no_room = |unread: &[&str]| busy(unread, None).no_room();
+        assert_eq!(no_room(&[]), "has room");
+        assert_eq!(no_room(&["box"]), "is known to have room (the load of box could not be read)");
+        assert!(no_room(&["box", "vps"]).contains("the load of box and vps could"));
+        assert!(no_room(&["a", "b", "c"]).contains("the load of a, b and c could"));
+        assert_eq!(
+            busy(&[], Some("the hosts could not be listed")).no_room(),
+            "is known to have room (the hosts could not be listed)"
+        );
+        assert_eq!(
+            busy(&["box"], Some("not every host could be listed")).no_room(),
+            "is known to have room (the load of box could not be read, and not every host could be listed)"
         );
     }
 
@@ -676,6 +833,21 @@ mod tests {
     }
 
     #[test]
+    fn work_only_a_host_can_do_waits_for_room_there_however_free_this_mac_is() {
+        let (_dir, paths) = scratch_paths();
+        let mut snapshot = busy_here_two_hosts();
+        snapshot.local = Some(load(0.0, 8, 0));
+        snapshot.hosts[0].load = None;
+        let picks: Vec<Option<String>> = (0..3)
+            .map(|_| place_on_host(&paths, &snapshot))
+            .map(|placed| Some(placed?.placement.machine()?.to_owned()))
+            .collect();
+        // "a" did not answer; "b" has room for two.
+        assert_eq!(picks, vec![Some("b".to_owned()), Some("b".to_owned()), None]);
+        assert_eq!(load_ledger(&paths).entries.len(), 2, "a refusal reserves nothing");
+    }
+
+    #[test]
     fn a_reservation_ends_when_an_agent_opens_in_its_worktree_or_it_is_let_go() {
         let (_dir, paths) = scratch_paths();
         let mut snapshot = busy_here_two_hosts();
@@ -685,6 +857,10 @@ mod tests {
         let second = place(&paths, &snapshot, &Want::Auto);
         assert_eq!(second.placement.machine(), Some("b"));
         release(&paths, second.reservation.as_deref().unwrap());
+        let third = place(&paths, &snapshot, &Want::Auto);
+        attach(&paths, third.reservation.as_deref().unwrap(), "ssh://b/home/me/wt");
+        release_worktree(&paths, "ssh://b/home/me/wt");
+        assert_eq!(load_ledger(&paths).entries.len(), 1, "the first is still held");
 
         // An agent opened on "a": it is counted as one, and the reservation
         // no longer is as well.
@@ -694,7 +870,50 @@ mod tests {
         let counted = counted(&paths, &snapshot);
         assert_eq!(counted.hosts[0].load.unwrap().committed_working(), 1);
         assert_eq!(counted.hosts[1].load.unwrap().starting, 0);
-        assert_eq!(preview(&paths, &snapshot).machine(), Some("b"));
+        assert_eq!(place(&paths, &snapshot, &Want::Auto).placement.machine(), Some("b"));
+    }
+
+    /// Another process can hold the lock for longer than letting go waits for it.
+    #[test]
+    fn a_reservation_is_let_go_once_the_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let reserve = |worktree: &str| {
+            let placed = place(&paths, &Snapshot::default(), &Want::Host("a".into()));
+            let id = placed.reservation.unwrap();
+            attach(&paths, &id, worktree);
+            id
+        };
+        let left = || load_ledger(&paths).entries.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        let by_id = reserve("ssh://a/one");
+        let by_worktree = reserve("ssh://a/two");
+        let kept = reserve("ssh://a/three");
+        // For a worktree that is made where the second one was, once that is gone.
+        let again = place(&paths, &Snapshot::default(), &Want::Host("a".into()));
+        let again = again.reservation.unwrap();
+        // The clock was set back since the first was made.
+        let mut ledger = load_ledger(&paths);
+        ledger.entries[0].at_ms += 60_000;
+        save_ledger(&paths, &ledger).unwrap();
+
+        let lock = crate::fan_out::acquire_private_lock(&paths, RESERVATIONS_LOCK).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| release(&paths, &by_id));
+            scope.spawn(|| release_worktree(&paths, "ssh://a/two"));
+        });
+        let all = [by_id, by_worktree, kept.clone(), again.clone()];
+        assert_eq!(left(), all, "both gave up waiting");
+
+        let mut ledger = load_ledger(&paths);
+        ledger.entries[3].worktree = Some("ssh://a/two".into());
+        save_ledger(&paths, &ledger).unwrap();
+        drop(lock);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while left() != [kept.as_str(), again.as_str()] {
+            assert!(Instant::now() < deadline, "left: {:?}", left());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -723,5 +942,44 @@ mod tests {
         let counted = counted(&paths, &snapshot);
         assert_eq!(counted.hosts[1].load.unwrap().starting, 1);
         assert_eq!(counted.local.unwrap().starting, 1);
+    }
+
+    #[test]
+    fn place_here_if_free_counts_its_own_reservations_and_stops_when_busy() {
+        let (_dir, paths) = scratch_paths();
+        let snapshot = Snapshot {
+            local: Some(load(0.0, 8, 0)),
+            local_limits: Some(limits(1.0, 2)),
+            hosts: Vec::new(),
+            occupied: HashSet::new(),
+        };
+        let first = place_here_if_free(&paths, &snapshot).expect("first fits");
+        assert_eq!(first.placement, Placement::Here { busy: None });
+        let second = place_here_if_free(&paths, &snapshot).expect("second fits");
+        assert_eq!(second.placement, Placement::Here { busy: None });
+        assert_eq!(place_here_if_free(&paths, &snapshot), None);
+        assert_eq!(load_ledger(&paths).entries.len(), 2, "a refusal reserves nothing");
+    }
+
+    #[test]
+    fn a_windows_host_with_nothing_to_spare_is_busy() {
+        // What Git for Windows' own tools say, a second apart: user, nice,
+        // system and idle time.
+        let load = |first: &str, second: &str| {
+            let script = format!(
+                "uname() {{ echo MINGW64_NT-10.0-26100; }}; sleep() {{ :; }}
+                head() {{ if [ -z \"$asked\" ]; then asked=1; echo '{first}'; else echo '{second}'; fi; }}
+                NUMBER_OF_PROCESSORS=4\n{LOAD_SCRIPT}"
+            );
+            let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).output().unwrap();
+            parse_load(&String::from_utf8(ran.stdout).unwrap())
+        };
+        let limits = PlacementConfig::default().limits();
+        let half = load("cpu  100 0 50 1000", "cpu  250 0 100 1200").unwrap();
+        assert_eq!((half.load, half.cores), (2.0, 4));
+        assert_eq!(half.busy_reason(&limits), None);
+        let full = load("cpu  100 0 50 1000", "cpu  450 0 100 1001").unwrap();
+        assert_eq!(full.busy_reason(&limits).as_deref(), Some("load 5.0 on 4 cores"));
+        assert_eq!(load("cpu  1 0 1 1", "cpu  1 0 1 1"), None, "nothing was measured");
     }
 }

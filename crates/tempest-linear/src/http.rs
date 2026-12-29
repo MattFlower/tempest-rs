@@ -1,9 +1,10 @@
-//! HTTPS to Linear, and where its endpoints are.
+//! HTTP(S) to Linear or ptrack, and where Linear's endpoints are.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
+use tempest_core::config::IssueTracker;
 
 use crate::{Error, Result};
 
@@ -21,6 +22,8 @@ pub struct Endpoints {
     pub token: String,
     /// Where tokens are revoked.
     pub revoke: String,
+    /// Where files put in issues are, such as images.
+    pub files: String,
 }
 
 impl Default for Endpoints {
@@ -30,12 +33,13 @@ impl Default for Endpoints {
             authorize: "https://linear.app/oauth/authorize".into(),
             token: "https://api.linear.app/oauth/token".into(),
             revoke: "https://api.linear.app/oauth/revoke".into(),
+            files: "https://uploads.linear.app".into(),
         }
     }
 }
 
 impl Endpoints {
-    /// All four on one base address (`http://127.0.0.1:1234`), as
+    /// All of them on one base address (`http://127.0.0.1:1234`), as
     /// [`crate::fake`] serves them.
     pub fn at(base: &str) -> Self {
         let base = base.trim_end_matches('/');
@@ -44,13 +48,14 @@ impl Endpoints {
             authorize: format!("{base}/oauth/authorize"),
             token: format!("{base}/oauth/token"),
             revoke: format!("{base}/oauth/revoke"),
+            files: format!("{base}/files"),
         }
     }
 }
 
 /// One shared client: rustls with ring, trusting what macOS trusts, and
 /// answering every status rather than turning 4xx into an error, since
-/// Linear explains itself in the body.
+/// they explain themselves in the body.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -84,29 +89,59 @@ impl Reply {
 }
 
 fn read(
+    tracker: IssueTracker,
     result: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Reply> {
-    let mut response = result.map_err(|error| Error::Network(error.to_string()))?;
+    let mut response = result.map_err(|error| Error::Network(tracker, error.to_string()))?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
         .with_config()
         .limit(16 * 1024 * 1024)
         .read_to_string()
-        .map_err(|error| Error::Network(error.to_string()))?;
+        .map_err(|error| Error::Network(tracker, error.to_string()))?;
     Ok(Reply { status, body })
 }
 
+/// GET a file of at most `limit` bytes, with an `Authorization` header if
+/// given: its status and what came with it. The header does not go along to
+/// another host should the answer be a redirect.
+pub(crate) fn get_file(
+    tracker: IssueTracker,
+    url: &str,
+    authorization: Option<&str>,
+    limit: u64,
+) -> Result<(u16, Vec<u8>)> {
+    let failed = |error: ureq::Error| match error {
+        ureq::Error::BodyExceedsLimit(_) => {
+            Error::Api(tracker, format!("it is larger than {} MB", limit / 1024 / 1024))
+        }
+        error => Error::Network(tracker, error.to_string()),
+    };
+    let mut request = agent().get(url);
+    if let Some(authorization) = authorization {
+        request = request.header("Authorization", authorization);
+    }
+    let mut response = request.call().map_err(failed)?;
+    let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(failed)?;
+    Ok((response.status().as_u16(), body))
+}
+
 /// POST a JSON body, with an `Authorization` header if given.
-pub(crate) fn post_json(url: &str, authorization: Option<&str>, body: &Value) -> Result<Reply> {
+pub(crate) fn post_json(
+    tracker: IssueTracker,
+    url: &str,
+    authorization: Option<&str>,
+    body: &Value,
+) -> Result<Reply> {
     let mut request = agent().post(url);
     if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
     }
-    read(request.send_json(body))
+    read(tracker, request.send_json(body))
 }
 
-/// POST a form (`application/x-www-form-urlencoded`).
+/// POST a form (`application/x-www-form-urlencoded`) to Linear.
 pub(crate) fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<Reply> {
-    read(agent().post(url).send_form(fields.iter().copied()))
+    read(IssueTracker::Linear, agent().post(url).send_form(fields.iter().copied()))
 }

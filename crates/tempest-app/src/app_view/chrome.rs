@@ -7,10 +7,12 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px};
+use gpui_kit::{
+    Anchor, AnyElement, App, Context, Hsla, MouseButton, SharedString, Window, div, px,
+};
 use tempest_core::attention::Activity;
-use tempest_core::config::ResolvedNotificationsConfig;
-use tempest_core::pane::default_worktree_tab;
+use tempest_core::config::{IssueTracker, RepoSettings, ResolvedNotificationsConfig};
+use tempest_core::pane::{default_omlx_tab, default_worktree_tab};
 use tempest_core::types::PaneTabKind;
 
 use super::{AppView, SidebarMode};
@@ -19,13 +21,33 @@ use crate::theme;
 /// The width of the activity bar.
 const ACTIVITY_BAR_WIDTH: f32 = 44.;
 
+/// Automatic ticket pickup in all repositories together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutoPickupOverview {
+    /// Switched off for every repository.
+    Disabled,
+    /// No repository has it on.
+    Unused,
+    /// Paused in Settings for every tracker that tickets are taken from.
+    Paused,
+    /// On, but the last check of a repository failed.
+    Failing {
+        tracker: IssueTracker,
+        repo: String,
+        error: String,
+    },
+    On,
+}
+
 /// The icon that stands for a kind of tab.
 pub(super) fn tab_icon(kind: PaneTabKind) -> IconName {
     match kind {
         PaneTabKind::Shell => IconName::SquareTerminal,
-        PaneTabKind::Claude | PaneTabKind::Pi | PaneTabKind::Codex | PaneTabKind::Antigravity => {
-            IconName::Bot
-        }
+        PaneTabKind::Claude
+        | PaneTabKind::Pi
+        | PaneTabKind::Codex
+        | PaneTabKind::Antigravity
+        | PaneTabKind::Vibe => IconName::Bot,
         PaneTabKind::Browser => IconName::Globe,
         PaneTabKind::HistoryViewer => IconName::MessagesSquare,
         PaneTabKind::MarkdownViewer => IconName::BookOpen,
@@ -38,7 +60,7 @@ pub(super) fn tab_icon(kind: PaneTabKind) -> IconName {
 
 /// What can be opened in a new tab or a new pane from the toolbar: the
 /// label, the kind, and whether it continues the last session.
-const NEW_ITEMS: [(&str, PaneTabKind, bool); 11] = [
+const NEW_ITEMS: [(&str, PaneTabKind, bool); 13] = [
     ("Terminal", PaneTabKind::Shell, false),
     ("Claude", PaneTabKind::Claude, false),
     ("Claude (Continue)", PaneTabKind::Claude, true),
@@ -48,8 +70,18 @@ const NEW_ITEMS: [(&str, PaneTabKind, bool); 11] = [
     ("Codex (Continue)", PaneTabKind::Codex, true),
     ("Antigravity", PaneTabKind::Antigravity, false),
     ("Antigravity (Continue)", PaneTabKind::Antigravity, true),
+    ("Mistral Vibe", PaneTabKind::Vibe, false),
+    ("Mistral Vibe (Continue)", PaneTabKind::Vibe, true),
     ("Browser", PaneTabKind::Browser, false),
     ("Chat History", PaneTabKind::HistoryViewer, false),
+];
+
+/// Coding harnesses that can be launched through `omlx-cli launch <tool>` for local models.
+const OMLX_ITEMS: [(&str, PaneTabKind); 4] = [
+    ("Claude (oMLX)", PaneTabKind::Claude),
+    ("Pi (oMLX)", PaneTabKind::Pi),
+    ("Codex (oMLX)", PaneTabKind::Codex),
+    ("Mistral Vibe (oMLX)", PaneTabKind::Vibe),
 ];
 
 impl AppView {
@@ -63,6 +95,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         let pane_id = pane_id.to_owned();
         let on_cloud = self.selected_cloud().is_some();
+        let on_host = self.selected_host().is_some();
+        let omlx_available = self.core.read(cx).omlx_available && !on_cloud && !on_host;
         div()
             .mx_1()
             .flex_none()
@@ -98,6 +132,26 @@ impl AppView {
                                 ),
                             );
                         }
+                        if omlx_available {
+                            menu = menu.separator().label("oMLX (local models)");
+                            for (label, kind) in OMLX_ITEMS {
+                                let (view, pane_id) = (view.clone(), pane_id.clone());
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .icon(Icon::new(tab_icon(kind)))
+                                        .on_click(move |_, window, cx| {
+                                            let (view, pane_id) = (view.clone(), pane_id.clone());
+                                            window.defer(cx, move |window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.open_tab_in_pane_with_omlx(
+                                                        &pane_id, kind, false, true, window, cx,
+                                                    )
+                                                });
+                                            });
+                                        }),
+                                );
+                            }
+                        }
                         menu
                     }),
             )
@@ -113,10 +167,23 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_in_pane_with_omlx(pane_id, kind, resume, false, window, cx);
+    }
+
+    /// Open a tab of a kind in one pane, optionally launching through oMLX.
+    pub(super) fn open_tab_in_pane_with_omlx(
+        &mut self,
+        pane_id: &str,
+        kind: PaneTabKind,
+        resume: bool,
+        use_omlx: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = self.selected.clone() {
             self.focused_panes.insert(path, pane_id.to_owned());
         }
-        self.open_tab_of_kind(kind, resume, false, window, cx);
+        self.open_tab_of_kind_with_omlx(kind, resume, use_omlx, false, window, cx);
     }
 
     /// Open a tab of a kind, in the pane in front or in a new pane beside it.
@@ -128,10 +195,42 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_of_kind_with_omlx(kind, resume, false, split, window, cx);
+    }
+
+    /// Open a tab of a kind, optionally launching through oMLX, in the pane in
+    /// front or in a new pane beside it.
+    pub(super) fn open_tab_of_kind_with_omlx(
+        &mut self,
+        kind: PaneTabKind,
+        resume: bool,
+        use_omlx: bool,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if use_omlx {
+            if self.selected_cloud().is_some() {
+                self.notice.set(
+                    "oMLX local models are not available for a Claude Cloud session.".to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+            if self.selected_host().is_some() {
+                self.notice.set(
+                    "oMLX local models are only available on this Mac, not on SSH hosts."
+                        .to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+        }
         if self.tab_refused_on_cloud(kind, cx) {
             return;
         }
-        let mut tab = default_worktree_tab(Some(kind));
+        let mut tab =
+            if use_omlx { default_omlx_tab(kind) } else { default_worktree_tab(Some(kind)) };
         tab.resume = resume;
         if split {
             return self.split_pane_with(tab, window, cx);
@@ -189,8 +288,128 @@ impl AppView {
             .flex()
             .items_center()
             .justify_end()
+            .gap_1()
+            .child(self.render_ticket_pickup_toggle(cx))
+            .child(self.render_pr_auto_review_toggle(cx))
             .child(self.render_notifications_toggle(cx));
         TitleBar::new().child(left).child(title).child(right).into_any_element()
+    }
+
+    /// How automatic pickup is doing in all repositories together.
+    fn auto_pickup_overview(&self, cx: &App) -> AutoPickupOverview {
+        let core = self.core.read(cx);
+        if core.auto_pickup_disabled() {
+            return AutoPickupOverview::Disabled;
+        }
+        if core.auto_pickup_repos().next().is_none() {
+            return AutoPickupOverview::Unused;
+        }
+        let mut checked = core
+            .auto_pickup_repos()
+            .filter(|(_, tracker)| !core.auto_pickup_paused(*tracker))
+            .peekable();
+        if checked.peek().is_none() {
+            return AutoPickupOverview::Paused;
+        }
+        checked
+            .find_map(|(repo, tracker)| {
+                let error = core.linear_auto.status.get(&repo.path)?.error_text()?;
+                Some(AutoPickupOverview::Failing { tracker, repo: repo.name.clone(), error })
+            })
+            .unwrap_or(AutoPickupOverview::On)
+    }
+
+    /// The tracker whose page in Settings has what the title bar shows: the
+    /// one that fails, or else ptrack if no repository uses Linear.
+    fn auto_pickup_settings_tracker(&self, cx: &App) -> IssueTracker {
+        if let AutoPickupOverview::Failing { tracker, .. } = self.auto_pickup_overview(cx) {
+            return tracker;
+        }
+        let core = self.core.read(cx);
+        let mut used: Vec<_> = core.auto_pickup_repos().map(|(_, tracker)| tracker).collect();
+        if used.is_empty() {
+            // Settings of a repository that was removed are kept until a restart.
+            let settings = core.repos.iter().filter_map(|repo| core.repo_settings.get(&repo.path));
+            used = settings.filter_map(RepoSettings::chosen_tracker).collect();
+        }
+        if !used.is_empty() && !used.contains(&IssueTracker::Linear) {
+            IssueTracker::Ptrack
+        } else {
+            IssueTracker::Linear
+        }
+    }
+
+    /// The automatic ticket pickup toggle in the upper-right of the title bar:
+    /// left-click switches pickup off or on for every repository, from Linear
+    /// and ptrack alike; right-click opens the tracker's page in Settings.
+    /// Agents already at work on a ticket are left to it.
+    fn render_ticket_pickup_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let overview = self.auto_pickup_overview(cx);
+        let (icon, color, tooltip) = ticket_pickup_toggle_presentation(&overview);
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    let tracker = this.auto_pickup_settings_tracker(cx);
+                    this.open_settings_on_page(tracker.key(), window, cx);
+                }),
+            )
+            .child(
+                Button::new("title-ticket-pickup")
+                    .debug_selector(|| "title-ticket-pickup".to_owned())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(icon).text_color(color))
+                    .tooltip(tooltip.clone())
+                    .accessibility_label(tooltip)
+                    .toggled(overview != AutoPickupOverview::Disabled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_command("ticket-pickup.toggle", window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The PR Auto-Review toggle in the upper-right of the title bar, next to
+    /// the notifications toggle: left-click enables or disables auto-review
+    /// globally (prompting if reviews are in progress); right-click opens
+    /// Settings → PR Auto-Review.
+    fn render_pr_auto_review_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (cfg, in_progress, last_poll_error) = {
+            let core = self.core.read(cx);
+            (
+                core.config.pr_auto_review_config(),
+                core.in_progress_auto_review_count(),
+                core.pr_auto_review.last_poll_error.clone(),
+            )
+        };
+        let (icon, color, toggled, tooltip) =
+            pr_auto_review_toggle_presentation(&cfg, in_progress, last_poll_error.as_deref());
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_settings_on_page("pr-auto-review", window, cx);
+                }),
+            )
+            .child(
+                Button::new("title-pr-auto-review")
+                    .debug_selector(|| "title-pr-auto-review".to_owned())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(icon).text_color(color))
+                    .tooltip(tooltip.clone())
+                    .accessibility_label(tooltip)
+                    .toggled(toggled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_command("pr-auto-review.toggle", window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The bell toggle in the upper-right of the title bar: left-click
@@ -317,6 +536,7 @@ impl AppView {
         }
 
         // New and Split offer the same things, in a tab or in a pane.
+        let omlx_available = self.core.read(cx).omlx_available;
         let menu_of = |split: bool| {
             let view = view.clone();
             move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
@@ -339,6 +559,26 @@ impl AppView {
                             },
                         ),
                     );
+                }
+                if omlx_available {
+                    menu = menu.separator().label("oMLX (local models)");
+                    for (label, kind) in OMLX_ITEMS {
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label).icon(Icon::new(tab_icon(kind))).on_click(
+                                move |_, window, cx| {
+                                    let view = view.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.open_tab_of_kind_with_omlx(
+                                                kind, false, true, split, window, cx,
+                                            )
+                                        });
+                                    });
+                                },
+                            ),
+                        );
+                    }
                 }
                 if !split {
                     let view = view.clone();
@@ -394,24 +634,7 @@ impl AppView {
                 )
             })
             .child(super::run::scripts_button("toolbar-scripts", scripts, &view, &path, repo))
-            .child(
-                Button::new("toolbar-session-panel")
-                    .ghost()
-                    .xsmall()
-                    .icon(if self.session_panel_visible {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRightOpen
-                    })
-                    .tooltip(if self.session_panel_visible {
-                        "Hide Session Panel"
-                    } else {
-                        "Show Session Panel"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_command("session-panel.toggle", window, cx)
-                    })),
-            );
+            .child(self.session_panel_button("toolbar-session-panel", cx));
 
         Some(
             div()
@@ -649,7 +872,23 @@ impl AppView {
 
     /// The foot of the worktree list: adding a repository.
     pub(super) fn render_sidebar_foot(&self, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity().downgrade();
+        // A menu whose items each run a command.
+        let menu_of = |items: &'static [(&'static str, &'static str)]| {
+            let view = cx.entity().downgrade();
+            move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                for (label, command) in items {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(*label).on_click(move |_, window, cx| {
+                        let view = view.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.run_command(command, window, cx));
+                        });
+                    }));
+                }
+                menu
+            }
+        };
         div()
             .flex_none()
             .px_2()
@@ -661,12 +900,19 @@ impl AppView {
             .border_color(theme::surface0())
             .child(
                 Button::new("sidebar-add-repo")
+                    .debug_selector(|| "sidebar-add-repo".to_owned())
                     .ghost()
                     .xsmall()
                     .icon(IconName::Plus)
                     .label("Add repository")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.run_command("add-repo", window, cx)),
+                    // Upwards, or it would cover the button.
+                    .dropdown_menu_with_anchor(
+                        Anchor::BottomLeft,
+                        menu_of(&[
+                            ("Existing Folder…", "add-repo"),
+                            ("Clone from GitHub or URL…", "clone-repo"),
+                            ("Create on GitHub…", "create-repo"),
+                        ]),
                     ),
             )
             .child(div().flex_1())
@@ -676,27 +922,10 @@ impl AppView {
                     .small()
                     .icon(IconName::Ellipsis)
                     .tooltip("More")
-                    .dropdown_menu(move |menu, _, _| {
-                        let view = view.clone();
-                        let mut menu = menu;
-                        for (label, command) in [
-                            ("Add Remote Repository…", "clone-repo"),
-                            ("Add SSH Host…", "add-host"),
-                        ] {
-                            let view = view.clone();
-                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                move |_, window, cx| {
-                                    let view = view.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = view.update(cx, |this, cx| {
-                                            this.run_command(command, window, cx)
-                                        });
-                                    });
-                                },
-                            ));
-                        }
-                        menu
-                    }),
+                    .dropdown_menu_with_anchor(
+                        Anchor::BottomRight,
+                        menu_of(&[("Add SSH Host…", "add-host")]),
+                    ),
             )
             .into_any_element()
     }
@@ -724,6 +953,84 @@ fn notifications_toggle_presentation(
             IconName::Bell,
             theme::subtext(),
             "Notifications off in settings — click to silence all (right-click for settings)",
+        )
+    }
+}
+
+/// Icon, colour and tooltip for the title bar's automatic ticket pickup toggle.
+fn ticket_pickup_toggle_presentation(
+    overview: &AutoPickupOverview,
+) -> (IconName, Hsla, SharedString) {
+    let (icon, color, state) = match overview {
+        AutoPickupOverview::Disabled => {
+            (IconName::ZapOff, theme::overlay(), "disabled globally".to_owned())
+        }
+        AutoPickupOverview::Unused => {
+            (IconName::Zap, theme::subtext(), "not turned on for any repository".to_owned())
+        }
+        AutoPickupOverview::Paused => {
+            (IconName::Zap, theme::subtext(), "paused in settings".to_owned())
+        }
+        AutoPickupOverview::Failing { repo, error, .. } => (
+            IconName::Zap,
+            theme::red(),
+            format!("error in {repo}: {}", error.trim_end_matches('.')),
+        ),
+        AutoPickupOverview::On => (IconName::Zap, theme::blue(), "enabled".to_owned()),
+    };
+    let click = match overview {
+        AutoPickupOverview::Disabled => "enable",
+        _ => "disable globally",
+    };
+    let tooltip =
+        format!("Automatic ticket pickup {state} — click to {click} (right-click for settings)");
+    (icon, color, tooltip.into())
+}
+
+fn pr_auto_review_toggle_presentation(
+    config: &tempest_core::config::PrAutoReviewConfig,
+    in_progress: usize,
+    last_poll_error: Option<&str>,
+) -> (IconName, Hsla, bool, SharedString) {
+    if !config.is_globally_enabled() {
+        let tip = if in_progress > 0 {
+            format!(
+                "PR Auto-Review disabled globally ({in_progress} finishing) — click to enable (right-click for settings)"
+            )
+        } else {
+            "PR Auto-Review disabled globally — click to enable (right-click for settings)"
+                .to_owned()
+        };
+        (IconName::Bot, theme::overlay(), false, SharedString::from(tip))
+    } else if in_progress > 0 {
+        let tip = format!(
+            "PR Auto-Review active ({in_progress} running) — click to disable globally (right-click for settings)"
+        );
+        (IconName::Bot, theme::green(), true, SharedString::from(tip))
+    } else if config.is_active() {
+        if let Some(err) = last_poll_error {
+            let tip = format!(
+                "PR Auto-Review polling error: {err} — click to disable globally (right-click for settings)"
+            );
+            (IconName::Bot, theme::red(), true, SharedString::from(tip))
+        } else {
+            (
+                IconName::Bot,
+                theme::blue(),
+                true,
+                SharedString::from(
+                    "PR Auto-Review enabled — click to disable globally (right-click for settings)",
+                ),
+            )
+        }
+    } else {
+        (
+            IconName::Bot,
+            theme::subtext(),
+            false,
+            SharedString::from(
+                "PR Auto-Review off in settings — click to disable globally (right-click for settings)",
+            ),
         )
     }
 }
@@ -802,10 +1109,15 @@ fn activity_button(
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, px};
-    use tempest_core::config::{AppConfig, NotificationsConfig, ResolvedNotificationsConfig};
+    use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
+    use tempest_core::config::{
+        AppConfig, IssueTracker, LinearRepoConfig, NotificationsConfig, RepoSettings,
+        ResolvedNotificationsConfig,
+    };
 
-    use super::notifications_toggle_presentation;
+    use super::{
+        AutoPickupOverview, notifications_toggle_presentation, ticket_pickup_toggle_presentation,
+    };
     use crate::app_view::settings::page_index_for;
     use crate::app_view::test_support::{app_on_repo, eventually};
     use crate::theme;
@@ -852,6 +1164,142 @@ mod tests {
             assert_eq!(color, theme::overlay());
             assert!(tip.starts_with("Notifications silenced"));
         }
+    }
+
+    #[test]
+    fn ticket_pickup_toggle_presentation_matches_all_states() {
+        let shown = |overview: AutoPickupOverview| {
+            let (icon, color, tip) = ticket_pickup_toggle_presentation(&overview);
+            (icon.path().to_string(), color, tip.to_string())
+        };
+        let (icon, color, tip) = shown(AutoPickupOverview::On);
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::blue()));
+        assert!(tip.contains("enabled — click to disable globally"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Disabled);
+        assert_eq!((icon.as_str(), color), ("icons/zap-off.svg", theme::overlay()));
+        assert!(tip.contains("disabled globally — click to enable"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Unused);
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::subtext()));
+        assert!(tip.contains("not turned on for any repository"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Paused);
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::subtext()));
+        assert!(tip.contains("paused in settings"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Failing {
+            tracker: IssueTracker::Ptrack,
+            repo: "web".into(),
+            error: "Not connected.".into(),
+        });
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::red()));
+        assert!(tip.contains("error in web: Not connected — click to disable"), "{tip}");
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_ticket_pickup_toggle_clicks_and_opens_settings(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let config_file = core.read_with(cx, |core, _| core.paths.config_file());
+        let kept_off = || {
+            let text = std::fs::read_to_string(&config_file).unwrap_or_default();
+            text.contains("\"autoPickupDisabled\": true")
+        };
+
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("title-ticket-pickup").expect("the toggle is drawn");
+        let reviews = cx.debug_bounds("title-pr-auto-review").expect("the one beside it is drawn");
+        let bell = cx.debug_bounds("title-notifications").expect("the bell is drawn");
+        assert!(bounds.origin.y < px(34.), "it sits in the title bar: {bounds:?}");
+        assert!(bounds.right() <= reviews.left() && reviews.right() <= bell.left());
+        assert_eq!(bounds.size, bell.size, "there is room for all three");
+
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.auto_pickup_disabled()));
+        eventually(cx, "switched off in config.json", |_| kept_off());
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!core.read_with(cx, |core, _| core.auto_pickup_disabled()));
+        eventually(cx, "switched on in config.json", |_| !kept_off());
+
+        // Right-click opens the page of the tracker in use, and switches nothing.
+        for (tracker, page) in [(IssueTracker::Linear, "linear"), (IssueTracker::Ptrack, "ptrack")]
+        {
+            core.update(cx, |core, _| {
+                let path = core.repos[0].path.clone();
+                core.repo_settings.entry(path).or_default().issue_tracker = Some(tracker);
+            });
+            cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            let state = view.read_with(cx, |app, _| app.settings_state.clone().expect("settings"));
+            assert_eq!(
+                Some(state.read_with(cx, |state, _| state.selected_index().page_ix)),
+                page_index_for(page)
+            );
+            view.update_in(cx, |app, _, cx| app.close_settings(cx));
+            cx.run_until_parked();
+        }
+        assert!(!core.read_with(cx, |core, _| core.auto_pickup_disabled()));
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_shows_how_pickup_is_doing_in_all_repositories(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = core.read_with(cx, |core, _| core.repos[0].path.clone());
+        let name = core.read_with(cx, |core, _| core.repos[0].name.clone());
+        let seen = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                (app.auto_pickup_overview(cx), app.auto_pickup_settings_tracker(cx))
+            })
+        };
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Linear));
+
+        // Chosen, but not on: it is still that tracker's page to look at.
+        let settings = |on: bool| RepoSettings {
+            issue_tracker: Some(IssueTracker::Ptrack),
+            ptrack: Some(LinearRepoConfig { auto_pickup: Some(on), ..Default::default() }),
+            ..Default::default()
+        };
+        core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(false)));
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
+        // Settings from before there was a choice are Linear's, but count only
+        // while their repository is listed.
+        core.update(cx, |core, _| {
+            let linear = Some(LinearRepoConfig { auto_pickup: Some(false), ..Default::default() });
+            let older = RepoSettings { linear, ..Default::default() };
+            core.repo_settings.insert("/older".into(), older);
+        });
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
+        core.update(cx, |core, _| {
+            let mut older = core.repos[0].clone();
+            older.id = "older".into();
+            older.path = "/older".into();
+            core.repos.push(older);
+        });
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Linear));
+        core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(true)));
+        assert_eq!(seen(cx), (AutoPickupOverview::On, IssueTracker::Ptrack));
+
+        core.update(cx, |core, _| {
+            core.linear_auto.status.entry(path.clone()).or_default().check_error =
+                Some("Not connected.".into());
+        });
+        let failing = AutoPickupOverview::Failing {
+            tracker: IssueTracker::Ptrack,
+            repo: name,
+            error: "Not connected.".into(),
+        };
+        assert_eq!(seen(cx), (failing, IssueTracker::Ptrack));
+
+        // An error from before a pause says nothing about now.
+        core.update(cx, |core, cx| core.set_auto_pickup_paused(IssueTracker::Ptrack, true, cx));
+        assert_eq!(seen(cx), (AutoPickupOverview::Paused, IssueTracker::Ptrack));
+        view.update(cx, |app, cx| app.set_auto_pickup_enabled(false, cx));
+        assert_eq!(seen(cx), (AutoPickupOverview::Disabled, IssueTracker::Ptrack));
     }
 
     #[gpui_kit::test]

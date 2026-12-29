@@ -14,6 +14,9 @@
 //! `gpt-6.3-astra`, with Fix as clean (`AI_DOCS/change-review.md`). Pinning it
 //! keeps a new Codex default from changing reviews unmeasured.
 //!
+//! For the same reason Codex runs without the user's saved memories, and
+//! leaves no session behind ([`CODEX_IMPERSONAL`]).
+//!
 //! For measuring, `TEMPEST_REVIEW_CLAUDE_MODEL`, `TEMPEST_REVIEW_CLAUDE_EFFORT`,
 //! `TEMPEST_REVIEW_CODEX_MODEL` and `TEMPEST_REVIEW_CODEX_EFFORT` override
 //! them for every run of that agent in a review;
@@ -31,11 +34,20 @@ use crate::pr::understanding::{AgentContext, AgentInvocation, ReviewAgentKind, a
 
 pub const CODEX_EFFORT: &str = "medium";
 pub const CODEX_MODEL: &str = "gpt-6.2-astra";
+
+/// What keeps a review's Codex runs apart from the user's own sessions. With
+/// memories on in `~/.codex/config.toml`, a reviewer is told about
+/// `~/.codex/memories` and searches it, and a saved review session can become
+/// input to later memories. Memories are turned off by config key, because an
+/// older Codex may reject a flag it does not know (`--no-read-memories`).
+const CODEX_IMPERSONAL: [&str; 3] = ["--ephemeral", "-c", "features.memories=false"];
+
 const OPUS: &str = "claude-opus-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
 
 const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
+const VIBE_EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
 
 /// The model and effort runs of one agent use. `None` is the agent's own
 /// default.
@@ -86,6 +98,7 @@ fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<Strin
         ReviewAgentKind::Codex => ("CODEX", Some(CODEX_MODEL), CODEX_EFFORT, CODEX_EFFORTS),
         // Its models' names carry their effort.
         ReviewAgentKind::Antigravity => ("ANTIGRAVITY", None, "", &[][..]),
+        ReviewAgentKind::Vibe => ("VIBE", None, "", VIBE_EFFORTS),
     };
     let given = |what: &str| {
         var(&format!("TEMPEST_REVIEW_{prefix}_{what}"))
@@ -93,22 +106,21 @@ fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<Strin
             .filter(|value| !value.is_empty() && !value.starts_with('-'))
     };
     let reviewer = |what: &str| (stage == Stage::Review).then(|| given(what)).flatten();
+    let known = |effort: &String| allowed.contains(&effort.as_str());
     RunSettings {
         model: reviewer("REVIEWER_MODEL")
             .or_else(|| given("MODEL"))
             .or_else(|| model.map(str::to_owned)),
-        effort: (!pinned.is_empty()).then(|| {
-            let known = |effort: &String| allowed.contains(&effort.as_str());
-            reviewer("REVIEWER_EFFORT")
-                .filter(known)
-                .or_else(|| given("EFFORT").filter(known))
-                .unwrap_or_else(|| pinned.to_owned())
-        }),
+        effort: reviewer("REVIEWER_EFFORT")
+            .filter(known)
+            .or_else(|| given("EFFORT").filter(known))
+            .or_else(|| (!pinned.is_empty()).then(|| pinned.to_owned())),
     }
 }
 
-/// `invocation` with the model and effort set on its command line.
-pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentInvocation {
+/// `invocation` with the model and effort set on its command line, and Codex
+/// kept from the user's memories and session history.
+fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentInvocation {
     let mut extra = Vec::new();
     match invocation.agent {
         ReviewAgentKind::Claude => {
@@ -120,6 +132,7 @@ pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentIn
             }
         }
         ReviewAgentKind::Codex => {
+            extra.extend(CODEX_IMPERSONAL.map(str::to_owned));
             if let Some(model) = &settings.model {
                 extra.extend(["-m".to_owned(), model.clone()]);
             }
@@ -132,25 +145,63 @@ pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentIn
                 extra.push(format!("--model={model}"));
             }
         }
+        ReviewAgentKind::Vibe => {
+            if let Some(model) = &settings.model {
+                extra.extend(["--model".to_owned(), model.clone()]);
+            }
+            if let Some(effort) = &settings.effort {
+                extra.extend(["--thinking".to_owned(), effort.clone()]);
+            }
+        }
     }
-    // Claude reads its prompt from standard input; Codex's and Antigravity's
-    // last argument is the prompt (`-`, or `--print=`), and it stays last.
+    // Claude and Mistral Vibe read their prompts from standard input; Codex's
+    // and Antigravity's last argument is the prompt (`-`, or `--print=`), and
+    // it stays last.
     let end = invocation.command.len();
-    let at = if invocation.agent == ReviewAgentKind::Claude { end } else { end.saturating_sub(1) };
+    let at = if matches!(invocation.agent, ReviewAgentKind::Claude | ReviewAgentKind::Vibe) {
+        end
+    } else {
+        end.saturating_sub(1)
+    };
     invocation.command.splice(at..at, extra);
     invocation
 }
 
-/// The read-only invocation of `agent` a review uses.
+/// The read-only invocation of `agent` a review uses at `stage`.
 pub fn invocation(
     context: &AgentContext<'_>,
     agent: ReviewAgentKind,
     stage: Stage,
     prompt: &str,
 ) -> Result<AgentInvocation, String> {
+    invocation_with(context, agent, &for_agent(agent, stage), prompt)
+}
+
+/// The read-only invocation of `agent` a review uses, told to use `settings`.
+/// Every agent run of a review, and of a replayed stage, is made here.
+pub fn invocation_with(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    settings: &RunSettings,
+    prompt: &str,
+) -> Result<AgentInvocation, String> {
     let invocation =
         agent_invocation(agent, context.config, context.resolver, context.secrets, prompt)?;
-    Ok(apply(invocation, &for_agent(agent, stage)))
+    Ok(apply(invocation, settings))
+}
+
+/// The pinned read-only Codex invocation for the opt-in shadow second opinion
+/// (`gpt-6.1-terra` at `medium` effort). Never falls back to another agent or
+/// model, and ignores general reviewer/checker overrides.
+pub fn second_opinion_invocation(
+    context: &AgentContext<'_>,
+    prompt: &str,
+) -> Result<AgentInvocation, String> {
+    let pinned = RunSettings {
+        model: Some(super::second_opinion::SECOND_OPINION_MODEL.to_owned()),
+        effort: Some(super::second_opinion::SECOND_OPINION_EFFORT.to_owned()),
+    };
+    invocation_with(context, ReviewAgentKind::Codex, &pinned, prompt)
 }
 
 /// Run `agent` on `prompt` as a review does, and return what it printed.
@@ -177,6 +228,7 @@ mod tests {
 
     fn invocation(agent: ReviewAgentKind, command: &[&str]) -> AgentInvocation {
         AgentInvocation {
+            given: Vec::new(),
             agent,
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
@@ -219,6 +271,9 @@ mod tests {
             [
                 "codex",
                 "exec",
+                "--ephemeral",
+                "-c",
+                "features.memories=false",
                 "-m",
                 "gpt-6.2-astra",
                 "-c",
@@ -236,6 +291,8 @@ mod tests {
             "TEMPEST_REVIEW_CLAUDE_EFFORT" => Some("loud".to_owned()),
             "TEMPEST_REVIEW_CLAUDE_MODEL" => Some("--dangerous".to_owned()),
             "TEMPEST_REVIEW_ANTIGRAVITY_MODEL" => Some("gemini-4-carbon-high".to_owned()),
+            "TEMPEST_REVIEW_VIBE_MODEL" => Some("devstral-2".to_owned()),
+            "TEMPEST_REVIEW_VIBE_EFFORT" => Some("high".to_owned()),
             _ => None,
         };
         let codex = from(ReviewAgentKind::Codex, Stage::Check, vars);
@@ -243,7 +300,18 @@ mod tests {
         let ran = apply(invocation(ReviewAgentKind::Codex, &["codex", "exec", "-"]), &codex);
         assert_eq!(
             ran.command,
-            ["codex", "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"high\"", "-"]
+            [
+                "codex",
+                "exec",
+                "--ephemeral",
+                "-c",
+                "features.memories=false",
+                "-m",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-"
+            ]
         );
         // An effort it does not know, or a model that would read as a flag,
         // is ignored.
@@ -253,6 +321,14 @@ mod tests {
         let ran =
             apply(invocation(ReviewAgentKind::Antigravity, &["agy", "--mode", "--print=hi"]), &agy);
         assert_eq!(ran.command, ["agy", "--mode", "--model=gemini-4-carbon-high", "--print=hi"]);
+
+        let vibe = from(ReviewAgentKind::Vibe, Stage::Review, vars);
+        let ran =
+            apply(invocation(ReviewAgentKind::Vibe, &["vibe", "-p", "--output", "text"]), &vibe);
+        assert_eq!(
+            ran.command,
+            ["vibe", "-p", "--output", "text", "--model", "devstral-2", "--thinking", "high"]
+        );
     }
 
     #[test]

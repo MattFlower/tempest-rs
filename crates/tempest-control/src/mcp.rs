@@ -7,10 +7,11 @@
 //! they can call these.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tempest_core::archive_request::REPORT_LIFETIME;
 use tempest_core::browser::console::ConsoleFilter;
 use tempest_core::browser::protocol::{
     ActionResponse, CaptureRect, NavigateResponse, NavigateTarget, OpenResponse,
@@ -42,7 +43,7 @@ pub const TITLE_INSTRUCTIONS: &str = "Naming your worktree: the user finds this 
 pub const INSTRUCTIONS: &str = "You are running inside Tempest, a developer tool with a pane-based UI.
 
 Agent control & multi-agent coordination (works inside sandboxed shells without needing shell permissions):
-- Whenever the user asks to spawn or open a new session/tab, start work in a sibling worktree, or delegate to another coding agent (Claude, Codex, Pi, or Antigravity), prefer launch_agent or create_worktree over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
+- Whenever the user asks to spawn or open a new session/tab, start work in a sibling worktree, or delegate to another coding agent (Claude, Codex, Pi, Antigravity, or Mistral Vibe), prefer launch_agent or create_worktree over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
 - launch_agent defaults to your current worktree and attaches your agent ID automatically so the spawned agent can reply back. Pass notify_on_complete=false for delegated helper sessions (such as code reviews) whose results you collect yourself, so the user is not notified when the helper finishes (permission prompts still notify).
 - Use reply_to_agent to send results or clarifying questions back to the agent that launched or last messaged you.
 - Use send_agent_message to message any running coding-agent tab by ID. It never cuts into text the user is typing there, and it is refused (not typed) when the target is waiting at a permission prompt.
@@ -94,13 +95,14 @@ fn flag(description: &str) -> Value {
 }
 
 fn agent_choice(description: &str) -> Value {
-    json!({ "type": "string", "enum": ["claude", "codex", "pi", "antigravity"], "description": description })
+    json!({ "type": "string", "enum": ["claude", "codex", "pi", "antigravity", "vibe"], "description": description })
 }
 
 /// The tools on offer, given which ones the user has left enabled.
 pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
     let enabled =
         |setting: fn(&McpToolConfig) -> Option<bool>| config.and_then(setting) != Some(false);
+    let confirmable = REPORT_LIFETIME.as_secs() / 60;
     let mut tools = Vec::new();
     if enabled(|config| config.show_webpage) {
         tools.push(tool(
@@ -153,7 +155,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "create_worktree",
-            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it.",
+            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it. If the worktree is made but the agent cannot be started, the answer is an error with code agent_launch_failed that still has the worktree, and launchError saying why the agent is not running. Do not create it again; call launch_agent with worktree set to its path. With agentMayBeRunning=true the agent may have started after all: do not launch another before you have called list_agents with all=true and looked for the agent ID that launchError names.",
             false,
             json!({
                 "name": text("Name for the new worktree (one plain directory name, without spaces). Required unless from_pr or from_issue is provided."),
@@ -162,17 +164,18 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "branch": text("Optional base or existing branch name."),
                 "use_existing_branch": flag("When true, check out the existing branch instead of creating a new one."),
                 "from_pr": text("Optional GitHub pull request number, owner/repo#n, or URL to check out into the new worktree. Skips the repository prepare script for safety."),
-                "from_issue": text("Optional GitHub issue number, owner/repo#n, or URL, or a Linear issue ID (TEM-9) or URL. Creates a branch named from the issue, links the issue to the worktree, and builds a quoted issue prompt if agent is set without prompt."),
+                "from_issue": text("Optional GitHub issue number, owner/repo#n, or URL, or the ID (TEM-9) or URL of an issue in Linear or ptrack, a self-hosted tracker. An ID alone is in the repository's own tracker; linear:TEM-9 or ptrack:TEM-9 names one. Creates a branch named from the issue, links the issue to the worktree, and builds a quoted issue prompt if agent is set without prompt."),
                 "agent": agent_choice("Optional coding agent to launch immediately in the new worktree."),
                 "prompt": text("Optional initial prompt for the launched agent (requires agent)."),
                 "model": text("Optional model name passed to the launched agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level for the launched agent."),
                 "plan_mode": flag("Launch Claude in plan mode (claude only)."),
+                "omlx": flag("Launch the agent through oMLX to use locally hosted models (claude, codex, pi, or vibe only; local Mac only)."),
                 "label": text("Optional tab label for the launched agent."),
                 "focus": flag("When true, switch Tempest's UI focus to the new worktree/tab. Defaults to false (background)."),
                 "notify_on_complete": flag("When false, suppress turn-completion notifications (and Dock/Attention badge counts on completion) for the launched agent — useful for delegated helper sessions such as code reviews whose results you handle yourself. Defaults to true; permission prompts that need user input still notify."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
-                "place": text("Optional machine to make it on: \"auto\" (default) makes it on this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; \"here\" always uses this Mac; an SSH host's name uses that host. A worktree on a host has an ssh://host/path path, and its agent runs there."),
+                "place": text("Optional machine to make it on: \"auto\" (default) makes it on this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts), and that the repository's own settings allow (Repository Settings), has room and already keeps a clone of the repository; \"here\" always uses this Mac; an SSH host's name uses that host. A worktree on a host has an ssh://host/path path, and its agent runs there."),
             }),
             &[],
         ),
@@ -187,8 +190,18 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             &["title"],
         ),
         tool(
+            "archive_worktree",
+            "Archive the worktree you are working in, as Archive in Tempest's sidebar does: its archive script runs, its directory is deleted and every tab in it ends, this conversation included. Its branch is kept, and a ticket linked to it may be moved to Done. Call it only when the user has asked for this worktree to be archived, and as the very last thing you do: say what you have to say first. Nothing is archived while other tabs in the worktree are busy (an agent working or waiting for an answer, a command or script running, an editor with unsaved changes) or it has uncommitted changes: the answer has archiving=false, lists them, and names the argument that confirms each. They confirm only what such answers have told you, so call it without them first. Changes that turn up after archiving has begun, such as files the archive script writes, keep the worktree as well unless losing changes was confirmed; Tempest then tells the user. The repository's own folder cannot be archived.",
+            false,
+            json!({
+                "confirm_busy": flag(&format!("Archive even though other tabs in the worktree are busy, ending what they are doing. Only when the user agrees to end them. It counts only for tabs that an answer has listed and no later one found idle, until {confirmable} minutes after the last answer: while any other is busy, nothing is archived and the answer lists it.")),
+                "discard_changes": flag(&format!("Archive even though the worktree has uncommitted changes, or a submodule or other repository in it with commits or stashes that are on no remote branch, which are deleted. Only when the user agrees to lose them. It counts only once an answer has said that there are some and no later one found none, until {confirmable} minutes after the last answer: otherwise nothing is archived while there are any, and the answer says so.")),
+            }),
+            &[],
+        ),
+        tool(
             "launch_agent",
-            "Launch a coding agent (claude, codex, pi, or antigravity) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent.",
+            "Launch a coding agent (claude, codex, pi, antigravity, or vibe) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent. An error with agentMayBeRunning=true means the agent may have started after all: do not launch another before you have called list_agents with all=true and looked for the agent ID that the error names.",
             false,
             json!({
                 "agent": agent_choice("Coding agent to launch."),
@@ -198,6 +211,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "model": text("Optional model flag passed to the agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level."),
                 "plan_mode": flag("Start Claude in plan mode (claude only)."),
+                "omlx": flag("Launch the agent through oMLX to use locally hosted models (claude, codex, pi, or vibe only; local Mac only)."),
                 "label": text("Optional tab label."),
                 "focus": flag("When true, focus the newly opened tab. Defaults to false (background tab)."),
                 "notify_on_complete": flag("When false, suppress turn-completion notifications (and Dock/Attention badge counts on completion) for this agent — useful for delegated helper sessions such as code reviews whose results you handle yourself. Defaults to true; permission prompts that need user input still notify."),
@@ -279,7 +293,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "fan_out_agents",
-            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. Not supported on SSH hosts.",
+            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. A contestant whose agent could not be started has launchError, which says so if that agent may be running all the same and names its ID. If a later worktree cannot be made, the error says that of the contestants before it. Not supported on SSH hosts.",
             false,
             json!({
                 "prompt": text("The identical prompt sent to every contestant."),
@@ -308,7 +322,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "name": text("Optional run name used as a prefix for contestant worktrees and branches."),
                 "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
-                "place": text("Optional machine for the contestants: \"auto\" (default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository with the base commit; \"here\" keeps them all on this Mac; an SSH host's name puts them all on that host. A contestant on a host has an ssh://host/path worktree path, and its agent runs there."),
+                "place": text("Optional machine for the contestants: \"auto\" (default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), that the repository's own settings allow (Repository Settings), has room, and keeps a clone of the repository with the base commit; \"here\" keeps them all on this Mac; an SSH host's name puts them all on that host. A contestant on a host has an ssh://host/path worktree path, and its agent runs there."),
             }),
             &["prompt", "contestants"],
         ),
@@ -574,7 +588,7 @@ impl Args<'_> {
                 ControlError::new(
                     400,
                     "invalid_agent",
-                    format!("Unsupported agent '{name}'. Expected one of: claude, codex, pi, antigravity"),
+                    format!("Unsupported agent '{name}'. Expected one of: claude, codex, pi, antigravity, vibe"),
                 )
             }),
         }
@@ -710,13 +724,21 @@ fn show_markdown(
 
 enum McpContent {
     Text(String),
-    Image { data: String, mime_type: String },
+    Image {
+        data: String,
+        mime_type: String,
+    },
+    /// A block that is MCP content already.
+    Raw(Value),
+    /// The text of an answer that is an error, though something was done.
+    Failed(String),
 }
 
 impl McpContent {
     fn into_json(self) -> Value {
         match self {
-            Self::Text(text) => json!({ "type": "text", "text": text }),
+            Self::Text(text) | Self::Failed(text) => json!({ "type": "text", "text": text }),
+            Self::Raw(block) => block,
             Self::Image { data, mime_type } => {
                 json!({ "type": "image", "data": data, "mimeType": mime_type })
             }
@@ -724,8 +746,12 @@ impl McpContent {
     }
 }
 
+fn pretty(value: Value) -> String {
+    serde_json::to_string_pretty(&old_names::add(value)).unwrap_or_default()
+}
+
 fn json_text(value: Value) -> Vec<McpContent> {
-    vec![McpContent::Text(serde_json::to_string_pretty(&old_names::add(value)).unwrap_or_default())]
+    vec![McpContent::Text(pretty(value))]
 }
 
 fn parse_rect_arg(args: &Args<'_>) -> Result<Option<CaptureRect>, ControlError> {
@@ -907,6 +933,7 @@ fn call_tool(
                 model: args.text("model")?,
                 effort: args.text("effort")?,
                 plan_mode: args.flag("plan_mode")?,
+                omlx: args.flag("omlx")?,
                 label: args.text("label")?,
                 focus: args.flag("focus")?,
                 notify_on_complete: args.opt_flag("notify_on_complete")?,
@@ -916,7 +943,11 @@ fn call_tool(
             };
             let mut control = connect()?;
             control.serving_agent = true;
-            done(serde_json::to_value(control.create_worktree(params)?).unwrap_or_default())
+            let created = control.create_worktree(params)?;
+            if created.launch_error.is_some() {
+                return Ok(vec![McpContent::Failed(pretty(created.to_json()))]);
+            }
+            done(created.to_json())
         }
         "set_worktree_title" => {
             let Some(title) = args.text("title")? else {
@@ -928,6 +959,11 @@ fn call_tool(
             let set = control.set_worktree_title(worktree.as_deref(), Some(&title))?;
             done(serde_json::to_value(set).unwrap_or_default())
         }
+        "archive_worktree" => {
+            let (busy, changes) = (args.flag("confirm_busy")?, args.flag("discard_changes")?);
+            let asked = connect()?.archive_worktree(busy, changes)?;
+            done(serde_json::to_value(asked).unwrap_or_default())
+        }
         "launch_agent" => {
             let params = LaunchAgentParams {
                 agent: args.agent("agent")?,
@@ -937,6 +973,7 @@ fn call_tool(
                 model: args.text("model")?,
                 effort: args.text("effort")?,
                 plan_mode: args.flag("plan_mode")?,
+                omlx: args.flag("omlx")?,
                 label: args.text("label")?,
                 focus: args.flag("focus")?,
                 notify_on_complete: args.opt_flag("notify_on_complete")?,
@@ -1222,7 +1259,7 @@ pub struct Server<'a> {
     pub host_machine: Option<String>,
     /// Optional explicit browser client; defaults to `BrowserClient::from_env`.
     pub browser: Option<BrowserClient>,
-    /// Change Review, where there is one to offer: not on an SSH host.
+    /// Change Review, where there is one to offer.
     pub reviews: Option<Reviews>,
     pub connect: &'a mut dyn FnMut() -> Result<Control, ControlError>,
 }
@@ -1235,10 +1272,16 @@ impl Server<'_> {
         })
     }
 
-    /// Change Review, unless the user has it off or this is an SSH host.
+    /// Change Review, unless the user has it off.
     fn reviews(&mut self) -> Option<&mut Reviews> {
-        let local = self.host_machine.is_none();
-        self.reviews.as_mut().filter(|reviews| local && reviews.offers(review::START_TOOL))
+        self.reviews.as_mut().filter(|reviews| reviews.offers(review::START_TOOL))
+    }
+
+    /// Where computer use listens. It is not for an agent on an SSH host, which is not to reach into this Mac.
+    fn computer(&self) -> Option<PathBuf> {
+        let root = self.pages.parent().unwrap_or(self.pages);
+        let socket = Paths::new(root).computer_socket();
+        (self.host_machine.is_none() && crate::computer::is_on(&socket)).then_some(socket)
     }
 
     /// Whether the embedded browser pane is available to drive from this server:
@@ -1266,6 +1309,9 @@ impl Server<'_> {
         if let Some(reviews) = self.reviews() {
             offered.extend(review::tools(reviews.mode));
         }
+        if self.computer().is_some() {
+            offered.extend(crate::computer::tools());
+        }
         offered
     }
 
@@ -1284,18 +1330,18 @@ impl Server<'_> {
                 let agent_control =
                     self.config.as_ref().and_then(|config| config.agent_control) != Some(false);
                 let instructions = match &self.host_machine {
+                    // Served for Change Review alone: the other tools are
+                    // all off, so nothing is said about them.
+                    _ if !McpToolConfig::any_enabled(self.config.as_ref()) => {
+                        "You are running inside Tempest, a developer tool with a pane-based UI."
+                            .to_owned()
+                    }
                     Some(machine) => format!(
-                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards). list_repos, list_worktrees, create_worktree, and set_worktree_title are not available on SSH hosts."
+                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards). list_repos, list_worktrees, create_worktree, set_worktree_title, and archive_worktree are not available on SSH hosts."
                     ),
                     // Only where the tool is: with agent control switched
                     // off there is nothing to call.
                     None if agent_control => format!("{INSTRUCTIONS}\n\n{TITLE_INSTRUCTIONS}"),
-                    // Served for Change Review alone: the other tools are
-                    // all off, so nothing is said about them.
-                    None if !McpToolConfig::any_enabled(self.config.as_ref()) => {
-                        "You are running inside Tempest, a developer tool with a pane-based UI."
-                            .to_owned()
-                    }
                     None => INSTRUCTIONS.to_owned(),
                 };
                 let told = self.reviews().and_then(|reviews| review::instructions(reviews.mode));
@@ -1368,26 +1414,24 @@ impl Server<'_> {
                 let args = message["params"]["arguments"].as_object().unwrap_or(&none);
                 let on_host = self.host_machine.is_some();
                 let browser = self.browser_client();
+                let computer = self.computer().filter(|_| crate::computer::is_tool(name));
                 let called = match self.reviews().filter(|reviews| reviews.offers(name)) {
                     Some(reviews) => reviews.call(name, args).map(json_text),
+                    None if computer.is_some() => {
+                        crate::computer::call(&computer.unwrap_or_default(), name, args)
+                            .map(|blocks| blocks.into_iter().map(McpContent::Raw).collect())
+                    }
                     None => call_tool(name, args, self.connect, &browser, self.pages, on_host),
                 };
                 let (content, failed) = match called {
-                    Ok(blocks) => (blocks.into_iter().map(McpContent::into_json).collect(), false),
+                    Ok(blocks) => {
+                        let failed =
+                            blocks.iter().any(|block| matches!(block, McpContent::Failed(_)));
+                        (blocks.into_iter().map(McpContent::into_json).collect(), failed)
+                    }
                     Err(error) => {
-                        let body = json!({
-                            "ok": false,
-                            "code": error.code,
-                            "error": error.message,
-                            "exitCode": error.exit_code,
-                        });
-                        (
-                            vec![json!({
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&body).unwrap_or_default(),
-                            })],
-                            true,
-                        )
+                        let text = pretty(Value::Object(error.to_json()));
+                        (vec![McpContent::Failed(text).into_json()], true)
                     }
                 };
                 let mut result = json!({ "content": content });
@@ -1487,6 +1531,7 @@ mod tests {
             "list_worktrees",
             "create_worktree",
             "set_worktree_title",
+            "archive_worktree",
             "launch_agent",
             "list_agents",
             "send_agent_message",
@@ -1525,7 +1570,7 @@ mod tests {
             assert!(tool["description"].as_str().unwrap().len() > 20);
         }
         assert_eq!(listed[3]["annotations"]["readOnlyHint"], true);
-        assert_eq!(listed[7]["inputSchema"]["required"], json!(["agent"]));
+        assert_eq!(listed[8]["inputSchema"]["required"], json!(["agent"]));
         // Agents are told to give their worktree a title, where they can.
         let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("call set_worktree_title once"), "{instructions}");
@@ -1555,14 +1600,14 @@ mod tests {
         );
         let no_browser = McpToolConfig { browser_control: Some(false), ..Default::default() };
         assert!(!names(&tools(Some(&no_browser))).iter().any(|n| n.starts_with("browser_")));
-        assert_eq!(tools(Some(&no_browser)).len(), 18);
+        assert_eq!(tools(Some(&no_browser)).len(), 19);
 
         let no_eval = McpToolConfig { browser_eval: Some(false), ..Default::default() };
         assert!(names(&tools(Some(&no_eval))).contains(&"browser_click"));
         assert!(!names(&tools(Some(&no_eval))).contains(&"browser_eval"));
 
         let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
-        assert_eq!(tools(Some(&no_pages)).len(), 33);
+        assert_eq!(tools(Some(&no_pages)).len(), 34);
         let only_control = McpToolConfig {
             show_webpage: Some(false),
             show_mermaid_diagram: Some(false),
@@ -1570,7 +1615,7 @@ mod tests {
             browser_control: Some(false),
             ..Default::default()
         };
-        assert_eq!(tools(Some(&only_control)).len(), 15);
+        assert_eq!(tools(Some(&only_control)).len(), 16);
         assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
 
         // A tool that is switched off cannot be called either.
@@ -1657,15 +1702,18 @@ mod tests {
         let unknown = serve_reviews(ChangeReviewMode::Always, None, &[wait]);
         assert_eq!(unknown[0]["result"]["isError"], true);
 
-        // Not on an SSH host, whatever the setting.
+        // On an SSH host the same, as the setting passed there says.
         let host = serve_reviews(ChangeReviewMode::Always, Some("buildbox"), &lines);
-        assert!(!told(&host).contains("Change Review"));
-        assert!(offered(&host).is_empty());
-        assert_eq!(host[2]["error"]["message"], "Unknown tool: start_change_review");
+        assert!(told(&host).contains("Run it before you open a pull request"));
+        assert!(!told(&host).contains("launch_agent"), "{}", told(&host));
+        assert_eq!(offered(&host).len(), 3);
+        assert!(host[2]["result"]["isError"].is_null(), "{}", host[2]);
+        let host = serve_reviews(ChangeReviewMode::Off, Some("buildbox"), &lines);
+        assert!(offered(&host).is_empty() && !told(&host).contains("Change Review"));
     }
 
     #[test]
-    fn change_review_mcp_prompt_follows_setting_and_host_scope() {
+    fn change_review_mcp_prompt_follows_the_setting_here_and_on_hosts() {
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
         let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list" });
         let get_plain = json!({
@@ -1711,10 +1759,11 @@ mod tests {
             assert!(answers[5]["error"]["message"].as_str().unwrap().contains("arguments"));
         }
 
-        // SSH host: never advertised or callable.
+        // SSH host: the same.
         let host = serve_reviews(ChangeReviewMode::Always, Some("buildbox"), &lines);
+        assert_eq!(host[1]["result"]["prompts"][0]["name"], "change-review");
+        let host = serve_reviews(ChangeReviewMode::Off, Some("buildbox"), &lines);
         assert!(host[0]["result"]["capabilities"].get("prompts").is_none());
-        assert_eq!(host[1]["result"]["prompts"], json!([]));
         assert_eq!(host[2]["error"]["code"], -32602);
     }
 
@@ -1771,11 +1820,13 @@ mod tests {
         let new = listed.iter().find(|tool| tool["name"] == "create_worktree").unwrap();
         let launch = listed.iter().find(|tool| tool["name"] == "launch_agent").unwrap();
         assert_eq!(launch["inputSchema"]["properties"]["notify_on_complete"]["type"], "boolean");
+        assert_eq!(launch["inputSchema"]["properties"]["omlx"]["type"], "boolean");
         for tool in [new, old] {
             let props = tool["inputSchema"]["properties"].as_object().unwrap();
             assert!(props.contains_key("from_pr"));
             assert!(props.contains_key("from_issue"));
             assert_eq!(props["notify_on_complete"]["type"], "boolean");
+            assert_eq!(props["omlx"]["type"], "boolean");
             assert_eq!(tool["inputSchema"]["required"], json!([]));
         }
     }

@@ -3,6 +3,23 @@
 //!
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
+pub(crate) use crate::time::{now_ms as pr_now_ms, parse_iso8601 as pr_parse_iso8601};
+pub(crate) use review::{
+    CheckState, ChecksRollup, Detail, DetailState, DiffSide, ListScope, ListedPr, LocalRepo,
+    Mergeable, PendingReviewComment, ReviewEvent, ReviewerState, critique_comment_line,
+    fetch_bare_detail, fetch_diff, fetch_head_oid, fetch_review_threads, gh as pr_gh,
+    gh_error as pr_gh_error, invalid_comment_path, invalid_ref, is_commit_oid,
+    parse_mergeable_fields, probe_rest_mergeable, search as pr_search, submit_pinned_review,
+    summarize_checks, viewer_login,
+};
+pub(crate) use review_state::sanitize_part;
+pub use understanding::{AgentContext, CancellableProcessRunner};
+#[cfg(test)]
+pub(crate) use understanding::{AgentInvocation, CommandRunner};
+pub(crate) use understanding::{
+    ReviewAgentKind, extract_json_object, run_process_cancellable, strip_nulls,
+};
+pub(crate) use unified_diff::{DiffFile, parse_unified_diff_raw};
 pub mod blast_radius;
 pub mod channel;
 pub mod checks;
@@ -57,6 +74,22 @@ fn run(tool: &Tool, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
         }));
     }
     Ok(output.stdout.trim().to_owned())
+}
+
+/// Whether `slug` is a valid `owner/repo` GitHub repository slug (each part
+/// starts with an ASCII alphanumeric character and contains only ASCII
+/// alphanumeric characters, `.`, `_`, or `-`). Rejects URLs, credentials,
+/// leading dashes, whitespace, and extra path segments before passing to `gh`.
+pub fn is_valid_repo_slug(slug: &str) -> bool {
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    valid_part(owner) && valid_part(repo)
 }
 
 /// `owner/repo` from a GitHub remote, in either spelling:
@@ -143,10 +176,7 @@ pub(crate) fn repo_git_dir(tools: &Tools, repo_path: &Path) -> Result<Option<Pat
 
 /// List `(remote_name, url)` pairs for a Git or Jujutsu repository (colocated
 /// or non-colocated).
-pub(crate) fn list_repo_remotes(
-    tools: &Tools,
-    repo_path: &Path,
-) -> Result<Vec<(String, String)>, String> {
+pub fn list_repo_remotes(tools: &Tools, repo_path: &Path) -> Result<Vec<(String, String)>, String> {
     if is_non_colocated_jj(repo_path) {
         let output = tools
             .jj

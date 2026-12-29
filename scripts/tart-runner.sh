@@ -3,8 +3,8 @@
 #
 # Each CI job gets a fresh APFS copy-on-write clone of a golden macOS VM image
 # (`tempest-ci-base`), runs exactly one GitHub Actions job (`--ephemeral`), and
-# is destroyed immediately afterward. Only a shared `sccache` + Cargo registry
-# cache directory on the host persists across runs.
+# is destroyed immediately afterward. Only a disk image per slot, holding the
+# `sccache` and Cargo registry caches, persists across runs.
 #
 # Usage:
 #   scripts/tart-runner.sh init-base         # one-time: pull & provision golden VM image
@@ -24,6 +24,7 @@ VM_CPUS="${TEMPEST_TART_CPUS:-6}"
 VM_MEM_MB="${TEMPEST_TART_MEM_MB:-12288}"
 VM_DISK_GB="${TEMPEST_TART_DISK_GB:-200}"
 CACHE_DIR="${TEMPEST_TART_CACHE_DIR:-$HOME/.cache/tempest-ci-runner}"
+CACHE_DISK_GB="${TEMPEST_TART_CACHE_DISK_GB:-40}"
 RUNNER_LABEL="${TEMPEST_RUNNER_LABEL:-tempest-macos}"
 RUNNER_PREFIX="${TEMPEST_RUNNER_NAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}"
 SLOT="${TEMPEST_RUNNER_SLOT:-1}"
@@ -44,15 +45,46 @@ need() {
   fi
 }
 
+# The ServerAlive options end the ssh of a job whose VM restarted (15 s after
+# it is back) or stopped answering (2 min). Without them ssh waits for TCP's own keepalive,
+# which kept a slot out of service for 2 hours after each crash.
 vm_ssh() {
   local ip="$1"
   shift
-  sshpass -p "$VM_PASS" ssh \
+  local tmpdir="${TMPDIR:-/tmp}"
+  tmpdir="${tmpdir%/}"
+  local askpass
+  askpass="$(mktemp "${tmpdir}/tart-runner-askpass.XXXXXX")" || return 1
+  if ! {
+    cat >"$askpass" <<'EOF' && chmod 700 "$askpass"
+#!/bin/sh
+case "${1:-}" in
+  Password:*|*" Password:"*|*"'s password:"*) printf '%s\n' "$TEMPEST_TART_VM_PASS" ;;
+  *) exit 1 ;;
+esac
+EOF
+  }; then
+    rm -f "$askpass"
+    return 1
+  fi
+  local status=0
+  TEMPEST_TART_VM_PASS="$VM_PASS" \
+  SSH_ASKPASS="$askpass" \
+  SSH_ASKPASS_REQUIRE=force \
+    ssh \
+    -F /dev/null \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
+    -o PubkeyAuthentication=no \
+    -o IdentitiesOnly=yes \
+    -o PreferredAuthentications=keyboard-interactive,password \
     -o LogLevel=ERROR \
     -o ConnectTimeout=5 \
-    "${VM_USER}@${ip}" "$@"
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=8 \
+    "${VM_USER}@${ip}" "$@" || status=$?
+  rm -f "$askpass"
+  return "$status"
 }
 
 wait_for_vm_ssh() {
@@ -67,6 +99,58 @@ wait_for_vm_ssh() {
     sleep 2
   done
   echo "error: timed out waiting for SSH on VM '$vm'" >&2
+  return 1
+}
+
+# Makes sure the slot's cache disk $1 exists and that no VM is using it.
+#
+# The caches are on a disk of their own and not in a folder shared with
+# `tart run --dir`: a build's parallel reads and writes in such a folder
+# (virtiofs) crash the kernel of a macOS 26 guest, inside AppleVirtIO, which
+# lost about one job in eleven (TEM-121). A disk can be attached to only one VM,
+# hence one per slot.
+prepare_cache_disk() {
+  local disk="$1"
+  if [ ! -e "$disk" ]; then
+    echo "==> Creating cache disk $disk (up to ${CACHE_DISK_GB} GB, takes space as it fills)..."
+    # Of this process alone, so that a second runner started on the same slot
+    # cannot swap the file while it is being formatted.
+    local new="$disk.$$.new" dev="" status=0
+    rm -f "$new"
+    mkfile -n "${CACHE_DISK_GB}g" "$new" || return 1
+    dev="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$new" |
+      awk 'NR == 1 { print $1 }')"
+    if [ -z "$dev" ]; then
+      echo "error: could not attach $new to format it" >&2
+      rm -f "$new"
+      return 1
+    fi
+    # 501:20 is the image's user, who has to be able to write to the volume.
+    newfs_apfs -U 501 -G 20 -v tempest-cache "$dev" || status=$?
+    hdiutil detach "$dev" >/dev/null || status=$?
+    if [ "$status" -ne 0 ]; then
+      echo "error: could not format $new" >&2
+      rm -f "$new"
+      return 1
+    fi
+    # Every job changes it, so each backup would hold a whole copy.
+    tmutil addexclusion "$new" || true
+    # ln, unlike mv, never replaces a disk another runner has put there since.
+    ln "$new" "$disk" || status=$?
+    rm -f "$new"
+    if [ "$status" -ne 0 ] && [ ! -e "$disk" ]; then
+      return 1
+    fi
+  fi
+
+  # A runner stopped a moment ago leaves its VM to the reaper, and `tart run`
+  # refuses a disk that is still attached.
+  local _
+  for _ in $(seq 1 30); do
+    lsof -t "$disk" >/dev/null 2>&1 || return 0
+    sleep 1
+  done
+  echo "error: cache disk $disk is in use; is another runner using slot $SLOT?" >&2
   return 1
 }
 
@@ -147,7 +231,6 @@ EOF
 
 init_base() {
   need tart
-  need sshpass
   need curl
   need jq
 
@@ -166,7 +249,6 @@ init_base() {
 
 provision_base() {
   need tart
-  need sshpass
   need curl
   need jq
 
@@ -215,6 +297,7 @@ reap() {
 
 run_one_job() {
   local vm="tempest-ci-run-${SLOT}-$$"
+  local cache_disk="$CACHE_DIR/slot-${SLOT}.img"
   local runner_name="${RUNNER_PREFIX}-slot${SLOT}-$(date +%s)"
   local run_pid=""
   local reaper_pid=""
@@ -248,7 +331,8 @@ run_one_job() {
     </dev/null >/dev/null 2>&1 &
   reaper_pid=$!
 
-  mkdir -p "$CACHE_DIR/sccache" "$CACHE_DIR/cargo-slot-${SLOT}" || return 1
+  mkdir -p "$CACHE_DIR" || return 1
+  prepare_cache_disk "$cache_disk" || return 1
 
   echo "==> Requesting ephemeral registration token for $REPO..."
   local reg_token
@@ -262,8 +346,8 @@ run_one_job() {
   tart clone "$BASE_VM" "$vm" || return 1
   tart set "$vm" --cpu "$VM_CPUS" --memory "$VM_MEM_MB" || return 1
 
-  echo "==> Booting ephemeral VM $vm (mounting $CACHE_DIR)..."
-  tart run "$vm" --no-graphics --dir="tempest-cache:${CACHE_DIR}" &
+  echo "==> Booting ephemeral VM $vm (cache disk $cache_disk)..."
+  tart run "$vm" --no-graphics --disk="$cache_disk" &
   run_pid=$!
 
   local ip
@@ -271,13 +355,12 @@ run_one_job() {
   echo "==> Registering ephemeral runner '$runner_name' (label: $RUNNER_LABEL) on $ip..."
 
   local job_status=0
-  vm_ssh "$ip" "bash -euo pipefail -s" "$REPO" "$runner_name" "$RUNNER_LABEL" "$reg_token" "$SLOT" "$MIN_GIT" <<'EOF' || job_status=$?
+  vm_ssh "$ip" "bash -euo pipefail -s" "$REPO" "$runner_name" "$RUNNER_LABEL" "$reg_token" "$MIN_GIT" <<'EOF' || job_status=$?
 REPO="$1"
 RUNNER_NAME="$2"
 RUNNER_LABEL="$3"
 REG_TOKEN="$4"
-SLOT="$5"
-MIN_GIT="$6"
+MIN_GIT="$5"
 
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
@@ -289,12 +372,28 @@ if [ "$(printf '%s\n%s\n' "$MIN_GIT" "$git_version" | sort -t. -k1,1n -k2,2n -k3
   echo "       Run: scripts/tart-runner.sh provision-base" >&2
   exit 78
 fi
-SHARED_CACHE="/Volumes/My Shared Files/tempest-cache"
-if [ -d "$SHARED_CACHE" ]; then
-  mkdir -p "$SHARED_CACHE/sccache" "$SHARED_CACHE/cargo-slot-${SLOT}"
-  export SCCACHE_DIR="$SHARED_CACHE/sccache"
+CACHE="/Volumes/tempest-cache"
+cache_mounted() {
+  case "$(mount)" in
+  *" on $CACHE (apfs,"*) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+for _ in $(seq 1 30); do
+  cache_mounted && break
+  sleep 1
+done
+if ! cache_mounted; then
+  echo "warning: the cache disk did not mount; this job builds without a cache." >&2
+  echo "         If it keeps happening, delete the slot's .img file on the host." >&2
+elif [ ! -w "$CACHE" ]; then
+  echo "warning: $(id -un) cannot write to the cache disk; this job builds without a cache." >&2
+else
+  mkdir -p "$CACHE/sccache" "$CACHE/cargo"
+  touch "$CACHE/.metadata_never_index"
+  export SCCACHE_DIR="$CACHE/sccache"
   export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
-  export CARGO_HOME="$SHARED_CACHE/cargo-slot-${SLOT}"
+  export CARGO_HOME="$CACHE/cargo"
 fi
 
 cd "$HOME/actions-runner"
@@ -307,8 +406,21 @@ cd "$HOME/actions-runner"
   --unattended \
   --replace
 
-./run.sh
+# Not on this script's stdin, which holds the lines after it.
+run_status=0
+./run.sh </dev/null || run_status=$?
+# Write the caches out before the VM is stopped, which may not wait for it.
+cd "$HOME"
+if cache_mounted; then
+  diskutil unmount force "$CACHE" >/dev/null || true
+fi
+# 255 is ssh's own, for a lost connection.
+[ "$run_status" -ne 255 ] || run_status=1
+exit "$run_status"
 EOF
+  if [ "$job_status" -eq 255 ]; then
+    echo "warning: lost contact with $vm: it crashed, restarted or stopped answering. A job it was running is lost." >&2
+  fi
   if [ "$job_status" -ne 0 ]; then
     return "$job_status"
   fi
@@ -318,9 +430,9 @@ EOF
 
 run_loop() {
   need tart
-  need sshpass
   need gh
   need jq
+  need lsof
 
   local once=0
   if [ "${1:-}" = "--once" ]; then

@@ -53,6 +53,11 @@ pub fn open_rollout(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
     })
 }
 
+/// The text of a compressed rollout.
+pub(crate) fn open_compressed(bytes: Vec<u8>) -> std::io::Result<Box<dyn Read + Send>> {
+    Ok(Box::new(ZstdFrames::new(BufReader::new(std::io::Cursor::new(bytes)))?))
+}
+
 /// The first `limit` bytes of a rollout's text, cut at a line end.
 pub fn read_rollout_head(path: &Path, limit: u64) -> std::io::Result<String> {
     let mut bytes = Vec::new();

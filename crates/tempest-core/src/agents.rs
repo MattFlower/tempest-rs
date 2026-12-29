@@ -12,6 +12,9 @@
 //! - Antigravity: `.agents/hooks.json` in a private directory passed with
 //!   `--add-dir`, and `--settings` for session-only workspace trust and
 //!   Tempest MCP `permissions.allow`.
+//! - Mistral Vibe: an Agent Plugins 1.0 plugin under `.vibe/plugins/tempest/`
+//!   in a private directory passed with `--add-dir` (hooks, MCP server, and
+//!   Change Review skill), plus `--trust` for session-only workspace trust.
 //! - Pi: an extension loaded with `-e`.
 //!
 //! Building a command can run a subprocess (the Codex probe) and read the
@@ -180,7 +183,7 @@ pub fn terminal_context_env(
     kind: &str,
 ) -> BTreeMap<String, String> {
     let (worktree_id, worktree_name) = worktree.unwrap_or_default();
-    let agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
+    let agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity" | "vibe");
     [
         ("TEMPEST_TERMINAL_ID", terminal_id),
         ("TEMPEST_WORKTREE_PATH", worktree_path),
@@ -854,6 +857,39 @@ pub const MCP_TOOLS_ENV: &str = "TEMPEST_MCP_TOOLS";
 /// JSON-encoded configured extra agent arguments passed to remote host agents so
 /// `launch_agent` on the host applies the same user args.
 pub const HOST_AGENT_ARGS_ENV: &str = "TEMPEST_HOST_AGENT_ARGS";
+/// The Mac's `changeReview` setting ([`ChangeReviewMode::key`]) passed to remote
+/// host agents, whose `tempest mcp` runs reviews there without a remote
+/// `config.json`. Missing or unreadable means off ([`host_change_review`]).
+pub const CHANGE_REVIEW_ENV: &str = "TEMPEST_CHANGE_REVIEW";
+
+/// What [`CHANGE_REVIEW_ENV`] says on an SSH host. Without a word from the Mac
+/// Change Review is off there: agents are not offered what the user may have
+/// switched off.
+pub fn host_change_review(raw: Option<&str>) -> ChangeReviewMode {
+    raw.and_then(|key| ChangeReviewMode::from_key(key.trim())).unwrap_or(ChangeReviewMode::Off)
+}
+
+/// What `tempest mcp` reads on an SSH host. Codex starts its MCP servers with
+/// almost none of its own environment, so there it is told to pass these on;
+/// without them the server would not even know that it is on a host.
+const HOST_MCP_ENV: [&str; 16] = [
+    HOST_MACHINE_ENV,
+    HOST_FOLDER_ENV,
+    MCP_TOOLS_ENV,
+    HOST_AGENT_ARGS_ENV,
+    CHANGE_REVIEW_ENV,
+    GIVEN_ENV_NAMES,
+    "TEMPEST_AGENT_ID",
+    "TEMPEST_AGENT_KIND",
+    "TEMPEST_TERMINAL_ID",
+    "TEMPEST_PARENT_AGENT_ID",
+    "TEMPEST_WORKTREE_PATH",
+    "TEMPEST_WORKSPACE_PATH",
+    "TEMPEST_HC_SESSION",
+    "TEMPEST_BROWSER_TOKEN",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+];
 
 /// Subset of `AppConfig` extra arguments propagated to SSH hosts (never secrets).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -867,6 +903,8 @@ pub struct HostAgentArgs {
     pub pi: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibe: Option<Vec<String>>,
 }
 
 impl HostAgentArgs {
@@ -876,6 +914,7 @@ impl HostAgentArgs {
             codex: config.codex_args.clone(),
             pi: config.pi_args.clone(),
             antigravity: config.antigravity_args.clone(),
+            vibe: config.vibe_args.clone(),
         }
     }
 
@@ -884,6 +923,7 @@ impl HostAgentArgs {
         config.codex_args = self.codex.clone();
         config.pi_args = self.pi.clone();
         config.antigravity_args = self.antigravity.clone();
+        config.vibe_args = self.vibe.clone();
     }
 }
 
@@ -938,8 +978,28 @@ pub fn claude_mcp_servers_json(
 
 /// The inline TOML for Codex's `-c mcp_servers.tempest=<value>`.
 pub fn codex_mcp_server_toml(tempest_binary: &Path) -> String {
+    codex_mcp_server(tempest_binary, "")
+}
+
+/// [`codex_mcp_server_toml`] for a Codex on an SSH host, which is told to pass
+/// the server what it needs to know it is there, and the variables named in
+/// `keys`: the Keychain ones this agent was given, which a review's own run of
+/// Codex needs as well. Only their names are here, never what they hold.
+pub fn codex_host_mcp_server_toml<'a>(
+    tempest_binary: &Path,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let names: Vec<String> = HOST_MCP_ENV
+        .into_iter()
+        .chain(keys.into_iter().filter(|name| crate::secrets::is_valid_env_var_name(name)))
+        .map(toml_string)
+        .collect();
+    codex_mcp_server(tempest_binary, &format!(",env_vars=[{}]", names.join(",")))
+}
+
+fn codex_mcp_server(tempest_binary: &Path, more: &str) -> String {
     format!(
-        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC},default_tools_approval_mode=\"approve\"}}",
+        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC},default_tools_approval_mode=\"approve\"{more}}}",
         toml_string(&tempest_binary.to_string_lossy())
     )
 }
@@ -963,6 +1023,316 @@ fn antigravity_conversation_exists_in(root: &Path, conversation_id: &str) -> boo
         && (root.join("conversations").join(format!("{conversation_id}.db")).exists()
             || root.join("conversations").join(format!("{conversation_id}.pb")).exists()
             || root.join("brain").join(conversation_id).exists())
+}
+
+// --- Mistral Vibe ---
+
+/// Vibe hook entries: `(hook_name, vibe_type, tempest_hook_event)`.
+pub const VIBE_HOOK_EVENTS: [(&str, &str, &str); 8] = [
+    ("session-start", "session_start", "session_start"),
+    ("pre-agent", "pre_agent", "user_prompt"),
+    ("pre-llm", "pre_llm", "model_request"),
+    ("pre-tool", "pre_tool", "pre_tool_use"),
+    ("post-tool", "post_tool", "post_tool_use"),
+    ("post-agent", "post_agent", "stop"),
+    ("notification", "notification", "notification"),
+    ("session-end", "session_end", "session_end"),
+];
+
+/// Contents of `ai.mistral.vibe/hooks.toml` inside the injected Tempest plugin.
+pub fn vibe_hooks_toml(hook_binary: &Path) -> String {
+    let binary = shell_escape_if_needed(&hook_binary.to_string_lossy());
+    let mut out = String::new();
+    for (name, vibe_type, event) in VIBE_HOOK_EVENTS {
+        let command = toml_string(&format!("{binary} {event} vibe"));
+        out.push_str(&format!(
+            "[[hooks]]\nname = {name}\ntype = {vibe_type}\ncommand = {command}\ntimeout = 10.0\n\n",
+            name = toml_string(name),
+            vibe_type = toml_string(vibe_type),
+        ));
+    }
+    out
+}
+
+/// Agent Plugins 1.0 manifest for the injected Mistral Vibe plugin.
+pub fn vibe_plugin_json() -> String {
+    serde_json::to_string_pretty(&json!({
+        "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        "name": MCP_SERVER_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Tempest integration for Mistral Vibe",
+        "extensions": {
+            "ai.mistral.vibe": {
+                "schemaVersion": 1,
+                "displayName": "Tempest",
+                "toolNamespace": MCP_SERVER_NAME,
+            }
+        }
+    }))
+    .expect("vibe plugin manifest serialize")
+}
+
+/// `mcp.json` for the injected Mistral Vibe plugin. Vibe requires stdio plugin
+/// commands to be a bare executable or start with `./`, and passes only the MCP
+/// SDK's default allowlisted environment variables unless `env` is set
+/// explicitly, so Tempest forwards its non-secret context variables here.
+pub fn vibe_mcp_json(env: &BTreeMap<String, String>) -> String {
+    let mut server = serde_json::Map::new();
+    server.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    server.insert("command".to_owned(), Value::String("./run-mcp.sh".to_owned()));
+    server.insert("args".to_owned(), json!([]));
+    let filtered: serde_json::Map<String, Value> = env
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "PLUGIN_ROOT" | "PLUGIN_DATA"))
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    if !filtered.is_empty() {
+        server.insert("env".to_owned(), Value::Object(filtered));
+    }
+    serde_json::to_string_pretty(&json!({
+        "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+        "mcpServers": {
+            MCP_SERVER_NAME: Value::Object(server),
+        }
+    }))
+    .expect("vibe mcp.json serialize")
+}
+
+/// Executable wrapper script invoked by `mcp.json` (`./run-mcp.sh`).
+/// Changes into the worktree directory first because Vibe starts plugin MCP
+/// servers with `cwd` set to the plugin root.
+pub fn vibe_mcp_wrapper_script(tempest_binary: &Path, worktree_cwd: Option<&str>) -> String {
+    let mut script = String::from("#!/bin/sh\n");
+    if let Some(cwd) = worktree_cwd.filter(|cwd| !cwd.is_empty()) {
+        script.push_str(&format!("cd {} 2>/dev/null || true\n", shell_quote(cwd)));
+    }
+    script.push_str(&format!("exec {} mcp\n", shell_quote(&tempest_binary.to_string_lossy())));
+    script
+}
+
+/// `SKILL.md` for `/tempest:change-review` inside the injected Vibe plugin.
+pub fn vibe_change_review_skill_md() -> String {
+    antigravity_change_review_skill_md()
+}
+
+/// Where Mistral Vibe keeps its configuration and session logs (`$VIBE_HOME` or `~/.vibe`).
+pub fn vibe_home_dir() -> PathBuf {
+    std::env::var_os("VIBE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".vibe"))
+}
+
+fn is_safe_vibe_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && !session_id.starts_with(['.', '-'])
+        && !session_id.contains(['/', '\\', '\0'])
+        && !session_id.contains("..")
+}
+
+/// Whether Mistral Vibe still has a session on disk so `--resume <id>` will succeed.
+pub fn vibe_session_exists(session_id: &str) -> bool {
+    vibe_session_exists_in(&vibe_home_dir(), session_id)
+}
+
+pub fn vibe_session_exists_in(vibe_home: &Path, session_id: &str) -> bool {
+    if !is_safe_vibe_session_id(session_id) {
+        return false;
+    }
+    let sessions_root = vibe_home.join("logs").join("session");
+    if sessions_root.join("unified").join(session_id).is_dir() {
+        return true;
+    }
+    let short = session_id.get(..8).unwrap_or(session_id);
+    let Ok(entries) = std::fs::read_dir(&sessions_root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if !name.starts_with("session_") || !entry.path().is_dir() {
+            return false;
+        }
+        // If `meta.json` records a `session_id`, require an exact match so an
+        // 8-character folder suffix never overrides a contradictory full ID.
+        let recorded = std::fs::read_to_string(entry.path().join("meta.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|meta| {
+                meta.get("session_id")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+            });
+        match recorded {
+            Some(found) => found == session_id,
+            None => {
+                name.ends_with(&format!("_{session_id}")) || name.ends_with(&format!("_{short}"))
+            }
+        }
+    })
+}
+
+/// True when the user's own Vibe arguments already pass `--trust`.
+pub fn vibe_args_has_trust(args: &[String]) -> bool {
+    let (head, _) = split_at_double_dash(args);
+    head.iter().any(|arg| arg == "--trust")
+}
+
+fn is_vibe_approval_policy_name(value: &str) -> bool {
+    matches!(value, "ask" | "accept-edits" | "smart-approve" | "auto-approve")
+}
+
+/// Remove approval-policy and auto-approve flags from Mistral Vibe extra args
+/// (before `--`) so a scheduled run's explicit `PermissionMode` is authoritative.
+fn strip_vibe_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let (head, tail) = split_at_double_dash(args);
+    let mut out = Vec::with_capacity(head.len());
+    let mut iter = head.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "--auto-approve" | "--yolo" | "--smart-approve")
+            || arg.starts_with("--approval-policy=")
+        {
+            continue;
+        }
+        if arg == "--approval-policy" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg == "--agent" && iter.peek().is_some_and(|next| is_vibe_approval_policy_name(next)) {
+            let _ = iter.next();
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--agent=")
+            && is_vibe_approval_policy_name(value)
+        {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    (out, tail.to_vec())
+}
+
+/// How long abandoned `.staging-*` Vibe plugin directories stay under
+/// `vibe-plugins/` before subsequent launches prune them. Live `tempest-*`
+/// plugin directories are never pruned here because running Vibe sessions keep
+/// reading from their `--add-dir` across `/clear`, `/fork`, `/resume`, and MCP
+/// restarts.
+const VIBE_PLUGIN_STAGING_MAX_AGE: Duration = Duration::from_secs(300);
+
+fn prune_stale_vibe_staging(parent: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Write a private (`0700`) content-addressed `--add-dir` containing
+/// `.vibe/plugins/tempest/` with only the enabled components (hooks, MCP,
+/// Change Review skill). Content addressing lets Vibe reuse its cached plugin
+/// digest across launches instead of accumulating directories.
+fn write_vibe_plugin_injection(
+    paths: &Paths,
+    hooks_toml: Option<&str>,
+    mcp_binary: Option<&Path>,
+    mcp_env: &BTreeMap<String, String>,
+    mcp_cwd: Option<&str>,
+    include_change_review_skill: bool,
+) -> std::io::Result<PathBuf> {
+    let manifest = vibe_plugin_json();
+    let mcp_json = mcp_binary.map(|_| vibe_mcp_json(mcp_env));
+    let mcp_wrapper = mcp_binary.map(|bin| vibe_mcp_wrapper_script(bin, mcp_cwd));
+    let skill_md = include_change_review_skill.then(vibe_change_review_skill_md);
+
+    let mut fingerprint = String::new();
+    fingerprint.push_str(&manifest);
+    fingerprint.push('\0');
+    fingerprint.push_str(hooks_toml.unwrap_or(""));
+    fingerprint.push('\0');
+    fingerprint.push_str(mcp_json.as_deref().unwrap_or(""));
+    fingerprint.push('\0');
+    fingerprint.push_str(mcp_wrapper.as_deref().unwrap_or(""));
+    fingerprint.push('\0');
+    fingerprint.push_str(skill_md.as_deref().unwrap_or(""));
+
+    let parent = paths.root().join("vibe-plugins");
+    std::fs::create_dir_all(paths.root())?;
+    ensure_private_dir(&parent)?;
+
+    let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
+    let target = parent.join(&dir_name);
+    prune_stale_vibe_staging(&parent, VIBE_PLUGIN_STAGING_MAX_AGE);
+    if target.join(".vibe/plugins").join(MCP_SERVER_NAME).join("plugin.json").is_file() {
+        return Ok(target);
+    }
+
+    let staging = parent.join(format!(".staging-{}-{}", dir_name, uuid::Uuid::new_v4().simple()));
+    let result = (|| -> std::io::Result<()> {
+        let vibe_dir = staging.join(".vibe");
+        let plugins_dir = vibe_dir.join("plugins");
+        let plugin_root = plugins_dir.join(MCP_SERVER_NAME);
+        for dir in [&staging, &vibe_dir, &plugins_dir, &plugin_root] {
+            ensure_private_dir(dir)?;
+        }
+        write_private(&plugin_root.join("plugin.json"), &manifest)?;
+        if let Some(hooks) = hooks_toml {
+            let ext_dir = plugin_root.join("ai.mistral.vibe");
+            ensure_private_dir(&ext_dir)?;
+            write_private(&ext_dir.join("hooks.toml"), hooks)?;
+        }
+        if let (Some(mcp), Some(wrapper)) = (mcp_json.as_deref(), mcp_wrapper.as_deref()) {
+            write_private(&plugin_root.join("mcp.json"), mcp)?;
+            let wrapper_path = plugin_root.join("run-mcp.sh");
+            std::fs::write(&wrapper_path, wrapper)?;
+            std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if let Some(skill) = skill_md.as_deref() {
+            let skills_dir = plugin_root.join("skills");
+            let skill_dir = skills_dir.join(crate::change_review::PROMPT_NAME);
+            ensure_private_dir(&skills_dir)?;
+            ensure_private_dir(&skill_dir)?;
+            write_private(&skill_dir.join("SKILL.md"), skill)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    match std::fs::rename(&staging, &target) {
+        Ok(()) => Ok(target),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            if target.join(".vibe/plugins").join(MCP_SERVER_NAME).join("plugin.json").is_file() {
+                Ok(target)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 // --- Pi ---
@@ -1015,16 +1385,16 @@ export default function (pi) {
 "#;
 
 /// Build the dedicated Pi extension that registers `/tempest:change-review`.
-/// Loaded with a separate `-e` flag only on local launches where Change Review
-/// is enabled, so neither SSH host launches nor environment variables from a
-/// login shell or Keychain can activate or tamper with it.
+/// Loaded with a separate `-e` flag only where Change Review is enabled, so
+/// environment variables from a login shell or Keychain cannot activate or
+/// tamper with it.
 pub fn pi_change_review_extension(tempest_binary: &Path) -> String {
     let bin_json = serde_json::to_string(&tempest_binary.to_string_lossy().into_owned())
         .expect("binary path serialize");
     let max_chars = crate::change_review::MAX_COMMAND_REQUEST_CHARS;
     format!(
         r#"// Written by Tempest; do not edit. Loaded by Pi with `pi -e <this file>`.
-// Registers `/tempest:change-review` for local sessions with Change Review enabled.
+// Registers `/tempest:change-review` for sessions with Change Review enabled.
 const TEMPEST_BIN = {bin_json};
 const MAX_REQUEST_CHARS = {max_chars};
 
@@ -1072,6 +1442,11 @@ export default function (pi) {{
     )
 }
 
+/// What the file of [`pi_change_review_extension`] is called.
+pub fn pi_change_review_extension_name(source: &str) -> String {
+    format!("pi-change-review-{}.ts", &short_hash(source)[..12])
+}
+
 /// Make sure the Pi Change Review extension for `tempest_binary` is on disk
 /// (content-hashed, mode `0600`) and return its path.
 fn pi_change_review_extension_path(
@@ -1079,7 +1454,7 @@ fn pi_change_review_extension_path(
     tempest_binary: &Path,
 ) -> std::io::Result<PathBuf> {
     let source = pi_change_review_extension(tempest_binary);
-    let path = paths.root().join(format!("pi-change-review-{}.ts", &short_hash(&source)[..12]));
+    let path = paths.root().join(pi_change_review_extension_name(&source));
     if std::fs::read_to_string(&path).ok().as_deref() != Some(source.as_str()) {
         write_private_atomic(&path, source.as_bytes())?;
     }
@@ -1306,6 +1681,210 @@ fn strip_antigravity_permission_args(args: &[String]) -> (Vec<String>, Vec<Strin
     (out, tail.to_vec())
 }
 
+/// Maximum number of oMLX session keys retained in `omlx-sessions.json`.
+const MAX_OMLX_SESSIONS: usize = 2000;
+
+/// Persistent record of `(agent_kind, session_id)` pairs that were launched
+/// through oMLX so Chat History resumes them through oMLX instead of silently
+/// switching a local conversation to a cloud provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OmlxSessionStore {
+    sessions: Vec<String>,
+}
+
+impl OmlxSessionStore {
+    fn key(kind: &str, session_id: &str) -> Option<String> {
+        let kind = kind.trim();
+        let session_id = session_id.trim();
+        if !matches!(kind, "claude" | "codex" | "pi" | "vibe") || session_id.is_empty() {
+            return None;
+        }
+        Some(format!("{kind}:{session_id}"))
+    }
+
+    pub fn load(paths: &Paths) -> Self {
+        let path = paths.omlx_sessions_file();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        let mut store = serde_json::from_slice::<Self>(&bytes).unwrap_or_default();
+        store.dedup_and_cap();
+        store
+    }
+
+    pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).expect("omlx sessions serialize");
+        write_private_atomic(&paths.omlx_sessions_file(), text.as_bytes())
+    }
+
+    pub fn record(&mut self, kind: &str, session_id: &str) -> bool {
+        let Some(key) = Self::key(kind, session_id) else {
+            return false;
+        };
+        if self.sessions.last().is_some_and(|last| last == &key) {
+            return false;
+        }
+        self.sessions.retain(|existing| existing != &key);
+        self.sessions.push(key);
+        self.dedup_and_cap();
+        true
+    }
+
+    pub fn contains(&self, kind: &str, session_id: &str) -> bool {
+        let Some(key) = Self::key(kind, session_id) else {
+            return false;
+        };
+        self.sessions.iter().any(|existing| existing == &key)
+    }
+
+    pub fn merge_from_disk(&mut self, disk: Self) {
+        let mut merged = disk.sessions;
+        for key in std::mem::take(&mut self.sessions) {
+            merged.retain(|existing| existing != &key);
+            merged.push(key);
+        }
+        self.sessions = merged;
+        self.dedup_and_cap();
+    }
+
+    fn dedup_and_cap(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut reversed = Vec::with_capacity(self.sessions.len());
+        for key in self.sessions.iter().rev() {
+            if seen.insert(key.clone()) {
+                reversed.push(key.clone());
+                if reversed.len() >= MAX_OMLX_SESSIONS {
+                    break;
+                }
+            }
+        }
+        reversed.reverse();
+        self.sessions = reversed;
+    }
+}
+
+/// Pi flags (other than `--model`/`-m`/`--provider`) that take the next token
+/// as a value, so a value like `--name -migration` or `--name --model` is
+/// preserved verbatim and never mistaken for a model flag.
+fn is_pi_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--name"
+            | "--session"
+            | "--session-dir"
+            | "--thinking"
+            | "-e"
+            | "--extension"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--tools"
+            | "--models"
+            | "--mode"
+            | "--api-key"
+            | "--export"
+            | "--skill"
+            | "--prompt-template"
+            | "--theme"
+            | "--fork"
+    )
+}
+
+/// Remove `--api-key <val>` and `--api-key=<val>` options from the wrapper side
+/// of `omlxArgs` (before the first `--`) so local credentials are never
+/// forwarded to an SSH host when key forwarding is disabled.
+pub fn strip_omlx_api_key_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        if arg == "--api-key" {
+            if iter.peek().is_some_and(|next| next.as_str() != "--") {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if arg.starts_with("--api-key=") {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Remove `--model` / `-m` / `--provider` overrides from Pi extra args (before
+/// `--`) when launching through oMLX so configured cloud defaults cannot
+/// override oMLX's `--model omlx/<model>` flag.
+pub(crate) fn strip_pi_model_args(args: &[String]) -> Vec<String> {
+    let (head, tail) = split_at_double_dash(args);
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = head.iter();
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "--model" | "-m" | "--provider") {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--model=") || arg.starts_with("--provider=") || arg.starts_with("-m=") {
+            continue;
+        }
+        out.push(arg.clone());
+        if is_pi_value_flag(arg)
+            && let Some(value) = iter.next()
+        {
+            out.push(value.clone());
+        }
+    }
+    out.extend(tail.iter().cloned());
+    out
+}
+
+/// Build the argument vector passed to `omlx-cli` (`launch <tool> ... -- <tool_args>`).
+/// Shared between local [`AgentLauncher`] and remote SSH host launches so both
+/// apply identical model validation, option ordering, and `--` splitting.
+pub(crate) fn build_omlx_launch_args(
+    tool: &str,
+    tool_args: &[String],
+    model: Option<&str>,
+    omlx_config: Option<&crate::config::OmlxConfig>,
+    extra_omlx: &[String],
+) -> Result<Vec<String>, ResolveError> {
+    let mut parts = vec!["launch".to_owned(), tool.to_owned()];
+    let configured = omlx_config.cloned().and_then(|c| c.normalized());
+    if let Some(host) = configured.as_ref().and_then(|c| c.host.as_deref()) {
+        parts.extend(["--host".to_owned(), host.to_owned()]);
+    }
+    if let Some(port) = configured.as_ref().and_then(|c| c.port) {
+        parts.extend(["--port".to_owned(), port.to_string()]);
+    }
+    let explicit_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) if m.starts_with('-') || m.chars().any(char::is_control) => {
+            return Err(ResolveError::Unsupported(format!("Invalid oMLX model name: {m:?}")));
+        }
+        other => other,
+    };
+    if explicit_model.is_none()
+        && let Some(default_model) = configured.as_ref().and_then(|c| c.model.as_deref())
+    {
+        parts.extend(["--model".to_owned(), default_model.to_owned()]);
+    }
+    let (omlx_head, omlx_tail) = split_at_double_dash(extra_omlx);
+    parts.extend(omlx_head.iter().cloned());
+    if let Some(model) = explicit_model {
+        parts.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    let forwarded_tail = omlx_tail.strip_prefix(&["--".to_owned()]).unwrap_or(&[]);
+    if !forwarded_tail.is_empty() || !tool_args.is_empty() {
+        parts.push("--".to_owned());
+        parts.extend(forwarded_tail.iter().cloned());
+        parts.extend(tool_args.iter().cloned());
+    }
+    Ok(parts)
+}
+
 /// What every agent launch can take.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchParams {
@@ -1327,6 +1906,12 @@ pub struct LaunchParams {
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Non-secret Tempest context variables forwarded to MCP servers that do
+    /// not inherit the launching terminal's environment (Mistral Vibe).
+    pub mcp_env: BTreeMap<String, String>,
+    /// Launch this harness through `omlx-cli launch <tool>` so it uses locally
+    /// hosted models from oMLX. Supported for Claude, Codex, Pi, and Vibe.
+    pub use_omlx: bool,
 }
 
 /// How to ask Codex for hook trust. Replaceable so tests need no Codex.
@@ -1393,13 +1978,10 @@ impl<'a> AgentLauncher<'a> {
         through_login_shell(parts)
     }
 
-    /// Whether Change Review is offered to agents launched here: local
-    /// launches only (not SSH hosts), with the `tempest` binary available and
-    /// Change Review not switched off.
+    /// Whether Change Review is offered to agents launched here: with the
+    /// `tempest` binary available and Change Review not switched off.
     fn change_review_enabled(&self) -> bool {
-        !self.use_posix_login_shell
-            && self.mcp_binary.is_some()
-            && self.config.change_review != Some(ChangeReviewMode::Off)
+        self.mcp_binary.is_some() && self.config.change_review != Some(ChangeReviewMode::Off)
     }
 
     /// The MCP server to give an agent, unless the user has switched every
@@ -1413,6 +1995,39 @@ impl<'a> AgentLauncher<'a> {
 
     fn binary(&self, name: &str, configured: &Option<String>) -> Result<String, ResolveError> {
         Ok(self.resolver.resolve(name, configured.as_deref())?.to_string_lossy().into_owned())
+    }
+
+    fn omlx_binary(&self) -> Result<String, ResolveError> {
+        if self.use_posix_login_shell {
+            return Err(ResolveError::Unsupported(
+                "oMLX local models are only available on this Mac, not on SSH hosts".to_owned(),
+            ));
+        }
+        Ok(self
+            .resolver
+            .resolve_omlx(self.config.omlx_path.as_deref())?
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    /// Wrap a harness invocation (`tool_args`, excluding the harness binary name)
+    /// inside `omlx-cli launch <tool> [--host ...] [--port ...] [--model ...] [-- <tool_args...>]`.
+    fn wrap_omlx(
+        &self,
+        tool: &str,
+        tool_args: &[String],
+        model: Option<&str>,
+    ) -> Result<Vec<String>, ResolveError> {
+        let omlx = self.omlx_binary()?;
+        let mut parts = vec![omlx];
+        parts.extend(build_omlx_launch_args(
+            tool,
+            tool_args,
+            model,
+            self.config.omlx.as_ref(),
+            self.config.omlx_args.as_deref().unwrap_or(&[]),
+        )?);
+        Ok(parts)
     }
 
     /// The values of the named variables, from the Keychain. One that is
@@ -1443,6 +2058,9 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn claude(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let mut parts = vec![self.binary("claude", &self.config.claude_path)?];
         match (&params.session_id, params.resume) {
             // A session that no longer exists would make `--resume` fail;
@@ -1471,6 +2089,18 @@ impl<'a> AgentLauncher<'a> {
             mcp_config.is_some() && include_tempest,
             mcp_config.is_some() && params.with_channel,
         )
+        .map(|mut value| {
+            // oMLX injects `{"useAutoModeDuringPlan":false}` only when the
+            // caller does not pass `--settings`. Preserve that safeguard in
+            // Tempest's merged settings file so local prefill does not time out
+            // Claude's plan classifier.
+            if params.use_omlx
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert("useAutoModeDuringPlan".to_owned(), Value::Bool(false));
+            }
+            value
+        })
         .and_then(|value| write_settings_file(self.paths, &value).ok());
         if let Some(settings) = &settings {
             parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
@@ -1511,7 +2141,9 @@ impl<'a> AgentLauncher<'a> {
             }
             parts.extend(self.config.claude_args.iter().cloned());
         }
-        if let Some(model) = &params.model {
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
@@ -1525,8 +2157,13 @@ impl<'a> AgentLauncher<'a> {
         } else {
             Self::push_prompt(&mut parts, "--", &params.prompt);
         }
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("claude", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
         Ok(AgentCommand {
-            command: self.wrap_command(&parts),
+            command: self.wrap_command(&command_parts),
             env: self.secret_env(&self.config.claude_env_var_names),
             hooks_active: self.hook_binary.is_some() && settings.is_some(),
             mcp_active: mcp_config.is_some(),
@@ -1632,6 +2269,9 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn codex(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let codex = self.binary("codex", &self.config.codex_path)?;
         let user_args = self.config.codex_args.clone().unwrap_or_default();
         let mut parts = vec![codex.clone()];
@@ -1653,10 +2293,12 @@ impl<'a> AgentLauncher<'a> {
             // An answer to the probe is also the evidence that this Codex is
             // recent enough to take an MCP server from an override.
             if let (Some(_), Some(tempest)) = (&trust, self.mcp()) {
-                parts.extend([
-                    "-c".to_owned(),
-                    format!("mcp_servers.{MCP_SERVER_NAME}={}", codex_mcp_server_toml(tempest)),
-                ]);
+                let server = if self.use_posix_login_shell {
+                    codex_host_mcp_server_toml(tempest, [])
+                } else {
+                    codex_mcp_server_toml(tempest)
+                };
+                parts.extend(["-c".to_owned(), format!("mcp_servers.{MCP_SERVER_NAME}={server}")]);
                 mcp_active = true;
             }
             if codex_args_override_hooks(&user_args) {
@@ -1702,7 +2344,9 @@ impl<'a> AgentLauncher<'a> {
         } else {
             parts.extend(user_args);
         }
-        if let Some(model) = &params.model {
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
@@ -1719,8 +2363,13 @@ impl<'a> AgentLauncher<'a> {
         } else {
             Self::push_prompt(&mut parts, "--", &params.prompt);
         }
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("codex", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
         Ok(AgentCommand {
-            command: self.wrap_command(&parts),
+            command: self.wrap_command(&command_parts),
             env: self.secret_env(&self.config.codex_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -1729,6 +2378,12 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn antigravity(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            return Err(ResolveError::Unsupported(
+                "oMLX is not supported for Antigravity (supported harnesses: Claude, Codex, Pi, Mistral Vibe)"
+                    .to_owned(),
+            ));
+        }
         let mut parts = vec![self.binary("agy", &self.config.antigravity_path)?];
         match (&params.session_id, params.resume) {
             (Some(id), _) if antigravity_conversation_exists(id) => {
@@ -1861,11 +2516,14 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn pi(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let mut parts = vec![self.binary("pi", &self.config.pi_path)?];
         let mut env = self.secret_env(&self.config.pi_env_var_names);
         // Pi reports which session file it is using through its hook extension,
         // and registers `/tempest:change-review` through a separate extension
-        // loaded only on local launches when Change Review is enabled.
+        // loaded only when Change Review is enabled.
         let extension =
             self.hook_binary.and_then(|hook| Some((hook, pi_extension_path(self.paths).ok()?)));
         if let Some((hook, extension)) = &extension {
@@ -1886,15 +2544,161 @@ impl<'a> AgentLauncher<'a> {
             (None, true) => parts.push("--continue".to_owned()),
             (None, false) => {}
         }
-        parts.extend(self.config.pi_args.clone().unwrap_or_default());
-        if let Some(model) = &params.model {
+        let pi_args = self.config.pi_args.clone().unwrap_or_default();
+        if params.use_omlx {
+            parts.extend(strip_pi_model_args(&pi_args));
+        } else {
+            parts.extend(pi_args);
+        }
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
             parts.extend(["--thinking".to_owned(), effort.clone()]);
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
-        Ok(AgentCommand { command: self.wrap_command(&parts), env, ..Default::default() })
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("pi", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
+        Ok(AgentCommand { command: self.wrap_command(&command_parts), env, ..Default::default() })
+    }
+
+    pub fn vibe(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
+        let mut parts = vec![self.binary("vibe", &self.config.vibe_path)?];
+        match (&params.session_id, params.resume) {
+            (Some(id), _) if vibe_session_exists(id) => {
+                parts.extend(["--resume".to_owned(), id.clone()]);
+            }
+            (Some(_), _) => {}
+            (None, true) => parts.push("--continue".to_owned()),
+            (None, false) => {}
+        }
+
+        let mut hooks_active = false;
+        let mut hooks_disabled_reason = None;
+        let mut mcp_active = false;
+        let mcp_binary = self.mcp();
+        let include_change_review = self.change_review_enabled();
+        if self.hook_binary.is_some() || mcp_binary.is_some() || include_change_review {
+            let hooks_toml = self.hook_binary.map(vibe_hooks_toml);
+            let mut mcp_env = BTreeMap::new();
+            if !self.use_posix_login_shell {
+                mcp_env.insert(
+                    "TEMPEST_CONFIG_DIR".to_owned(),
+                    self.paths.root().to_string_lossy().into_owned(),
+                );
+                if let Ok(session) = std::env::var("TEMPEST_HC_SESSION")
+                    && !session.trim().is_empty()
+                {
+                    mcp_env.insert("TEMPEST_HC_SESSION".to_owned(), session);
+                }
+            }
+            if !params.worktree_path.is_empty() {
+                mcp_env.insert("TEMPEST_WORKTREE_PATH".to_owned(), params.worktree_path.clone());
+                mcp_env.insert("TEMPEST_WORKSPACE_PATH".to_owned(), params.worktree_path.clone());
+            }
+            if let Some(id) = params.terminal_id.as_deref().filter(|s| !s.is_empty()) {
+                mcp_env.insert("TEMPEST_TERMINAL_ID".to_owned(), id.to_owned());
+                mcp_env.insert("TEMPEST_AGENT_ID".to_owned(), id.to_owned());
+            }
+            mcp_env.insert("TEMPEST_AGENT_KIND".to_owned(), "vibe".to_owned());
+            mcp_env.extend(params.mcp_env.clone());
+            let mcp_cwd =
+                mcp_env.get(HOST_FOLDER_ENV).map(String::as_str).filter(|p| !p.is_empty()).or_else(
+                    || (!params.worktree_path.is_empty()).then_some(params.worktree_path.as_str()),
+                );
+
+            match write_vibe_plugin_injection(
+                self.paths,
+                hooks_toml.as_deref(),
+                mcp_binary,
+                &mcp_env,
+                mcp_cwd,
+                include_change_review,
+            ) {
+                Ok(injection) => {
+                    parts
+                        .extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
+                    hooks_active = hooks_toml.is_some();
+                    mcp_active = mcp_binary.is_some();
+                }
+                Err(_) => {
+                    if hooks_toml.is_some() {
+                        hooks_disabled_reason =
+                            Some("Failed to write Mistral Vibe plugin directory".to_owned());
+                    }
+                }
+            }
+        }
+
+        let user_args = self.config.vibe_args.clone().unwrap_or_default();
+        if !vibe_args_has_trust(&user_args) {
+            parts.push("--trust".to_owned());
+        }
+
+        let trailing_user_args = if let Some(mode) = params.permission_mode {
+            let (head, tail) = strip_vibe_permission_args(&user_args);
+            parts.extend(head);
+            match mode {
+                PermissionMode::Default => {
+                    parts.extend(["--approval-policy".to_owned(), "ask".to_owned()]);
+                }
+                PermissionMode::Plan => {
+                    parts.extend([
+                        "--approval-policy".to_owned(),
+                        "ask".to_owned(),
+                        "--enabled-tools".to_owned(),
+                        "read_file".to_owned(),
+                    ]);
+                }
+                PermissionMode::AutoEdit => {
+                    parts.extend(["--approval-policy".to_owned(), "accept-edits".to_owned()]);
+                }
+                PermissionMode::Bypass => {
+                    parts.push("--auto-approve".to_owned());
+                }
+            }
+            tail
+        } else {
+            let (head, tail) = split_at_double_dash(&user_args);
+            parts.extend(head.iter().cloned());
+            tail.to_vec()
+        };
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
+            parts.extend(["--model".to_owned(), model.clone()]);
+        }
+        if let Some(effort) = &params.effort {
+            parts.extend(["--thinking".to_owned(), effort.clone()]);
+        }
+        if !trailing_user_args.is_empty() {
+            parts.extend(trailing_user_args);
+            if let Some(prompt) = params.prompt.as_ref().filter(|p| !p.is_empty()) {
+                parts.push(prompt.clone());
+            }
+        } else {
+            Self::push_prompt(&mut parts, "--", &params.prompt);
+        }
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("vibe", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
+        Ok(AgentCommand {
+            command: self.wrap_command(&command_parts),
+            env: self.secret_env(&self.config.vibe_env_var_names),
+            hooks_active,
+            hooks_disabled_reason,
+            mcp_active,
+        })
     }
 }
 
@@ -1942,7 +2746,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            for name in ["claude", "codex", "agy", "pi"] {
+            for name in ["claude", "codex", "agy", "pi", "vibe"] {
                 let path = bin.join(name);
                 std::fs::write(&path, "#!/bin/sh\n").unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2409,6 +3213,15 @@ mod tests {
     fn codex_mcp_config_approves_tempest_tools_under_strict_config() {
         let toml = codex_mcp_server_toml(Path::new(TEMPEST));
         assert!(toml.contains("default_tools_approval_mode=\"approve\""), "{toml}");
+        assert!(!toml.contains("env_vars"), "{toml}");
+        // On a host the server is passed what says so, and this agent's keys by
+        // name. What is no variable's name is left out.
+        let on_host =
+            codex_host_mcp_server_toml(Path::new(TEMPEST), ["OPENAI_API_KEY", "bad\"name", ""]);
+        for name in [HOST_MACHINE_ENV, CHANGE_REVIEW_ENV, "HC_TERMINAL_SOCKET", "OPENAI_API_KEY"] {
+            assert!(on_host.contains(&format!("\"{name}\"")), "{name} in {on_host}");
+        }
+        assert!(!on_host.contains("bad"), "{on_host}");
 
         if let Ok(codex_bin) = PathResolver::default().resolve("codex", None) {
             let scratch_home = tempfile::tempdir().unwrap();
@@ -2419,7 +3232,7 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success());
-            if baseline_ok {
+            for toml in [&toml, &on_host].into_iter().filter(|_| baseline_ok) {
                 let status = std::process::Command::new(&codex_bin)
                     .env("CODEX_HOME", scratch_home.path())
                     .args([
@@ -2435,7 +3248,7 @@ mod tests {
                     .expect("run codex app-server --strict-config");
                 assert!(
                     status.success(),
-                    "installed codex must accept emitted mcp_servers.tempest override under --strict-config"
+                    "installed codex must accept emitted mcp_servers.tempest override under --strict-config: {toml}"
                 );
             }
         }
@@ -3132,7 +3945,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_change_review_plugin_follows_setting_and_host_scope() {
+    fn antigravity_change_review_plugin_follows_the_setting_here_and_on_hosts() {
         let mut fixture = Fixture::new();
         let base = fixture.dir.path().canonicalize().unwrap();
         let late = base.join("zzz");
@@ -3183,7 +3996,7 @@ mod tests {
         let off_injected = PathBuf::from(value_after(shell_line(&off_cmd), "--add-dir"));
         assert!(!off_injected.join(".agents/plugins/tempest").exists());
 
-        // SSH host (use_posix_login_shell): plugin is never written even when Always.
+        // SSH host (use_posix_login_shell): written there too.
         fixture.config.change_review = Some(ChangeReviewMode::Always);
         let host_late = base.join("zzz-host");
         let host_launcher = AgentLauncher {
@@ -3197,11 +4010,12 @@ mod tests {
         assert!(host_cmd.hooks_active && host_cmd.mcp_active);
         let host_injected = std::fs::read_dir(&host_late).unwrap().next().unwrap().unwrap().path();
         assert!(host_injected.join(".agents/hooks.json").is_file());
-        assert!(!host_injected.join(".agents/plugins/tempest").exists());
+        let host_skill = ".agents/plugins/tempest/skills/change-review/SKILL.md";
+        assert!(host_injected.join(host_skill).is_file());
     }
 
     #[test]
-    fn pi_change_review_command_follows_setting_and_host_scope() {
+    fn pi_change_review_command_follows_the_setting_here_and_on_hosts() {
         let mut fixture = Fixture::new();
         let params = LaunchParams::default();
 
@@ -3261,7 +4075,7 @@ mod tests {
         let off_cmd = off_launcher.pi(&params).unwrap();
         assert!(!shell_line(&off_cmd).contains("-e"));
 
-        // SSH host: never loads the Change Review extension even when Always.
+        // SSH host: the command is there too.
         fixture.config.change_review = Some(ChangeReviewMode::Always);
         let host_launcher = AgentLauncher {
             hook_binary: Some(Path::new(HOOK)),
@@ -3271,6 +4085,493 @@ mod tests {
         };
         let host_cmd = host_launcher.pi(&params).unwrap();
         assert_eq!(host_cmd.env.get("TEMPEST_HOOK").map(String::as_str), Some(HOOK));
-        assert!(!host_cmd.command[2].contains("pi-change-review-"), "{}", host_cmd.command[2]);
+        assert!(host_cmd.command[2].contains("pi-change-review-"), "{}", host_cmd.command[2]);
+    }
+
+    #[test]
+    fn vibe_launch_injects_plugin_hooks_mcp_skill_and_trust() {
+        let mut fixture = Fixture::new();
+        fixture.config.vibe_args = Some(vec!["--agent".into(), "reviewer".into()]);
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            ..fixture.launcher()
+        };
+        let params = LaunchParams {
+            worktree_path: "/ws/app".into(),
+            model: Some("devstral".into()),
+            effort: Some("high".into()),
+            prompt: Some("fix tests".into()),
+            ..Default::default()
+        };
+        let cmd = launcher.vibe(&params).unwrap();
+        assert!(cmd.hooks_active && cmd.mcp_active);
+        let line = shell_line(&cmd);
+        assert!(line.contains("'--trust'"), "{line}");
+        assert!(line.contains("'--agent' 'reviewer'"), "{line}");
+        assert!(line.contains("'--model' 'devstral'"), "{line}");
+        assert!(line.contains("'--thinking' 'high'"), "{line}");
+        assert!(line.ends_with("'--' 'fix tests'"), "{line}");
+
+        let injected = PathBuf::from(value_after(line, "--add-dir"));
+        let plugin = injected.join(".vibe/plugins/tempest");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(plugin.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["$schema"],
+            "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+        );
+        assert_eq!(manifest["name"], "tempest");
+        assert_eq!(manifest["extensions"]["ai.mistral.vibe"]["toolNamespace"], "tempest");
+
+        let hooks = std::fs::read_to_string(plugin.join("ai.mistral.vibe/hooks.toml")).unwrap();
+        assert!(hooks.contains("type = \"session_start\""), "{hooks}");
+        assert!(hooks.contains("type = \"pre_agent\""), "{hooks}");
+        assert!(hooks.contains("type = \"pre_llm\""), "{hooks}");
+        assert!(hooks.contains(&format!("{HOOK} model_request vibe")), "{hooks}");
+        assert!(hooks.contains("type = \"post_agent\""), "{hooks}");
+        assert!(hooks.contains("type = \"notification\""), "{hooks}");
+        assert!(hooks.contains(&format!("{HOOK} notification vibe")), "{hooks}");
+
+        let mcp: Value =
+            serde_json::from_slice(&std::fs::read(plugin.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["tempest"]["command"], "./run-mcp.sh");
+        assert_eq!(mcp["mcpServers"]["tempest"]["env"]["TEMPEST_WORKTREE_PATH"], "/ws/app");
+        assert_eq!(mcp["mcpServers"]["tempest"]["env"]["TEMPEST_AGENT_KIND"], "vibe");
+        let wrapper = plugin.join("run-mcp.sh");
+        assert_eq!(wrapper.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let wrapper_text = std::fs::read_to_string(&wrapper).unwrap();
+        assert!(wrapper_text.contains("cd '/ws/app'"), "{wrapper_text}");
+        assert!(wrapper_text.contains(&format!("'{TEMPEST}' mcp")), "{wrapper_text}");
+
+        assert!(plugin.join("skills/change-review/SKILL.md").is_file());
+
+        // Off disables the Change Review skill.
+        fixture.config.change_review = Some(ChangeReviewMode::Off);
+        let off_launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            ..fixture.launcher()
+        };
+        let off_cmd = off_launcher.vibe(&params).unwrap();
+        let off_injected = PathBuf::from(value_after(shell_line(&off_cmd), "--add-dir"));
+        assert!(!off_injected.join(".vibe/plugins/tempest/skills/change-review").exists());
+    }
+
+    #[test]
+    fn vibe_permission_modes_strip_interactive_overrides() {
+        let mut fixture = Fixture::new();
+        fixture.config.vibe_args = Some(vec![
+            "--auto-approve".into(),
+            "--yolo".into(),
+            "--smart-approve".into(),
+            "--approval-policy".into(),
+            "auto-approve".into(),
+            "--approval-policy=auto-approve".into(),
+            "--agent".into(),
+            "auto-approve".into(),
+            "--agent=smart-approve".into(),
+            "--agent".into(),
+            "custom-reviewer".into(),
+        ]);
+        let launcher = fixture.launcher();
+
+        let default_cmd = launcher
+            .vibe(&LaunchParams {
+                permission_mode: Some(PermissionMode::Default),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&default_cmd);
+        assert!(!line.contains("--auto-approve"), "{line}");
+        assert!(!line.contains("--yolo"), "{line}");
+        assert!(!line.contains("--smart-approve"), "{line}");
+        assert!(line.contains("'--agent' 'custom-reviewer'"), "{line}");
+        assert!(line.contains("'--approval-policy' 'ask'"), "{line}");
+
+        let auto_edit = launcher
+            .vibe(&LaunchParams {
+                permission_mode: Some(PermissionMode::AutoEdit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(shell_line(&auto_edit).contains("'--approval-policy' 'accept-edits'"));
+
+        let bypass = launcher
+            .vibe(&LaunchParams {
+                permission_mode: Some(PermissionMode::Bypass),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(shell_line(&bypass).contains("'--auto-approve'"));
+    }
+
+    #[test]
+    fn vibe_session_exists_checks_unified_and_legacy_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unified = root.join("logs/session/unified/57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65");
+        std::fs::create_dir_all(&unified).unwrap();
+        assert!(vibe_session_exists_in(root, "57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65"));
+        assert!(!vibe_session_exists_in(root, "missing-session"));
+        assert!(!vibe_session_exists_in(root, "../escape"));
+
+        let legacy = root.join("logs/session/session_20261219_abcdef12");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert!(vibe_session_exists_in(root, "abcdef12-0000-0000-0000-000000000000"));
+
+        // When meta.json records a different full session_id, an 8-char suffix
+        // collision must NOT match.
+        std::fs::write(
+            legacy.join("meta.json"),
+            r#"{"session_id":"abcdef12-0000-4000-8000-000000000002"}"#,
+        )
+        .unwrap();
+        assert!(vibe_session_exists_in(root, "abcdef12-0000-4000-8000-000000000002"));
+        assert!(!vibe_session_exists_in(root, "abcdef12-0000-4000-8000-000000000001"));
+    }
+
+    #[test]
+    fn vibe_keeps_configured_double_dash_after_generated_flags() {
+        let mut fixture = Fixture::new();
+        fixture.config.vibe_args = Some(vec!["--".into()]);
+        let cmd = fixture
+            .launcher()
+            .vibe(&LaunchParams {
+                model: Some("devstral".into()),
+                effort: Some("high".into()),
+                prompt: Some("review this".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&cmd);
+        let model_pos = line.find("'--model' 'devstral'").unwrap();
+        let sep_pos = line.find("'--' 'review this'").unwrap();
+        assert!(model_pos < sep_pos, "{line}");
+    }
+
+    #[test]
+    fn vibe_pruning_keeps_live_plugin_dirs_and_cleans_abandoned_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("tempest-aaaaaaaaaaaa");
+        let staging = tmp.path().join(".staging-tempest-bbbbbbbbbbbb-1234");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+
+        prune_stale_vibe_staging(tmp.path(), Duration::ZERO);
+
+        assert!(live.is_dir(), "live tempest-* plugin directories must never be deleted");
+        assert!(!staging.exists(), "abandoned .staging-* directories should be pruned");
+    }
+
+    fn install_fake_omlx(fixture: &Fixture) -> PathBuf {
+        let bin = fixture.dir.path().join("bin").join("omlx-cli");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn omlx_wraps_claude_codex_pi_and_vibe_with_hooks_mcp_and_model() {
+        let mut fixture = Fixture::new();
+        let omlx = install_fake_omlx(&fixture);
+        let omlx_str = omlx.to_string_lossy().into_owned();
+        fixture.config.omlx = Some(crate::config::OmlxConfig {
+            host: Some("127.0.0.1".into()),
+            port: Some(8123),
+            model: Some("default-local".into()),
+        });
+        fixture.config.omlx_args = Some(vec!["--cross-session".into()]);
+
+        let trust: CodexHookTrust =
+            CODEX_HOOK_EVENTS.iter().map(|(k, _, _)| (k.to_string(), "hash".to_owned())).collect();
+        let probe = |_: &Path, _: &str, _: &str| Some(trust.clone());
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            codex_trust: Some(&probe),
+            ..fixture.launcher()
+        };
+
+        // Claude: passes host/port/omlx_args/model to omlx-cli, forwards hooks &
+        // MCP after `--`, merges `useAutoModeDuringPlan: false` into `--settings`,
+        // and does not duplicate `--model` after `--`.
+        let claude = launcher
+            .claude(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                plan_mode: true,
+                model: Some("qwen3.5".into()),
+                effort: Some("high".into()),
+                prompt: Some("fix bug".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(claude.hooks_active && claude.mcp_active);
+        let line = shell_line(&claude);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'claude' '--host' '127.0.0.1' '--port' '8123' '--cross-session' '--model' 'qwen3.5' '--' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "model must not be duplicated: {line}");
+        assert!(after_sep.contains("'--mcp-config'"), "{line}");
+        assert!(after_sep.contains("'--permission-mode' 'plan'"), "{line}");
+        assert!(after_sep.contains("'--effort' 'high'"), "{line}");
+        assert!(after_sep.ends_with("'--' 'fix bug'"), "{line}");
+        let settings_path = value_after(after_sep, "--settings");
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(settings["useAutoModeDuringPlan"], json!(false));
+        assert!(settings.get("hooks").is_some());
+
+        // Codex: keeps resume, hooks, MCP, and effort after `--`, and passes default
+        // model to omlx-cli when `params.model` is omitted.
+        let codex = launcher
+            .codex(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                resume: true,
+                session_id: Some("sess-1".into()),
+                effort: Some("medium".into()),
+                prompt: Some("review".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(codex.hooks_active && codex.mcp_active);
+        let line = shell_line(&codex);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'codex' '--host' '127.0.0.1' '--port' '8123' '--model' 'default-local' '--cross-session' '--' 'resume' 'sess-1' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "{line}");
+        assert!(after_sep.contains("mcp_servers.tempest="), "{line}");
+        assert!(after_sep.contains("hooks="), "{line}");
+        assert!(after_sep.ends_with("'--' 'review'"), "{line}");
+
+        // Pi: passes `--model` to omlx-cli (never duplicated to `pi`) and keeps `-e` & TEMPEST_HOOK.
+        let pi = launcher
+            .pi(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                resume: true,
+                model: Some("gemma3".into()),
+                effort: Some("low".into()),
+                prompt: Some("hello".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pi.env.get("TEMPEST_HOOK").map(String::as_str), Some(HOOK));
+        let line = shell_line(&pi);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'pi' '--host' '127.0.0.1' '--port' '8123' '--cross-session' '--model' 'gemma3' '--' '-e' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "{line}");
+        assert!(after_sep.contains("'--continue'"), "{line}");
+        assert!(after_sep.contains("'--thinking' 'low'"), "{line}");
+        assert!(after_sep.ends_with("'--' 'hello'"), "{line}");
+
+        // Mistral Vibe: passes `--model` to omlx-cli (so oMLX sets VIBE_ACTIVE_MODEL)
+        // and forwards plugin `--add-dir` and `--trust` after `--`.
+        let vibe = launcher
+            .vibe(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                model: Some("devstral-local".into()),
+                effort: Some("high".into()),
+                prompt: Some("ship it".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(vibe.hooks_active && vibe.mcp_active);
+        let line = shell_line(&vibe);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'vibe' '--host' '127.0.0.1' '--port' '8123' '--cross-session' '--model' 'devstral-local' '--' '--add-dir' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "{line}");
+        assert!(after_sep.contains("'--trust'"), "{line}");
+        assert!(after_sep.contains("'--thinking' 'high'"), "{line}");
+        assert!(after_sep.ends_with("'--' 'ship it'"), "{line}");
+    }
+
+    #[test]
+    fn omlx_without_model_or_extra_args_leaves_interactive_selection_to_omlx() {
+        let mut fixture = Fixture::new();
+        let omlx = install_fake_omlx(&fixture);
+        fixture.config.claude_args = Vec::new();
+        let cmd = fixture
+            .launcher()
+            .claude(&LaunchParams { use_omlx: true, ..Default::default() })
+            .unwrap();
+        assert_eq!(
+            shell_line(&cmd),
+            format!("exec '{}' 'launch' 'claude'", omlx.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn omlx_rejects_antigravity_ssh_hosts_and_missing_binary() {
+        let fixture = Fixture::new();
+        // Missing omlx-cli fails fast before launching.
+        assert_eq!(
+            fixture.launcher().claude(&LaunchParams { use_omlx: true, ..Default::default() }),
+            Err(ResolveError::NotFound("omlx-cli".into()))
+        );
+
+        let _omlx = install_fake_omlx(&fixture);
+        // Antigravity is not supported by omlx-cli.
+        assert!(matches!(
+            fixture.launcher().antigravity(&LaunchParams { use_omlx: true, ..Default::default() }),
+            Err(ResolveError::Unsupported(_))
+        ));
+
+        // SSH host launches must refuse oMLX rather than falling back to cloud.
+        let host_launcher = AgentLauncher { use_posix_login_shell: true, ..fixture.launcher() };
+        assert!(matches!(
+            host_launcher.claude(&LaunchParams { use_omlx: true, ..Default::default() }),
+            Err(ResolveError::Unsupported(_))
+        ));
+
+        // Per-launch model values with control chars or leading `-` are rejected.
+        assert!(matches!(
+            fixture.launcher().claude(&LaunchParams {
+                use_omlx: true,
+                model: Some("qwen\ncoder".into()),
+                ..Default::default()
+            }),
+            Err(ResolveError::Unsupported(_))
+        ));
+        assert!(matches!(
+            fixture.launcher().claude(&LaunchParams {
+                use_omlx: true,
+                model: Some("-bad".into()),
+                ..Default::default()
+            }),
+            Err(ResolveError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn omlx_pi_strips_configured_model_and_provider_flags_from_pi_args() {
+        let mut fixture = Fixture::new();
+        let _omlx = install_fake_omlx(&fixture);
+        fixture.config.pi_args = Some(vec![
+            "--model".into(),
+            "anthropic/claude-sonnet-4-5".into(),
+            "--provider=anthropic".into(),
+            "-m".into(),
+            "other".into(),
+            "--name".into(),
+            "-migration".into(),
+            "--verbose".into(),
+        ]);
+
+        let omlx_cmd = fixture
+            .launcher()
+            .pi(&LaunchParams {
+                model: Some("local-model".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let omlx_line = shell_line(&omlx_cmd);
+        let after_sep = omlx_line.split_once(" '--' ").unwrap().1;
+        assert!(after_sep.contains("'--name' '-migration' '--verbose'"), "{omlx_line}");
+        assert!(!after_sep.contains("anthropic"), "{omlx_line}");
+        assert!(!after_sep.contains("'--model'"), "{omlx_line}");
+        assert!(!after_sep.contains("'-m'"), "{omlx_line}");
+        assert!(!after_sep.contains("--provider"), "{omlx_line}");
+
+        // Normal Pi launches still keep `piArgs` untouched.
+        let normal_cmd = fixture.launcher().pi(&LaunchParams::default()).unwrap();
+        assert!(shell_line(&normal_cmd).contains("'anthropic/claude-sonnet-4-5'"));
+    }
+
+    #[test]
+    fn omlx_session_store_records_persists_and_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+
+        let mut store = OmlxSessionStore::default();
+        assert!(store.record("claude", "sess-1"));
+        assert!(!store.record("claude", "sess-1")); // already newest
+        assert!(!store.record("antigravity", "sess-ag")); // unsupported kind
+        assert!(!store.record("claude", "   ")); // empty
+        assert!(store.contains("claude", "sess-1"));
+        assert!(!store.contains("codex", "sess-1"));
+
+        // Recording another session and then refreshing `sess-1` moves `sess-1`
+        // to the newest position and returns `true` so callers persist the new order.
+        assert!(store.record("codex", "sess-old"));
+        assert!(store.record("claude", "sess-1"));
+        assert!(!store.record("claude", "sess-1"));
+        assert_eq!(store.sessions, vec!["codex:sess-old".to_owned(), "claude:sess-1".to_owned()]);
+
+        store.save(&paths).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.omlx_sessions_file()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let loaded = OmlxSessionStore::load(&paths);
+        assert_eq!(loaded.sessions, vec!["codex:sess-old".to_owned(), "claude:sess-1".to_owned()]);
+
+        // Another process writes a different entry; merging preserves both.
+        let mut other = OmlxSessionStore::default();
+        other.record("codex", "sess-2");
+        other.save(&paths).unwrap();
+
+        let mut merged = store.clone();
+        merged.record("pi", "/tmp/pi-session.jsonl");
+        merged.merge_from_disk(OmlxSessionStore::load(&paths));
+        assert!(merged.contains("claude", "sess-1"));
+        assert!(merged.contains("codex", "sess-2"));
+        assert!(merged.contains("pi", "/tmp/pi-session.jsonl"));
+
+        // Stripping `--api-key` for remote hosts with key forwarding disabled.
+        let omlx_args: Vec<String> = [
+            "--host",
+            "127.0.0.1",
+            "--api-key",
+            "secret-1",
+            "--api-key=secret-2",
+            "--cross-session",
+            "--",
+            "--api-key",
+            "harness-passthrough",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            strip_omlx_api_key_args(&omlx_args),
+            vec![
+                "--host",
+                "127.0.0.1",
+                "--cross-session",
+                "--",
+                "--api-key",
+                "harness-passthrough",
+            ]
+        );
+        // A bare `--api-key` immediately before `--` must not swallow the separator.
+        let dangling: Vec<String> =
+            ["--api-key", "--", "--help"].into_iter().map(str::to_owned).collect();
+        assert_eq!(strip_omlx_api_key_args(&dangling), vec!["--", "--help"]);
     }
 }

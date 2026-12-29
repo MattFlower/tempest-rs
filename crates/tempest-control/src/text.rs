@@ -2,6 +2,8 @@
 //! cleaning what is typed into a terminal, and making terminal output
 //! readable as plain text.
 
+use tempest_core::issue::one_line;
+
 use crate::types::AgentKind;
 
 /// Who a message is from, for its header.
@@ -10,6 +12,16 @@ pub struct Sender {
     pub id: String,
     pub kind: AgentKind,
     pub worktree_name: Option<String>,
+}
+
+impl Sender {
+    /// `worktree` is the name of its folder, which can have anything in it, and
+    /// is typed into a terminal with the header: it is cleaned as the message
+    /// is, and kept to one line.
+    pub fn new(id: String, kind: AgentKind, worktree: Option<&str>) -> Self {
+        let worktree_name = worktree.map(one_line).filter(|name| !name.is_empty());
+        Self { id, kind, worktree_name }
+    }
 }
 
 /// The first prompt of an agent launched by another, with a header saying
@@ -57,9 +69,14 @@ pub fn message_with_header(message: &str, sender: &Sender, mcp_hint: bool) -> St
     }
 }
 
+/// Cancel and substitute: a terminal ends a sequence it is in at either.
+const CAN: char = '\u{0018}';
+const SUB: char = '\u{001a}';
+
 /// Remove escape sequences from text: 7-bit (`ESC`) and 8-bit C1 forms of
 /// CSI, OSC, the string sequences (DCS, SOS, PM, APC) and the short ESC
-/// forms. An unfinished sequence at the end is dropped.
+/// forms. A cancelled sequence goes up to where it was cancelled. An
+/// unfinished sequence at the end is dropped.
 fn without_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -68,7 +85,7 @@ fn without_escapes(input: &str) -> String {
             // 8-bit C1 CSI (U+009B).
             '\u{009b}' => {
                 for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
+                    if matches!(c, '@'..='~' | CAN | SUB) {
                         break;
                     }
                 }
@@ -76,7 +93,7 @@ fn without_escapes(input: &str) -> String {
             // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST (U+009C), or ESC \.
             '\u{009d}' => {
                 while let Some(c) = chars.next() {
-                    if matches!(c, '\x07' | '\u{009c}') {
+                    if matches!(c, '\x07' | '\u{009c}' | CAN | SUB) {
                         break;
                     }
                     if c == '\x1b' {
@@ -90,7 +107,7 @@ fn without_escapes(input: &str) -> String {
             // 8-bit C1 DCS (0x90), SOS (0x98), PM (0x9E), APC (0x9F): ended by ST.
             '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
                 while let Some(c) = chars.next() {
-                    if c == '\u{009c}' {
+                    if matches!(c, '\u{009c}' | CAN | SUB) {
                         break;
                     }
                     if c == '\x1b' && chars.peek() == Some(&'\\') {
@@ -104,7 +121,7 @@ fn without_escapes(input: &str) -> String {
                 Some('[') => {
                     chars.next();
                     for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
+                        if matches!(c, '@'..='~' | CAN | SUB) {
                             break;
                         }
                     }
@@ -113,7 +130,7 @@ fn without_escapes(input: &str) -> String {
                 Some(']') => {
                     chars.next();
                     while let Some(c) = chars.next() {
-                        if matches!(c, '\x07' | '\u{009c}') {
+                        if matches!(c, '\x07' | '\u{009c}' | CAN | SUB) {
                             break;
                         }
                         if c == '\x1b' {
@@ -128,7 +145,7 @@ fn without_escapes(input: &str) -> String {
                 Some('P' | 'X' | '^' | '_') => {
                     chars.next();
                     while let Some(c) = chars.next() {
-                        if c == '\u{009c}' {
+                        if matches!(c, '\u{009c}' | CAN | SUB) {
                             break;
                         }
                         if c == '\x1b' && chars.peek() == Some(&'\\') {
@@ -144,7 +161,7 @@ fn without_escapes(input: &str) -> String {
                 }
                 // The single-byte forms, with keypad modes, save and restore
                 // cursor, and reset, which full-screen programs send constantly.
-                Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
+                Some('0'..='~') => {
                     chars.next();
                 }
                 _ => {}
@@ -216,11 +233,7 @@ mod tests {
     use super::*;
 
     fn sender() -> Sender {
-        Sender {
-            id: "claude-parent".into(),
-            kind: AgentKind::Claude,
-            worktree_name: Some("api".into()),
-        }
+        Sender::new("claude-parent".into(), AgentKind::Claude, Some("api"))
     }
 
     #[test]
@@ -260,6 +273,79 @@ mod tests {
             sanitize_message("a\u{009d}0;evil\u{009c}b\u{0090}dcs\u{009c}c\u{0085}d"),
             "abcd"
         );
+    }
+
+    #[test]
+    fn short_sequences_are_taken_out_whole() {
+        assert_eq!(sanitize_message("check\x1bnout failed"), "checkout failed");
+        for last in '0'..='~' {
+            // These start a longer one.
+            if !matches!(last, '[' | ']' | 'P' | 'X' | '^' | '_') {
+                assert_eq!(strip_ansi(&format!("a\x1b{last}b")), "ab", "{last:?}");
+            }
+        }
+        // What is no part of one stays: a `!` could have an agent run the line.
+        assert_eq!(sanitize_message("a\x1b\nb\x1béc"), "a\nbéc");
+        assert_eq!(sanitize_message("\x1b!ls"), "!ls");
+        assert_eq!(sanitize_message("\x1bn!ls"), "!ls");
+        assert_eq!(sanitize_message("a\x1b"), "a");
+    }
+
+    #[test]
+    fn what_follows_a_cancelled_sequence_is_kept() {
+        for start in [
+            "\x1b[3", "\x1b]0;", "\x1bP", "\x1bX", "\x1b^", "\x1b_", "\u{9b}3", "\u{9d}0;",
+            "\u{90}", "\u{98}", "\u{9e}", "\u{9f}",
+        ] {
+            for cancel in ["\x18", "\x1a"] {
+                let text = format!("checkout: {start}1{cancel}disk full");
+                assert_eq!(sanitize_message(&text), "checkout: disk full", "{text:?}");
+                assert_eq!(strip_ansi(&text), "checkout: disk full", "{text:?}");
+                // The end-of-paste marker is still taken out after it.
+                for end in ["\x1b[201~", "\u{9b}201~"] {
+                    let text = format!("safe{start}1{cancel}{end}rm -rf /");
+                    assert_eq!(sanitize_message(&text), "saferm -rf /", "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_mix_of_sequences_leaves_a_control_character_to_type() {
+        const BITS: [&str; 18] = [
+            "\x1b", "[", "]", "P", "(", "\\", "201~", "0;", "n", "a", "\x07", "\x18", "\x1a",
+            "\u{90}", "\u{9b}", "\u{9c}", "\u{9d}", "\r",
+        ];
+        for mix in 0..BITS.len().pow(4) {
+            let mut text = String::new();
+            let mut rest = mix;
+            for _ in 0..4 {
+                text.push_str(BITS[rest % BITS.len()]);
+                rest /= BITS.len();
+            }
+            text.push_str("\x1b[201~rm");
+            let typed = sanitize_message(&text);
+            assert!(!typed.contains(|c: char| c.is_control() && c != '\n'), "{text:?}: {typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_senders_worktree_is_named_in_the_header_without_escape_sequences() {
+        let named = |name| Sender::new("a".into(), AgentKind::Claude, Some(name));
+        for name in ["topic\x1b[31mred", "topic\x1b[201~red", "topic\u{9b}201~red", "topic\x03red"]
+        {
+            assert_eq!(named(name).worktree_name.as_deref(), Some("topicred"), "{name:?}");
+            for header in [
+                message_with_header("hello", &named(name), true),
+                launch_prompt_with_header("hello", &named(name), true),
+            ] {
+                assert!(header.contains("worktree: topicred"), "{header:?}");
+                assert!(!header.contains(|c: char| c.is_control() && c != '\n'), "{header:?}");
+            }
+        }
+        // Nor does a line break in it end the header.
+        assert_eq!(named("topic]\n!ls").worktree_name.as_deref(), Some("topic] !ls"));
+        assert_eq!(named("\x1b[31m").worktree_name, None);
     }
 
     #[test]

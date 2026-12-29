@@ -16,6 +16,7 @@ mod change_review;
 mod chrome;
 mod claude_cloud;
 mod cloud_worktrees;
+mod computer;
 pub(crate) mod core;
 mod core_install;
 mod cutover;
@@ -30,6 +31,7 @@ mod history;
 mod host_folder_picker;
 mod host_repos;
 mod hosts;
+mod issue_links;
 #[cfg(test)]
 mod language_tests;
 mod layout;
@@ -41,9 +43,11 @@ mod multi_window_tests;
 mod phone;
 mod port_forwards;
 mod pr;
+mod pr_auto_review;
 mod pr_monitor;
 mod pr_triage;
 mod pr_watch;
+mod ptrack;
 mod run;
 mod scheduled_work;
 mod session_manager;
@@ -51,6 +55,7 @@ mod settings;
 mod status;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod ticket_hosts;
 mod updates;
 mod vcs;
 mod worktree_manager;
@@ -77,7 +82,9 @@ use gpui_kit::{
     size,
 };
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome};
-use tempest_core::config::{PathResolver, Paths, WorktreeOrder};
+use tempest_core::config::{
+    IssueTracker, PathResolver, Paths, PerTracker, RepoSettings, WorktreeOrder,
+};
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState};
@@ -133,9 +140,14 @@ const COVERED_COMMANDS: &[&str] = &[
     "run-script",
     "run-pane.toggle",
     "new-claude",
+    "new-claude-omlx",
     "new-pi",
+    "new-pi-omlx",
     "new-codex",
+    "new-codex-omlx",
     "new-antigravity",
+    "new-vibe",
+    "new-vibe-omlx",
     "new-shell",
     "split-pane",
     "focus-next",
@@ -204,10 +216,17 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-with-monaco",
     "attention.next",
     "notifications.toggle-silence",
+    "pr-auto-review.toggle",
+    "ticket-pickup.toggle",
     "new-claude",
+    "new-claude-omlx",
     "new-pi",
+    "new-pi-omlx",
     "new-codex",
+    "new-codex-omlx",
     "new-antigravity",
+    "new-vibe",
+    "new-vibe-omlx",
     "new-shell",
     "close-tab",
     "tab.move-to-new-window",
@@ -233,6 +252,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "toggle-sidebar",
     "add-repo",
     "clone-repo",
+    "create-repo",
     "add-host",
     "host.forward-port",
     "worktree.move-to-host",
@@ -329,16 +349,21 @@ pub(crate) struct Loaded {
     host_folders: tempest_core::hosts::HostFolders,
     cloud_worktrees: tempest_core::cloud_worktrees::CloudWorktrees,
     moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
-    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
+    issue_links: issue_links::IssueLinksOnDisk,
+    launches_on_record: linear_auto::LaunchesOnRecord,
+    pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
     review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
+    omlx_sessions: tempest_core::agents::OmlxSessionStore,
     /// Sessions an earlier Tempest's daemon still keeps.
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
     core_missing: bool,
     /// Recorded multi-agent fan-out runs.
     fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
+    /// This build has what computer use needs.
+    computer_included: bool,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -393,11 +418,13 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         let _ = host.purge_finished(&|id| referenced.contains(id));
     }
     let layout = layout::Layout::load(&load_paths);
-    let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let host_folders = tempest_core::hosts::HostFolders::load_to_keep(&load_paths);
     let cloud_worktrees = tempest_core::cloud_worktrees::CloudWorktrees::load(&load_paths);
     let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
-    let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
+    let issue_links = issue_links::IssueLinksOnDisk::read(&load_paths);
+    let launches_on_record = linear_auto::LaunchesOnRecord::read(&load_paths);
+    let pr_checkouts = tempest_core::worktree::PrCheckoutStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
         tempest_core::diff_comments::DiffCommentStore::load_checked(
             tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
@@ -405,6 +432,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let review_sessions = tempest_core::pr::review_sessions::ReviewSessions::load(
         &tempest_core::pr::review_sessions::ReviewSessions::file(&load_paths),
     );
+    let omlx_sessions = tempest_core::agents::OmlxSessionStore::load(&load_paths);
     let previous = if live {
         tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
     } else {
@@ -422,20 +450,25 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         cloud_worktrees,
         moved_worktrees,
         issue_links,
+        launches_on_record,
+        pr_checkouts,
         diff_comments,
         diff_comments_warning,
         review_sessions,
+        omlx_sessions,
         previous,
         core_missing,
         fan_out_runs,
+        computer_included: live && tempest_computer::is_included(),
     }
 }
 
 /// Connect to herdr-core, which hosts terminals so they outlive the app.
 /// `None` (terminals then live in this process and end with it) when `hc`
-/// is not installed, cannot be reached, or `TEMPEST_NO_DAEMON=1`.
+/// is not installed, cannot be reached, or `TEMPEST_NO_DAEMON=1`. Tests never
+/// get one here: it would be the user's own.
 fn connect_session_host() -> Option<SessionHost> {
-    if std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1") {
+    if cfg!(test) || std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1") {
         return None;
     }
     let hc = PathResolver::default().resolve("hc", None).ok()?;
@@ -532,7 +565,7 @@ pub struct AppView {
     /// The menu shown by right-clicking a tab, and where.
     tab_menu: Option<TabMenu>,
     /// A message to show until dismissed, such as a failed prepare script.
-    notice: Option<String>,
+    notice: core::NoticeSlot,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
     /// Find in Files, when it is open.
@@ -585,12 +618,17 @@ pub struct AppView {
     linear_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Optional custom Claude MCP server name (Settings → Linear).
     linear_claude_server_input: Option<Entity<gpui_kit::component::input::InputState>>,
-    /// Global additional instructions for automatic Linear ticket pickup (Settings → Linear).
-    linear_instructions_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// Global additional instructions for automatic ticket pickup (Settings →
+    /// Linear, Settings → ptrack).
+    pickup_instructions_inputs:
+        PerTracker<Option<Entity<gpui_kit::component::input::TextareaState>>>,
+    /// Where a ptrack server and its API key are typed (Settings → ptrack).
+    ptrack_inputs: Option<ptrack::PtrackInputs>,
     /// Where an Anthropic Managed Agents API key is pasted (Settings → Claude Cloud).
     claude_cloud_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Where each agent's extra arguments are typed.
     argument_inputs: Option<settings::ArgumentInputs>,
+    pr_auto_review_inputs: Option<pr_auto_review::PrAutoReviewSettingsInputs>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
     /// The agent tab the panel was last about, by worktree.
@@ -804,7 +842,7 @@ impl AppView {
             cloud_menu: None,
             repo_menu: None,
             tab_menu: None,
-            notice: None,
+            notice: core::NoticeSlot::default(),
             refocus,
             find: None,
             find_searches: Default::default(),
@@ -833,9 +871,11 @@ impl AppView {
             env_inputs: None,
             linear_key_input: None,
             linear_claude_server_input: None,
-            linear_instructions_input: None,
+            pickup_instructions_inputs: PerTracker::default(),
+            ptrack_inputs: None,
             claude_cloud_key_input: None,
             argument_inputs: None,
+            pr_auto_review_inputs: None,
             recording_key: None,
             session_panel_tabs: HashMap::new(),
             pending_review: None,
@@ -1721,8 +1761,7 @@ impl AppView {
             core.move_tab_to_new_window(&win_id, pane_id, tab_id, options, cx)
         });
         if !moved {
-            self.notice =
-                Some("Open another tab first to move a tab to its own window.".to_owned());
+            self.notice.set("Open another tab first to move a tab to its own window.".to_owned());
             cx.notify();
         } else {
             self.refocus = true;
@@ -2182,6 +2221,10 @@ impl AppView {
                         let page_ix = std::env::var("TEMPEST_SETTINGS_PAGE")
                             .ok()
                             .and_then(|wanted| settings::page_index_for(&wanted))
+                            .filter(|ix| {
+                                *ix != settings::COMPUTER_USE_PAGE
+                                    || self.core.read(cx).computer.available
+                            })
                             .unwrap_or(0);
                         self.settings_state = Some(cx.new(|cx| {
                             let mut state =
@@ -2204,28 +2247,21 @@ impl AppView {
                         self.linear_key_input = Some(linear::key_input(window, cx));
                         self.linear_claude_server_input =
                             Some(linear::claude_server_input(window, cx));
-                        self.linear_instructions_input =
-                            Some(linear::instructions_input(&config, window, cx));
-                        self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
-                    } else if let Some(input) = self.linear_instructions_input.clone() {
-                        let expected = self
-                            .core
-                            .read(cx)
-                            .config
-                            .linear_auto_pickup_instructions
-                            .as_deref()
-                            .and_then(tempest_core::issue::sanitize_instructions)
-                            .unwrap_or_default();
-                        let current =
-                            tempest_core::issue::sanitize_instructions(&input.read(cx).value())
-                                .unwrap_or_default();
-                        if current != expected {
-                            input.update(cx, |input, cx| input.set_value(expected, window, cx));
+                        for tracker in IssueTracker::ALL {
+                            self.pickup_instructions_inputs[tracker] =
+                                Some(linear::instructions_input(tracker, &config, window, cx));
                         }
+                        self.ptrack_inputs = Some(ptrack::PtrackInputs::new(window, cx));
+                        self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
+                        self.pr_auto_review_inputs =
+                            Some(settings::new_pr_auto_review_inputs(window, cx));
+                    } else {
+                        self.show_pickup_instructions(window, cx);
                     }
                     // Each time Settings opens: the sign-in may have changed
                     // (the command line, a Keychain unlocked since).
                     self.load_linear_connection_for_settings(window, cx);
+                    self.load_ptrack_connection(window, cx);
                     self.core.update(cx, |core, cx| {
                         core.load_claude_cloud_status(cx);
                     });
@@ -2281,23 +2317,40 @@ impl AppView {
             "notifications.toggle-silence" => {
                 self.core.update(cx, |core, cx| core.toggle_silence(cx));
             }
+            "pr-auto-review.toggle" => {
+                self.toggle_pr_auto_review_global(window, cx);
+            }
+            "ticket-pickup.toggle" => {
+                let enable = self.core.read(cx).auto_pickup_disabled();
+                self.set_auto_pickup_enabled(enable, cx);
+            }
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
                     let tab = default_worktree_tab(Some(PaneTabKind::Shell));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
-            "new-claude" | "new-pi" | "new-codex" | "new-antigravity" => {
+            "new-claude" | "new-pi" | "new-codex" | "new-antigravity" | "new-vibe" => {
                 let kind = match command_id {
                     "new-pi" => PaneTabKind::Pi,
                     "new-codex" => PaneTabKind::Codex,
                     "new-antigravity" => PaneTabKind::Antigravity,
+                    "new-vibe" => PaneTabKind::Vibe,
                     _ => PaneTabKind::Claude,
                 };
                 if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
                     let tab = default_worktree_tab(Some(kind));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
+            }
+            "new-claude-omlx" | "new-pi-omlx" | "new-codex-omlx" | "new-vibe-omlx" => {
+                let kind = match command_id {
+                    "new-pi-omlx" => PaneTabKind::Pi,
+                    "new-codex-omlx" => PaneTabKind::Codex,
+                    "new-vibe-omlx" => PaneTabKind::Vibe,
+                    _ => PaneTabKind::Claude,
+                };
+                self.open_tab_of_kind_with_omlx(kind, false, true, false, window, cx);
             }
             "close-tab" => self.close_current_tab(window, cx),
             "tab.move-to-new-window" => {
@@ -2375,6 +2428,7 @@ impl AppView {
             }
             "add-repo" => self.add_repo(cx),
             "clone-repo" => self.open_clone_repo(window, cx),
+            "create-repo" => self.open_create_repo(window, cx),
             "add-host" => self.open_add_host(window, cx),
             "host.forward-port" => self.open_forward_host_port_dialog(window, cx),
             "worktree.move-to-host" => self.open_move_selected_worktree_to_host(window, cx),
@@ -2869,6 +2923,223 @@ impl AppView {
         self.select_worktree(&choice.path, window, cx);
     }
 
+    /// Jump to a PR watch's worktree (and its agent tab when still live),
+    /// closing Settings and any covering views first.
+    pub(super) fn focus_pr_watch_target(
+        &mut self,
+        worktree_path: &str,
+        agent_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(cx);
+        if let Some(tid) = agent_id {
+            let terminal_in_worktree = {
+                let core = self.core.read(cx);
+                core.hosted.get(tid).is_some_and(|h| h.worktree == worktree_path)
+                    || core.locate_terminal(tid).is_some_and(|(wt, _, _)| wt == worktree_path)
+            };
+            if terminal_in_worktree {
+                self.focus_terminal(tid.to_owned(), cx);
+                return;
+            }
+        }
+        let repo_id = {
+            let core = self.core.read(cx);
+            if !core.is_listed_worktree(worktree_path) {
+                return;
+            }
+            core.worktrees.iter().find_map(|(repo_id, wts)| {
+                wts.iter().any(|wt| wt.path == worktree_path).then(|| repo_id.clone())
+            })
+        };
+        let owner = self
+            .core
+            .read(cx)
+            .primary_window_for(worktree_path)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        if let Some((handle, view)) = owner {
+            let path = worktree_path.to_owned();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_window, cx| {
+                    other_window.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.vcs_mode.remove(&path);
+                        app.reveal_selected_worktree(other_window, cx);
+                    });
+                });
+            });
+            return;
+        }
+        self.vcs_mode.remove(worktree_path);
+        self.reveal_selected_worktree(window, cx);
+        if let Some(repo_id) = repo_id {
+            self.core.update(cx, |core, cx| core.expand_repo(&repo_id, cx));
+            if self.is_worktree_hidden(worktree_path, cx) {
+                self.hidden_shown.insert(repo_id);
+            }
+        }
+        self.select_worktree(worktree_path, window, cx);
+    }
+
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (is_local, notice, notice_id, action) = if let Some((local, id)) = self.notice.current()
+        {
+            (true, local.to_owned(), id, None)
+        } else {
+            let core = self.core.read(cx);
+            let (notice, id) = core.notice.current()?;
+            let action = core.active_notice_action().cloned();
+            (false, notice.to_owned(), id, action)
+        };
+        let Some(action) = action else {
+            let el = div()
+                .id("notice")
+                .absolute()
+                .bottom_4()
+                .right_4()
+                .max_w(px(480.))
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme::red())
+                .bg(theme::surface0())
+                .text_size(px(12.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_local {
+                        if this.notice.clear_id(notice_id) {
+                            cx.notify();
+                        }
+                    } else {
+                        this.core.update(cx, |core, cx| {
+                            if core.clear_notice_id(notice_id) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                }))
+                .child(notice);
+            #[cfg(test)]
+            let el = el.debug_selector(|| "notice".into());
+            return Some(el.into_any_element());
+        };
+        match action {
+            core::NoticeActionKind::PrAutoFix { url, worktree_path, agent_id } => {
+                let core = self.core.read(cx);
+                let go_worktree = worktree_path.filter(|wt| core.is_listed_worktree(wt));
+                let can_view_pr = pr_watch::has_pr_reference(&url);
+                let mut actions = div().flex().items_center().justify_end().gap_2();
+                if let Some(wt) = go_worktree {
+                    let agent = agent_id.clone();
+                    let btn = div().child(
+                        Button::new("notice-autofix-go-worktree")
+                            .outline()
+                            .xsmall()
+                            .label("Go to Worktree")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.core.update(cx, |core, cx| {
+                                    if core.clear_notice_id(notice_id) {
+                                        cx.notify();
+                                    }
+                                });
+                                this.focus_pr_watch_target(&wt, agent.as_deref(), window, cx);
+                                cx.notify();
+                            })),
+                    );
+                    #[cfg(test)]
+                    let btn = btn.debug_selector(|| "notice-autofix-go-worktree".into());
+                    actions = actions.child(btn);
+                }
+                if can_view_pr {
+                    let view_url = url.clone();
+                    let btn = div().child(
+                        Button::new("notice-autofix-view-pr")
+                            .outline()
+                            .xsmall()
+                            .label("View PR")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.core.update(cx, |core, cx| {
+                                    if core.clear_notice_id(notice_id) {
+                                        cx.notify();
+                                    }
+                                });
+                                this.view_pr_changes(&view_url, window, cx);
+                                cx.notify();
+                            })),
+                    );
+                    #[cfg(test)]
+                    let btn = btn.debug_selector(|| "notice-autofix-view-pr".into());
+                    actions = actions.child(btn);
+                }
+                let turn_off_url = url;
+                let turn_off = div().child(
+                    Button::new("notice-autofix-turn-off")
+                        .danger()
+                        .xsmall()
+                        .label("Turn off Auto-fix")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.core.update(cx, |core, cx| {
+                                core.disable_pr_auto_fix(&turn_off_url, cx);
+                            });
+                            cx.notify();
+                        })),
+                );
+                #[cfg(test)]
+                let turn_off = turn_off.debug_selector(|| "notice-autofix-turn-off".into());
+                actions = actions.child(turn_off);
+
+                let dismiss = div().flex_none().child(
+                    Button::new("notice-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.core.update(cx, |core, cx| {
+                                if core.clear_notice_id(notice_id) {
+                                    cx.notify();
+                                }
+                            });
+                            cx.notify();
+                        })),
+                );
+                #[cfg(test)]
+                let dismiss = dismiss.debug_selector(|| "notice-dismiss".into());
+
+                Some(
+                    div()
+                        .id("notice")
+                        .absolute()
+                        .bottom_4()
+                        .right_4()
+                        .max_w(px(520.))
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme::red())
+                        .bg(theme::surface0())
+                        .text_size(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .occlude()
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(notice))
+                                .child(dismiss),
+                        )
+                        .child(actions)
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
     /// Look again for the files matching the palette's query, if what was
     /// found is not of the query and list it has now. With no query that
     /// is the first few, at once; otherwise it is looked for off the main
@@ -3278,8 +3549,8 @@ impl AppView {
                 .as_deref()
                 .is_some_and(|wt| self.core.read(cx).is_path_in_deleting_worktree(wt))
         {
-            self.notice =
-                Some("Cannot open file: this worktree is currently being deleted.".to_owned());
+            self.notice
+                .set("Cannot open file: this worktree is currently being deleted.".to_owned());
             cx.notify();
             return;
         }
@@ -3298,7 +3569,7 @@ impl AppView {
         let file_machine = tempest_core::hosts::parse_host_path(path).map(|(m, _)| m);
         let wt_machine = tempest_core::hosts::parse_host_path(&worktree_path).map(|(m, _)| m);
         if file_machine != wt_machine {
-            self.notice = Some(format!("Cannot open “{path}” in the currently selected worktree."));
+            self.notice.set(format!("Cannot open “{path}” in the currently selected worktree."));
             cx.notify();
             return;
         }
@@ -3502,7 +3773,7 @@ impl AppView {
                     .unwrap_or_default();
                 uri_host_context = Some((machine, remote_wt));
             } else {
-                self.notice = Some(format!(
+                self.notice.set(format!(
                     "Cannot open “{}”: host “{uri_host}” is not connected in Tempest.",
                     file.path
                 ));
@@ -3564,7 +3835,7 @@ impl AppView {
 
             let _ = this.update_in(cx, |app, window, cx| match outcome {
                 Err(message) | Ok(ResolvedFile::Error(message)) => {
-                    app.notice = Some(message);
+                    app.notice.set(message);
                     cx.notify();
                 }
                 Ok(ResolvedFile::Found(full_path)) => {
@@ -3581,7 +3852,7 @@ impl AppView {
                             .read(cx)
                             .host_worktree_for_path(&full_path, origin_selected.as_deref())
                         else {
-                            app.notice = Some(format!(
+                            app.notice.set(format!(
                                 "Cannot open “{full_path}”: add a folder on that SSH host in Tempest first."
                             ));
                             cx.notify();
@@ -3634,17 +3905,17 @@ impl AppView {
                     app.open_file_in_pane(&full_path, line, editor, preferred_pane, window, cx);
                 }
                 Ok(ResolvedFile::Directory(dir_path)) => {
-                    app.notice = Some(format!("“{dir_path}” is a folder, not a file."));
+                    app.notice.set(format!("“{dir_path}” is a folder, not a file."));
                     cx.notify();
                 }
                 Ok(ResolvedFile::Ambiguous { name, count }) => {
-                    app.notice = Some(format!(
+                    app.notice.set(format!(
                         "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
                     ));
                     cx.notify();
                 }
                 Ok(ResolvedFile::NotFound(raw)) => {
-                    app.notice = Some(format!("File not found: {raw}"));
+                    app.notice.set(format!("File not found: {raw}"));
                     cx.notify();
                 }
             });
@@ -3671,8 +3942,8 @@ impl AppView {
         if self.core.read(cx).is_path_in_deleting_worktree(path)
             || self.core.read(cx).is_path_in_deleting_worktree(&request.workspace_path)
         {
-            self.notice =
-                Some("Cannot open file: this worktree is currently being deleted.".to_owned());
+            self.notice
+                .set("Cannot open file: this worktree is currently being deleted.".to_owned());
             cx.notify();
             return;
         }
@@ -3681,6 +3952,7 @@ impl AppView {
             AgentKind::Codex => PaneTabKind::Codex,
             AgentKind::Pi => PaneTabKind::Pi,
             AgentKind::Antigravity => PaneTabKind::Antigravity,
+            AgentKind::Vibe => PaneTabKind::Vibe,
         };
         let session_changes = SessionChangesRef {
             agent_kind: tab_kind,
@@ -3746,17 +4018,11 @@ impl AppView {
             });
             self.set_tree(next, window, cx);
             self.select_tab(&pane_id, &tab_id, window, cx);
-            let (editor, history, service) = {
+            let (editor, baseline) = {
                 let core = self.core.read(cx);
-                (
-                    core.editors.get(&tab_id).cloned(),
-                    core.history.clone(),
-                    core.insights_service.clone(),
-                )
+                (core.editors.get(&tab_id).cloned(), core.session_baseline(request))
             };
             if let Some(editor) = editor {
-                let baseline =
-                    crate::editor_view::SessionBaselineContext { request, history, service };
                 editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
             }
             return;
@@ -3775,13 +4041,12 @@ impl AppView {
             .filter(|(win_id, _, _)| win_id.as_deref() != Some(self.window_id.as_str()));
         if let Some((owner_win_id, pane_id, tab_id)) = other_existing {
             if let Some(owner_win_id) = owner_win_id {
-                let (target, editor, history, service) = {
+                let (target, editor, baseline) = {
                     let core = self.core.read(cx);
                     (
                         core.window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone())),
                         core.editors.get(&tab_id).cloned(),
-                        core.history.clone(),
-                        core.insights_service.clone(),
+                        core.session_baseline(request),
                     )
                 };
                 if let Some((handle, view)) = target {
@@ -3791,11 +4056,6 @@ impl AppView {
                             app.select_tab(&pane_id, &tab_id, other_win, cx);
                         });
                         if let Some(editor) = editor {
-                            let baseline = crate::editor_view::SessionBaselineContext {
-                                request,
-                                history,
-                                service,
-                            };
                             editor
                                 .update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
                         }
@@ -3803,12 +4063,7 @@ impl AppView {
                     return;
                 }
             } else if self.detached {
-                let (history, service) = {
-                    let core = self.core.read(cx);
-                    (core.history.clone(), core.insights_service.clone())
-                };
-                let baseline =
-                    crate::editor_view::SessionBaselineContext { request, history, service };
+                let baseline = self.core.read(cx).session_baseline(request);
                 self.core.update(cx, |core, cx| {
                     core.focus_or_open_primary_for_tab(
                         &worktree_path,
@@ -4077,14 +4332,25 @@ impl AppView {
             let Some(path) = tab.editor_file_path.clone() else {
                 continue;
             };
-            let (saved_view_state, host, history, insights_service) = {
+            let (saved_view_state, host, session_baseline) = {
                 let core = self.core.read(cx);
-                (
-                    core.editor_view_states.get(&path).cloned(),
-                    core.host.clone(),
-                    core.history.clone(),
-                    core.insights_service.clone(),
-                )
+                let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
+                    use tempest_history::insights::service::{AgentKind, Request};
+                    let agent_kind = match sc.agent_kind {
+                        PaneTabKind::Claude => AgentKind::Claude,
+                        PaneTabKind::Codex => AgentKind::Codex,
+                        PaneTabKind::Pi => AgentKind::Pi,
+                        PaneTabKind::Antigravity => AgentKind::Antigravity,
+                        PaneTabKind::Vibe => AgentKind::Vibe,
+                        _ => return None,
+                    };
+                    Some(core.session_baseline(Request {
+                        workspace_path: sc.worktree_path.clone(),
+                        agent_kind: Some(agent_kind),
+                        session_id: sc.session_id.clone(),
+                    }))
+                });
+                (core.editor_view_states.get(&path).cloned(), core.host.clone(), session_baseline)
             };
             let (line, view_state) = if tab.restored_from_session {
                 // Restored tabs prefer their persisted view state, falling back
@@ -4116,6 +4382,7 @@ impl AppView {
                                 view_state,
                                 lsp,
                                 format,
+                                session_baseline,
                                 window,
                                 cx,
                             )
@@ -4132,25 +4399,6 @@ impl AppView {
                 }
             } else {
                 let lsp = self.lsp_context(cx);
-                let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
-                    use tempest_history::insights::service::{AgentKind, Request};
-                    let agent_kind = match sc.agent_kind {
-                        PaneTabKind::Claude => AgentKind::Claude,
-                        PaneTabKind::Codex => AgentKind::Codex,
-                        PaneTabKind::Pi => AgentKind::Pi,
-                        PaneTabKind::Antigravity => AgentKind::Antigravity,
-                        _ => return None,
-                    };
-                    Some(crate::editor_view::SessionBaselineContext {
-                        request: Request {
-                            workspace_path: sc.worktree_path.clone(),
-                            agent_kind: Some(agent_kind),
-                            session_id: sc.session_id.clone(),
-                        },
-                        history,
-                        service: insights_service,
-                    })
-                });
                 let (worktree_registry, owner_wt, initial_guards) = self
                     .core
                     .read(cx)
@@ -4379,7 +4627,7 @@ impl AppView {
             return;
         }
         let (PaneTabKind::Claude, Some(session)) = (tab.kind, tab.session_id.clone()) else {
-            self.notice = Some("Open Current Plan is for a Claude tab with a session.".to_owned());
+            self.notice.set("Open Current Plan is for a Claude tab with a session.".to_owned());
             return cx.notify();
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -4390,7 +4638,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match plan {
                 Some(plan) => this.open_in_viewer(&plan.to_string_lossy(), window, cx),
                 None => {
-                    this.notice = Some("This session has not written a plan.".to_owned());
+                    this.notice.set("This session has not written a plan.".to_owned());
                     cx.notify();
                 }
             });
@@ -4460,7 +4708,7 @@ impl AppView {
                     .await;
                 if let Err(error) = made {
                     let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("Could not create {path}: {error}"));
+                        this.notice.set(format!("Could not create {path}: {error}"));
                         cx.notify();
                     });
                     return;
@@ -4496,19 +4744,15 @@ impl AppView {
                     let mut manager = manager.lock();
                     let repo = manager.add_repo(&path.to_string_lossy())?;
                     let worktrees = manager.worktrees(&repo.id);
-                    Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees))
+                    let settings = manager.repo_settings(&repo.path);
+                    Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees, settings))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A folder that is not a repository is ignored, as in tempest2.
-                if let Ok((repo, worktrees)) = added {
+                if let Ok((repo, worktrees, settings)) = added {
                     this.core.update(cx, |core, cx| {
-                        if !core.repos.iter().any(|existing| existing.id == repo.id) {
-                            core.repos.push(repo.clone());
-                        }
-                        core.worktrees.insert(repo.id, worktrees);
-                        core.refresh_sidebar_info(cx);
-                        cx.notify();
+                        core.show_added_repo(repo, worktrees, settings, cx);
                     });
                     cx.notify();
                 }
@@ -4781,7 +5025,7 @@ impl AppView {
                     );
                 });
             } else {
-                self.notice = Some(
+                self.notice.set(
                     "Tabs can only be dragged into a window showing the same worktree.".to_owned(),
                 );
                 cx.notify();
@@ -4865,7 +5109,7 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Toggle automatic Linear ticket pickup for `repo`, or explain how to set
+    /// Toggle automatic ticket pickup for `repo`, or explain how to set
     /// it up when it has not been configured yet.
     pub(super) fn toggle_repo_linear_auto_pickup(
         &mut self,
@@ -4882,7 +5126,7 @@ impl AppView {
                     core.set_repo_linear_auto_pickup(repo.path.clone(), true, cx)
                 });
                 if let Err(error) = result {
-                    self.open_repo_settings_linear(repo, window, cx);
+                    self.open_repo_settings_tracker(repo, window, cx);
                     self.fail_dialog(error, cx);
                 }
             }
@@ -4989,25 +5233,24 @@ impl AppView {
                 worktrees.len() + self.core.read(cx).cloud_worktrees.of_repo(&repo.path).count();
             let (linear_auto_badge, linear_toggle) = {
                 let core = self.core.read(cx);
-                let badge = core
-                    .repo_settings
-                    .get(&repo.path)
-                    .and_then(|s| s.linear.as_ref())
-                    .filter(|c| c.is_auto_pickup_enabled())
-                    .map(|cfg| {
-                        let active = core.active_linear_identifiers(&repo.id).len();
-                        let max = cfg.effective_max_concurrent();
-                        let has_err = core
-                            .linear_auto
-                            .status
-                            .get(&repo.path)
-                            .and_then(|s| s.last_error.as_ref())
-                            .is_some();
-                        let paused = core.linear_auto.paused;
-                        (active, max, has_err, paused)
-                    });
-                let toggle =
-                    linear_auto_toggle_presentation(core.linear_auto_toggle_state(&repo.path));
+                let badge =
+                    core.repo_settings.get(&repo.path).and_then(RepoSettings::auto_pickup).map(
+                        |(tracker, cfg)| {
+                            let active = core.taken_ticket_places(repo);
+                            let max = cfg.effective_max_concurrent();
+                            let has_err = core
+                                .linear_auto
+                                .status
+                                .get(&repo.path)
+                                .is_some_and(linear_auto::RepoPickupStatus::has_errors);
+                            let paused = core.auto_pickup_paused(tracker);
+                            (active, max, has_err, paused)
+                        },
+                    );
+                let toggle = linear_auto_toggle_presentation(
+                    core.repo_tracker(&repo.path),
+                    core.linear_auto_toggle_state(&repo.path),
+                );
                 (badge, toggle)
             };
             let group = SharedString::from(format!("repo-row-{}", repo.id));
@@ -5106,14 +5349,16 @@ impl AppView {
                                     .group_hover(group.clone(), |style| style.visible())
                             })
                             .hover(move |style| style.bg(theme::surface1()).text_color(hover_color))
-                            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.context_menu = None;
                                     this.repo_menu = None;
-                                    this.open_repo_settings_linear(
+                                    this.open_repo_settings_tracker(
                                         repo_for_right_click.clone(),
                                         window,
                                         cx,
@@ -5472,11 +5717,12 @@ impl AppView {
     /// sidebar. It opens the issue, unless its address is not a web address.
     fn render_sidebar_issue_tag(
         &self,
-        worktree: &Worktree,
+        worktree_id: &str,
+        worktree_path: &str,
         issue: &tempest_core::issue::LinkedIssue,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tag_id = format!("worktree-issue-{}", worktree.id);
+        let tag_id = format!("worktree-issue-{worktree_id}");
         let sel_id = tag_id.clone();
         let tag = div()
             .id(SharedString::from(tag_id))
@@ -5492,10 +5738,10 @@ impl AppView {
             return tag.into_any_element();
         }
         let cmd = if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" };
-        let title = tempest_core::markdown::sanitize_terminal_text(&issue.title).replace('\n', " ");
+        let title = tempest_core::issue::one_line(&issue.title);
         let title = if title.is_empty() { title } else { format!(": {title}") };
         let tip = format!("{}{title} — Click to open, {cmd} for default browser", issue.label());
-        let wt_path = worktree.path.clone();
+        let wt_path = worktree_path.to_owned();
         let url = issue.url.clone();
         tag.cursor_pointer()
             .hover(|style| style.bg(theme::surface1()))
@@ -5890,7 +6136,8 @@ impl AppView {
                                         .child(div().truncate().child(branch))
                                 }))
                                 .children(linked_issue.map(|issue| {
-                                    self.render_sidebar_issue_tag(worktree, &issue, cx)
+                                    let (id, path) = (&worktree.id, &worktree.path);
+                                    self.render_sidebar_issue_tag(id, path, &issue, cx)
                                 })),
                         )
                     })
@@ -6598,7 +6845,7 @@ impl AppView {
         .children(
             self.session_panel
                 .clone()
-                .filter(|_| self.session_panel_visible && !self.selected_is_elsewhere())
+                .filter(|_| self.session_panel_visible && self.selected_cloud().is_none())
                 .map(|panel| {
                     div()
                         .debug_selector(|| "session-panel".to_owned())
@@ -6673,6 +6920,19 @@ impl AppView {
 }
 
 impl AppCore {
+    /// What an editor needs to mark a session's changes.
+    fn session_baseline(
+        &self,
+        request: tempest_history::insights::service::Request,
+    ) -> crate::editor_view::SessionBaselineContext {
+        crate::editor_view::SessionBaselineContext {
+            host: self.host_session(&request.workspace_path),
+            history: self.history.clone(),
+            service: self.insights_service.clone(),
+            request,
+        }
+    }
+
     pub(super) fn terminal_for(
         &mut self,
         tab: &PaneTab,
@@ -6940,8 +7200,8 @@ fn without_pr_review_tabs(mut tree: PaneNode) -> PaneNode {
 /// default pane if it is an agent, and a shell otherwise, until the other
 /// kinds of pane are ported.
 fn new_worktree_tree(default: Option<PaneTabKind>) -> PaneNode {
-    use PaneTabKind::{Antigravity, Claude, Codex, Pi, Shell};
-    let kind = default.filter(|kind| matches!(kind, Claude | Pi | Codex | Antigravity));
+    use PaneTabKind::{Antigravity, Claude, Codex, Pi, Shell, Vibe};
+    let kind = default.filter(|kind| matches!(kind, Claude | Pi | Codex | Antigravity | Vibe));
     PaneNode::Leaf(Pane::new(Some(default_worktree_tab(Some(kind.unwrap_or(Shell))))))
 }
 
@@ -7063,6 +7323,7 @@ impl Render for AppView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_outside))
             .child(self.render_title_bar(cx))
+            .children(self.render_computer_bar(cx))
             .child(body)
             .child(self.render_status_bar(cx))
             .children(self.render_debug_card(cx))
@@ -7074,49 +7335,26 @@ impl Render for AppView {
             .children(self.render_repo_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.render_tab_menu(cx))
-            .children(self.notice.clone().or_else(|| self.core.read(cx).notice.clone()).map(
-                |notice| {
-                    div()
-                        .id("notice")
-                        .absolute()
-                        .bottom_4()
-                        .right_4()
-                        .max_w(px(480.))
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme::red())
-                        .bg(theme::surface0())
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            this.core.update(cx, |core, cx| {
-                                core.notice = None;
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }))
-                        .child(notice)
-                },
-            ))
+            .children(self.render_notice(cx))
             .children(self.render_dialog(cx))
             .children(self.render_about(window, cx))
     }
 }
 
-/// Visual presentation for a repository's sidebar Linear auto-pickup toggle.
-#[derive(Clone, Copy, Debug)]
+/// Visual presentation for a repository's sidebar auto-pickup toggle.
+#[derive(Clone, Debug)]
 struct LinearAutoTogglePresentation {
     icon: IconName,
     color: gpui_kit::Hsla,
     hover_color: gpui_kit::Hsla,
-    tooltip: &'static str,
+    tooltip: SharedString,
     always_visible: bool,
 }
 
-/// Icon, colour, tooltip, and visibility for a repository's Linear auto-pickup toggle.
+/// Icon, colour, tooltip, and visibility for a repository's auto-pickup
+/// toggle, which is for the tracker the repository has chosen.
 fn linear_auto_toggle_presentation(
+    tracker: IssueTracker,
     state: linear_auto::LinearAutoToggleState,
 ) -> LinearAutoTogglePresentation {
     match state {
@@ -7125,7 +7363,7 @@ fn linear_auto_toggle_presentation(
                 icon: IconName::Zap,
                 color: theme::overlay(),
                 hover_color: theme::text(),
-                tooltip: "Automatic Linear ticket pickup paused globally — click to disable for this repository (right-click for settings)",
+                tooltip: format!("Automatic {tracker} ticket pickup paused globally — click to disable for this repository (right-click for settings)").into(),
                 always_visible: true,
             }
         }
@@ -7134,7 +7372,7 @@ fn linear_auto_toggle_presentation(
                 icon: IconName::Zap,
                 color: theme::red(),
                 hover_color: theme::red(),
-                tooltip: "Automatic Linear ticket pickup enabled (error) — click to disable (right-click for settings)",
+                tooltip: format!("Automatic {tracker} ticket pickup enabled (error) — click to disable (right-click for settings)").into(),
                 always_visible: true,
             }
         }
@@ -7145,21 +7383,21 @@ fn linear_auto_toggle_presentation(
             icon: IconName::Zap,
             color: theme::blue(),
             hover_color: theme::blue(),
-            tooltip: "Automatic Linear ticket pickup enabled — click to disable (right-click for settings)",
+            tooltip: format!("Automatic {tracker} ticket pickup enabled — click to disable (right-click for settings)").into(),
             always_visible: true,
         },
         linear_auto::LinearAutoToggleState::Disabled => LinearAutoTogglePresentation {
             icon: IconName::ZapOff,
             color: theme::overlay(),
             hover_color: theme::text(),
-            tooltip: "Automatic Linear ticket pickup disabled — click to enable (right-click for settings)",
+            tooltip: format!("Automatic {tracker} ticket pickup disabled — click to enable (right-click for settings)").into(),
             always_visible: true,
         },
         linear_auto::LinearAutoToggleState::Unconfigured => LinearAutoTogglePresentation {
             icon: IconName::ZapOff,
             color: theme::overlay(),
             hover_color: theme::text(),
-            tooltip: "Automatic Linear ticket pickup not configured — click to set up",
+            tooltip: "Automatic ticket pickup not configured — click to set up".into(),
             always_visible: false,
         },
     }
@@ -7176,7 +7414,7 @@ impl AppView {
     }
 
     pub(crate) fn core_notice(&self, cx: &App) -> Option<String> {
-        self.core.read(cx).notice.clone()
+        self.core.read(cx).notice.clone_text()
     }
 }
 
@@ -7392,40 +7630,45 @@ mod tests {
     fn linear_auto_toggle_presentation_matches_all_states() {
         use linear_auto::LinearAutoToggleState;
 
-        let enabled = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
-            globally_paused: false,
-            has_error: false,
-        });
+        let enabled = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Enabled { globally_paused: false, has_error: false },
+        );
         assert_eq!(enabled.icon.path().as_ref(), "icons/zap.svg");
         assert_eq!(enabled.color, theme::blue());
         assert!(enabled.always_visible);
+        assert!(enabled.tooltip.contains("Automatic ptrack ticket pickup enabled"));
         assert!(enabled.tooltip.contains("click to disable"));
 
-        let errored = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
-            globally_paused: false,
-            has_error: true,
-        });
+        let errored = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Enabled { globally_paused: false, has_error: true },
+        );
         assert_eq!(errored.icon.path().as_ref(), "icons/zap.svg");
         assert_eq!(errored.color, theme::red());
         assert!(errored.always_visible);
         assert!(errored.tooltip.contains("error"));
 
-        let paused = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
-            globally_paused: true,
-            has_error: false,
-        });
+        let paused = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Enabled { globally_paused: true, has_error: false },
+        );
         assert_eq!(paused.icon.path().as_ref(), "icons/zap.svg");
         assert_eq!(paused.color, theme::overlay());
         assert!(paused.always_visible);
         assert!(paused.tooltip.contains("paused globally"));
 
-        let disabled = linear_auto_toggle_presentation(LinearAutoToggleState::Disabled);
+        let disabled =
+            linear_auto_toggle_presentation(IssueTracker::Ptrack, LinearAutoToggleState::Disabled);
         assert_eq!(disabled.icon.path().as_ref(), "icons/zap-off.svg");
         assert_eq!(disabled.color, theme::overlay());
         assert!(disabled.always_visible);
         assert!(disabled.tooltip.contains("click to enable"));
 
-        let unconfigured = linear_auto_toggle_presentation(LinearAutoToggleState::Unconfigured);
+        let unconfigured = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Unconfigured,
+        );
         assert_eq!(unconfigured.icon.path().as_ref(), "icons/zap-off.svg");
         assert_eq!(unconfigured.color, theme::overlay());
         assert!(!unconfigured.always_visible);
@@ -8393,6 +8636,7 @@ mod tests {
                         title: "Fix sidebar PR indicator".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             cx.notify();
@@ -8596,6 +8840,7 @@ mod tests {
                         title: "Main open PR".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             core.panel_prs.insert(wt.clone(), vec![url_102.into(), url_99.into()]);
@@ -8708,6 +8953,7 @@ mod tests {
                         title: "Multi-window PR".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             cx.notify();
@@ -8837,6 +9083,7 @@ mod tests {
                             title: "Add worktree search".into(),
                             state: PrState::Open,
                         }],
+                        is_review_checkout: false,
                     },
                 );
                 core.discovered_branch_prs.insert(
@@ -8850,6 +9097,7 @@ mod tests {
                             title: "OAuth".into(),
                             state: PrState::Open,
                         }],
+                        is_review_checkout: false,
                     },
                 );
                 cx.notify();
@@ -9099,6 +9347,7 @@ mod tests {
                             title: "WIP draft".into(),
                             state: PrState::Draft,
                         }],
+                        is_review_checkout: false,
                     },
                 );
                 // Plain SSH folders with identical basenames, one with a discovered branch.
@@ -9206,6 +9455,7 @@ mod tests {
                         title: "Live PR".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             cx.notify();

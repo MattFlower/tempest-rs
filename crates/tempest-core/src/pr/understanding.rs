@@ -14,7 +14,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,7 +29,18 @@ use super::signals::DiffSignals;
 use super::unified_diff::{DiffFile, parse_diff_git_header};
 use crate::config::{AppConfig, PathResolver, Paths, write_atomic};
 use crate::diff::{CONTEXT, RowKind};
-use crate::process::run_with_timeout;
+use crate::process::{Ran, run_with_timeout_cancel};
+
+pub(crate) fn run_process_cancellable(
+    command: &[String],
+    env: Option<&BTreeMap<String, String>>,
+    cwd: Option<&Path>,
+    stdin: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<Ran> {
+    run_with_timeout_cancel(command, env, cwd, stdin, timeout, cancel)
+}
 use crate::secrets::SecretStore;
 
 pub const GUIDE_SCHEMA_VERSION: u32 = 1;
@@ -196,18 +208,21 @@ lenient_enum! {
         Claude => "claude",
         Codex => "codex",
         Antigravity => "antigravity" | "agy",
+        Vibe => "vibe" | "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral",
     }
     default Claude
 }
 
 impl ReviewAgentKind {
-    pub const ALL: [ReviewAgentKind; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+    pub const ALL: [ReviewAgentKind; 4] =
+        [Self::Claude, Self::Codex, Self::Antigravity, Self::Vibe];
 
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::Vibe => "Mistral Vibe",
         }
     }
 
@@ -216,6 +231,7 @@ impl ReviewAgentKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "agy",
+            Self::Vibe => "vibe",
         }
     }
 
@@ -224,6 +240,7 @@ impl ReviewAgentKind {
             Self::Claude => config.claude_path.as_deref(),
             Self::Codex => config.codex_path.as_deref(),
             Self::Antigravity => config.antigravity_path.as_deref(),
+            Self::Vibe => config.vibe_path.as_deref(),
         }
     }
 
@@ -233,6 +250,7 @@ impl ReviewAgentKind {
             Self::Claude => config.claude_env_var_names.as_ref(),
             Self::Codex => config.codex_env_var_names.as_ref(),
             Self::Antigravity => config.antigravity_env_var_names.as_ref(),
+            Self::Vibe => config.vibe_env_var_names.as_ref(),
         }
     }
 
@@ -1796,7 +1814,29 @@ pub struct AgentInvocation {
     pub agent: ReviewAgentKind,
     pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Which of `env` are the user's Keychain variables.
+    pub given: Vec<String>,
     pub stdin: Option<String>,
+}
+
+impl AgentInvocation {
+    /// `said` without what the Keychain variables this run was given hold: an
+    /// agent whose key is refused may print it, and what went wrong is shown
+    /// and saved. To be asked before `said` is shortened, which could leave
+    /// part of a key.
+    pub fn without_keys(&self, said: &str) -> String {
+        let mut keys: Vec<&str> = self
+            .given
+            .iter()
+            .filter_map(|name| self.env.get(name))
+            .map(|value| value.trim())
+            // `1` or `on` is a setting, and is in much that is said.
+            .filter(|value| value.len() >= 4)
+            .collect();
+        // One key can begin with another.
+        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+        keys.into_iter().fold(said.to_owned(), |said, key| said.replace(key, "[REDACTED]"))
+    }
 }
 
 /// Runs an [`AgentInvocation`] and returns what it printed. Tests stand in
@@ -1828,6 +1868,77 @@ fn head_and_tail_chars(text: &str, max: usize) -> String {
     format!("{}\n…\n{}", &text[..head_end], &text[tail_start..])
 }
 
+/// Runs the agent as a child process (no shell), cancelling promptly if `cancel` is set.
+#[derive(Clone, Debug)]
+pub struct CancellableProcessRunner {
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl CommandRunner for CancellableProcessRunner {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        run_agent_process(invocation, cwd, timeout, Some(self.cancel.as_ref()))
+    }
+}
+
+fn run_agent_process(
+    invocation: &AgentInvocation,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let name = invocation.agent.display_name();
+    let ran = run_with_timeout_cancel(
+        &invocation.command,
+        Some(&invocation.env),
+        Some(cwd),
+        invocation.stdin.as_deref(),
+        timeout,
+        cancel,
+    )
+    .ok_or_else(|| format!("Could not start {name}."))?;
+    if ran.cancelled {
+        // Matches `change_review::CANCELLED_ERROR` without adding an arch cycle edge.
+        return Err("Review cancelled.".to_owned());
+    }
+    if ran.timed_out {
+        return Err(format!("{name} did not finish within {} minutes.", timeout.as_secs() / 60));
+    }
+    if ran.exit_code != Some(0) {
+        return Err(format_agent_exit_error(invocation, &ran.stdout, &ran.stderr, ran.exit_code));
+    }
+    Ok(ran.stdout)
+}
+
+/// Format a non-zero agent exit using the same JSON-envelope, secret-redaction,
+/// and length-truncation rules as [`ProcessRunner`].
+pub(crate) fn format_agent_exit_error(
+    invocation: &AgentInvocation,
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> String {
+    let name = invocation.agent.display_name();
+    // Claude reports errors in its JSON envelope on stdout.
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(stdout.trim())
+        && let Err(error) = envelope_text(&map)
+    {
+        return invocation.without_keys(&error);
+    }
+    let said = if stderr.trim().is_empty() { stdout } else { stderr };
+    let said = head_and_tail_chars(&invocation.without_keys(said.trim()), 600);
+    let code = exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
+    if said.is_empty() {
+        format!("{name} exited with {code}.")
+    } else {
+        format!("{name} exited with {code}: {said}")
+    }
+}
+
 impl CommandRunner for ProcessRunner {
     fn run(
         &self,
@@ -1835,38 +1946,7 @@ impl CommandRunner for ProcessRunner {
         cwd: &Path,
         timeout: Duration,
     ) -> Result<String, String> {
-        let name = invocation.agent.display_name();
-        let ran = run_with_timeout(
-            &invocation.command,
-            Some(&invocation.env),
-            Some(cwd),
-            invocation.stdin.as_deref(),
-            timeout,
-        )
-        .ok_or_else(|| format!("Could not start {name}."))?;
-        if ran.timed_out {
-            return Err(format!(
-                "{name} did not finish within {} minutes.",
-                timeout.as_secs() / 60
-            ));
-        }
-        if ran.exit_code != Some(0) {
-            // Claude reports errors in its JSON envelope on stdout.
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ran.stdout.trim())
-                && let Err(error) = envelope_text(&map)
-            {
-                return Err(error);
-            }
-            let said = if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr };
-            let said = head_and_tail_chars(said.trim(), 600);
-            let code = ran.exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
-            return Err(if said.is_empty() {
-                format!("{name} exited with {code}.")
-            } else {
-                format!("{name} exited with {code}: {said}")
-            });
-        }
-        Ok(ran.stdout)
+        run_agent_process(invocation, cwd, timeout, None)
     }
 }
 
@@ -1877,9 +1957,11 @@ impl CommandRunner for ProcessRunner {
 const ANTIGRAVITY_HEADLESS_SETTINGS: &str = r#"{"permissions":{"allow":["command(git)","command(rg)","command(grep)","command(ls)","command(cat)","command(sed)","command(head)","command(tail)","command(wc)","command(find)"]}}"#;
 const ANTIGRAVITY_SHELL_NOTE: &str = "About your shell: you may run only git, rg, grep, ls, cat, sed, head, tail, wc and find, one at a time, with no pipes, redirections, `&&` or subshells. Any other command is denied and ends this run with nothing printed. Do not run tests or builds, and do not change anything with git.";
 
-/// Environment variables that would make a nested agent think it runs
-/// inside another agent's session.
-const STRIPPED_ENV: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+/// Environment variables a headless run does not inherit: those that would
+/// make a nested agent think it runs inside another agent's session, and the
+/// key to the browser panes of the terminal it was started from on an SSH
+/// host, which is that terminal's alone.
+const STRIPPED_ENV: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TEMPEST_BROWSER_TOKEN"];
 
 /// How a headless agent run is configured for guide generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1893,13 +1975,17 @@ pub enum GuideRunMode {
     ReadOnlyFast,
 }
 
+/// What a run of `agent` has in its environment, from what this process
+/// `inherited`, and which of it are Keychain variables.
 fn build_agent_env(
+    inherited: BTreeMap<String, String>,
     agent: ReviewAgentKind,
     config: &AppConfig,
     resolver: &PathResolver,
     secrets: Option<&dyn SecretStore>,
-) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut env = inherited;
+    let mut given = Vec::new();
     for name in STRIPPED_ENV {
         env.remove(*name);
     }
@@ -1912,10 +1998,11 @@ fn build_agent_env(
         for name in names {
             if let Ok(Some(value)) = secrets.get(name) {
                 env.insert(name.clone(), value);
+                given.push(name.clone());
             }
         }
     }
-    env
+    (env, given)
 }
 
 /// The command line, environment and input for a read-only run of `agent`.
@@ -1955,10 +2042,18 @@ pub fn agent_invocation(
             command.push(format!("--print={prompt}\n\n{ANTIGRAVITY_SHELL_NOTE}"));
             (command, None)
         }
+        // Mistral Vibe reads its headless prompt from stdin when `-p` has no
+        // inline value, and `--enabled-tools read_file` restricts headless mode
+        // strictly to reading files (disabling bash, edit, and write_file).
+        ReviewAgentKind::Vibe => (
+            owned(&["--enabled-tools", "read_file", "-p", "--output", "text"]),
+            Some(prompt.to_owned()),
+        ),
     };
 
-    let env = build_agent_env(agent, config, resolver, secrets);
-    Ok(AgentInvocation { agent, command, env, stdin })
+    let (env, given) =
+        build_agent_env(std::env::vars().collect(), agent, config, resolver, secrets);
+    Ok(AgentInvocation { agent, command, env, given, stdin })
 }
 
 /// A fast headless invocation tailored for PR guide generation: skips MCP
@@ -2045,10 +2140,30 @@ pub fn guide_agent_invocation(
             }
             (command, None)
         }
+        ReviewAgentKind::Vibe => {
+            let args: &[&str] = match mode {
+                GuideRunMode::SingleTurn => &[
+                    "--disabled-tools",
+                    "*",
+                    "--max-turns",
+                    "1",
+                    "--thinking",
+                    "low",
+                    "-p",
+                    "--output",
+                    "text",
+                ],
+                GuideRunMode::ReadOnlyFast => {
+                    &["--enabled-tools", "read_file", "--thinking", "low", "-p", "--output", "text"]
+                }
+            };
+            (owned(args), Some(prompt.to_owned()))
+        }
     };
 
-    let env = build_agent_env(agent, config, resolver, secrets);
-    Ok(AgentInvocation { agent, command, env, stdin })
+    let (env, given) =
+        build_agent_env(std::env::vars().collect(), agent, config, resolver, secrets);
+    Ok(AgentInvocation { agent, command, env, given, stdin })
 }
 
 /// Whether a CLI error looks like an older binary rejecting one of the fast
@@ -3652,6 +3767,60 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
     }
 
     #[test]
+    fn what_an_agent_says_went_wrong_has_no_key_in_it() {
+        let mut bin = Bin::new();
+        bin.config.codex_env_var_names = Some(vec!["OPENAI_API_KEY".into()]);
+        let run = |bin: &Bin| {
+            bin.context(Some(&FakeSecrets))
+                .run(ReviewAgentKind::Codex, bin.dir.path(), "PROMPT", ASK_TIMEOUT)
+                .unwrap_err()
+        };
+        bin.script("codex", "invalid credential: sk-test.", 1);
+        assert_eq!(run(&bin), "Codex exited with code 1: invalid credential: [REDACTED].");
+        // Taken out before what was said is cut to length, here inside the key.
+        bin.script("codex", &format!("{}sk-test{}", "a".repeat(297), "b".repeat(600)), 1);
+        let said = run(&bin);
+        assert!(said.contains('…') && !said.contains("sk-"), "{said}");
+        // And from an error in an envelope.
+        let envelope = serde_json::json!({ "is_error": true, "result": "Refused: sk-test" });
+        bin.script("codex", &envelope.to_string(), 1);
+        assert_eq!(run(&bin), "The agent reported an error: Refused: [REDACTED]");
+    }
+
+    #[test]
+    fn a_headless_run_does_not_inherit_a_terminals_browser_token() {
+        let bin = Bin::new();
+        let inherited = ["TEMPEST_BROWSER_TOKEN", "CLAUDECODE", "TEMPEST_HOST_MACHINE"]
+            .map(|name| (name.to_owned(), "x".to_owned()));
+        let (env, given) = build_agent_env(
+            inherited.into(),
+            ReviewAgentKind::Codex,
+            &bin.config,
+            &bin.resolver,
+            None,
+        );
+        let names: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(names, ["PATH", "TEMPEST_HOST_MACHINE"]);
+        assert!(given.is_empty());
+    }
+
+    /// Change Review adds its own options for Codex to what this returns;
+    /// PR understanding runs it as it is.
+    #[test]
+    fn the_shared_codex_command_has_none_of_change_reviews_options() {
+        let bin = Bin::new();
+        bin.script("codex", "", 0);
+        let codex =
+            agent_invocation(ReviewAgentKind::Codex, &bin.config, &bin.resolver, None, "prompt")
+                .unwrap();
+        assert_eq!(
+            &codex.command[1..],
+            &["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"]
+        );
+        assert_eq!(codex.stdin.as_deref(), Some("prompt"));
+    }
+
+    #[test]
     fn antigravity_takes_its_prompt_as_an_argument() {
         let bin = Bin::new();
         bin.script("agy", "plain words", 0);
@@ -3956,6 +4125,7 @@ diff --git a/src/b.rs b/src/b.rs
         bin.script("claude", "", 0);
         bin.script("codex", "", 0);
         bin.script("agy", "", 0);
+        bin.script("vibe", "", 0);
 
         let claude_single = guide_agent_invocation(
             ReviewAgentKind::Claude,
@@ -4050,6 +4220,46 @@ diff --git a/src/b.rs b/src/b.rs
                 .unwrap()
                 .contains("About your shell: you may run only git")
         );
+
+        let vibe_single = guide_agent_invocation(
+            ReviewAgentKind::Vibe,
+            &bin.config,
+            &bin.resolver,
+            None,
+            "prompt",
+            GuideRunMode::SingleTurn,
+        )
+        .unwrap();
+        assert_eq!(
+            &vibe_single.command[1..],
+            &[
+                "--disabled-tools",
+                "*",
+                "--max-turns",
+                "1",
+                "--thinking",
+                "low",
+                "-p",
+                "--output",
+                "text",
+            ]
+        );
+        assert_eq!(vibe_single.stdin.as_deref(), Some("prompt"));
+
+        let vibe_ro = guide_agent_invocation(
+            ReviewAgentKind::Vibe,
+            &bin.config,
+            &bin.resolver,
+            None,
+            "prompt",
+            GuideRunMode::ReadOnlyFast,
+        )
+        .unwrap();
+        assert_eq!(
+            &vibe_ro.command[1..],
+            &["--enabled-tools", "read_file", "--thinking", "low", "-p", "--output", "text"]
+        );
+        assert_eq!(vibe_ro.stdin.as_deref(), Some("prompt"));
     }
 
     #[test]

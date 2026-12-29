@@ -228,7 +228,7 @@ impl AppCore {
                 }
                 BrowserViewEvent::Changed => {}
                 BrowserViewEvent::Notice(text) => {
-                    core.notice = Some(text.clone());
+                    core.notice.set(text.clone());
                     cx.notify();
                 }
                 BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
@@ -353,14 +353,15 @@ impl AppCore {
                                         })
                                         .unwrap_or_else(|| fwd.local_url());
                                 if fwd.is_remapped() {
-                                    core.notice =
-                                        Some(tempest_core::port_forward::describe_forward_action(
+                                    core.notice.set(
+                                        tempest_core::port_forward::describe_forward_action(
                                             &fwd.machine,
                                             fwd.remote_port,
                                             fwd.local_port,
                                             &fwd.local_url(),
                                             reused,
-                                        ));
+                                        ),
+                                    );
                                 }
                                 let badge = super::port_forwards::forward_badge_of(&fwd);
                                 let view_for_nav = target_view.clone();
@@ -430,7 +431,7 @@ impl AppCore {
                 .await;
             if let Err(why) = result {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(why);
+                    this.notice.set(why);
                     cx.notify();
                 });
             }
@@ -791,7 +792,7 @@ impl AppCore {
         }
         self.browser_tokens.retain(|_, g| g.terminal_id != terminal_id);
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
+        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity" | "vibe");
         let agent_label =
             if !tab_label.trim().is_empty() { tab_label } else { default_agent_label(Some(kind)) };
         self.browser_tokens.insert(
@@ -967,7 +968,7 @@ impl AppCore {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_agent_label(Some(&hosted.kind)));
             let is_agent =
-                matches!(hosted.kind.as_str(), "claude" | "codex" | "pi" | "antigravity");
+                matches!(hosted.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe");
             return Ok(ResolvedBrowserCaller {
                 worktree: pinned_wt.clone(),
                 machine: None,
@@ -1056,7 +1057,7 @@ impl AppCore {
         ))
     }
 
-    fn tab_label_for_terminal(&self, terminal_id: &str) -> Option<String> {
+    pub(super) fn tab_label_for_terminal(&self, terminal_id: &str) -> Option<String> {
         self.trees
             .values()
             .chain(self.windows.iter().filter_map(|w| w.detached_tree.as_ref()))
@@ -1176,7 +1177,7 @@ impl AppView {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(
+                core.notice.set(
                     "The built-in browser pane is not available on Linux yet; links open in your default browser."
                         .to_owned(),
                 );
@@ -1231,7 +1232,7 @@ impl AppView {
             if let Err(msg) = outcome {
                 let _ = this.update(cx, |this, cx| {
                     this.core.update(cx, |core, cx| {
-                        core.notice = Some(msg);
+                        core.notice.set(msg);
                         cx.notify();
                     });
                 });
@@ -1402,7 +1403,7 @@ impl AppView {
                 }
                 Err(error) => {
                     this.core.update(cx, |core, cx| {
-                        core.notice = Some(error);
+                        core.notice.set(error);
                         cx.notify();
                     });
                 }
@@ -1727,7 +1728,7 @@ impl AppView {
                     });
                     this.add_tab(&pane_id, tab, window, cx);
                     this.core.update(cx, |core, cx| {
-                        core.notice = Some("Started Claude with the passage.".to_owned());
+                        core.notice.set("Started Claude with the passage.".to_owned());
                         cx.notify();
                     });
                 });
@@ -1756,7 +1757,7 @@ impl AppView {
                     Ok(Some(text)) => {
                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
                         this.core.update(cx, |core, cx| {
-                            core.notice = Some(
+                            core.notice.set(
                                 "Terminals are not hosted by herdr-core here, so the passage was copied to the clipboard instead."
                                     .to_owned(),
                             );
@@ -1767,7 +1768,7 @@ impl AppView {
                     Ok(None) => {
                         focus_agent = true;
                         this.core.update(cx, |core, cx| {
-                            core.notice = Some(if submit {
+                            core.notice.set(if submit {
                                 format!("Sent passage to {label}.")
                             } else {
                                 format!("Pasted passage into {label}'s prompt.")
@@ -1824,7 +1825,7 @@ impl AppView {
                     Ok(Some(text)) => {
                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
                         this.core.update(cx, |core, cx| {
-                            core.notice = Some(
+                            core.notice.set(
                                 "Terminals are not hosted by herdr-core here, so the pick was copied to the clipboard instead."
                                     .to_owned(),
                             );
@@ -1834,7 +1835,7 @@ impl AppView {
                     }
                     Ok(None) => {
                         this.core.update(cx, |core, cx| {
-                            core.notice = Some(if submit {
+                            core.notice.set(if submit {
                                 format!("Sent the pick to {label}.")
                             } else {
                                 format!("Pasted the pick into {label}'s prompt.")
@@ -1992,7 +1993,7 @@ impl AppView {
                 record.detached_tree = Some(updated);
                 core.save_windows_state(cx);
                 if !in_front {
-                    core.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+                    core.notice.set("The agent's page is in a new “Page” tab.".to_owned());
                 }
                 cx.notify();
                 return Action::Added;
@@ -2027,7 +2028,7 @@ impl AppView {
             core.trees.insert(worktree.to_owned(), tree);
             core.save_tree(worktree, cx);
             if !in_front {
-                core.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+                core.notice.set("The agent's page is in a new “Page” tab.".to_owned());
             }
             cx.notify();
             Action::Added
@@ -2235,7 +2236,7 @@ impl AppView {
                     view.update(cx, |b, cx| b.reload(window, cx));
                 }
                 app.core.update(cx, |core, cx| {
-                    core.notice = Some(match first_err {
+                    core.notice.set(match first_err {
                         Some(err) => format!("Failed to clear some agent browser logins: {err}"),
                         None => "Cleared agent browser logins for this worktree.".into(),
                     });
@@ -2470,7 +2471,7 @@ impl AppView {
                                 return;
                             }
                         };
-                        let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                        let OpenedAgentTab { tab_id, view, load_rx, live: _live } = opened;
                         if let Some(rx) = load_rx
                             && let Err(err) = crate::browser_view::await_load_or_cancel(
                                 cx,
@@ -2542,9 +2543,10 @@ impl AppView {
                         return;
                     }
                 };
-                let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                let OpenedAgentTab { tab_id, view, load_rx, live } = opened;
                 let worktree_path = resolved.worktree;
                 cx.spawn_in(window, async move |_, cx| {
+                    let _live = live;
                     if let Some(rx) = load_rx
                         && let Err(err) = crate::browser_view::await_load_or_cancel(
                             cx,
@@ -2802,7 +2804,8 @@ impl AppView {
                             return;
                         }
                     };
-                let resp = view.update(cx, |b, _| b.query_console(tab_id, level, since, clear));
+                let resp =
+                    view.update(cx, |b, cx| b.query_console(tab_id, level, since, clear, cx));
                 let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
             }
 
@@ -2960,7 +2963,7 @@ impl AppView {
                 let label =
                     view.read(cx).control_state().agent_label().unwrap_or("Agent").to_owned();
                 self.core.update(cx, |core, cx| {
-                    core.notice = Some(format!("{label} needs you in the browser: {reason}"));
+                    core.notice.set(format!("{label} needs you in the browser: {reason}"));
                     cx.notify();
                 });
                 cx.spawn_in(window, async move |_, cx| {
@@ -3325,7 +3328,8 @@ impl AppView {
             cx.notify();
         });
         cx.notify();
-        Ok(OpenedAgentTab { tab_id, view, load_rx })
+        let live = view.update(cx, |v, cx| v.hold_live(cx));
+        Ok(OpenedAgentTab { tab_id, view, load_rx, live })
     }
 }
 
@@ -3342,6 +3346,8 @@ struct OpenedAgentTab {
     tab_id: String,
     view: Entity<BrowserView>,
     load_rx: Option<futures::channel::oneshot::Receiver<Result<(), String>>>,
+    /// Keeps the page running while it loads.
+    live: crate::browser_view::AgentUseGuard,
 }
 
 struct ResolvedBrowserCaller {
@@ -3362,6 +3368,7 @@ fn default_agent_label(kind: Option<&str>) -> String {
         Some("codex") => "Codex".into(),
         Some("pi") => "Pi".into(),
         Some("antigravity") => "Antigravity".into(),
+        Some("vibe") => "Mistral Vibe".into(),
         _ => "Agent".into(),
     }
 }
@@ -3486,7 +3493,7 @@ mod tests {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
         cx.simulate_keystrokes("cmd-shift-c");
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some("before".into()));
-        assert_eq!(view.read_with(cx, |app, cx| app.core.read(cx).notice.clone()), None);
+        assert_eq!(view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text()), None);
 
         // Once a page is loaded, Cmd+Shift+C copies its URL and shows a notice.
         let url = "https://example.com/docs?q=1#top";
@@ -3494,7 +3501,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-shift-c");
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(url.to_owned()));
         assert_eq!(
-            view.read_with(cx, |app, cx| app.core.read(cx).notice.clone()).as_deref(),
+            view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text()).as_deref(),
             Some("Copied page address.")
         );
 
@@ -3957,7 +3964,7 @@ mod tests {
         });
         assert_eq!(
             view.read_with(cx, |app, cx| {
-                app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text())
             })
             .as_deref(),
             Some("Sent the pick to Claude agent-b.")
@@ -4157,7 +4164,7 @@ mod tests {
         });
         let notice = view
             .read_with(cx, |app, cx| {
-                app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text())
             })
             .unwrap();
         assert!(notice.starts_with("Saved “report ("), "{notice}");
@@ -4168,7 +4175,7 @@ mod tests {
         });
         let notice = view
             .read_with(cx, |app, cx| {
-                app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text())
             })
             .unwrap();
         assert!(notice.starts_with("Could not download “report ("), "{notice}");
@@ -4816,7 +4823,7 @@ mod tests {
         });
         eventually(cx, "error notice shown", |cx| {
             view.read_with(cx, |app, cx| {
-                app.notice.clone().or_else(|| app.core.read(cx).notice.clone()).as_deref()
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text()).as_deref()
                     == Some("“archive.tar.gz” is no longer there.")
             })
         });

@@ -11,6 +11,7 @@ pub enum PaneTabKind {
     Pi,
     Codex,
     Antigravity,
+    Vibe,
     Shell,
     Browser,
     HistoryViewer,
@@ -24,11 +25,12 @@ pub enum PaneTabKind {
 
 impl PaneTabKind {
     /// Kinds a new worktree may open with.
-    pub const DEFAULT_WORKTREE_KINDS: [PaneTabKind; 9] = [
+    pub const DEFAULT_WORKTREE_KINDS: [PaneTabKind; 10] = [
         PaneTabKind::Claude,
         PaneTabKind::Pi,
         PaneTabKind::Codex,
         PaneTabKind::Antigravity,
+        PaneTabKind::Vibe,
         PaneTabKind::Shell,
         PaneTabKind::Browser,
         PaneTabKind::HistoryViewer,
@@ -36,9 +38,14 @@ impl PaneTabKind {
         PaneTabKind::KeymapHelp,
     ];
 
-    /// The four terminal-hosted coding agents.
+    /// The five terminal-hosted coding agents.
     pub fn is_agent(self) -> bool {
-        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Antigravity)
+        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Antigravity | Self::Vibe)
+    }
+
+    /// Coding agents that can be launched through `omlx-cli launch <tool>`.
+    pub fn supports_omlx(self) -> bool {
+        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Vibe)
     }
 }
 
@@ -50,11 +57,17 @@ pub enum AgentKind {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] =
-        [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi, AgentKind::Antigravity];
+    pub const ALL: [AgentKind; 5] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Antigravity,
+        AgentKind::Vibe,
+    ];
 
     pub fn parse(text: &str) -> Option<AgentKind> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == text)
@@ -67,6 +80,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Pi => "pi",
             AgentKind::Antigravity => "antigravity",
+            AgentKind::Vibe => "vibe",
         }
     }
 
@@ -77,7 +91,14 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Pi => "Pi",
             AgentKind::Antigravity => "Antigravity",
+            AgentKind::Vibe => "Mistral Vibe",
         }
+    }
+
+    /// Its name, if it can look at an image only when that is attached to the
+    /// prompt: Mistral Vibe's tool for reading files does not take images.
+    pub fn sees_attached_images_only(self) -> Option<&'static str> {
+        (self == AgentKind::Vibe).then_some(self.default_label())
     }
 
     pub fn to_pane_tab_kind(self) -> PaneTabKind {
@@ -86,7 +107,29 @@ impl AgentKind {
             AgentKind::Codex => PaneTabKind::Codex,
             AgentKind::Pi => PaneTabKind::Pi,
             AgentKind::Antigravity => PaneTabKind::Antigravity,
+            AgentKind::Vibe => PaneTabKind::Vibe,
         }
+    }
+
+    /// Whether this harness is supported by `omlx-cli launch <tool>`.
+    pub fn supports_omlx(self) -> bool {
+        self.omlx_tool_name().is_some()
+    }
+
+    /// The tool argument passed to `omlx-cli launch <tool>`, if supported.
+    pub fn omlx_tool_name(self) -> Option<&'static str> {
+        match self {
+            AgentKind::Claude => Some("claude"),
+            AgentKind::Codex => Some("codex"),
+            AgentKind::Pi => Some("pi"),
+            AgentKind::Vibe => Some("vibe"),
+            AgentKind::Antigravity => None,
+        }
+    }
+
+    /// What a new tab for this agent is called when launched through oMLX.
+    pub fn omlx_label(self) -> String {
+        format!("{} (oMLX)", self.default_label())
     }
 }
 
@@ -102,6 +145,20 @@ pub enum VcsType {
     Git,
     Jj,
 }
+
+/// Asks Git for everything in a worktree that is not committed, also what the
+/// user's settings leave out of `git status`: untracked files, and changes in
+/// submodules.
+pub(crate) const UNCOMMITTED_STATUS: [&str; 4] =
+    ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
+
+/// Why a worktree with changes that are not committed is not archived.
+pub const UNCOMMITTED_CHANGES: &str = "it has uncommitted changes";
+
+/// Why a worktree is not archived that has the only copy of commits in a
+/// submodule, or in another repository in it: that is removed with it.
+pub const SUBMODULE_COMMITS: &str =
+    "a submodule or other repository in it has commits or stashes that are on no remote branch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

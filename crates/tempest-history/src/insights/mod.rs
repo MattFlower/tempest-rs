@@ -7,6 +7,7 @@ pub mod baseline;
 pub mod claude;
 pub mod codex;
 pub mod service;
+mod shell;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -148,7 +149,7 @@ struct PendingCall {
     artifact_key: Option<String>,
     /// The file and the op among its edits that a Write made.
     write_op: Option<(String, usize)>,
-    creates_pr: bool,
+    creates_prs: usize,
 }
 
 static PR_URL: LazyLock<Regex> =
@@ -165,8 +166,6 @@ static PUBLISHED_TITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""title"\s*:\s*("(?:[^"\\]|\\.)*")"#).unwrap());
 static PATCH_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\*\*\* (Add|Update|Delete) File: (.+)$").unwrap());
-static GH_PR_CREATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bgh\s+pr\s+create\b").unwrap());
 static WEB_RUN_QUERY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bq\\?"?\s*:\s*\\?"((?:[^"\\]|\\.)*)\\?""#).unwrap());
 static BROWSES: LazyLock<Regex> =
@@ -175,6 +174,8 @@ static BROWSES: LazyLock<Regex> =
 /// Everything gathered from a transcript, record by record.
 #[derive(Default)]
 pub struct Accumulator {
+    /// What `~` is where the session runs; this Mac's home if not said.
+    pub home: Option<PathBuf>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub is_worktree: Option<bool>,
@@ -222,7 +223,8 @@ impl Accumulator {
         // `/add-dir ~/x` and the environment's `/Users/me/x` are one directory.
         let expanded = match dir.trim().strip_prefix("~/") {
             Some(rest) => {
-                tempest_core::config::home_dir().join(rest).to_string_lossy().into_owned()
+                let home = self.home.clone().unwrap_or_else(tempest_core::config::home_dir);
+                home.join(rest).to_string_lossy().into_owned()
             }
             None => dir.trim().to_owned(),
         };
@@ -269,10 +271,15 @@ impl Accumulator {
         }
         self.record_sources(name, &lower, input, object.as_ref(), timestamp);
         let artifact_key = self.record_artifact(&lower, object.as_ref(), id, timestamp);
-        let creates_pr = lower.contains("create_pull_request")
-            || command.as_deref().is_some_and(|command| GH_PR_CREATE.is_match(command));
+        let creates_prs = if lower.contains("create_pull_request") {
+            usize::MAX
+        } else if let Some(words) = command_words(input) {
+            shell::words_create_prs(&words)
+        } else {
+            command.as_deref().map_or(0, shell::creates_prs)
+        };
         if let Some(id) = id {
-            self.pending.insert(id.to_owned(), PendingCall { artifact_key, write_op, creates_pr });
+            self.pending.insert(id.to_owned(), PendingCall { artifact_key, write_op, creates_prs });
         }
     }
 
@@ -281,7 +288,10 @@ impl Accumulator {
         let Some(call) = id.and_then(|id| self.pending.shift_remove(id)) else {
             return;
         };
-        if call.creates_pr {
+        // More of them than it opened: it does not say which those are.
+        let urls: std::collections::HashSet<&str> =
+            PR_URL.find_iter(text).map(|url| url.as_str()).collect();
+        if urls.len() <= call.creates_prs {
             self.scan_pull_requests(text);
         }
         if let Some((path, index)) = &call.write_op
@@ -816,6 +826,13 @@ pub(crate) fn as_object(value: &Value) -> Option<Map<String, Value>> {
 /// The first of these keys that holds a string with something in it.
 fn string_field<'a>(object: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| object.get(*key)?.as_str().filter(|text| !text.is_empty()))
+}
+
+/// The command as its words, where a transcript has it as a list.
+fn command_words(input: &Value) -> Option<Vec<String>> {
+    let object = as_object(input)?;
+    let words = object.get("command").or_else(|| object.get("cmd"))?.as_array()?;
+    Some(words.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 /// The command a shell tool was given: a string, or its words.

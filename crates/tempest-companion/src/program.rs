@@ -43,6 +43,7 @@ fn programs(kind: AgentKind) -> &'static [&'static str] {
         AgentKind::Codex => &["codex"],
         AgentKind::Pi => &["pi"],
         AgentKind::Antigravity => &["agy", "antigravity"],
+        AgentKind::Vibe => &["vibe"],
     }
 }
 

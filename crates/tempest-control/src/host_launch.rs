@@ -10,7 +10,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tempest_core::hosts;
-use tempest_hc::{HcClient, HcError};
+use tempest_core::issue::ImageFolder as _;
+use tempest_hc::windows::NO_GIT_FOR_WINDOWS;
+use tempest_hc::{ExecOutput, HcClient, HcError};
+
+use crate::host_images::HostImageFolder;
+use crate::types::AgentKind;
+use crate::windows_agent;
 
 /// Timeout for quick filesystem steps on the host.
 const FS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -24,16 +30,28 @@ pub fn probe_host_helpers(
     machine: &str,
     expected_version: &str,
 ) -> Result<tempest_core::host_helpers::HostHelpersStatus, String> {
-    let out = client
-        .exec_argv(
-            Some(machine),
-            &["/bin/sh", "-c", tempest_core::host_helpers::PROBE_HOST_HELPERS_SCRIPT],
-            None,
-            &BTreeMap::new(),
-            None,
-            FS_TIMEOUT,
-        )
-        .map_err(|error| hc_error(machine, error))?;
+    let out = match client.exec_argv(
+        Some(machine),
+        &["/bin/sh", "-c", tempest_core::host_helpers::PROBE_HOST_HELPERS_SCRIPT],
+        None,
+        &BTreeMap::new(),
+        None,
+        FS_TIMEOUT,
+    ) {
+        Err(error) if error.kind() != Some(NO_GIT_FOR_WINDOWS) => {
+            return Err(hc_error(machine, error));
+        }
+        out => out,
+    };
+    if let Some(windows) = client.known_windows(machine) {
+        // There are no helpers for it, whatever the script made of it.
+        return Ok(tempest_core::host_helpers::HostHelpersStatus::Unsupported {
+            os: "Windows".to_owned(),
+            arch: windows.arch,
+            home: windows.home,
+        });
+    }
+    let out = out.map_err(|error| hc_error(machine, error))?;
     if out.timed_out {
         return Err(format!("Checking Tempest helpers on {machine} timed out."));
     }
@@ -57,7 +75,7 @@ fn hc_error(machine: &str, error: HcError) -> String {
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => error.to_string(),
+        _ => tempest_core::redact::without_secrets_in_output(&error.to_string()),
     }
 }
 
@@ -259,6 +277,7 @@ sys.exit(0)
         "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "codex" => (hosts::REMOTE_CODEX_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        "vibe" => (hosts::REMOTE_VIBE_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         _ => return Ok(false),
     };
     let mut argv = vec!["/bin/sh", "-c", script, "_"];
@@ -317,65 +336,17 @@ fn probe_remote_codex_trust(
     Some(trust)
 }
 
-/// Prepare a coding agent launch on an SSH host: probe helpers if needed,
-/// inject hooks and MCP config when matching helpers are installed, check
-/// remote session existence for resume, and attach Keychain env vars *only*
-/// when the user opted in for this host.
-pub fn prepare_host_agent_launch(
-    client: &HcClient,
+/// Build the remote agent environment and a separate non-secret Tempest context
+/// snapshot (captured before Keychain secrets are inserted) safe to write into
+/// Mistral Vibe's plugin `mcp.json`.
+fn build_host_agent_env(
     req: &HostAgentLaunchRequest<'_>,
-) -> Result<PreparedHostAgent, String> {
-    prepare_host_agent_launch_with(client, req, &HostAgentOptions::default())
-}
-
-/// What a launch from the command line may ask of the agent beyond what
-/// a tab opened in the app does.
-#[derive(Clone, Debug, Default)]
-pub struct HostAgentOptions<'a> {
-    pub model: Option<&'a str>,
-    pub effort: Option<&'a str>,
-    pub plan_mode: bool,
-}
-
-/// [`prepare_host_agent_launch`], with a model, effort or plan mode.
-pub fn prepare_host_agent_launch_with(
-    client: &HcClient,
-    req: &HostAgentLaunchRequest<'_>,
-    options: &HostAgentOptions<'_>,
-) -> Result<PreparedHostAgent, String> {
-    use std::path::Path;
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     use tempest_core::agents::{
-        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV,
-        HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV, PI_EXTENSION,
-        antigravity_args_override_settings, antigravity_hooks_json, claude_session_settings,
-        codex_args_override_hooks, codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json,
-        short_hash, terminal_context_env,
+        CHANGE_REVIEW_ENV, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+        HostAgentArgs, MCP_TOOLS_ENV, terminal_context_env,
     };
     use tempest_core::config::McpToolConfig;
-    use tempest_core::host_helpers::{
-        HostHelperPaths, HostHelpersStatus, validate_remote_session_id,
-    };
-    use tempest_core::hosts::{HostAgentInjection, HostAgentSpec, host_agent_command};
-
-    let configured: &[String] = match req.kind {
-        "claude" => &req.config.claude_args,
-        "codex" => req.config.codex_args.as_deref().unwrap_or(&[]),
-        "pi" => req.config.pi_args.as_deref().unwrap_or(&[]),
-        "antigravity" => req.config.antigravity_args.as_deref().unwrap_or(&[]),
-        other => return Err(format!("Unsupported host agent kind: {other}")),
-    };
-
-    let mut probed_helpers = None;
-    let helpers_status = match req.known_helpers.clone() {
-        Some(status) => Some(status),
-        None => match probe_host_helpers(client, req.machine, env!("CARGO_PKG_VERSION")) {
-            Ok(status) => {
-                probed_helpers = Some(status.clone());
-                Some(status)
-            }
-            Err(_) => None,
-        },
-    };
 
     let mut env = terminal_context_env(req.terminal_id, req.worktree_path, None, None, req.kind);
     env.insert("TEMPEST_WORKTREE_NAME".to_owned(), req.folder_name.to_owned());
@@ -389,6 +360,16 @@ pub fn prepare_host_agent_launch_with(
     if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(req.config)) {
         env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
     }
+    let review = req.config.change_review.unwrap_or_default();
+    env.insert(CHANGE_REVIEW_ENV.to_owned(), review.key().to_owned());
+    // Snapshot Tempest's own context variables BEFORE any Keychain secrets are
+    // inserted so a user-configured Keychain secret named `TEMPEST_*` can never
+    // leak into Vibe's `mcp.json` or remote shell arguments.
+    let vibe_mcp_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(k, _)| k.starts_with("TEMPEST_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     env.extend([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -405,6 +386,7 @@ pub fn prepare_host_agent_launch_with(
             "codex" => req.config.codex_env_var_names.as_deref(),
             "pi" => req.config.pi_env_var_names.as_deref(),
             "antigravity" => req.config.antigravity_env_var_names.as_deref(),
+            "vibe" => req.config.vibe_env_var_names.as_deref(),
             _ => None,
         };
         if let Some(names) = names {
@@ -420,6 +402,247 @@ pub fn prepare_host_agent_launch_with(
             }
         }
     }
+    (env, vibe_mcp_env)
+}
+
+/// A prompt that is too long for a command line on Windows. The agent is told to
+/// read it from a file in its folder, which is not there until [`Self::save`].
+pub struct PromptToSave<'a> {
+    client: &'a HcClient,
+    machine: &'a str,
+    /// See [`HostAgentOptions::approved_target`].
+    approved_target: Option<&'a str>,
+    folder: &'a str,
+    /// What its own folder is called, which no other prompt's is.
+    name: String,
+    prompt: String,
+}
+
+/// A [`PromptToSave`] whose file is there.
+pub struct SavedPrompt<'a>(PromptToSave<'a>);
+
+impl SavedPrompt<'_> {
+    /// Take the file away again, for an agent that is not started after all. It
+    /// stays if the machine cannot be reached.
+    pub fn remove(self) {
+        let _ = self.0.run(windows_agent::REMOVE_PROMPT_FOLDER_SCRIPT);
+    }
+}
+
+impl<'a> PromptToSave<'a> {
+    /// Write the file, before the agent is started. If that fails, nothing of
+    /// the prompt is left there.
+    pub fn save(self) -> Result<SavedPrompt<'a>, String> {
+        let machine = self.machine;
+        if let Some(approved) = self.approved_target {
+            let machines = self.client.machines().map_err(|error| hc_error(machine, error))?;
+            if !machines.iter().any(|now| now.name == machine && now.target == approved) {
+                return Err(format!(
+                    "{machine} is another machine now, so the prompt was not sent"
+                ));
+            }
+        }
+        // Until this has made the folder, there is none of its own to take away.
+        let made = self.run(windows_agent::MAKE_PROMPT_FOLDER_SCRIPT)?;
+        if !made.succeeded() {
+            let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
+            return Err(format!("The prompt could not be saved on {machine}: {said}"));
+        }
+        let path = format!("{}/{}", self.folder, windows_agent::saved_prompt_path(&self.name));
+        let written = HostImageFolder { client: self.client, machine, worktree: self.folder }
+            .write(std::path::Path::new(&path), self.prompt.as_bytes());
+        let saved = SavedPrompt(self);
+        if let Err(error) = written {
+            saved.remove();
+            return Err(format!("The prompt could not be saved: {error}"));
+        }
+        Ok(saved)
+    }
+
+    /// Run one of the scripts for a prompt's own folder.
+    fn run(&self, script: &str) -> Result<ExecOutput, String> {
+        let argv = ["/bin/sh", "-c", script, "_", self.folder, &self.name];
+        self.client
+            .exec_argv(
+                Some(self.machine),
+                &argv,
+                None,
+                &BTreeMap::new(),
+                None,
+                windows_agent::WITHIN,
+            )
+            .map_err(|error| hc_error(self.machine, error))
+    }
+}
+
+/// What starts an agent in `folder` on `machine`, which runs Windows. A prompt
+/// that does not fit on the command line has to be saved there first: the agent
+/// is told where.
+fn windows_command<'a>(
+    client: &'a HcClient,
+    machine: &'a str,
+    approved_target: Option<&'a str>,
+    folder: &'a str,
+    spec: &hosts::HostAgentSpec<'_>,
+) -> Result<(Vec<String>, Option<PromptToSave<'a>>), String> {
+    let unsupported = || format!("Unsupported host agent kind: {}", spec.kind);
+    let agent = AgentKind::parse(spec.kind).ok_or_else(unsupported)?;
+    let find = hosts::host_agent_program(spec.kind).map(windows_agent::find_argv);
+    let find = find.ok_or_else(unsupported)?;
+    let find: Vec<&str> = find.iter().map(String::as_str).collect();
+    let out = client
+        .exec_argv(Some(machine), &find, None, &BTreeMap::new(), None, windows_agent::WITHIN)
+        .map_err(|error| hc_error(machine, error))?;
+    let code = out.code.filter(|_| !out.timed_out && !out.truncated);
+    let program = windows_agent::read_found(machine, agent, code, &out.text())?
+        .ok_or_else(|| format!("{} is not installed on {machine}", agent.default_label()))?;
+    let asking = |prompt: Option<&str>| {
+        let spec = hosts::HostAgentSpec { prompt, ..spec.clone() };
+        let arguments = hosts::host_agent_arguments(&spec).ok_or_else(unsupported)?;
+        Ok::<_, String>([program.clone(), arguments].concat())
+    };
+    let whole = asking(spec.prompt)?;
+    if windows_agent::fits(&whole) {
+        return Ok((whole, None));
+    }
+    let name = uuid::Uuid::new_v4().to_string();
+    let instead = spec.prompt.map(|all| windows_agent::read_saved_prompt(&name, all, folder));
+    let shorter = asking(instead.as_deref())?;
+    let Some(prompt) = spec.prompt.filter(|_| windows_agent::fits(&shorter)) else {
+        return Err(format!(
+            "The arguments {} is started with are too long for Windows",
+            agent.default_label()
+        ));
+    };
+    let prompt = prompt.to_owned();
+    Ok((shorter, Some(PromptToSave { client, machine, approved_target, folder, name, prompt })))
+}
+
+/// Prepare a coding agent launch on an SSH host: probe helpers if needed,
+/// inject hooks and MCP config when matching helpers are installed, check
+/// remote session existence for resume, and attach Keychain env vars *only*
+/// when the user opted in for this host.
+pub fn prepare_host_agent_launch(
+    client: &HcClient,
+    req: &HostAgentLaunchRequest<'_>,
+) -> Result<PreparedHostAgent, String> {
+    prepare_host_agent_launch_with(client, req, &HostAgentOptions::default())
+}
+
+/// Probe a connected SSH host for `omlx-cli` (or `omlx`) through its login
+/// shell. Returns `Ok(Some(path))` when found, `Ok(None)` when not installed,
+/// or `Err` on transport/timeout failure.
+pub fn probe_remote_omlx(client: &HcClient, machine: &str) -> Result<Option<String>, String> {
+    let argv_owned = hosts::remote_omlx_probe_argv();
+    let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+    let out = client
+        .exec_argv(Some(machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+        .map_err(|error| hc_error(machine, error))?;
+    if out.timed_out {
+        return Err(format!("Checking oMLX on {machine} timed out."));
+    }
+    if !out.succeeded() {
+        return Ok(None);
+    }
+    Ok(hosts::parse_remote_omlx_probe_output(&out.text()))
+}
+
+/// a tab opened in the app does.
+#[derive(Clone, Debug, Default)]
+pub struct HostAgentOptions<'a> {
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub plan_mode: bool,
+    pub use_omlx: bool,
+    /// How the machine was reached when the agent was asked for. A prompt that
+    /// has to be saved there first is not sent to another one that has been
+    /// given its name since.
+    pub approved_target: Option<&'a str>,
+}
+
+/// [`prepare_host_agent_launch`], with a model, effort or plan mode.
+pub fn prepare_host_agent_launch_with(
+    client: &HcClient,
+    req: &HostAgentLaunchRequest<'_>,
+    options: &HostAgentOptions<'_>,
+) -> Result<PreparedHostAgent, String> {
+    let (prepared, prompt) = prepare_host_agent_launch_unsaved(client, req, options)?;
+    if let Some(prompt) = prompt {
+        prompt.save()?;
+    }
+    Ok(prepared)
+}
+
+/// [`prepare_host_agent_launch_with`], but a prompt that has to be saved in the
+/// agent's folder is yet to be: for a caller that first makes sure what is in
+/// that folder.
+pub fn prepare_host_agent_launch_unsaved<'a>(
+    client: &'a HcClient,
+    req: &HostAgentLaunchRequest<'a>,
+    options: &HostAgentOptions<'a>,
+) -> Result<(PreparedHostAgent, Option<PromptToSave<'a>>), String> {
+    use std::path::Path;
+    use tempest_core::agents::{
+        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, GIVEN_ENV_NAMES, PI_EXTENSION,
+        antigravity_args_override_settings, antigravity_change_review_plugin_json,
+        antigravity_change_review_skill_md, antigravity_hooks_json, claude_session_settings,
+        codex_args_override_hooks, codex_hooks_toml, codex_host_mcp_server_toml, mcp_servers_json,
+        pi_change_review_extension, pi_change_review_extension_name, short_hash,
+        vibe_change_review_skill_md, vibe_hooks_toml, vibe_mcp_json, vibe_mcp_wrapper_script,
+        vibe_plugin_json,
+    };
+    use tempest_core::config::{ChangeReviewMode, McpToolConfig};
+    use tempest_core::host_helpers::{
+        HostHelperPaths, HostHelpersStatus, validate_remote_session_id,
+    };
+    use tempest_core::hosts::{HostAgentInjection, HostAgentSpec, host_agent_command};
+
+    let configured: &[String] = match req.kind {
+        "claude" => &req.config.claude_args,
+        "codex" => req.config.codex_args.as_deref().unwrap_or(&[]),
+        "pi" => req.config.pi_args.as_deref().unwrap_or(&[]),
+        "antigravity" => req.config.antigravity_args.as_deref().unwrap_or(&[]),
+        "vibe" => req.config.vibe_args.as_deref().unwrap_or(&[]),
+        other => return Err(format!("Unsupported host agent kind: {other}")),
+    };
+
+    let remote_omlx = if options.use_omlx {
+        if !matches!(req.kind, "claude" | "codex" | "pi" | "vibe") {
+            return Err(format!(
+                "oMLX is not supported for {} on {} (supported: claude, codex, pi, vibe).",
+                req.kind, req.machine
+            ));
+        }
+        let Some(path) = probe_remote_omlx(client, req.machine)? else {
+            return Err(format!("oMLX (omlx-cli) was not found on {}.", req.machine));
+        };
+        Some(path)
+    } else {
+        None
+    };
+
+    let mut probed_helpers = None;
+    let helpers_status = match req.known_helpers.clone() {
+        Some(status) => Some(status),
+        None => match probe_host_helpers(client, req.machine, env!("CARGO_PKG_VERSION")) {
+            Ok(status) => {
+                probed_helpers = Some(status.clone());
+                Some(status)
+            }
+            Err(_) => None,
+        },
+    };
+    // There are no helpers for Windows, so a host that may have them is not asked.
+    let on_windows = helpers_status.as_ref().is_none_or(|status| status.target().is_none())
+        && client
+            .windows_machine(req.machine)
+            .map_err(|error| hc_error(req.machine, error))?
+            .is_some();
+    if on_windows && options.use_omlx {
+        return Err(format!("oMLX does not run on Windows, which is what {} runs.", req.machine));
+    }
+
+    let (mut env, vibe_mcp_env) = build_host_agent_env(req);
 
     // Preserve exact-session vs generic-continue semantics:
     // - If a specific saved `session_id` was requested, verify it exists on the
@@ -466,7 +689,10 @@ pub fn prepare_host_agent_launch_with(
         None => (req.resume, None),
     };
 
-    let mcp_enabled = McpToolConfig::any_enabled(req.config.mcp_tools.as_ref());
+    // As for an agent here (`AgentLauncher`): Change Review alone is reason
+    // enough for the server.
+    let review_enabled = req.config.change_review != Some(ChangeReviewMode::Off);
+    let mcp_enabled = McpToolConfig::any_enabled(req.config.mcp_tools.as_ref()) || review_enabled;
     let mut injection = HostAgentInjection::default();
     let mut hooks_active = false;
     let mut hooks_disabled_reason = None;
@@ -496,9 +722,17 @@ pub fn prepare_host_agent_launch_with(
                                 mcp_active = true;
                             }
                         }
-                        if let Some(settings_val) =
+                        if let Some(mut settings_val) =
                             claude_session_settings(Some(Path::new(&hook_bin)), mcp_active, false)
                         {
+                            if options.use_omlx
+                                && let Some(map) = settings_val.as_object_mut()
+                            {
+                                map.insert(
+                                    "useAutoModeDuringPlan".to_owned(),
+                                    serde_json::Value::Bool(false),
+                                );
+                            }
                             let settings_text =
                                 serde_json::to_string_pretty(&settings_val).unwrap_or_default();
                             let settings_name =
@@ -531,8 +765,11 @@ pub fn prepare_host_agent_launch_with(
                             req.remote_cwd,
                         );
                         if trust.is_some() && mcp_enabled {
-                            injection.codex_mcp_toml =
-                                Some(codex_mcp_server_toml(Path::new(&tempest_bin)));
+                            let given = env.get(GIVEN_ENV_NAMES).map_or("", String::as_str);
+                            injection.codex_mcp_toml = Some(codex_host_mcp_server_toml(
+                                Path::new(&tempest_bin),
+                                given.split(','),
+                            ));
                             mcp_active = true;
                         }
                         if codex_args_override_hooks(configured) {
@@ -577,6 +814,14 @@ pub fn prepare_host_agent_launch_with(
                         } else {
                             r#"{"mcpServers":{}}"#.to_owned()
                         };
+                        let (plugin, skill) = if review_enabled {
+                            (
+                                antigravity_change_review_plugin_json(),
+                                antigravity_change_review_skill_md(),
+                            )
+                        } else {
+                            Default::default()
+                        };
                         match client.exec_argv(
                             Some(req.machine),
                             &[
@@ -588,6 +833,8 @@ pub fn prepare_host_agent_launch_with(
                                 &canonical_cwd,
                                 &hooks_json,
                                 &mcp_json,
+                                &plugin,
+                                &skill,
                             ],
                             None,
                             &BTreeMap::new(),
@@ -669,6 +916,82 @@ pub fn prepare_host_agent_launch_with(
                             injection.pi_extension = Some(ext_path);
                             env.insert("TEMPEST_HOOK".to_owned(), hook_bin);
                         }
+                        if review_enabled {
+                            let source = pi_change_review_extension(Path::new(&tempest_bin));
+                            injection.pi_review_extension = write_remote_private_file(
+                                client,
+                                req.machine,
+                                &runtime_dir,
+                                &pi_change_review_extension_name(&source),
+                                &source,
+                            )
+                            .ok();
+                        }
+                    }
+                    "vibe" => {
+                        let manifest = vibe_plugin_json();
+                        let hooks_toml = vibe_hooks_toml(Path::new(&hook_bin));
+                        let (mcp_json, mcp_wrapper) = if mcp_enabled {
+                            // Forward only the pre-Keychain Tempest context snapshot into
+                            // Vibe's plugin `mcp.json` (never Keychain secrets).
+                            (
+                                vibe_mcp_json(&vibe_mcp_env),
+                                vibe_mcp_wrapper_script(
+                                    Path::new(&tempest_bin),
+                                    Some(req.remote_cwd),
+                                ),
+                            )
+                        } else {
+                            (String::new(), String::new())
+                        };
+                        let skill = if review_enabled {
+                            vibe_change_review_skill_md()
+                        } else {
+                            String::new()
+                        };
+                        let fingerprint =
+                            format!("{manifest}\0{hooks_toml}\0{mcp_json}\0{mcp_wrapper}\0{skill}");
+                        let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
+                        match client.exec_argv(
+                            Some(req.machine),
+                            &[
+                                "/bin/sh",
+                                "-c",
+                                hosts::REMOTE_VIBE_INJECT_SCRIPT,
+                                "_",
+                                &runtime_dir,
+                                &dir_name,
+                                &manifest,
+                                &hooks_toml,
+                                &mcp_json,
+                                &mcp_wrapper,
+                                &skill,
+                            ],
+                            None,
+                            &BTreeMap::new(),
+                            None,
+                            FS_TIMEOUT,
+                        ) {
+                            Ok(out) if out.succeeded() => {
+                                let add_dir = out.text();
+                                if add_dir.starts_with('/') {
+                                    injection.vibe_add_dir = Some(add_dir);
+                                    hooks_active = true;
+                                    mcp_active = mcp_enabled;
+                                } else {
+                                    hooks_disabled_reason = Some(format!(
+                                        "Unexpected Mistral Vibe plugin directory returned by {}",
+                                        req.machine
+                                    ));
+                                }
+                            }
+                            _ => {
+                                hooks_disabled_reason = Some(format!(
+                                    "Failed to write Mistral Vibe plugin directory on {}",
+                                    req.machine
+                                ));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -697,7 +1020,17 @@ pub fn prepare_host_agent_launch_with(
     }
 
     let has_injection = injection != HostAgentInjection::default();
-    let command = host_agent_command(&HostAgentSpec {
+    let remote_omlx_args: Vec<String> = if options.use_omlx {
+        let raw = req.config.omlx_args.as_deref().unwrap_or(&[]);
+        if req.forward_keys {
+            raw.to_vec()
+        } else {
+            tempest_core::agents::strip_omlx_api_key_args(raw)
+        }
+    } else {
+        Vec::new()
+    };
+    let spec = HostAgentSpec {
         kind: req.kind,
         resume: effective_resume,
         session_id: valid_session.as_deref(),
@@ -708,11 +1041,96 @@ pub fn prepare_host_agent_launch_with(
         effort: options.effort,
         prompt: req.prompt,
         injection: has_injection.then_some(&injection),
-    })
-    .ok_or_else(|| format!("Could not build host command for {}", req.kind))?;
+        omlx_binary: remote_omlx.as_deref(),
+        omlx_config: options.use_omlx.then_some(req.config.omlx.as_ref()).flatten(),
+        omlx_args: &remote_omlx_args,
+    };
+    let (command, prompt) = if on_windows {
+        windows_command(client, req.machine, options.approved_target, req.remote_cwd, &spec)?
+    } else {
+        let command = host_agent_command(&spec)
+            .ok_or_else(|| format!("Could not build host command for {}", req.kind))?;
+        (command, None)
+    };
 
-    Ok(PreparedHostAgent {
+    let prepared = PreparedHostAgent {
         command: AgentCommand { command, env, hooks_active, hooks_disabled_reason, mcp_active },
         probed_helpers,
-    })
+    };
+    Ok((prepared, prompt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempest_core::agents::{GIVEN_ENV_NAMES, HOST_FOLDER_ENV, HOST_MACHINE_ENV};
+    use tempest_core::config::AppConfig;
+    use tempest_core::secrets::{SecretError, SecretStore};
+
+    struct MapSecrets(BTreeMap<String, String>);
+
+    impl SecretStore for MapSecrets {
+        fn set(&self, _name: &str, _value: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+
+        fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+            Ok(self.0.get(name).cloned())
+        }
+
+        fn delete(&self, _name: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vibe_host_mcp_env_excludes_tempest_prefixed_keychain_secrets() {
+        let config = AppConfig {
+            vibe_env_var_names: Some(vec![
+                "TEMPEST_SERVICE_TOKEN".to_owned(),
+                "TEMPEST_WORKTREE_NAME".to_owned(),
+                "MISTRAL_API_KEY".to_owned(),
+            ]),
+            ..Default::default()
+        };
+        let secrets = MapSecrets(BTreeMap::from([
+            ("TEMPEST_SERVICE_TOKEN".to_owned(), "top-secret-token".to_owned()),
+            ("TEMPEST_WORKTREE_NAME".to_owned(), "secret-overwrite".to_owned()),
+            ("MISTRAL_API_KEY".to_owned(), "mistral-secret".to_owned()),
+        ]));
+
+        let req = HostAgentLaunchRequest {
+            machine: "box",
+            remote_folder: "/srv/app",
+            remote_cwd: "/srv/app",
+            folder_name: "app",
+            worktree_path: "ssh://box/srv/app",
+            terminal_id: "term-1",
+            kind: "vibe",
+            resume: false,
+            session_id: None,
+            require_exact_session: false,
+            expected_session_sha256: None,
+            prompt: None,
+            config: &config,
+            secrets: Some(&secrets),
+            forward_keys: true,
+            known_helpers: None,
+        };
+
+        let (env, vibe_mcp_env) = build_host_agent_env(&req);
+
+        // Agent process still receives forwarded Keychain secrets.
+        assert_eq!(env.get("TEMPEST_SERVICE_TOKEN").map(String::as_str), Some("top-secret-token"));
+        assert_eq!(env.get("MISTRAL_API_KEY").map(String::as_str), Some("mistral-secret"));
+
+        // Vibe's plugin mcp.json snapshot never contains Keychain secrets or secret overrides.
+        assert!(!vibe_mcp_env.contains_key("TEMPEST_SERVICE_TOKEN"));
+        assert!(!vibe_mcp_env.contains_key("MISTRAL_API_KEY"));
+        assert!(!vibe_mcp_env.contains_key(GIVEN_ENV_NAMES));
+        assert_eq!(vibe_mcp_env.get("TEMPEST_WORKTREE_NAME").map(String::as_str), Some("app"));
+        assert_eq!(vibe_mcp_env.get("TEMPEST_TERMINAL_ID").map(String::as_str), Some("term-1"));
+        assert_eq!(vibe_mcp_env.get(HOST_MACHINE_ENV).map(String::as_str), Some("box"));
+        assert_eq!(vibe_mcp_env.get(HOST_FOLDER_ENV).map(String::as_str), Some("/srv/app"));
+    }
 }

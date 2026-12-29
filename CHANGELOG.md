@@ -13,6 +13,809 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.59.0] - 2026-12-28
+
+### Added
+
+- **Change Review works on SSH hosts.** An agent in a folder on a host can now
+  review its change there, before a pull request or when you ask, as **Settings →
+  Agents → Change Review** says. `/tempest:change-review` works in Claude Code,
+  Antigravity, Pi and Mistral Vibe on a host, `tempest:change-review` in Codex, and
+  `tempest review` in a shell there. The review runs on the host with the Claude and
+  Codex installed on it, so at least one of them must be signed in there. Reports
+  stay on the host. Update the host's helpers in **Settings → SSH Hosts** and start
+  the agent again to get it. **Review Changes** in the app is still for worktrees on
+  this Mac.
+
+### Fixed
+
+- **Archiving a worktree no longer deletes files written after Tempest looked for
+  uncommitted changes.** A file written while the worktree was being archived, for
+  example by the repository's archive script or by a command that was still
+  running, was deleted with it, and nothing said so. Tempest now looks again right
+  before it removes the worktree. If changes turned up that nobody agreed to lose,
+  the worktree is kept: the Archive and Delete dialogs ask whether to discard them,
+  and a notice tells you when a worktree was being archived because an agent asked
+  or because its pull request was done. Windows that show the worktree get its tabs
+  back. Automatic archiving goes on once the changes are dealt with. If your archive
+  script leaves files behind on purpose, have it write them outside the worktree or
+  to files that Git ignores, or Tempest will ask each time.
+- **Archiving a worktree no longer loses unsaved edits, or commits that only a
+  submodule has.** While a file has unsaved changes in the built-in editor, the
+  Archive and Delete dialogs ask you to save or close it first. When a submodule has
+  commits or stashes that are on no remote branch, the dialogs say so before anything
+  is ended, and an agent that asks for the archive is told. Automatic archiving waits
+  in both cases. **Keep this one** asks about a submodule's commits too, when you
+  confirm that a worktree's uncommitted changes can be deleted.
+- **Archiving a worktree no longer deletes a branch that got a new commit in the
+  meantime.** When a pull request was done, automatic archiving checked that its
+  commits were all in the pull request and then deleted the branch by name. A
+  commit made in between, for example by another Git client, was deleted with it.
+  Tempest now deletes the branch only if it is still where it was when it was
+  checked. Otherwise the branch is kept, and a notice says so. The Archive and
+  Delete dialogs do the same for commits made after the dialog opened, also by the
+  repository's archive script.
+- **Archiving a worktree no longer deletes another worktree that was made inside it in
+  the meantime.** Tempest keeps a worktree that has other worktrees in its folder, but
+  looked for them only before the archive began. One that the repository's archive
+  script, or a command still running, made after that (for example in
+  `.claude/worktrees`) was deleted with the outer one, along with its uncommitted
+  files. Tempest now looks again right before it removes the worktree. If there is one
+  inside, the outer worktree is kept, and the Archive or Delete dialog, or a notice,
+  tells you which one it is. This also finds Jujutsu workspaces that were made outside
+  Tempest's own folder, with Jujutsu 0.40 or newer.
+- A worktree whose folder could only be deleted in part is archived, with a notice
+  that says where the rest is.
+- Quitting Tempest while a worktree is being archived, or while the dialog asks about
+  changes that turned up, no longer loses the tabs in its other windows.
+- A reply to a review comment that could not be posted while its worktree was being
+  archived says so and can be sent again, if the worktree is kept. It stayed at
+  "Approved".
+- **Keep this one runs the archive script once per worktree.** If the script left
+  uncommitted changes, confirming that they can be deleted ran it a second time.
+- **"Run with Several Agents" tells you which agents may be running when a run
+  ends early.** If the worktree of a later contestant could not be made, the
+  dialog showed only that error, and not that an earlier contestant's agent may
+  be running although its launch failed. It now names that agent too, so that
+  you can look for it before you start the run again.
+- **A change review's report no longer has a key in it when a reviewer prints one.**
+  If Claude or Codex failed and repeated its key in the error, the key was saved with
+  the report and shown to the agent that asked for the review. It now says
+  `[REDACTED]`. This covers the variables you set for each agent in **Settings →
+  Environment**, on your Mac and on SSH hosts.
+- Reviewers on an SSH host no longer get access to the browser panes of the terminal
+  the review was started from.
+- **Tempest's tools work properly in Codex on an SSH host.** Codex did not tell them
+  that they were on a host, so they behaved as if they were on your Mac and could not
+  find the host's agents.
+- **Delete Worktree on an SSH host removes only the folder it asks about.** For a
+  worktree whose path goes through a symlink, the link could have been pointed at
+  another worktree since Tempest last checked, and that one was deleted. The
+  question now names the folder and branch the link leads to, and only that
+  folder is removed. If it cannot be deleted, it stays in the sidebar with its
+  ticket.
+- A worktree on an SSH host that is reached through a symlink no longer keeps the
+  ticket and pull request of another repository's worktree that was there before.
+- Adding a folder on an SSH host that is already in the sidebar through a symlink
+  goes to it, instead of listing it a second time.
+- **A slow SSH host, or a disk on one that hangs, no longer upsets the list of a
+  repository's worktrees.** One worktree on a disk that hangs kept all the others
+  from being listed. When the host did not say in time whose worktree is at a path,
+  Tempest could also list it for a repository that no longer has it, and Move
+  Worktree to Host could update another repository's branch there. Tempest now waits
+  only a few seconds, lists what the host told it about, and leaves the rest as it
+  was until the host answers.
+- A worktree on an SSH host that is deleted while Tempest is checking on it no
+  longer stays in the sidebar as a plain folder.
+- Tabs stay open when a clone made with `--separate-git-dir` takes the place of a
+  deleted worktree on an SSH host. It is shown as a plain folder.
+- **Move Worktree to Host** chooses another name when there is already something
+  in the place of the new worktree, such as a worktree of another repository. It
+  could fail part way before. It also works when a folder or branch on the host has
+  a name that is not valid UTF-8.
+- **Automatic** in New Worktree no longer chooses an SSH host that disconnected
+  while the dialog was open. It said the host was out of reach, and submitting
+  again failed the same way. The worktree now goes to another connected host
+  with room, or is made on this Mac, and the dialog says which.
+- When this Mac is busy and the load of an SSH host cannot be read, New Worktree
+  no longer says that no host has room. The worktree is still made on this Mac,
+  but it now says which host's load could not be read. `tempest worktree create`
+  and agents' `create_worktree` say the same.
+- **A ticket that waits for an SSH host says why when Tempest could not find out
+  about the hosts.** With a ticket labelled `linux`, `windows` or `macos`,
+  **Settings → Linear** and **Settings → ptrack** said that no such host was
+  connected and took new worktrees, even when one was and did. They now name the
+  hosts that did not say which operating system they run, and say so when Tempest
+  could not get the list of hosts.
+- **A password in an address with escaped slashes is left out of messages about
+  tickets on SSH hosts.** In the name of a host or of a folder on one, an
+  address written as `https:\/\/user:password@…` was shown whole.
+- A repository on an SSH host is linked to the one on this Mac when their
+  remotes write the same IPv6 address in different ways, such as `[2001:db8::1]`
+  and `[2001:db8:0:0::1]`.
+- A repository on an SSH host that was in the sidebar before you added the same
+  one on this Mac is linked to it when their Git server's address is IPv6, also
+  if an earlier version of Tempest saved it.
+- `tempest worktree create` shows a tab in a repository's name as a space, in its
+  first line and in the note about where the worktree was made. Before, the tab was
+  printed as it is, so the name was pulled apart and output split on tabs got an
+  extra field. Names and titles in Tempest's other messages are shown the same way.
+- **A message from your phone can no longer run in a shell after it was
+  withdrawn.** With herdr-core older than 0.1.20, a message that waited for
+  something half typed on the Mac was still typed after Tempest had withdrawn
+  it, even if the agent had become a shell by then and "Allow typing into
+  shells" was off. Tempest now refuses messages from a phone to agents on the
+  Mac while such an old herdr-core is running, types nothing, and says how
+  to update it (`HC_SESSION=tempest hc update` in a terminal on the Mac). Keys,
+  stopping an agent and typing in the live terminal still work.
+- When a message from your phone to an agent on an SSH host is given up while it
+  waits to be typed there, for example because the agent became a shell, the
+  phone is no longer told that it was withdrawn. It cannot be taken back from
+  the Mac, so the phone now says that it may still be typed.
+
+### Changed
+
+- **The Archive and Delete dialogs say whether the worktree has uncommitted
+  changes.** Until now they gave the same warning for every worktree.
+- **On an SSH host, filing a follow-up as a ticket always asks you where it goes,**
+  unless you have said. If the host had old Tempest settings of its own for the
+  repository, the agent could file it with the wrong team without asking.
+- `tempest review --worktree` on an SSH host takes the folder as Tempest shows it,
+  such as `ssh://my-host/home/me/project`.
+- **If the agent that checks a review's findings cannot be reached, a reviewer that
+  finished checks them.** When Claude was installed but not signed in, for example,
+  every finding was reported as not checked.
+
+## [0.58.0] - 2026-12-28
+
+### Added
+
+- **Jujutsu repositories with a `.git` folder can have worktrees on SSH hosts.**
+  New Worktree now offers **Where** for them, and `create_worktree`, fan-out runs
+  and automatic pickup can use a host too, as for a Git repository. On the host
+  the repository is a plain Git clone with Git worktrees, so `jj` is not needed
+  there; worktrees on this Mac are still made with `jj`.
+  - A worktree on a host starts from what was pushed, not from your local
+    commits. A bookmark chosen under **Start from bookmark** is where the new
+    branch starts; one that was never pushed is refused before the repository is
+    cloned. **Automatic** does not choose a host when the bookmark has commits
+    you have not pushed.
+  - `jj` commands in the prepare script do not work on a host: New Worktree says
+    so when one is chosen. Agents started there with a prompt are told to use
+    git.
+  - Turning on colocation (`jj git colocation enable`) makes hosts available for
+    a repository without restarting Tempest.
+- **Choose which SSH hosts Tempest may use for a repository.** A host can be the
+  right system and still lack what one repository needs to build, such as Xcode,
+  `cargo` or a database. Until now the only way to keep that repository's work
+  off it was to untick **Take new worktrees and tickets when this Mac is busy**,
+  for every repository. Repository Settings now has **SSH hosts Tempest may
+  choose**: **Any host** (as before), **Only selected hosts**, or **This Mac
+  only**. It is there before you have any host, so you can keep a repository's
+  work on this Mac before you add one.
+  - It counts wherever Tempest picks the machine: tickets picked up
+    automatically, **Automatic** in New Worktree, `tempest worktree create` and
+    agents' `create_worktree`, and fan-out runs. A host still has to take new
+    worktrees in **Settings → SSH Hosts** as well.
+  - When no host is left for it, the work stays on this Mac. A ticket labelled
+    for a system this Mac does not run is left in the tracker instead, and
+    **Settings → Linear** or **Settings → ptrack** says why. If it waits because
+    the selected hosts are busy, the other hosts with that system, which
+    Repository Settings leave out, are named too.
+  - A host you choose yourself is used all the same. New Worktree reminds you
+    of the setting when you pick one it leaves out.
+  - A selected host that is out of reach or was removed stays in the list, where
+    you can untick it.
+
+### Fixed
+
+- **A clone on an SSH host that is reached through a symlink is no longer added
+  twice.** If the sidebar had the clone under the symlink's path, adding its real
+  folder, or one of its worktrees, listed the same repository a second time. Its
+  main folder is now selected where it already is, and a worktree joins the
+  repository that is there.
+- **Messages about Git failing on an SSH host no longer show passwords or tokens
+  from the remote's address.** When fetching, cloning or looking at a repository
+  on a host failed, the message could show a token from the path or query of the
+  address, for example after the host's own Git settings sent it to a mirror, or
+  a password or token that the server repeated on its own. These are now hidden,
+  also in New Worktree's notices, in ticket warnings, when moving a session to a
+  host, and while Tempest looks for a commit on a host before it places work
+  there. If Tempest cannot find out which address Git went to, it hides
+  everything in the message that looks like a token.
+- **The warning that a Linear or ptrack ticket could not be moved to Done when
+  its worktree was archived no longer shows your key.** An earlier version of
+  Tempest could have saved the key in the ticket's address or identifier, the
+  worktree's name or the name of the connected workspace. Tempest now hides it.
+  If it cannot check for the key, because the Keychain cannot be read or you have
+  signed out of the tracker, the warning names only the ticket.
+- New Worktree on an SSH host now sends the repository's address only to the machine you were asked about. Before, if the host was removed and added again under the same name while "Send this repository's address to …?" was open, Send and Clone sent the address, with any token in it, to whichever machine then had the name. Now New Worktree stops with an error if the name leads to another machine.
+- On an SSH host whose clone has a tag with the same name as a branch, Tempest now sees that the branch's name is taken. Before, ticket pickup there could choose that name, have Git refuse it, and choose it again on every later attempt; a fan-out on that host could plan a name that was already taken.
+- **A clone on an SSH host that was moved, with a symlink left at its old path,
+  is treated as the repository again.** Its main folder showed **Delete this
+  worktree** instead of **Remove this repository from the sidebar**: choosing it
+  closed the folder's tabs before Git refused to delete it. Tabs open under the
+  old path could also be closed, and the folder's ticket forgotten, the next time
+  Tempest listed the host's worktrees, although the folder was still there.
+- A password or token that appears in the path of a folder on an SSH host is now
+  hidden in two more places: the notices after a restart that a ticket's worktree
+  there is no longer one of the repository, or that the host could not say
+  whether a folder is there, and the error from `tempest`, its MCP tools and
+  fan-out runs when a program could not be run at all on the host.
+- A ticket's worktree on an SSH host, made in a second clone of the repository there whose saved path goes through a symbolic link, is found again under that clone after Tempest restarts. Before, only the first saved clone was checked, and the second appeared again in the sidebar as another repository.
+- **A ticket's text no longer stays in another project on a Windows SSH host.** A
+  prompt too long for a Windows command line is saved in a file in the worktree
+  for the agent to read. If another project had been put in place of the clone
+  while an agent waited to start, Tempest refused to start it there, but had
+  already written the ticket's text into that project's folder. It now looks at
+  the folder before it writes the file, and takes the file away again if the
+  agent is refused after that.
+- **You are told when an agent may be running although its launch failed.**
+  Sometimes Tempest cannot tell whether an agent started: herdr-core's answer
+  is lost or cannot be read, or the connection to an SSH host drops during the
+  launch. `tempest agent launch`, `tempest worktree create --agent`, fan-out
+  runs, and the tools agents use for these now say so. They name the agent to
+  look for before you start another, which could otherwise put two agents on
+  the same task. A fan-out run that ends early, because the worktree of a later
+  contestant could not be made, names such an agent too. With `--json`, the first
+  two commands also have `"agentMayBeRunning": true`.
+- **A failed prepare or archive script no longer shows the sign-ins and tokens in
+  addresses it printed.** Its output is shown to you, and given to the agent that
+  asked for the worktree. If it named an address such as
+  `https://user:password@example.com/app.git` or
+  `https://example.com/file?access_token=…`, the password or token was in it. The
+  sign-in and the query are now left out, and so is any part of the address that
+  looks like a token, on this Mac and on SSH hosts. What a script printed is also
+  shown in the order it was printed, rather than with everything from standard
+  error last.
+- `tempest worktree create`, `tempest run fan-out`, `tempest run show`,
+  `tempest schedule run` and `tempest schedule history` printed what an SSH host
+  or a prepare script said, and skipped `.worktreeinclude` patterns, with their
+  control characters. That could garble the terminal, or let a message write over
+  its own warning. They are now shown escaped, such as `\r` or `\u{1b}`.
+- **Creating a worktree with an agent says where the worktree is when the agent
+  cannot be started.** `tempest worktree create --agent` and the
+  `create_worktree` tool gave only the agent's error, for example when an SSH
+  host was lost just after the worktree was made. Nothing said that the worktree
+  existed, and trying again failed because its name was taken.
+  - Both now give the worktree with the agent's error beside it, and say to
+    launch an agent in that worktree instead of creating it again. The command
+    prints the worktree to standard output and the error to standard error; with
+    `--json`, both are in the one answer on standard output.
+  - It still counts as an error. The command exits with 1, and `--json` and the
+    tool have `"ok": false`, the code `agent_launch_failed` and the reason in
+    `launchError`. The code used to be that of the agent's own error.
+- **Switching automatic ticket pickup off also counts while Claude is being
+  started.** If you use Linear through Claude, a ticket was still moved to In
+  Progress and got an agent when you switched pickup off or paused it just as
+  Tempest was getting ready to start Claude for it, or was starting an older
+  Claude Code again without an option it does not know. The ticket is now left
+  alone. If Claude is already changing it by then, it still gets its agent.
+- **The sidebar and Settings no longer show a free place for a ticket when there
+  is none.** If Tempest quit just after it made a ticket's worktree on an SSH
+  host, and the host was out of reach the next time it ran, automatic pickup
+  counted that worktree and rightly took no other ticket. The numbers did not:
+  a repository with a limit of one said **Auto 0/1** in the sidebar, and
+  **0/1 active** in Settings → Linear or Settings → ptrack, until the host could
+  be reached again. They now count it too, from the moment Tempest opens, and
+  stop when its ticket is given up.
+- **A ticket no longer goes without an agent when Tempest cannot note that one is
+  to be started.** Automatic pickup notes this before it copies a ticket's
+  images, so that an agent is still started if Tempest quits meanwhile. If the
+  note could not be saved, because the disk was full for example, nothing said
+  so. If Tempest then quit, the ticket stayed In Progress with nobody working on
+  it, and a repository just cloned to an SSH host was missing from the sidebar.
+  Tempest now removes the worktree again, moves the ticket back to its earlier
+  status and tells you why. If the worktree cannot be removed, the agent starts
+  at once without the ticket's images, and both you and the agent are told.
+  Either way, that check takes no further tickets.
+- **A ticket picked up for an SSH host no longer goes without an agent when you
+  quit while the repository's prepare script runs there.** Tempest noted that an
+  agent was still to be started only once the script had finished, which can take
+  minutes. If it quit before then, the ticket stayed In Progress with nobody
+  working on it, and a repository just cloned to the host was missing from the
+  sidebar. The next time Tempest runs, it now runs the prepare script again,
+  since quitting stops it halfway, then starts the agent and shows the worktree
+  and its repository. The notice says that the script was run, and what went
+  wrong if it failed. If the connection to the host is lost while the script
+  runs, no agent is started in the unfinished worktree any more: Tempest runs the
+  script again once the host is back, or gives the ticket back.
+- **Automatic ticket pickup says which ticket it was when Linear or ptrack
+  refuses to let it be taken.** The notice, **Settings → Linear**,
+  **Settings → ptrack** and the title bar's tooltip had only what the tracker
+  said, such as "Write permission denied", which looked like a problem with the
+  whole check. The ticket's ID now comes first.
+- **Settings says why a ticket is not being worked on for as long as automatic
+  pickup leaves it alone.** After a ticket fails, pickup skips it for five
+  minutes. **Settings → Linear** and **Settings → ptrack** showed its error only
+  until the next check, about a minute later, and the lightning buttons in the
+  title bar and the sidebar turned blue again. The error now stays, and the
+  buttons stay red, until the ticket is tried again. It goes earlier if the
+  ticket's agent starts after all, if you make a worktree for the ticket
+  yourself, or if someone takes it in Linear or ptrack.
+- **A worktree on an SSH host is no longer made in another project that was just
+  put in the place of the repository's clone.** Tempest compared the clone's
+  remote before a ticket's worktree was made, but not again when making it, so
+  the worktree and the ticket's branch could end up in the other project. It now
+  looks again right before, and makes nothing if the folder or its remote
+  changed.
+- When this Mac is busy and Tempest chooses the SSH host for a new worktree, it
+  no longer uses a clone there whose remote has changed, as that may be another
+  project. The error says so; if it is still the right clone, choose the host
+  under **Where** in New Worktree.
+- **A folder on a network share is no longer added twice to a Windows host when
+  you type its path with other capitals.** **Add Folder** listed
+  `//server/share/App` and `//server/share/app` as two folders, although they are
+  usually the same one. It now goes to the one you already have, as it does for
+  folders on a drive. Folders added before keep the path they were added with.
+- A clone on an SSH host that has been replaced by another project is no longer
+  linked to the repository it used to be a clone of.
+- **Clones and worktrees whose folder name has a line break in it are read
+  correctly.** On an SSH host, such a clone was taken for a plain folder, so
+  making a worktree in it could stop with "… is already there, and is not a
+  clone of …". A worktree could be missing from the sidebar or be listed under
+  another path, on hosts and on this Mac. Listing these worktrees needs Git 2.36
+  or later on the machine they are on.
+- **A worktree on an SSH host that is made again from another repository now
+  belongs to that repository.** If you deleted a worktree on a host and made one
+  at the same path from a different repository, Tempest could close its tabs,
+  which could end an agent already started in it, or go on listing it for the
+  first repository, with the old branch and that repository's Delete and Move to
+  Host. Tempest now asks the host whose worktree is at that path, and lists it
+  only under the repository it belongs to, which is added to the sidebar if it
+  was not there yet. A worktree of a bare repository stays as a plain folder of
+  the host.
+  - It no longer keeps the old worktree's ticket and pull request. Deleting it
+    marked the old ticket as done, and archiving on merge still followed the old
+    pull request.
+  - A locked worktree whose folder is gone no longer takes the place of the one
+    that is there now.
+- More secrets are hidden in errors about Linear. When Claude could not look up an
+  issue, the error could still show one that Claude had printed in an unusual way:
+  a `Bearer` token in quotes, one after a `Bearer` with a color code or a short
+  password of yours in the word, or a secret of several lines written as JSON.
+  When Linear refused a sign-in and repeated what it was sent, the error could
+  show the token or code in its encoded form (`%2B` for `+`).
+- A repository you remove and add again keeps to its saved Repository Settings
+  at once. Parts of Tempest went by the defaults until the next start.
+- **A clone that Tempest made on an SSH host, and that you deleted there, is made
+  again when it is needed.** Automatic pickup passed the host over from then on,
+  and New Worktree failed. Both now clone the repository again. Another clone on
+  the host is not used in its place, as it can belong to another repository in
+  the sidebar with the same remote.
+  - Worktrees of the deleted clone stay in the sidebar. They used to leave it,
+    with what was open in them, once a new clone was made in its place. Now
+    nothing is cloned where a worktree still needs the clone that was there,
+    whichever repository it is of and even if the sidebar does not list it yet,
+    and Tempest says which worktree it is.
+  - Automatic pickup no longer clones to a place where another repository in the
+    sidebar has its clone.
+  - A clone that automatic pickup made is remembered as Tempest's own (`managed`
+    in `hosts.json`) as soon as it is made. When the worktree could not be made
+    or the agent could not be started, it was later saved as one that was already
+    there.
+- **An agent can no longer archive its worktree without being told what that
+  ends or deletes.** An agent that passed `confirm_busy` and `discard_changes` to
+  `archive_worktree` on its first call had the worktree archived at once: busy tabs
+  were ended and uncommitted changes deleted, though neither it nor you had been
+  told of them. A confirmation now counts only for what Tempest told that agent in
+  the last 5 minutes. Before that nothing is archived, and the agent gets the list
+  of busy tabs and is told of uncommitted changes. If another tab gets busy in the
+  meantime, or the connection drops before the agent has the answer, it is told
+  again before anything is archived.
+- **An SSH host's name is no longer taken for the machine that had it before.**
+  When a host was removed and a Windows machine added under the same name
+  outside Settings, as `hc machine add` does, Tempest could for a few seconds
+  still take it for the Mac or Linux machine it knew, and run Git and change
+  files there, which it does not do on Windows yet. It now checks which machine
+  a name leads to each time.
+- **A file is no longer written on an SSH host after Tempest has given up on
+  it.** When the time for reading or writing a file or opening a terminal on a
+  host was used up just before the request was sent, Tempest could report that
+  the host did not answer in time and still send it. It now checks the time
+  right before it sends the request.
+- **Repositories on different Git servers are no longer taken for the same one
+  when the servers' addresses are IPv6.** With a remote such as
+  `ssh://git@[2001:db8::1]/team/app.git` here and
+  `ssh://git@[2001:db8::2]/team/app.git` on an SSH host, Tempest listed the
+  host's worktrees under the repository on this Mac. A link it already made
+  this way stays until you remove the host's repository from the sidebar and add
+  it again.
+- **Tabs stay open when the folder above a worktree is moved on an SSH host and a
+  symlink is left in its place.** Git then lists the worktree by another path, so
+  Tempest took it for gone, closed its tabs and added it to the sidebar a second
+  time. It now stays the same worktree in the sidebar, with its tabs, and can be
+  deleted from there. If it was made again from another repository, it is shown
+  with that one.
+- **Two worktrees on this Mac no longer show up under the same path when one
+  has a name that is not valid UTF-8.** Such names are possible on some network
+  and Linux disks. The sidebar could list the other worktree twice, and both
+  entries led to its folder. A worktree whose path is not valid UTF-8 is now
+  left out of the sidebar.
+- **Repositories on SSH hosts with a Git older than 2.31 are recognised.** On
+  such a host, as Ubuntu 20.04 and Debian 11 are, a repository you added was
+  shown as a plain folder, without its branch or worktrees, and New Worktree said
+  that it was not a Git repository's main checkout. Repositories added before are
+  recognised the next time Tempest connects to the host. If a host's Git is too
+  old to have worktrees at all (before 2.5), New Worktree now says so.
+
+### Changed
+
+- New Worktree no longer offers hosts for a repository that has no remote they
+  could clone it from, and says why. Choosing one used to end in an error.
+
+## [0.57.0] - 2026-12-27
+
+### Added
+
+- **Agents can archive the worktree they are working in.** Ask an agent to archive
+  its worktree when it is done, and it does what **Archive** in the sidebar does,
+  with the new `archive_worktree` tool. The worktree's branch is kept.
+  - If other tabs in the worktree are busy, nothing is archived. The agent is told
+    which tabs they are and has to ask again with a separate confirmation
+    (`confirm_busy`). A tab is busy when its agent is working or waiting for your
+    answer, or when it has a command or script running or a file with unsaved
+    changes.
+  - Uncommitted changes need a confirmation of their own (`discard_changes`).
+  - Tempest has to be open. The tool comes with the other agent control tools, and
+    is not available on SSH hosts.
+
+### Fixed
+
+- **A clone on an SSH host is recognised when its folder's name ends in a
+  carriage return.** If `~/tempest/repos/<name>` was a symlink to such a folder,
+  making a worktree there stopped with "… is already there, and is not a clone
+  of …". Tempest now uses the clone, and lists it by its real name.
+- **Tabs stay open when a worktree on an SSH host is deleted and made again.**
+  Tempest closes a worktree's tabs once the host's Git no longer lists it. If you
+  had just made another at the same path, an answer from before it could still
+  close the tabs left open there: while New Worktree was running its prepare
+  script, or when the worktree was made on the host by hand or with the `tempest`
+  command, which could also end an agent already started in it. Tempest now asks
+  the host again before it closes a worktree, and leaves it open if there is one
+  at that path by then. A worktree that is really gone still closes by itself.
+- **An SSH host's worktrees no longer go back to how they were a moment ago.**
+  Tempest regularly asks a host's Git which worktrees it has. When two answers
+  were used in the wrong order, the older one won until the next, up to about
+  30 seconds later. A worktree you had deleted and made again could show its old
+  branch, and deleting it then offered **Delete with Branch** for that branch
+  instead of its own. It could also be listed under the repository it belonged
+  to before, and a worktree you had just deleted could come back to the sidebar.
+  Tempest now goes by the answer it asked for last.
+- **Keys and tokens stay hidden in errors when they come back broken up.** If
+  Linear, ptrack or Claude repeated your key with a color code in it or over two
+  lines, the error could show it, and `tempest worktree create --from-issue`
+  even put the key back together. Tempest now puts `[REDACTED]` in its place
+  then too, also when the key is in a ticket that an agent is given.
+- A Keychain variable of several lines, such as a private key, stays hidden in
+  Claude's errors when its line endings have changed. So does the token of a
+  `Bearer` header that continues on the next line.
+- An error from Linear about connecting, or about renewing the connection, no
+  longer shows the code or token that Tempest sent.
+
+### Changed
+
+- **Automatic ticket pickup uses SSH hosts when this Mac is busy.** When this Mac is over its placement limits, Git tickets picked up automatically that could run here now go to a connected host whose **Take new worktrees and tickets when this Mac is busy** box in **Settings → SSH Hosts** is ticked and that has room. Tickets without an operating system label only go to hosts running the same system as this Mac, while labelled tickets can go to any system they name; if no host can take a ticket before its worktree is begun, it runs on this Mac as before instead of waiting or failing.
+
+## [0.56.0] - 2026-12-27
+
+### Added
+
+- **Tickets can ask for an operating system.** Label a Linear or ptrack ticket
+  `macos`, `linux` or `windows`, and automatic pickup only works on it where
+  that system runs. A `linux` ticket goes to a connected Linux host: Tempest
+  makes its worktree there, cloning the repository first if need be, gives the
+  agent the ticket and its images, and moves the ticket to In Progress. With
+  several of these labels, any of the systems will do.
+  - There is nothing to configure about what a host runs: Tempest finds out when
+    it connects. A host is only given tickets if its **Take new worktrees when
+    this Mac is busy** box in **Settings → SSH Hosts** is ticked, and the box now
+    says which label it takes. If you ticked it before, `linux` tickets can now
+    go there even when this Mac is not busy.
+  - The host also needs the agent that tickets are given to. If it is not
+    installed there, the ticket waits, and Settings says so.
+  - A ticket that no machine can take is not claimed. It stays in the tracker,
+    other tickets are still picked up, and **Settings → Linear** or
+    **Settings → ptrack** says what it is waiting for.
+  - Deleting a ticket's worktree on a host moves the ticket to Done, as it does
+    for one on this Mac, and the sidebar shows the ticket's ID beside it.
+  - A repository's ticket limit counts its tickets on hosts too.
+  - If one host cannot take a ticket, Tempest tries the next. If none can, the
+    notice and **Settings → Linear** or **Settings → ptrack** list every host that
+    was tried, each with its own error.
+  - Before Tempest makes a ticket's worktree on a host or starts its agent there,
+    it checks that the folder it knows as the repository's clone still holds that
+    repository. If you changed a clone's remote on purpose, choose the host
+    yourself under **Where** in **New Worktree** and make one worktree there. Its
+    clone then gets tickets again.
+- **Add repository can clone from GitHub, or create a repository there.** The
+  button at the foot of the sidebar now opens a menu with three choices:
+  - **Existing Folder…** adds a repository that is already on this Mac, as the
+    button did before.
+  - **Clone from GitHub or URL…** lists your repositories on GitHub (yours,
+    your organizations' and those you collaborate on, the last 100 pushed to)
+    to pick from, with a click or with ↑, ↓ and Return. You can also type any
+    `owner/repository` or Git address. A
+    private repository is cloned with your GitHub CLI sign-in if Git has none
+    of its own.
+  - **Create on GitHub…** makes a new repository, private or public, under your
+    account or an organization (`organization/name`). It starts with a README,
+    and is cloned and opened when it is ready.
+
+  All three are in the command palette too: type "add repository". Listing and
+  creating use the GitHub CLI (`gh`), signed in with `gh auth login`.
+- **Tickets labelled `windows` can go to an SSH host that runs Windows.**
+  Tempest recognises such a host whether its ssh shell is PowerShell, `cmd` or
+  anything else, clones the repository there, makes the ticket's worktree, and
+  starts the agent in it.
+  - The host needs Git for Windows and the agent that tickets are given to. If
+    one of them is missing, the ticket stays in the tracker and Settings says
+    which.
+  - A repository's prepare script runs in Git Bash there.
+  - Worktrees and agents you start on a Windows host yourself work too, and
+    **Add Folder** takes a path such as `C:\Users\me\app`, whatever capitals you
+    type it in.
+  - Agents on Windows run without status or Tempest's tools for now. Opening
+    files, the Git view, language servers, scripts, moving a worktree there and
+    forwarding your ssh-agent are not supported on Windows hosts yet.
+- **Turn automatic ticket pickup off everywhere with one click.** A lightning button in the upper-right corner of the title bar, beside the ones for PR Auto-Review and notifications, stops and restarts picking up tickets from Linear and ptrack in all repositories at once, without changing any repository's own settings. It stays as you left it when Tempest restarts. Agents already working on a ticket carry on, and turning pickup back on looks for tickets right away. The icon is blue when pickup is on, red when the last check of a repository failed (its tooltip says which and why), gray when no repository has pickup turned on or it is paused in Settings, and crossed out when it is off. Right-clicking it opens **Settings → Linear** or **Settings → ptrack**, where **Enable automatic ticket pickup globally** is the same switch. **Toggle Automatic Ticket Pickup Globally** is also in the Tempest menu and the command palette, and can be given a keyboard shortcut.
+
+### Fixed
+
+- **A link to a Linear issue no longer opens one from another workspace.** When
+  you use Linear through Claude, an issue can come back without its address.
+  Tempest then took it for the one you linked to, even if you had connected
+  another workspace with an issue of the same number since. It now says that it
+  cannot tell. The same goes for a ticket whose images are fetched again after a
+  restart: its agent starts with what Tempest already had.
+- **Tokens in repository addresses are no longer passed on or saved.** An address
+  such as `https://token@github.com/me/app.git` has a sign-in in it.
+  - When a new worktree on an SSH host needed a clone first, the host got the
+    address as it was, saved it in the clone, and showed it if cloning failed.
+    The host now gets the address without the sign-in and clones with its own
+    access, so a host that relied on that token needs access of its own. Clones
+    made earlier still contain it.
+  - For each repository found on a host, Tempest wrote the address of its remote
+    to `hosts.json`, a plain text file on this Mac. The file no longer has any
+    address in it, and those already saved are taken out when Tempest starts.
+  - When Git fails on a host, the message no longer shows the sign-in (user name,
+    password or token before the `@`) of an address, nor a line in which the
+    server names the token in another way.
+  - An address with a query, such as
+    `https://forge.example/team/app.git?token=…&next=/app`, is not sent to a host
+    to clone, as a query can hold a token.
+- Cloning a repository a second time with "Where to put it" left empty says that
+  the folder is already there, rather than putting the clone inside it.
+- A repository that Tempest could not save to its list (a full disk, say) is
+  saved when you add it again. Before, it looked added and was gone at the next
+  start.
+- Closing the dialog while a repository is being cloned no longer closes
+  whatever dialog you opened next, and a clone that then fails says so.
+- **All the labels of a Linear or ptrack ticket now count.** Tempest only read
+  the first 50 labels of a ticket. On a ticket with more, it did not know about
+  the rest, so searching for one of those labels in **New Worktree** did not
+  find the ticket.
+- **Automatic ticket pickup no longer gets stuck on a branch name Git refuses.**
+  When a ticket's suggested branch was `me/tem-71` and the repository already
+  had a branch called `me` (or the other way round), or a part of the name ended
+  in `.lock`, Tempest gave the ticket back and failed the same way at every
+  later attempt. It now adds a number to the name, or names the branch after the
+  worktree when a number would not help. The same goes for names that clash with
+  Git's lock files on a disk that ignores case, as a Mac's does by default: with
+  a branch such as `topic.LOCK/old`, a ticket that suggested `topic` failed every
+  time, and one that suggested `topic.LOCK/fix` kept `topic` from being updated.
+- **A worktree you make again on an SSH host stays open.** Tempest regularly
+  asks a host's Git which worktrees it has, and closes the ones that are gone.
+  If a worktree was deleted and you made another at the same path just then, an
+  answer from before the new one could close it: it left the sidebar and its
+  tabs were lost. Such an answer no longer closes a worktree that was made after
+  the host was asked. The same goes for the answers Tempest gets when it makes
+  or deletes another worktree, cleans up after a fan-out, or moves a worktree
+  to a host.
+- **Line breaks no longer split the notices about automatic pickup.** One in a
+  ticket's title or ID, in the name of a repository or a status, or in an error
+  from Linear or ptrack made the rest look like a separate message. Titles and
+  names are now on one line, as they are in the sidebar, and an error of several
+  lines is shown as one, with a `·` between them. So are the less common line
+  breaks that text pasted from a web page or a document can bring into a title:
+  some of them ran two words together. `tempest worktree create --from-issue`
+  prints the issue's title on one line too, without terminal escape sequences.
+- Terminal codes that choose a character set no longer leave stray characters such
+  as `$B` in a ticket's title.
+- **New Worktree** no longer highlights an issue of this repository when you enter
+  the same number in another one, such as `owner/other#42`.
+- **Pausing automatic ticket pickup, or turning it off for a repository, takes
+  effect at once.** A ticket was still moved to In Progress and got an agent if
+  you did so just as Tempest was about to take it, while it was looking the
+  ticket up in Linear or ptrack, while it was renewing its "Connect with Linear"
+  sign-in, or while Claude was finding out that its Linear connector cannot add
+  attachments. The ticket is now left alone.
+- **Your Linear or ptrack key stays hidden when the tracker repeats it.** If the
+  text of a ticket contained the key Tempest is connected with, Tempest's own
+  errors and warnings about that ticket could show it. Tempest now puts
+  `[REDACTED]` in its place wherever it reads a ticket, so the key is not in what
+  agents are given either.
+- **A clone on an SSH host works when its path goes through a symlink.** If you
+  moved a clone Tempest knew on a host and left a symlink in its place, Tempest
+  said it was "not a Git repository's main checkout", and new worktrees and
+  **Move Worktree to Host** failed there.
+  Tempest now follows the symlink and uses the clone.
+- **A ticket no longer goes without an agent when you quit while its images are
+  being copied.** Automatic pickup made the ticket's worktree and saved its
+  images before it noted that an agent was still to be started. If Tempest quit
+  or crashed in between, the ticket stayed In Progress with nobody working on it.
+  The next time Tempest runs, it now gets the images again and starts the agent.
+  If it cannot get them, the agent starts without them, and both you and the
+  agent are told.
+- **Every ticket that automatic pickup failed on is shown, with its error.** The
+  notice named only the first, and none if another ticket was picked up at the
+  same time. **Settings → Linear** and **Settings → ptrack** showed only the first
+  too. Settings now lists each ticket with its error, and the notice shows the
+  first three errors and names the other tickets. It also no longer disappears a
+  minute later because an older problem, such as an agent that cannot be started
+  yet, is still there.
+- A repository whose `origin` has several addresses is now known by the first,
+  which Git fetches from. Tempest used the last, so a clone on an SSH host could
+  be listed under the wrong repository.
+- **Losing an SSH host just after a worktree is made there no longer leaves the
+  worktree behind.** Tempest ends by asking the host's Git which worktrees it
+  has. If the connection was lost at that moment, the whole thing counted as
+  failed, although the worktree was there. **New Worktree**,
+  `tempest worktree create` and the `create_worktree` tool agents use now give you
+  the worktree, with a warning that the host could not list its worktrees. The
+  sidebar shows it without its branch until the host can.
+
+### Changed
+
+- Tickets labelled `linux` or `windows` are no longer picked up on this Mac.
+  Tickets without such a label, and those labelled `macos`, are picked up as
+  before.
+- "Add Remote Repository…" moved from the **…** menu at the foot of the sidebar
+  to **Add repository** → **Clone from GitHub or URL…**.
+- Other worktree work no longer waits for a repository to finish cloning.
+- **Tempest asks before it sends an SSH host what may be a token.** Some remote
+  addresses have one in their path, such as
+  `https://forge.example/a1b2c3d4e5f6a7b8c9d0/team/app.git`, and a host cannot
+  clone the repository without it. **New Worktree** now asks before it sends such
+  an address to a host that has no clone yet. Tickets picked up automatically do
+  not go to that host until you have made a worktree there, and Settings says
+  so.
+
+## [0.55.1] - 2026-12-26
+
+### Fixed
+
+- **Agents now get the images in Linear and ptrack issues.** Before, an agent started on an issue got only its text, with links to images it could not open. Tempest now downloads the images in the issue's description and comments and tells the agent where they are, for tickets picked up automatically, for **New Worktree → From Linear** and **From ptrack**, and for `tempest worktree create --from-issue` with an agent. They are saved in the worktree under `.tempest/issue-images`, which Git ignores. If an image cannot be downloaded, or is more than Mistral Vibe can be given (8 images of up to 7 MiB each), both you and the agent are told.
+
+### Changed
+
+- **Change Review runs Codex without your saved memories or session history.**
+  With memories turned on in `~/.codex/config.toml`, Codex used to search them
+  while it reviewed, so a review could depend on your earlier sessions. It no
+  longer does, and Codex's review runs are no longer saved among your Codex
+  sessions, where they could become input to later memories.
+
+## [0.55.0] - 2026-12-26
+
+### Added
+
+- **Tempest now works with ptrack, a self-hosted issue tracker, as well as Linear.** Under **Settings → ptrack**, enter your server's address and an API key with the permissions "Read" and "Create and update issues" to connect. Tempest then does with ptrack what it does with Linear: **New Worktree → From ptrack** lists and searches your open issues and takes an ID or an address, the issue's description and comments go into the agent's prompt, issues move to In Progress and Done with their worktrees, the sidebar and Session panel link to them, and available tickets can be picked up automatically, with their own **Additional instructions**. You can have both trackers connected at once. `PTRACK_API_KEY` together with `PTRACK_URL` works too when nothing is connected in Settings.
+- **Choose which issue tracker a repository uses.** **Repository Settings…** has a new **Issue tracker** choice between Linear and ptrack. Automatic pickup takes tickets from that one only, and each keeps its own team, status names and label, so switching never applies one tracker's settings to the other. Tickets already picked up stay in the tracker they came from. Repositories that use Linear today keep doing so without any change.
+- `tempest worktree create --from-issue` and the `create_worktree` tool take ptrack issues: an address, or `ptrack:TEM-9`. An ID alone, such as `TEM-9`, is in the repository's chosen tracker; `linear:TEM-9` always means Linear.
+
+### Changed
+
+- The lightning button beside a repository in the sidebar now says which tracker it picks tickets up from.
+- Follow-ups from Change Review are filed in ptrack when that is the repository's issue tracker and it has a team key.
+
+## [0.54.0] - 2026-12-24
+
+### Added
+
+- **Agents click like a person does.** A click an agent makes in its browser
+  tab now reaches the page as real mouse input, so pages that ignore scripted
+  clicks respond, and menus and buttons that react to the pointer do too.
+  Drop-down lists, date, colour and file fields, frames, and elements covered
+  by something else are still clicked the old way.
+- **Agents can use the Mac apps you choose.** Turn it on in **Settings →
+  Computer Use**; it is off until you do. Agents can then read, click and type
+  in the apps on your list, normally without bringing them in front of what
+  you are doing. macOS has to allow Tempest Accessibility and Screen Recording
+  first, and the page shows whether it does. Agents that are already running
+  can use apps once they are restarted.
+  - An agent that needs another app asks, and you allow it or not in Tempest.
+    What you allow is allowed to every agent, and an agent can do in that app
+    what you can, sites you are signed in to included. Some apps, such as
+    terminals and Finder, can never be used.
+  - While an agent uses an app, a bar in Tempest and an item in the Mac's menu
+    bar say which agent and which app. **Stop** ends it at once, and no agent
+    can use an app again until you choose **Let Agents Go On**.
+  - Agents cannot use shortcuts that act on the Mac itself, such as locking
+    the screen or logging out, nor an app's menu bar.
+  - Tempest is about 26 MB larger for it. The driver that does this is
+    [cua-driver](https://github.com/trycua/cua), whose usage reporting and
+    update checks Tempest turns off.
+
+### Fixed
+
+- **Agents can use their browser tabs while you look at something else.** A
+  page an agent was driving stopped running when its pane was not on screen:
+  with another worktree selected, a panel such as the Worktree Manager open, or
+  Tempest hidden or minimized. Clicks landed, but dialogs never faded in,
+  content that loads as it is shown never came, and screenshots caught the page
+  halfway. Such a page now keeps running out of sight while the agent uses it,
+  for every browser tool, and is back in its pane as soon as you look at it. It
+  pauses again about 30 seconds after the agent's last action.
+- Agents can submit forms in their browser tabs. The page never heard of the
+  submission, although the agent was told its click had worked.
+- An agent that clicks or types into a field of a page beside your terminal no
+  longer takes the keyboard away from the terminal.
+- An agent's browser tab no longer hangs when the page asks to read the
+  clipboard. The page is told that it may not.
+- **New worktrees of a Jujutsu repository include your unpushed commits again.**
+  With jj 0.48, a new worktree started from the closest pushed commit, so
+  commits you had not pushed were missing from it. Files listed in
+  `.worktreeinclude`, such as `.env`, were also not copied when the
+  `.gitignore` that covers them was in one of those commits.
+
+## [0.53.1] - 2026-12-24
+
+### Fixed
+
+- **Show the `default` worktree for Jujutsu repositories.** Adding a Jujutsu repository on Jujutsu 0.45 and newer omitted its `default` worktree (and dropped the `default` working-copy badge in the Jujutsu view) because `jj workspace list` began annotating the active workspace with `(current)` and its root path; Tempest now reads workspaces with an explicit template and handles both formats.
+
+## [0.53.0] - 2026-12-20
+
+### Added
+
+- **Phones can watch a terminal live, and type into agents.** The phone connection (Settings → Phone) now lets a paired phone follow an agent or a shell tab as it draws, on this Mac and on SSH hosts, and type into an agent as you would at the keyboard. Watching never resizes or redraws the tab in Tempest: the phone is shown the terminal at the size it has on the Mac. A phone on a slow network skips ahead to the current screen instead of holding anything up. A phone app that can do this will follow.
+- **"Allow typing into shells", in Settings → Phone.** It is off unless you turn it on: a phone can watch your shell tabs but not type into them, and cannot run a shell command through an agent. On, a paired phone can run any command as you, on this Mac and on your SSH hosts. Only the Mac can change it, and turning it off stops shell typing at once, on terminals a phone already has open too.
+- **Watched pull requests management in Settings → Agents.** A new **Watched pull requests** section under **Settings → Agents** lists every pull request Tempest is currently watching across all worktrees (including ones whose worktree or agent is no longer open), shows active watch options and any Auto-fix trouble message, and lets you jump to the worktree, open the pull request in PR Review, turn off Auto-fix, or stop watching with one click.
+- **Mistral Vibe coding agent support.** Tempest now supports Mistral Vibe (`vibe`) alongside Claude, Codex, Pi, and Antigravity across local and SSH host worktrees. You can open **Mistral Vibe** and **Mistral Vibe (Continue)** tabs from the New menu, command palette (`new-vibe`), or default worktree settings, configure its binary path (`vibePath` in Settings → Programs), extra arguments (`vibeArgs` in Settings → Agents), and Keychain environment variables (`vibeEnvVarNames` in Settings → Environment), and launch or control it via `tempest agent launch vibe`, Scheduled Work, Multi-agent Fan-out runs, PR Review, PR Triage, Diff Comments, and Change Review (`--agent vibe` and `/tempest:change-review`). Activity dots, turn-completion and permission/question notifications, session resumption, Chat History browsing, and the companion phone API all work out of the box via an injected Mistral Vibe plugin without modifying your `~/.vibe` configuration.
+- **oMLX local model support for coding harnesses.** Launch Claude, Codex, Pi, or Mistral Vibe through `omlx-cli` to use your locally hosted oMLX models while keeping Tempest's hooks, MCP tools, activity dots, notifications, and session resumption intact. When `omlx-cli` is installed (auto-detected from `PATH`, `~/.omlx/bin/omlx`, or `/Applications/oMLX.app/Contents/MacOS/omlx-cli`), **Claude (oMLX)**, **Pi (oMLX)**, **Codex (oMLX)**, and **Mistral Vibe (oMLX)** appear in the New, Split, and `+` menus alongside matching command palette commands (`new-claude-omlx`, `new-pi-omlx`, `new-codex-omlx`, `new-vibe-omlx`) that can be bound in Settings → Keyboard. Configure an optional custom `omlx-cli` path (`omlxPath` in Settings → Programs), default model, server host/port (`omlx` in Settings → Agents), and extra launch arguments (`omlxArgs` in Settings → Agents → Extra arguments), or pass `--omlx` to `tempest agent launch` and `tempest worktree create` (and `omlx: true` in the `launch_agent` / `create_worktree` MCP tools). Tabs started with oMLX remember that setting across restarts and when resumed from Chat History so local sessions never silently switch to cloud APIs, and **Move Worktree to Host** tries oMLX on the target SSH host first—asking whether to continue without oMLX if oMLX is unavailable or fails to start there.
+
+### Fixed
+
+- **Stricter citation verification in Change Review.** Previously, ellipsis quotations (`...` or `…`) ignored fragments shorter than 12 characters, allowing a missing short qualifier such as `Never` or `not` to verify against text that said the opposite (which could also withhold a pre-existing finding as intended) or match a fragment inside a longer word such as `nothing`. Change Review now requires at least one substantial fragment together with every nonempty fragment in order without overlap, enforcing word boundaries on short fragments while preserving punctuation, Unicode, comment stripping, and substantial passages inside string literals. Citation lookup also searches the worktree file and each diff hunk independently so matches cannot stitch across hunk boundaries or incompatible file versions, reports a source as unavailable rather than unverified when a miss occurs on a partially inspected oversized file (while keeping positive matches from visible diff rows and distinguishing missing, unreadable, and deleted files), and keeps bare `request` labels reserved for the review request without falling back to a repository file named `request` (which can be cited explicitly as `./request:12`).
+- **Hardened Change Review stage-eval batch and `--compare` validation.** Previously, `--stage check` and `--stage reading` in `stage_eval` accepted saved runs whose batches asked about wrong, missing, duplicate, or reordered finding IDs as long as placement keys matched, and `--compare` could report unqualified agreement on two identical partial runs or when the compared baseline had saved mismatches or batch errors. `stage_eval` now verifies that check and reading batches cover the expected finding IDs once in order with matching prompt keys and effective IDs (while preserving failed batches as unanswered and respecting legacy saved runs without optional fields), validates both sides against the same source reports during `--compare`, surfaces saved mismatches, contradictory expected ID sets, and shared omissions as incomplete mismatches with a non-zero exit status, and continues writing `expected_ids` in snake_case while accepting camelCase `expectedIds` on input.
+- **Actionable Auto-fix notifications, and cleanup when worktrees and repositories are removed.** Previously, when PR Auto-fix could not reach an agent (for example because the agent had exited, was paused at a prompt, or belonged to a deleted worktree), the red notice did not say which pull request or worktree was affected and could only be dismissed temporarily, causing it to come back without any way to cancel Auto-fix. Auto-fix notices now name the pull request and worktree, explain the issue clearly, and include **Turn off Auto-fix**, **Go to Worktree** (when the worktree is still open), **View PR**, and **Dismiss** buttons directly on the notice. Archiving or deleting a worktree, or removing a repository from Tempest, now turns off Auto-fix and Auto-archive for the pull requests bound to its worktrees (keeping **Merge when ready** intact) and clears their notices; resolving the issue or merging/closing the pull request clears the notice too. A send that was already under way when a pull request closed or merged no longer brings the notice back if it fails afterwards. Dismissing a window's own notice no longer also dismisses a shared notice such as an Auto-fix error in other windows: it now reveals the shared notice underneath.
+
+## [0.52.0] - 2026-12-18
+
+### Added
+
+- **Informational provenance for Change Review citations.** Under **Ask first** in Change Review reports (in the app, Markdown pages, `tempest review` output, and `--json` reports), quoted statements of intent and alternative-reading passages now note whether the text came from the request, was already present at base (including text removed in the reviewed version), was found only in the reviewed version at the cited path, matched only across combined diff lines, could not be compared with base, came from an unavailable source outside the worktree, or was not found inside the inspected source. Placement and verification rules stay unchanged, and older saved reports continue to load and display cleanly.
+
+### Fixed
+
+- **Prevented stale finding-number references in Change Review harm explanations.** Previously, a "Serious if left" explanation could cite another finding's number (such as `F10`) that shifted to a different finding after sorting or when carried into a re-review. Change Review now asks for self-contained explanations grounded in a realistic, reachable trigger and omits any explanation containing a finding ID token (including on carried findings) while keeping the finding, its seriousness ranking, claim, and evidence intact and rendering `Serious if left` without a dangling colon. The same safeguard now also applies when opening an older saved report (in the app, Markdown pages, `tempest review show`, or `--json` / MCP output), without modifying the saved file on disk.
+- **Complete harm-ranking replay and mismatch detection in Change Review stage evaluations.** Previously, replaying `--stage harm` in `stage_eval` dropped **Ask first** findings that reached that tier through an open reading of the request or a rules-versus-checker scope disagreement, lost pre-sort keys and batch membership after renumbering, and could silently score incomplete `--compare` runs. New Change Review reports now record lightweight harm-ranking input metadata (without duplicating source text or changing visible review output) so `--stage harm` replays the exact original keys, ordering, batches, and missing-answer status mapped back to final finding IDs, while older reports fall back to final-evidence reconstruction (excluding carried items and respecting caps), report exact versus reconstructed counts, and fail with explicit diagnostics on replay or comparison mismatches.
+
+## [0.51.0] - 2026-12-17
+
+### Added
+
+- **Opt-in Change Review second-opinion shadow trial.** You can now enable **Second-opinion shadow trial for follow-ups** under **Settings → Agents → Change Review** (or set `changeReviewSecondOpinion: true` in `config.json`; off by default). After a complete first review settles, Tempest independently asks `gpt-6.1-terra` at medium effort about eligible focused Follow-ups in newly added tracked files using a read-only route comparison check, without changing visible reports, ordering, saved decisions, or agent instructions. Local metadata (without source code, prompts, or raw responses) is recorded in `change-review-second-opinion.jsonl` and can be inspected or cleared with `tempest review second-opinion [status|clear] [--json]`.
+- **PR Auto-Reviewer for pull requests assigned directly to you.** Tempest can now automatically run Tempest code reviews on open pull requests where you are directly assigned or directly requested as a reviewer (never team review requests and never draft pull requests), showing the results in a new **Auto-Review** tab inside **PR Review**.
+- **Review and approve drafted comments before posting.** Auto-review findings are rewritten into clear, actionable GitHub review comments that explicitly reference any earlier comments already posted by other reviewers instead of presenting them as brand-new discoveries. Recommended findings are selected by default, "Ask human" findings are selectable via checkboxes, any comment can be edited inline, and nothing is posted to GitHub until you click **Post as Comment**, **Request Changes**, or **Approve**.
+- **Configurable repository policy, cooldown, concurrency, and automatic review limits.** Open **Settings → PR Auto-Review** (or `prAutoReview` in `config.json`) to apply auto-reviews to all repositories except a block list, only repositories on an allow list, or turn them off entirely. By default, Tempest waits a 10-minute cooldown period, skips pull requests while CI checks are still in progress or when merge conflicts or human change requests exist, runs at most 1 automatic review per pull request, and throttles concurrent Tempest PR reviews to 1 at a time (configurable via **Max concurrent reviews**, with additional reviews waiting in a queue).
+- **Global toolbar toggle and manual fresh or re-review controls.** Toggle PR Auto-Review globally from the new robot button next to the notifications bell in the top title bar (or run **Toggle PR Auto-Review Globally**); turning it off disables all automatic reviews regardless of repository policy and asks whether to let any in-progress reviews finish or cancel them. Each pull request in **PR Review** displays how many times auto-review has run and how many findings the last review found, and the **Auto-Review** tab lets you manually choose between **Re-review** and **Fresh Review**.
+
+### Fixed
+
+- Worktrees created from a pull request (via **New Worktree → From PR**, **Review Pull Request**, **PR Review → Check Out**, or `tempest worktree create --from-pr`) now show the pull request number indicator in the left sidebar while the pull request is open or draft, including fork pull requests and non-`origin` remotes. Previously, because pull request checkouts sit on synthetic `tempest/pr-…` branches rather than the pull request's own head branch, the sidebar indicator did not appear.
+
+## [0.50.0] - 2026-12-17
+
+### Changed
+
+- **Change Review now picks Codex's model itself.** Codex reviews with GPT-6.2
+  Astra at medium effort, whatever model you have set in
+  `~/.codex/config.toml`, the same way Claude's model and effort are already
+  chosen for each step. A new Codex default no longer changes your reviews
+  before it has been measured.
+- **Reviewing a change again after fixing it now looks only at the fix.** A second `tempest review` (or Review Changes, or an agent's second review) used to be a whole new review: it raised fresh small findings all over the change. Now, when the worktree has an earlier review of the same change, reviewers look for new findings only in what was edited since, and each finding the earlier review put under Fix or Ask first comes back with an answer: resolved, still present, or could not be told. A finding in a file that was not edited is carried forward as it was. A new finding that turns out to be true of the code as it was last reviewed, not of the fix, is counted as not shown. The report says what the round did: the lines the fix added and removed, how many earlier findings are resolved and still open, and how many new ones there are. With nothing edited since the last review, no reviewer runs. The whole change is reviewed again, and the report says why, after a rebase or an amended commit, or when asked with `tempest review --full`.
+
 ## [0.49.0] - 2026-12-15
 
 ### Added

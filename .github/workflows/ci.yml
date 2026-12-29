@@ -183,6 +183,8 @@ jobs:
     needs: route
     if: needs.route.outputs.skip != 'true'
     runs-on: ${{ fromJSON(needs.route.outputs.lint_runner) }}
+    # Without a cache it has taken 10 minutes. The default limit is 6 hours.
+    timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: "0"
     steps:

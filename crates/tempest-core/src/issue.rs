@@ -1,14 +1,21 @@
 //! Creating worktrees from tracked issues, remembering the link between a
 //! worktree and its issue, and prefilling pull-request closing keywords.
 //!
-//! Two trackers are supported: GitHub (via `gh`) and Linear (its GraphQL API,
-//! see [`linear`]). Callers go through [`IssueProvider`] and [`IssueSource`],
-//! so a third can be added without changing them or persisted links.
+//! Three trackers are supported: GitHub (via `gh`), Linear (its GraphQL API,
+//! see [`linear`]) and ptrack, a self-hosted tracker that answers the same API
+//! (see [`ptrack`]). Callers go through [`IssueProvider`] and [`IssueSource`],
+//! so another can be added without changing them or persisted links.
 //!
-//! Everything on [`GithubIssueProvider`] and [`linear::LinearIssueProvider`]
-//! runs a subprocess and blocks; call it off the main thread.
+//! An identifier such as `TEM-9` does not say whether it is Linear's or
+//! ptrack's: issues imported into ptrack keep their identifiers and their UUIDs.
+//! Whatever keeps or compares one also keeps its [`IssueSource`].
+//!
+//! Everything on [`GithubIssueProvider`] and `tempest_linear`'s provider
+//! runs a subprocess or a request and blocks; call it off the main thread.
 
+pub mod images;
 pub mod linear;
+pub mod ptrack;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -20,9 +27,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{Paths, home_dir, to_pretty_json, write_atomic};
+use crate::config::{IssueTracker, Paths, home_dir, to_pretty_json, write_atomic};
 use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
+pub use images::{DownloadedImages, ImageFolder, MAKE_FOLDER_SCRIPT, SavedImages};
 
 /// Maximum length of a generated worktree or branch name for an issue.
 const MAX_ISSUE_NAME_LEN: usize = 50;
@@ -56,13 +64,34 @@ const ISSUE_LIST_LIMIT: &str = "30";
 pub enum IssueSource {
     Github,
     Linear,
+    Ptrack,
 }
 
 impl IssueSource {
     pub fn display_name(self) -> &'static str {
         match self {
             IssueSource::Github => "GitHub",
-            IssueSource::Linear => "Linear",
+            IssueSource::Linear | IssueSource::Ptrack => {
+                self.tracker().map_or("", IssueTracker::name)
+            }
+        }
+    }
+
+    /// The tracker of tickets this is, which GitHub's issues are not.
+    pub fn tracker(self) -> Option<IssueTracker> {
+        match self {
+            IssueSource::Github => None,
+            IssueSource::Linear => Some(IssueTracker::Linear),
+            IssueSource::Ptrack => Some(IssueTracker::Ptrack),
+        }
+    }
+}
+
+impl From<IssueTracker> for IssueSource {
+    fn from(tracker: IssueTracker) -> Self {
+        match tracker {
+            IssueTracker::Linear => IssueSource::Linear,
+            IssueTracker::Ptrack => IssueSource::Ptrack,
         }
     }
 }
@@ -70,8 +99,8 @@ impl IssueSource {
 /// How an issue is named to people: its tracker identifier (`TEM-9`) when it
 /// has one, otherwise `#42`.
 fn issue_label(identifier: Option<&str>, number: u64) -> String {
-    match identifier.filter(|id| !id.is_empty()) {
-        Some(id) => id.to_owned(),
+    match identifier.map(one_line).filter(|id| !id.is_empty()) {
+        Some(id) => id,
         None => format!("#{number}"),
     }
 }
@@ -84,12 +113,13 @@ pub struct IssueRef {
     /// `origin` remote.
     pub repo_slug: Option<String>,
     pub number: u64,
-    /// The tracker's own identifier, such as Linear's `TEM-9`. `None` for
+    /// The tracker's own identifier (`TEM-9` in Linear and ptrack). `None` for
     /// GitHub, whose issues are known by number.
     pub identifier: Option<String>,
     /// The Linear workspace a pasted address named (`acme` in
-    /// `linear.app/acme/issue/TEM-9`), lowercase, so the issue fetched can
-    /// be checked to be that one. `None` for an identifier alone, and GitHub.
+    /// `linear.app/acme/issue/TEM-9`), lowercase, or the ptrack server it was
+    /// on, so the issue fetched can be checked to be that one. `None` for an
+    /// identifier alone, and GitHub.
     pub workspace: Option<String>,
 }
 
@@ -119,12 +149,30 @@ pub struct IssueSummary {
     pub labels: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
-    /// The tracker's own identifier (Linear's `TEM-9`); `None` for GitHub.
+    /// The tracker's own identifier (`TEM-9`); `None` for GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
 }
 
 impl IssueSummary {
+    /// What to enter for this issue: the identifier as its tracker has it, as
+    /// the [`label`](Self::label) could name another issue, or `#42`.
+    pub fn target(&self) -> String {
+        self.identifier.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| self.label())
+    }
+
+    /// Whether `text`, entered where an identifier alone is in `bare`, is a
+    /// reference to this issue.
+    pub fn is_target(&self, text: &str, bare: IssueTracker) -> bool {
+        let parse = |text: &str| parse_any_issue_target(text, || bare);
+        let (Some(entered), Some(own)) = (parse(text), parse(&self.target())) else {
+            return false;
+        };
+        let here = |slug: &String| slug.eq_ignore_ascii_case(&self.repo_slug);
+        (entered.source, entered.label()) == (own.source, own.label())
+            && entered.repo_slug.as_ref().is_none_or(here)
+    }
+
     /// How the issue is named to people: `TEM-9` or `#42`.
     pub fn label(&self) -> String {
         issue_label(self.identifier.as_deref(), self.number)
@@ -168,7 +216,7 @@ pub struct IssueDetail {
     pub author: String,
     #[serde(default)]
     pub labels: Vec<String>,
-    /// The tracker's own identifier (Linear's `TEM-9`); `None` for GitHub.
+    /// The tracker's own identifier (`TEM-9`); `None` for GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
     /// The branch name the tracker suggests for the issue (Linear's
@@ -201,9 +249,16 @@ impl IssueDetail {
         issue_label(self.identifier.as_deref(), self.number)
     }
 
+    /// The images it shows: the description's, then the comments', as they are
+    /// quoted to an agent.
+    pub fn images(&self) -> Vec<images::IssueImage> {
+        let comments = self.comments.iter().map(|comment| comment.body.as_str());
+        images::images_in(std::iter::once(self.body.as_str()).chain(comments), sanitize_issue_text)
+    }
+
     /// Directory name for a worktree made from this issue:
     /// `issue-42-fix-login-timeout` for GitHub, `tem-9-fix-login-timeout`
-    /// for Linear.
+    /// for Linear and ptrack.
     pub fn worktree_name(&self) -> String {
         match self.identifier.as_deref().filter(|id| !id.is_empty()) {
             Some(id) => named_worktree(&issue_slug(id, MAX_ISSUE_NAME_LEN), &self.title),
@@ -222,18 +277,68 @@ impl IssueDetail {
     }
 }
 
+/// Pick a worktree directory name and local branch name for `detail` that do
+/// not collide with any existing worktree or retained local branch (e.g. when a
+/// ticket is reopened after an archive that kept its Git branch). The existing
+/// names are given in lowercase.
+///
+/// Git keeps a branch as a file and the part before a `/` as a folder, so it
+/// refuses `me/tem-9` beside a branch `me`, and `me` beside `me/tem-9`. To
+/// change `me` it first makes the file `me.lock`, which a branch or folder
+/// `me.LOCK` is in the way of on a disk that ignores case, as a Mac's does.
+pub fn unique_issue_names(
+    detail: &IssueDetail,
+    existing_worktree_names: &HashSet<String>,
+    existing_local_branches: &HashSet<String>,
+) -> (String, String) {
+    let base_wt = detail.worktree_name();
+    let mut base_branch = detail.branch_name();
+    // A number at the end does not get a name out from under another branch.
+    // The worktree's name has no `/`, so it is never under one.
+    let lower = base_branch.to_ascii_lowercase();
+    if lower.match_indices('/').any(|(at, _)| existing_local_branches.contains(&lower[..at])) {
+        base_branch.clone_from(&base_wt);
+    }
+    let free = |wt: &str, branch: &str| {
+        let branch = branch.to_ascii_lowercase();
+        !existing_worktree_names.contains(&wt.to_ascii_lowercase())
+            && !existing_local_branches.iter().any(|existing| {
+                existing.strip_prefix(&branch).is_some_and(|rest| {
+                    let rest = rest.strip_prefix(".lock").unwrap_or(rest);
+                    rest.is_empty() || rest.starts_with('/')
+                })
+            })
+    };
+    if free(&base_wt, &base_branch) {
+        return (base_wt, base_branch);
+    }
+    for n in 2..1000 {
+        let wt = format!("{base_wt}-{n}");
+        let branch = format!("{base_branch}-{n}");
+        if free(&wt, &branch) {
+            return (wt, branch);
+        }
+    }
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    (format!("{base_wt}-{suffix}"), format!("{base_branch}-{suffix}"))
+}
+
 /// Whether a branch name from a tracker is one to hand to `git` and `jj`
 /// as is: ASCII letters, digits, `.`, `_`, `-` and `/`, in segments that do not
-/// start with `.` or `-`, with no `..` and no `.lock` ending.
+/// start with `.` or `-` or end in `.lock`, with no `..`, and not `HEAD`. Both
+/// of those in any case: on a Mac's disk a branch `head` makes `HEAD`
+/// ambiguous, and `topic.LOCK` is where Git locks `topic`, which could then no
+/// longer be changed.
 fn is_safe_branch_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
         && !name.contains("..")
-        && !name.ends_with(".lock")
         && !name.ends_with('.')
+        && !name.eq_ignore_ascii_case("HEAD")
         && name.split('/').all(|segment| {
             !segment.is_empty()
                 && !segment.starts_with(['.', '-'])
+                && !segment.to_ascii_lowercase().ends_with(".lock")
                 && segment
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -250,7 +355,7 @@ pub struct LinkedIssue {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_slug: Option<String>,
-    /// The tracker's own identifier (Linear's `TEM-9`); `None` for GitHub.
+    /// The tracker's own identifier (`TEM-9`); `None` for GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
 }
@@ -259,6 +364,35 @@ impl LinkedIssue {
     /// How the issue is named to people: `TEM-9` or `#42`.
     pub fn label(&self) -> String {
         issue_label(self.identifier.as_deref(), self.number)
+    }
+
+    /// The ticket's identifier, for a link to Linear or ptrack.
+    pub fn ticket(&self) -> Option<&str> {
+        self.source.tracker().and(self.identifier.as_deref())
+    }
+
+    /// The Linear workspace or ptrack server the issue is in, by its address.
+    pub fn workspace(&self) -> Option<String> {
+        url_workspace(self.source.tracker()?, &self.url)
+    }
+
+    /// What to ask for to read the issue again.
+    pub fn reference(&self) -> IssueRef {
+        IssueRef {
+            source: self.source,
+            repo_slug: self.repo_slug.clone(),
+            number: self.number,
+            identifier: self.identifier.clone(),
+            workspace: self.workspace(),
+        }
+    }
+}
+
+/// The Linear workspace or ptrack server in the address of an issue in `tracker`.
+pub fn url_workspace(tracker: IssueTracker, url: &str) -> Option<String> {
+    match tracker {
+        IssueTracker::Linear => linear::linear_url_workspace(url),
+        IssueTracker::Ptrack => ptrack::url_address(url),
     }
 }
 
@@ -359,12 +493,35 @@ pub fn parse_issue_target(text: &str) -> Option<IssueRef> {
     Some(IssueRef::github(Some(format!("{owner}/{repo}")), number))
 }
 
-/// Parse a reference to an issue in either tracker: a Linear identifier or
-/// URL (see [`linear::parse_linear_target`]) or any GitHub form
-/// [`parse_issue_target`] accepts. The two never overlap: a Linear
-/// identifier always has letters before its `-`.
-pub fn parse_any_issue_target(text: &str) -> Option<IssueRef> {
-    linear::parse_linear_target(text).or_else(|| parse_issue_target(text))
+/// Parse a reference to an issue in `tracker`: its identifier or its address.
+pub fn parse_tracker_target(tracker: IssueTracker, text: &str) -> Option<IssueRef> {
+    match tracker {
+        IssueTracker::Linear => linear::parse_linear_target(text),
+        IssueTracker::Ptrack => ptrack::parse_ptrack_target(text),
+    }
+}
+
+/// Parse a reference to an issue in any tracker: `linear:TEM-9`,
+/// `ptrack:TEM-9`, an issue's address in either, `TEM-9` alone, or any GitHub
+/// form [`parse_issue_target`] accepts. An identifier alone is in whichever
+/// tracker `bare` says, which is asked only then. GitHub's forms never
+/// overlap with it: an identifier always has letters before its `-`.
+pub fn parse_any_issue_target(text: &str, bare: impl FnOnce() -> IssueTracker) -> Option<IssueRef> {
+    let text = text.trim();
+    let named = text.split_once(':').and_then(|(prefix, rest)| {
+        let tracker =
+            IssueTracker::ALL.into_iter().find(|t| prefix.eq_ignore_ascii_case(t.name()))?;
+        Some((tracker, rest))
+    });
+    if let Some((tracker, rest)) = named {
+        return parse_tracker_target(tracker, rest);
+    }
+    if linear::parse_identifier(text).is_some() {
+        return parse_tracker_target(bare(), text);
+    }
+    linear::parse_linear_target(text)
+        .or_else(|| ptrack::parse_ptrack_target(text))
+        .or_else(|| parse_issue_target(text))
 }
 
 /// Turn an issue title into a lowercase ASCII hyphen-separated slug of at most
@@ -409,6 +566,51 @@ fn sanitize_issue_text(text: &str) -> String {
     crate::markdown::sanitize_terminal_text(text)
 }
 
+/// What stripping issue text, as for a prompt, makes of the start of `text`: how
+/// long the character or escape sequence there is, and the character it leaves
+/// of it.
+pub fn sanitize_next(text: &str) -> (usize, Option<char>) {
+    crate::markdown::sanitize_next(text)
+}
+
+/// Unicode's line breaks other than CR and LF.
+const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+
+/// A name or title as Tempest shows it: on one line, without tabs or terminal
+/// escape sequences. For showing only: a path no longer leads anywhere if this
+/// changed it.
+pub fn one_line(text: &str) -> String {
+    let lines = crate::markdown::sanitize_with(text, one_line_next);
+    lines.trim().replace(['\n', '\t'], " ")
+}
+
+/// As [`sanitize_next`], for what [`one_line`] makes of the start of `text`. Of
+/// a line break, that is a `\n`.
+pub fn one_line_next(text: &str) -> (usize, Option<char>) {
+    // Some of these are control characters, which would be dropped with nothing
+    // left between the words. ESC E is a line break too.
+    let break_len = |text: &str| match text.chars().next() {
+        Some('\x1b') if text.starts_with("\x1bE") => 2,
+        Some(c) if c == '\n' || OTHER_BREAKS.contains(&c) => c.len_utf8(),
+        _ => 0,
+    };
+    let cr = usize::from(text.starts_with('\r'));
+    match cr + break_len(&text[cr..]) {
+        0 => sanitize_next(text),
+        len => (len, Some('\n')),
+    }
+}
+
+/// What went wrong, on one line, for a notice that says other things as well.
+/// By now the text has been searched for secrets, so nothing here may make one
+/// whole that was found in parts: escape sequences stay, and what was on
+/// separate lines is not joined by a space, which a secret can have in it.
+pub fn one_line_error(error: &impl std::fmt::Display) -> String {
+    let text = error.to_string().replace(OTHER_BREAKS, "\n");
+    let lines = text.split(['\n', '\r']).map(str::trim).filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join(" · ")
+}
+
 /// Prefix every line with `> ` so untrusted text stays cleanly inside a
 /// Markdown blockquote with no closing delimiter to escape.
 fn quote_lines(text: &str) -> String {
@@ -419,14 +621,14 @@ fn quote_lines(text: &str) -> String {
 }
 
 /// Format a person's display name for prompts (`@login` on GitHub, plain name
-/// on Linear, or `fallback` when empty after stripping control characters).
+/// elsewhere, or `fallback` when empty after stripping control characters).
 fn format_author_name(source: IssueSource, raw: &str, fallback: &str) -> String {
     let cleaned = sanitize_issue_text(raw).replace('\n', " ");
     let name = cleaned.trim();
     if name.is_empty() {
         fallback.to_owned()
     } else if source == IssueSource::Github {
-        // GitHub authors are logins; Linear gives a person's name.
+        // GitHub authors are logins; the others give a person's name.
         format!("@{name}")
     } else {
         name.to_owned()
@@ -688,8 +890,9 @@ fn format_issue_comments(issue: &IssueDetail, view_hint: &str) -> (Option<String
 }
 
 /// Build an initial agent prompt from an issue, marking the title, body, and
-/// any comments explicitly as quoted untrusted material.
-pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
+/// any comments explicitly as quoted untrusted material, and saying where the
+/// images it shows were saved.
+pub fn issue_agent_prompt(issue: &IssueDetail, images: &SavedImages) -> String {
     let slug = &issue.repo_slug;
     let number = issue.number;
     let author = format_author_name(issue.source, &issue.author, "the issue author");
@@ -704,12 +907,13 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
         IssueSource::Github => {
             (format!("{slug}#{number}"), format!("`gh issue view {number} --repo {slug}`"))
         }
-        IssueSource::Linear => {
+        IssueSource::Linear | IssueSource::Ptrack => {
             let label = sanitize_issue_text(&issue.label()).replace('\n', " ");
+            let tracker = issue.source.display_name();
             let hint = if clean_url.is_empty() {
-                "Linear's tools, if you have them,".to_owned()
+                format!("{tracker}'s tools, if you have them,")
             } else {
-                format!("Linear's tools, if you have them, or {clean_url}")
+                format!("{tracker}'s tools, if you have them, or {clean_url}")
             };
             (label, hint)
         }
@@ -757,10 +961,11 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
          Title (quoted):\n\
          {}\n\n\
          Description (quoted):\n\
-         {body_section}{truncated_note}{}",
+         {body_section}{truncated_note}{}{}",
         issue.source.display_name(),
         quote_lines(&clean_title),
         comments_section.unwrap_or_default(),
+        images.prompt_section(&view_hint),
     )
 }
 
@@ -773,18 +978,28 @@ pub fn sanitize_instructions(text: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Validated closing target for a PR description (`TEM-9` for Linear, `#42` for
-/// GitHub), or `None` when the issue has no safe, well-formed closing reference.
-fn pr_closing_reference(issue: &IssueDetail) -> Option<String> {
-    match issue.source {
-        IssueSource::Linear => issue
+/// The line that ties a PR to its issue: `Closes TEM-9` for Linear, whose
+/// GitHub integration reads it, `Closes #42` for GitHub, and `ptrack: TEM-9`
+/// for ptrack. Nothing on GitHub acts for ptrack, and a closing keyword there
+/// would close Linear's issue of the same identifier instead. `None` when the
+/// issue has no safe, well-formed reference.
+fn pr_reference(issue: &IssueDetail) -> Option<String> {
+    let identifier = || {
+        issue
             .identifier
             .as_deref()
-            .and_then(linear::parse_linear_target)
-            .filter(|parsed| parsed.workspace.is_none())
-            .and_then(|parsed| parsed.identifier),
-        IssueSource::Github => (issue.number > 0).then(|| format!("#{}", issue.number)),
+            .and_then(linear::parse_identifier)
+            .map(|(identifier, _)| identifier)
+    };
+    match issue.source {
+        IssueSource::Linear => identifier().map(|identifier| format!("Closes {identifier}")),
+        IssueSource::Ptrack => identifier().map(|identifier| ptrack_pr_line(&identifier)),
+        IssueSource::Github => (issue.number > 0).then(|| format!("Closes #{}", issue.number)),
     }
+}
+
+fn ptrack_pr_line(label: &str) -> String {
+    format!("ptrack: {label}")
 }
 
 /// Build an initial agent prompt for a ticket picked up automatically, keeping
@@ -793,19 +1008,20 @@ fn pr_closing_reference(issue: &IssueDetail) -> Option<String> {
 /// request, plus any global and repository-configured additional instructions).
 pub fn auto_pickup_agent_prompt(
     issue: &IssueDetail,
+    images: &SavedImages,
     request_pr: bool,
     global_instructions: Option<&str>,
     repo_instructions: Option<&str>,
 ) -> String {
-    let mut prompt = issue_agent_prompt(issue);
+    let mut prompt = issue_agent_prompt(issue, images);
     if request_pr {
-        match pr_closing_reference(issue) {
-            Some(closing_ref) => {
+        match pr_reference(issue) {
+            Some(reference) => {
                 prompt.push_str(&format!(
                     "\n\nThis ticket was picked up automatically. Work on it until completion: \
                      implement the changes, verify them with the relevant tests and checks, \
                      leave your work cleanly committed, push your branch, and open a pull \
-                     request (include `Closes {closing_ref}` in the pull request description)."
+                     request (include `{reference}` in the pull request description)."
                 ));
             }
             None => {
@@ -840,19 +1056,37 @@ pub fn auto_pickup_agent_prompt(
 /// For a GitHub issue that is `Closes #n` (when the issue is known to belong
 /// to `repo_origin_slug`) or `Closes owner/repo#n` (for cross-repo issues or
 /// when the repository's origin slug is unknown). For a Linear issue it is
-/// `Closes TEM-9`, which Linear's GitHub integration reads.
+/// `Closes TEM-9`, which Linear's GitHub integration reads. For a ptrack issue
+/// it is `ptrack: TEM-9`, which closes nothing (see [`pr_reference`]).
 pub fn prefill_pr_body(
     existing_body: &str,
     issue: &LinkedIssue,
     repo_origin_slug: Option<&str>,
 ) -> String {
     let closing = match issue.source {
+        // Only an identifier goes in, whatever the kept link says.
         IssueSource::Linear => {
-            let label = issue.label();
-            if body_already_closes_needle(existing_body, &label.to_ascii_lowercase()) {
+            let Some((identifier, _)) =
+                issue.identifier.as_deref().and_then(linear::parse_identifier)
+            else {
+                return existing_body.to_owned();
+            };
+            if body_already_closes_needle(existing_body, &identifier.to_ascii_lowercase()) {
                 return existing_body.to_owned();
             }
-            format!("Closes {label}")
+            format!("Closes {identifier}")
+        }
+        IssueSource::Ptrack => {
+            let Some((identifier, _)) =
+                issue.identifier.as_deref().and_then(linear::parse_identifier)
+            else {
+                return existing_body.to_owned();
+            };
+            let line = ptrack_pr_line(&identifier);
+            if existing_body.lines().any(|own| own.trim().eq_ignore_ascii_case(&line)) {
+                return existing_body.to_owned();
+            }
+            line
         }
         IssueSource::Github => {
             let issue_slug = issue.repo_slug.as_deref().filter(|s| !s.is_empty());
@@ -1373,6 +1607,79 @@ mod tests {
     }
 
     #[test]
+    fn names_and_titles_are_shown_on_one_line_without_escape_sequences() {
+        for (text, line) in [
+            ("Fix login", "Fix login"),
+            ("Fix login\nPicked up TEM-1", "Fix login Picked up TEM-1"),
+            ("Fix\r\nlogin\ragain\n", "Fix login again"),
+            ("\x1b[31mFix\x1b[0m\nlogin", "Fix login"),
+            ("Fix\u{2028}login\u{2029}again", "Fix login again"),
+            ("Fix\u{85}login\u{b}once\u{c}again", "Fix login once again"),
+            ("Fix\x1bElogin", "Fix login"),
+            ("Fix \x1b]8;;https://example.test\x1bElogin", "Fix Elogin"),
+            ("\x1b[31m\n", ""),
+            ("my\trepo", "my repo"),
+            ("\tmy\x1b[0m\trepo\t", "my repo"),
+            ("Fix \x1b(Blogin \x1b$Bonce \x1b$(Dagain", "Fix login once again"),
+            ("Fix\x1b(\nlogin", "Fix login"),
+            ("Fix \x1b Glogin", "Fix login"),
+        ] {
+            assert_eq!(one_line(text), line, "{text:?}");
+        }
+        for (error, line) in [
+            ("Denied", "Denied"),
+            ("Denied\r\n\n  Picked up TEM-1\n", "Denied · Picked up TEM-1"),
+            ("Denied\rfor\u{2028}now", "Denied · for · now"),
+            // Secrets are not put back together.
+            ("Denied for lin_\x1b[0mapi", "Denied for lin_\x1b[0mapi"),
+            ("Denied for correct\nhorse", "Denied for correct · horse"),
+        ] {
+            assert_eq!(one_line_error(&error), line);
+        }
+        assert_eq!(issue_label(Some("TEM-9\nPicked up TEM-8"), 9), "TEM-9 Picked up TEM-8");
+        assert_eq!(issue_label(Some("\n"), 9), "#9");
+    }
+
+    #[test]
+    fn a_picker_marks_only_the_issue_that_was_entered() {
+        let issue = |source, slug: &str, identifier: Option<&str>| IssueSummary {
+            source,
+            repo_slug: slug.into(),
+            number: 42,
+            title: "Follow up on acme/lib#42".into(),
+            url: String::new(),
+            author: String::new(),
+            labels: Vec::new(),
+            updated_at: String::new(),
+            identifier: identifier.map(str::to_owned),
+        };
+        let github = issue(IssueSource::Github, "acme/app", None);
+        assert_eq!(github.target(), "#42");
+        for (text, picked) in [
+            ("42", true),
+            ("#42", true),
+            ("Acme/App#42", true),
+            ("https://github.com/acme/app/issues/42", true),
+            ("acme/lib#42", false),
+            ("https://github.com/acme/lib/issues/42", false),
+            ("#4", false),
+            ("follow", false),
+            ("", false),
+        ] {
+            assert_eq!(github.is_target(text, IssueTracker::Linear), picked, "{text}");
+        }
+
+        // Only the identifier as the tracker has it says which one is meant.
+        for (identifier, picked) in
+            [("TEM-42", true), ("ptrack:TEM-42", false), ("TEM-\x1b[31m42", false)]
+        {
+            let linear = issue(IssueSource::Linear, "", Some(identifier));
+            assert_eq!(linear.target(), identifier);
+            assert_eq!(linear.is_target("tem-42", IssueTracker::Linear), picked, "{identifier:?}");
+        }
+    }
+
+    #[test]
     fn issue_to_branch_and_worktree_naming() {
         assert_eq!(
             issue_worktree_name(42, "Fix login timeout on Safari!"),
@@ -1395,6 +1702,73 @@ mod tests {
     }
 
     #[test]
+    fn issue_names_keep_clear_of_worktrees_and_branches_git_would_refuse_beside() {
+        let names = |suggested: &str, worktrees: &[&str], branches: &[&str]| {
+            let detail = IssueDetail {
+                source: IssueSource::Linear,
+                repo_slug: String::new(),
+                number: 9,
+                title: "Fix it".into(),
+                body: String::new(),
+                url: String::new(),
+                state: String::new(),
+                author: String::new(),
+                labels: Vec::new(),
+                identifier: Some("TEM-9".into()),
+                branch_name: Some(suggested.into()),
+                comments: Vec::new(),
+                comments_truncated: false,
+            };
+            let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            let (worktree, branch) = unique_issue_names(&detail, &set(worktrees), &set(branches));
+            format!("{worktree} {branch}")
+        };
+        let as_suggested = "tem-9-fix-it me/tem-9";
+        assert_eq!(names("me/tem-9", &[], &[]), as_suggested);
+        // Sharing a folder, or the start of a word, is no clash.
+        assert_eq!(
+            names("me/tem-9", &["me"], &["me/tem-90", "me/tem", "m", "tem-9"]),
+            as_suggested
+        );
+
+        // Taken: the next number.
+        let second = "tem-9-fix-it-2 me/tem-9-2";
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9"]), second);
+        assert_eq!(names("Me/TEM-9", &[], &["me/tem-9"]), "tem-9-fix-it-2 Me/TEM-9-2");
+        assert_eq!(names("me/tem-9", &["tem-9-fix-it"], &[]), second);
+        // Other branches are under the name: a number gets it clear of them.
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9/old"]), second);
+        assert_eq!(
+            names("me/tem-9", &[], &["me/tem-9/old", "me/tem-9-2/a/b"]),
+            "tem-9-fix-it-3 me/tem-9-3"
+        );
+        // Or where Git makes the name's lock file, on a disk that ignores case.
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9.lock/old"]), second);
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9.lock"]), second);
+        assert_eq!(
+            names("me/tem-9", &[], &["me/tem-9", "me/tem-9-2.lock/a"]),
+            "tem-9-fix-it-3 me/tem-9-3"
+        );
+        // Git locks the name alone, not the folders it is in.
+        assert_eq!(
+            names("me/tem-9", &[], &["me.lock/old", "me/tem-9.locked", "me/tem-9.lock-2/a"]),
+            as_suggested
+        );
+
+        // The name is under another branch, where a number would not help.
+        let own = "tem-9-fix-it tem-9-fix-it";
+        assert_eq!(names("me/tem-9", &[], &["me"]), own);
+        assert_eq!(names("Me/team/tem-9", &[], &["me/team"]), own);
+        assert_eq!(
+            names("me/tem-9", &[], &["me", "tem-9-fix-it/old"]),
+            "tem-9-fix-it-2 tem-9-fix-it-2"
+        );
+
+        // The name would be in the way of another branch's lock file.
+        assert_eq!(names("topic.LOCK/fix", &[], &["topic"]), own);
+    }
+
+    #[test]
     fn issue_agent_prompt_quotes_untrusted_material_and_bounds_body() {
         let issue = IssueDetail {
             source: IssueSource::Github,
@@ -1411,7 +1785,7 @@ mod tests {
             comments: Vec::new(),
             comments_truncated: false,
         };
-        let prompt = issue_agent_prompt(&issue);
+        let prompt = issue_agent_prompt(&issue, &SavedImages::default());
         assert!(prompt.contains("GitHub issue owner/repo#42"));
         assert!(prompt.contains("@alice"));
         assert!(prompt.contains("quoted issue content"));
@@ -1425,13 +1799,16 @@ mod tests {
 
         // Huge body is bounded with a clear truncation notice.
         let huge = IssueDetail { body: "a".repeat(MAX_PROMPT_BODY_CHARS + 500), ..issue.clone() };
-        let huge_prompt = issue_agent_prompt(&huge);
+        let huge_prompt = issue_agent_prompt(&huge, &SavedImages::default());
         assert!(huge_prompt.contains("truncated at"));
         assert!(huge_prompt.contains("gh issue view 42 --repo owner/repo"));
 
         // Empty body gets a placeholder.
         let empty = IssueDetail { body: "   ".into(), ..issue };
-        assert!(issue_agent_prompt(&empty).contains("> (No description provided.)"));
+        assert!(
+            issue_agent_prompt(&empty, &SavedImages::default())
+                .contains("> (No description provided.)")
+        );
     }
 
     #[test]
@@ -1494,7 +1871,7 @@ mod tests {
     #[test]
     fn linear_issue_prompt_and_pr_closing_line() {
         let issue = linear_detail();
-        let prompt = issue_agent_prompt(&issue);
+        let prompt = issue_agent_prompt(&issue, &SavedImages::default());
         assert!(
             prompt.starts_with(
                 "Work on Linear issue TEM-9 (https://linear.app/acme/issue/TEM-9/new-session)."
@@ -1511,6 +1888,10 @@ mod tests {
         assert_eq!(prefill_pr_body("Summary", &linked, None), "Summary\n\nCloses TEM-9");
         assert_eq!(prefill_pr_body("Fixes tem-9", &linked, None), "Fixes tem-9");
         assert_eq!(prefill_pr_body("Fixes TEM-90", &linked, None), "Fixes TEM-90\n\nCloses TEM-9");
+        // "Closes #9" would close an issue on GitHub.
+        let unnamed = LinkedIssue { identifier: Some("\n".into()), ..linked };
+        assert_eq!(unnamed.label(), "#9");
+        assert_eq!(prefill_pr_body("Summary", &unnamed, None), "Summary");
 
         // Links written before Linear support read back as GitHub issues.
         let old: LinkedIssue = serde_json::from_str(
@@ -1523,19 +1904,135 @@ mod tests {
     }
 
     #[test]
+    fn an_identifier_is_in_the_tracker_asked_for_unless_it_names_one() {
+        let parsed = |text: &str, bare: IssueTracker| {
+            parse_any_issue_target(text, || bare).map(|r| (r.source, r.label(), r.workspace))
+        };
+        for (text, source, workspace) in [
+            ("linear:tem-9", IssueSource::Linear, None),
+            ("LINEAR: TEM-9", IssueSource::Linear, None),
+            ("https://linear.app/acme/issue/TEM-9/x", IssueSource::Linear, Some("acme")),
+            ("ptrack:TEM-9", IssueSource::Ptrack, None),
+            (
+                "http://localhost:7878/issue/TEM-9",
+                IssueSource::Ptrack,
+                Some("http://localhost:7878"),
+            ),
+            (
+                "ptrack:http://localhost:7878/issue/TEM-9",
+                IssueSource::Ptrack,
+                Some("http://localhost:7878"),
+            ),
+        ] {
+            for bare in IssueTracker::ALL {
+                assert_eq!(
+                    parsed(text, bare),
+                    Some((source, "TEM-9".into(), workspace.map(str::to_owned))),
+                    "{text:?}"
+                );
+            }
+        }
+        let alone = |bare| parsed(" tem-9 ", bare).unwrap().0;
+        assert_eq!(alone(IssueTracker::Linear), IssueSource::Linear);
+        assert_eq!(alone(IssueTracker::Ptrack), IssueSource::Ptrack);
+        // GitHub's forms ask nothing about trackers.
+        let github = |text: &str| parse_any_issue_target(text, || panic!("asked for {text:?}"));
+        assert_eq!(github("owner/repo#4"), Some(IssueRef::github(Some("owner/repo".into()), 4)));
+        assert_eq!(github("#4").unwrap().source, IssueSource::Github);
+        assert_eq!(github("https://github.com/o/r/issues/4").unwrap().number, 4);
+        for bad in ["ptrack:", "ptrack:4", "ptrack:owner/repo#4", "other:TEM-9", "nonsense"] {
+            assert_eq!(github(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_ptrack_issue_never_carries_a_closing_keyword() {
+        let issue = IssueDetail {
+            source: IssueSource::Ptrack,
+            url: "http://localhost:7878/issue/TEM-9".into(),
+            ..linear_detail()
+        };
+        let prompt = auto_pickup_agent_prompt(&issue, &SavedImages::default(), true, None, None);
+        assert!(
+            prompt.starts_with("Work on ptrack issue TEM-9 (http://localhost:7878/issue/TEM-9)."),
+            "{prompt}"
+        );
+        assert!(prompt.contains("(include `ptrack: TEM-9` in the pull"), "{prompt}");
+        assert!(!prompt.contains("Closes"), "{prompt}");
+
+        let linked = issue.to_linked();
+        assert_eq!(linked.ticket(), Some("TEM-9"));
+        assert_eq!(linked.workspace().as_deref(), Some("http://localhost:7878"));
+        assert_eq!(prefill_pr_body("", &linked, Some("owner/repo")), "ptrack: TEM-9");
+        assert_eq!(prefill_pr_body("Summary", &linked, None), "Summary\n\nptrack: TEM-9");
+        assert_eq!(prefill_pr_body("Ptrack: tem-9", &linked, None), "Ptrack: tem-9");
+        for identifier in [Some("TEM-9\nImported note".to_owned()), None] {
+            let damaged = LinkedIssue { identifier, ..linked.clone() };
+            assert_eq!(prefill_pr_body("Summary", &damaged, None), "Summary");
+        }
+
+        let kept = serde_json::to_string(&linked).unwrap();
+        assert!(kept.contains(r#""source":"ptrack""#), "{kept}");
+        assert_eq!(serde_json::from_str::<LinkedIssue>(&kept).unwrap(), linked);
+        assert_eq!(linear_detail().to_linked().workspace().as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn an_issues_images_are_those_its_quoted_texts_show() {
+        let comment = |body: &str| IssueComment { body: body.into(), ..Default::default() };
+        let issue = IssueDetail {
+            body: "![a](/images/1) \u{1b}]0;![hidden](/images/2)\u{7}".into(),
+            comments: vec![comment("![b](/images/3)"), comment("![again](/images/1)")],
+            ..linear_detail()
+        };
+        let names: Vec<_> = issue.images().into_iter().map(|image| image.name).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        // Nor is anything hidden in a name once it is decoded, and an address
+        // with something hidden in it does not become that of another image.
+        let link = r"\u001b]8;;https://example.org/internal\u0007";
+        let linear = |src: &str, alt: &str| {
+            let json = format!(r#"{{"attrs":{{"src":"{src}","alt":"{alt}"}}}}"#);
+            format!("<linear-image>{json}</linear-image>\n\n")
+        };
+        let issue = IssueDetail {
+            body: [
+                linear("/images/1", &format!("{link}chart")),
+                "![&#27;\\]0;hidden&#7;plan](/images/2)\n\n".into(),
+                linear("/images/a\\u001b]0;hidden\u{7}b", "wrong"),
+                "![wrong](</images/a&#27;]0;hidden\u{7}b>)\n\n".into(),
+                "![none](<&#27;]0;hidden&#7;>)".into(),
+            ]
+            .concat(),
+            ..linear_detail()
+        };
+        let found: Vec<_> =
+            issue.images().into_iter().map(|image| (image.name, image.url)).collect();
+        let expected = [("chart", "/images/1"), ("plan", "/images/2")];
+        assert_eq!(found, expected.map(|(name, url)| (name.to_owned(), url.to_owned())));
+    }
+
+    #[test]
     fn auto_pickup_agent_prompt_combines_global_and_repository_instructions() {
         let issue = linear_detail();
 
-        let plain = auto_pickup_agent_prompt(&issue, false, None, None);
+        let plain = auto_pickup_agent_prompt(&issue, &SavedImages::default(), false, None, None);
         assert!(plain.contains("This ticket was picked up automatically."));
         assert!(!plain.contains("Additional instructions:"));
         assert!(!plain.contains("Repository instructions:"));
 
-        let blank = auto_pickup_agent_prompt(&issue, false, Some("  \n\t "), Some("   "));
+        let blank = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            Some("  \n\t "),
+            Some("   "),
+        );
         assert_eq!(blank, plain);
 
         let control_only = auto_pickup_agent_prompt(
             &issue,
+            &SavedImages::default(),
             false,
             Some("\u{0007}\x1b[31m\x1b]8;;https://example.test\x07\x1b]8;;\x07"),
             Some("\u{0007} \x1b"),
@@ -1544,6 +2041,7 @@ mod tests {
 
         let global_only = auto_pickup_agent_prompt(
             &issue,
+            &SavedImages::default(),
             false,
             Some(
                 "  Run\r\ntests\x1b[31m first.\nRead \x1b]8;;https://example.test/runbook?token=secret\x07the runbook\x1b]8;;\x07.  ",
@@ -1561,12 +2059,19 @@ mod tests {
         assert!(!global_only.contains("]8;;"));
         assert!(!global_only.contains("Repository instructions:"));
 
-        let repo_only = auto_pickup_agent_prompt(&issue, false, None, Some("Check CHANGELOG.md."));
+        let repo_only = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            None,
+            Some("Check CHANGELOG.md."),
+        );
         assert!(!repo_only.contains("Additional instructions:"));
         assert!(repo_only.contains("\n\nRepository instructions:\nCheck CHANGELOG.md."));
 
         let both = auto_pickup_agent_prompt(
             &issue,
+            &SavedImages::default(),
             false,
             Some("Always open a draft PR."),
             Some("Run cargo clippy."),
@@ -1580,13 +2085,25 @@ mod tests {
     fn auto_pickup_agent_prompt_optionally_requests_pull_request() {
         let issue = linear_detail();
 
-        let without_pr = auto_pickup_agent_prompt(&issue, false, None, Some("Run cargo test."));
+        let without_pr = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            None,
+            Some("Run cargo test."),
+        );
         assert!(without_pr.contains("picked up automatically"), "{without_pr}");
         assert!(without_pr.contains("leave your work cleanly committed."), "{without_pr}");
         assert!(!without_pr.contains("open a pull request"), "{without_pr}");
         assert!(without_pr.contains("Repository instructions:\nRun cargo test."), "{without_pr}");
 
-        let with_pr = auto_pickup_agent_prompt(&issue, true, None, Some("Run cargo test."));
+        let with_pr = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            true,
+            None,
+            Some("Run cargo test."),
+        );
         assert!(with_pr.contains("picked up automatically"), "{with_pr}");
         assert!(with_pr.contains("push your branch, and open a pull request"), "{with_pr}");
         assert!(with_pr.contains("Closes TEM-9"), "{with_pr}");
@@ -1596,7 +2113,8 @@ mod tests {
         // (which would close an unrelated GitHub issue).
         for empty_id in [None, Some(String::new()), Some("   ".into())] {
             let empty = IssueDetail { identifier: empty_id, ..issue.clone() };
-            let prompt = auto_pickup_agent_prompt(&empty, true, None, None);
+            let prompt =
+                auto_pickup_agent_prompt(&empty, &SavedImages::default(), true, None, None);
             assert!(prompt.contains("push your branch, and open a pull request."), "{prompt}");
             assert!(!prompt.contains("Closes "), "{prompt}");
         }
@@ -1609,7 +2127,8 @@ mod tests {
             "https://linear.app/acme/issue/TEM-9",
         ] {
             let malformed = IssueDetail { identifier: Some(bad_id.into()), ..issue.clone() };
-            let prompt = auto_pickup_agent_prompt(&malformed, true, None, None);
+            let prompt =
+                auto_pickup_agent_prompt(&malformed, &SavedImages::default(), true, None, None);
             assert!(prompt.contains("push your branch, and open a pull request."), "{prompt}");
             assert!(!prompt.contains("Closes "), "{prompt}");
         }
@@ -1677,7 +2196,13 @@ mod tests {
             },
         ];
 
-        let prompt = auto_pickup_agent_prompt(&issue, false, None, Some("Run cargo test."));
+        let prompt = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            None,
+            Some("Run cargo test."),
+        );
         assert!(prompt.contains("comments were written by their listed authors"), "{prompt}");
         assert!(prompt.contains("newer comments or updates"), "{prompt}");
         assert!(prompt.contains("Comments (quoted):"), "{prompt}");
@@ -1711,7 +2236,7 @@ mod tests {
             created_at: "2026-12-01T10:00:00Z".into(),
             ..Default::default()
         }];
-        let single_prompt = issue_agent_prompt(&single_large);
+        let single_prompt = issue_agent_prompt(&single_large, &SavedImages::default());
         assert!(!single_prompt.contains("[Comment truncated.]"), "{single_prompt}");
 
         // When total comments exceed MAX_PROMPT_COMMENTS_CHARS, huge comments are
@@ -1761,7 +2286,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let bounded = issue_agent_prompt(&overflowing);
+        let bounded = issue_agent_prompt(&overflowing, &SavedImages::default());
         assert!(bounded.contains("LatestHuge"), "newest comment must be kept");
         assert!(bounded.contains("[Comment truncated.]"), "huge comment capped per-comment");
         assert!(!bounded.contains("EarlyBig"), "earlier comment omitted");
@@ -1781,7 +2306,7 @@ mod tests {
             ..Default::default()
         }];
         tracker_truncated.comments_truncated = true;
-        let trunc_prompt = issue_agent_prompt(&tracker_truncated);
+        let trunc_prompt = issue_agent_prompt(&tracker_truncated, &SavedImages::default());
         assert!(trunc_prompt.contains("earlier comments were not fetched"), "{trunc_prompt}");
     }
 
@@ -1835,7 +2360,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let prompt = issue_agent_prompt(&late_reply_issue);
+        let prompt = issue_agent_prompt(&late_reply_issue, &SavedImages::default());
         assert!(prompt.contains("FINAL_DECISION"), "newest reply must be kept: {prompt}");
         assert!(prompt.contains("ROOT_C") && prompt.contains("ROOT_E"), "{prompt}");
         assert!(!prompt.contains("ROOT_A") && !prompt.contains("ROOT_B"), "{prompt}");
@@ -1868,7 +2393,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let esc_prompt = issue_agent_prompt(&esc_issue);
+        let esc_prompt = issue_agent_prompt(&esc_issue, &SavedImages::default());
         assert!(!esc_prompt.contains("Nobody"), "ESC-wrapped whitespace body must be skipped");
         assert!(esc_prompt.contains("Comment by someone (2026-12-07T10:00:00Z):"), "{esc_prompt}");
         assert_eq!(esc_prompt.matches("Real note").count(), 1, "duplicate comment ID must dedup");
@@ -1884,7 +2409,7 @@ mod tests {
             ..Default::default()
         }];
         all_blank_truncated.comments_truncated = true;
-        let blank_trunc_prompt = issue_agent_prompt(&all_blank_truncated);
+        let blank_trunc_prompt = issue_agent_prompt(&all_blank_truncated, &SavedImages::default());
         assert!(
             blank_trunc_prompt.contains("Earlier comments were not fetched"),
             "{blank_trunc_prompt}"
@@ -1912,7 +2437,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let tz_prompt = issue_agent_prompt(&tz_issue);
+        let tz_prompt = issue_agent_prompt(&tz_issue, &SavedImages::default());
         let pos_early = tz_prompt.find("EARLIER_AT_08Z").unwrap();
         let pos_late = tz_prompt.find("LATER_AT_09Z").unwrap();
         assert!(pos_early < pos_late, "08:00Z (+02:00) must sort before 09:00Z: {tz_prompt}");
@@ -1933,7 +2458,7 @@ mod tests {
             created_at: "2026-12-07T15:00:00Z".into(),
             ..Default::default()
         }];
-        let inline_prompt = issue_agent_prompt(&inline_osc_issue);
+        let inline_prompt = issue_agent_prompt(&inline_osc_issue, &SavedImages::default());
         assert!(
             inline_prompt.contains(
                 "> Quoted passage:\n> > Drop legacy spec\n> > second line\n>\n> See report and defer this."

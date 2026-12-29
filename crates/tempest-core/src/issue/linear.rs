@@ -9,8 +9,21 @@ use super::{IssueRef, IssueSource};
 pub fn parse_linear_target(text: &str) -> Option<IssueRef> {
     let text = text.trim();
     let address = linear_url_parts(text);
-    let identifier = address.map_or(text, |(_, identifier)| identifier);
-    let identifier = identifier.to_ascii_uppercase();
+    let (identifier, number) =
+        parse_identifier(address.map_or(text, |(_, identifier)| identifier))?;
+    Some(IssueRef {
+        source: IssueSource::Linear,
+        repo_slug: None,
+        number,
+        identifier: Some(identifier),
+        workspace: address.map(|(workspace, _)| workspace.to_ascii_lowercase()),
+    })
+}
+
+/// An identifier (`TEM-9`, any case) in uppercase, and its number. ptrack's
+/// have the same form, and an imported issue the same identifier.
+pub fn parse_identifier(text: &str) -> Option<(String, u64)> {
+    let identifier = text.trim().to_ascii_uppercase();
     let (team, number) = identifier.split_once('-')?;
     let mut team_chars = team.chars();
     if !team_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -22,13 +35,7 @@ pub fn parse_linear_target(text: &str) -> Option<IssueRef> {
         return None;
     }
     let number = number.parse::<u64>().ok().filter(|n| *n > 0)?;
-    Some(IssueRef {
-        source: IssueSource::Linear,
-        repo_slug: None,
-        number,
-        identifier: Some(identifier),
-        workspace: address.map(|(workspace, _)| workspace.to_ascii_lowercase()),
-    })
+    Some((identifier, number))
 }
 
 /// The workspace part of a Linear issue address (`acme` in
@@ -101,12 +108,6 @@ mod tests {
         ] {
             assert_eq!(parse_linear_target(bad), None, "{bad:?}");
         }
-        // Either tracker through one parser, without overlap.
-        assert_eq!(super::super::parse_any_issue_target("TEM-9"), tem9);
-        assert_eq!(
-            super::super::parse_any_issue_target("owner/repo#4"),
-            Some(IssueRef::github(Some("owner/repo".into()), 4))
-        );
     }
 
     #[test]
@@ -127,7 +128,24 @@ mod tests {
             comments_truncated: false,
         };
         assert_eq!(detail("me/tem-9-fix-it").branch_name(), "me/tem-9-fix-it");
-        for bad in ["", "-x", "a/../b", "a//b", "a/.b", "a b", "a.lock", "a/", "x;rm"] {
+        assert_eq!(detail("me/a.locked/head").branch_name(), "me/a.locked/head");
+        for bad in [
+            "",
+            "-x",
+            "a/../b",
+            "a//b",
+            "a/.b",
+            "a b",
+            "a.lock",
+            "topic.lock/fix",
+            "a/b.lock/c",
+            "a.LOCK",
+            "topic.Lock/fix",
+            "a/",
+            "x;rm",
+            "HEAD",
+            "head",
+        ] {
             assert_eq!(detail(bad).branch_name(), "tem-9-fix-it", "{bad:?}");
         }
     }

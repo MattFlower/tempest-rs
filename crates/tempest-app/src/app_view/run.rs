@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Task, WeakEntity, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Task, WeakEntity, Window, div, px};
 use tempest_core::config::RepoSettings;
 use tempest_core::scripts::{self, BuildFiles, Launch};
 use tempest_core::types::ScriptOutputBehavior;
@@ -451,6 +451,16 @@ impl AppCore {
             .flat_map(|pane| pane.tabs.iter().map(|tab| tab.terminal_id.as_str()))
     }
 
+    /// The scripts a worktree's Run pane is running: `(terminal_id, label)`.
+    pub(super) fn running_scripts(&self, worktree: &str, cx: &App) -> Vec<(String, String)> {
+        let tabs = self.run_panes.get(worktree).map(|pane| pane.tabs.as_slice());
+        tabs.unwrap_or_default()
+            .iter()
+            .filter(|tab| !tab.spawn_failed && tab.view.read(cx).exit_code().is_none())
+            .map(|tab| (tab.terminal_id.clone(), tab.label.clone()))
+            .collect()
+    }
+
     /// Every Run pane terminal: `(worktree_path, terminal_id, label)`.
     pub(super) fn run_terminals(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         self.run_panes.iter().flat_map(|(path, pane)| {
@@ -590,7 +600,7 @@ impl AppCore {
                 if !still_exists {
                     let message = format!("Worktree {} is no longer available", worktree.name);
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 }
                 let launch = scripts::launch(
@@ -606,7 +616,7 @@ impl AppCore {
                 let Some(launch) = launch else {
                     let message = format!("{} has nothing to run", choice.name);
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 };
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
@@ -652,7 +662,7 @@ impl AppCore {
         let Some(host) = self.host.clone() else {
             let message = NO_CORE.to_owned();
             self.notify_test_run_failed(&id, &message, cx);
-            self.notice = Some(message);
+            self.notice.set(message);
             cx.notify();
             return Some(tab_id);
         };
@@ -660,7 +670,7 @@ impl AppCore {
         let Some(target) = self.machine_target(&machine).map(str::to_owned) else {
             let message = format!("{machine} is no longer one of the hosts");
             self.notify_test_run_failed(&id, &message, cx);
-            self.notice = Some(message);
+            self.notice.set(message);
             cx.notify();
             return Some(tab_id);
         };
@@ -688,7 +698,7 @@ impl AppCore {
                 if !still_exists {
                     let message = format!("{name} is no longer one of the folders");
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 }
                 let launch = scripts::host_launch(
@@ -703,7 +713,7 @@ impl AppCore {
                 let Some(launch) = launch else {
                     let message = format!("{} has nothing to run", choice.name);
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 };
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
@@ -718,7 +728,7 @@ impl AppCore {
                 ) else {
                     let message = NO_CORE.to_owned();
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 };
                 this.push_run_tab(
@@ -1188,7 +1198,7 @@ impl AppCore {
             cx.spawn(async move |this, cx| {
                 if let Err(why) = ended.await {
                     let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("Could not stop the script: {why}"));
+                        this.notice.set(format!("Could not stop the script: {why}"));
                         cx.notify();
                     });
                 }
@@ -1208,7 +1218,7 @@ impl AppCore {
             self.worktrees.values().flatten().any(|w| w.path == worktree)
         };
         if !exists {
-            self.notice = Some("Worktree is no longer available".to_owned());
+            self.notice.set("Worktree is no longer available".to_owned());
             cx.notify();
             return;
         }
@@ -1219,7 +1229,7 @@ impl AppCore {
             return;
         };
         if on_host && self.host.is_none() {
-            self.notice = Some(NO_CORE.to_owned());
+            self.notice.set(NO_CORE.to_owned());
             cx.notify();
             return;
         }
@@ -1261,7 +1271,7 @@ impl AppCore {
                     {
                         tab.stop_requested = false;
                     }
-                    this.notice = Some(format!("Could not restart the script: {why}"));
+                    this.notice.set(format!("Could not restart the script: {why}"));
                     cx.notify();
                 }
             });
@@ -1289,7 +1299,7 @@ impl AppCore {
         let Some(view) =
             self.spawn_run_terminal(worktree, tab_id, &terminal_id, launch, host_run.as_ref(), cx)
         else {
-            self.notice = Some(NO_CORE.to_owned());
+            self.notice.set(NO_CORE.to_owned());
             return cx.notify();
         };
         let tab = self

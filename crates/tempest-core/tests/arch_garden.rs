@@ -1,6 +1,11 @@
 //! Real Git worktrees and Change Review, with scripted agents at the process boundary.
 use serde_json::{Value, json};
-use std::{fs, path::Path, sync::Mutex, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use tempest_core::{
     arch::{check::freeze_ratchet, config::CooldownFile, gardener::*},
     config::{AppConfig, PathResolver, Paths},
@@ -133,19 +138,58 @@ fn git(r: &Path, args: &[&str]) -> String {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
-fn fixture(root: &Path) {
-    for dir in [".tempest", "a", "b"] {
-        fs::create_dir_all(root.join(dir)).unwrap();
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let kind = match entry.file_type() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            kind => kind.unwrap(),
+        };
+        let target = dst.join(entry.file_name());
+        if kind.is_symlink() {
+            if let Ok(link) = fs::read_link(entry.path()) {
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(link, &target);
+            }
+        } else if kind.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            match fs::copy(entry.path(), target) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                copied => {
+                    copied.unwrap();
+                }
+            }
+        }
     }
-    git(root, &["init", "-q", "-b", "main"]);
-    fs::write(root.join(".tempest/architecture.toml"),"version=1\nverify_cmd='test ! -e FAIL'\n[[modules]]\nname='a'\npaths=['a/**']\nentrypoints=['a/index.ts']\nallow_deps=['b']\n[[modules]]\nname='b'\npaths=['b/**']\nentrypoints=['b/index.ts']\n").unwrap();
-    fs::write(root.join("a/index.ts"), script::GOOD.replace("b/index", "b/private")).unwrap();
-    fs::write(root.join("a/read.test.ts"), "test('zero',()=>expect(0).toBe(0));").unwrap();
-    fs::write(root.join("b/index.ts"), "export {v} from './private';").unwrap();
-    fs::write(root.join("b/private.ts"), "export const v=0;").unwrap();
-    freeze_ratchet(root, None).unwrap();
-    git(root, &["add", "."]);
-    git(root, &["commit", "-qm", "baseline"]);
+}
+
+fn fixture(root: &Path) {
+    static TEMPLATE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let src = TEMPLATE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let r = dir.path();
+            for sub in [".tempest", "a", "b"] {
+                fs::create_dir_all(r.join(sub)).unwrap();
+            }
+            git(r, &["init", "-q", "-b", "main"]);
+            for (k, v) in [("gc.auto", "0"), ("maintenance.auto", "false"), ("core.fsmonitor", "false")] {
+                git(r, &["config", k, v]);
+            }
+            fs::write(r.join(".tempest/architecture.toml"),"version=1\nverify_cmd='test ! -e FAIL'\n[[modules]]\nname='a'\npaths=['a/**']\nentrypoints=['a/index.ts']\nallow_deps=['b']\n[[modules]]\nname='b'\npaths=['b/**']\nentrypoints=['b/index.ts']\n").unwrap();
+            fs::write(r.join("a/index.ts"), script::GOOD.replace("b/index", "b/private")).unwrap();
+            fs::write(r.join("a/read.test.ts"), "test('zero',()=>expect(0).toBe(0));").unwrap();
+            fs::write(r.join("b/index.ts"), "export {v} from './private';").unwrap();
+            fs::write(r.join("b/private.ts"), "export const v=0;").unwrap();
+            freeze_ratchet(r, None).unwrap();
+            git(r, &["add", "."]);
+            git(r, &["commit", "-qm", "baseline"]);
+            dir
+        })
+        .path();
+    copy_dir_all(src, root);
 }
 fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, corrections: usize) {
     let tmp = tempfile::tempdir().unwrap();
@@ -313,21 +357,29 @@ fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, c
     );
 }
 #[test]
-fn narrow_fix_must_repass_every_gate_before_round_two() {
-    for (mode, gate) in [
-        ("restored", 2),
-        ("assertion", 1),
-        ("size", 1),
-        ("verify", 4),
-        ("complexity", 3),
-        ("round two fix", 5),
-    ] {
-        scenario(mode, "discarded", Some(gate), 1, 0);
-    }
+fn narrow_fix_must_repass_gate_2_restored() {
+    scenario("restored", "discarded", Some(2), 1, 0);
 }
 #[test]
-fn one_correction_and_two_successful_vendors_are_required() {
+fn narrow_fix_must_repass_gate_1_assertion_and_size() {
+    scenario("assertion", "discarded", Some(1), 1, 0);
+    scenario("size", "discarded", Some(1), 1, 0);
+}
+#[test]
+fn narrow_fix_must_repass_gate_3_and_4_complexity_and_verify() {
+    scenario("verify", "discarded", Some(4), 1, 0);
+    scenario("complexity", "discarded", Some(3), 1, 0);
+}
+#[test]
+fn narrow_fix_must_repass_gate_5_round_two() {
+    scenario("round two fix", "discarded", Some(5), 1, 0);
+}
+#[test]
+fn one_correction_retry_survives() {
     scenario("retry", "survived", None, 0, 1);
+}
+#[test]
+fn exhausted_correction_and_two_successful_vendors_are_required() {
     scenario("exhausted", "discarded", Some(2), 0, 1);
     scenario("same binary", "discarded", None, 0, 0);
     scenario("one vendor", "discarded", None, 0, 0);
@@ -352,7 +404,12 @@ fn preview_and_worktree_cap_never_invoke_an_agent() {
     fixture(&root);
     let paths = Paths::new(t.path().join("state"));
     let resolver = PathResolver::default();
-    let config = AppConfig::default();
+    // Two reviewers, whether or not this machine has their agents installed.
+    let config = AppConfig {
+        claude_path: Some("/usr/bin/true".into()),
+        codex_path: Some("/usr/bin/false".into()),
+        ..Default::default()
+    };
     let runner = Runner { mode: "", calls: Default::default() };
     let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
     let mut opt = GardenOptions {
@@ -380,6 +437,7 @@ fn preview_and_worktree_cap_never_invoke_an_agent() {
     opt.dry_run = false;
     let ordinary = garden(&root, &opt, &paths, &ctx).unwrap();
     assert_eq!(ordinary.len(), 1, "unrelated arch/ branches consumed slots");
+    assert_eq!(ordinary[0].status, "survived", "{}", ordinary[0].detail);
     for n in 1..=2 {
         git(
             &root,
@@ -477,8 +535,11 @@ fn one_candidate_can_be_chosen_or_dismissed_from_the_queue() {
     assert!(runner.calls.lock().unwrap().is_empty());
 }
 #[test]
-fn owner_can_apply_or_dismiss_only_reviewed_survivors() {
+fn owner_can_apply_reviewed_survivor() {
     scenario("apply", "survived", None, 1, 0);
+}
+#[test]
+fn owner_can_dismiss_reviewed_survivor() {
     scenario("dismiss", "survived", None, 1, 0);
 }
 
@@ -672,8 +733,7 @@ fn a_policy_not_yet_at_trunk_gives_no_queue() {
     assert!(tempest_core::arch::workbench::candidates(&repo, &paths).unwrap().is_some());
 }
 
-#[test]
-fn triage_uses_json_schema_retries_prose_and_handles_nulls() {
+fn run_triage_json_schema_case(mode: &'static str) {
     struct TriageRunner {
         mode: &'static str,
         seen: Mutex<Vec<Vec<String>>>,
@@ -804,46 +864,54 @@ fn triage_uses_json_schema_retries_prose_and_handles_nulls() {
         }
     }
 
-    for mode in [
-        "structured",
-        "flag_fallback",
-        "effort_fallback_keeps_tools",
-        "incomplete_retry",
-        "missing_found_retry",
-        "prose_retry",
-        "structured_retry_err",
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        fixture(&repo);
-        let options = GardenOptions {
-            runs_dir: tmp.path().join("runs"),
-            worktrees_dir: tmp.path().join("worktrees"),
-            max_candidates: 1,
-            dry_run: false,
-            html_out: None,
-            prepare_cmd: None,
-        };
-        let paths = Paths::new(tmp.path().join("state"));
-        let config = AppConfig {
-            claude_path: Some("/usr/bin/true".into()),
-            codex_path: Some("/usr/bin/false".into()),
-            ..Default::default()
-        };
-        let runner = TriageRunner { mode, seen: Default::default() };
-        let resolver = PathResolver::default();
-        let ctx =
-            AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
-        let reports = garden(&repo, &options, &paths, &ctx).unwrap();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].status, "survived", "{mode}: {}", reports[0].detail);
-        let seen = runner.seen.lock().unwrap();
-        match mode {
-            "structured" => assert_eq!(seen.len(), 1),
-            "effort_fallback_keeps_tools" => assert_eq!(seen.len(), 6, "{mode}: {seen:?}"),
-            _ => assert_eq!(seen.len(), 2, "{mode}: {seen:?}"),
-        }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fixture(&repo);
+    let options = GardenOptions {
+        runs_dir: tmp.path().join("runs"),
+        worktrees_dir: tmp.path().join("worktrees"),
+        max_candidates: 1,
+        dry_run: false,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    let paths = Paths::new(tmp.path().join("state"));
+    let config = AppConfig {
+        claude_path: Some("/usr/bin/true".into()),
+        codex_path: Some("/usr/bin/false".into()),
+        ..Default::default()
+    };
+    let runner = TriageRunner { mode, seen: Default::default() };
+    let resolver = PathResolver::default();
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let reports = garden(&repo, &options, &paths, &ctx).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].status, "survived", "{mode}: {}", reports[0].detail);
+    let seen = runner.seen.lock().unwrap();
+    match mode {
+        "structured" => assert_eq!(seen.len(), 1),
+        "effort_fallback_keeps_tools" => assert_eq!(seen.len(), 6, "{mode}: {seen:?}"),
+        _ => assert_eq!(seen.len(), 2, "{mode}: {seen:?}"),
     }
+}
+
+#[test]
+fn triage_json_schema_structured_and_flag_fallback() {
+    run_triage_json_schema_case("structured");
+    run_triage_json_schema_case("flag_fallback");
+}
+
+#[test]
+fn triage_json_schema_effort_fallback_and_incomplete_retry() {
+    run_triage_json_schema_case("effort_fallback_keeps_tools");
+    run_triage_json_schema_case("incomplete_retry");
+}
+
+#[test]
+fn triage_json_schema_missing_found_prose_and_structured_retry_err() {
+    run_triage_json_schema_case("missing_found_retry");
+    run_triage_json_schema_case("prose_retry");
+    run_triage_json_schema_case("structured_retry_err");
 }
 
 #[test]

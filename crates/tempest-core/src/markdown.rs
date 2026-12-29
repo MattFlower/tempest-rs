@@ -347,102 +347,80 @@ pub fn is_same_document_url(actual: &str, expected: &str) -> bool {
 
 /// Strip 7-bit ESC and 8-bit C1 terminal escape sequences and control
 /// characters from `text`, normalizing CR/CRLF to LF while preserving
-/// intentional newlines and tabs.
+/// intentional newlines and tabs. CAN (`\x18`) and SUB (`\x1a`) end a sequence,
+/// as in a terminal, and what follows them stays.
 pub fn sanitize_terminal_text(text: &str) -> String {
+    sanitize_with(text, sanitize_next)
+}
+
+/// What is left of `text` once `next` has gone over it (see [`sanitize_next`]).
+pub(crate) fn sanitize_with(text: &str, next: fn(&str) -> (usize, Option<char>)) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            // 8-bit C1 CSI (U+009B).
-            '\u{009b}' => {
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST, or ESC \.
-            '\u{009d}' => {
-                while let Some(c) = chars.next() {
-                    if matches!(c, '\x07' | '\u{009c}') {
-                        break;
-                    }
-                    if c == '\x1b' {
-                        if chars.peek() == Some(&'\\') {
-                            chars.next();
-                        }
-                        break;
-                    }
-                }
-            }
-            // 8-bit C1 DCS, SOS, PM, APC: ended by ST.
-            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
-                while let Some(c) = chars.next() {
-                    if c == '\u{009c}' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            '\x1b' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if matches!(c, '\x07' | '\u{009c}') {
-                            break;
-                        }
-                        if c == '\x1b' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{009c}' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('(' | ')' | '#' | '%' | '*' | '+' | '-' | '.' | '/') => {
-                    chars.next();
-                    chars.next();
-                }
-                Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
-                    chars.next();
-                }
-                _ => {}
-            },
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push('\n');
-            }
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (len, kept) = next(rest);
+        out.extend(kept);
+        rest = &rest[len..];
     }
     out
+}
+
+/// What [`sanitize_terminal_text`] makes of the start of `text`: how long the
+/// character or escape sequence there is, and the character it leaves of it.
+pub(crate) fn sanitize_next(text: &str) -> (usize, Option<char>) {
+    let mut chars = text.chars();
+    // What follows the ESC, or would in the 7-bit form.
+    let kind = match chars.next() {
+        Some('\x1b') => {
+            let c = chars.clone().next().filter(|c| (' '..='~').contains(c));
+            c.and_then(|_| chars.next())
+        }
+        Some('\u{90}') => Some('P'),
+        Some('\u{98}') => Some('X'),
+        Some('\u{9b}') => Some('['),
+        Some('\u{9d}') => Some(']'),
+        Some('\u{9e}') => Some('^'),
+        Some('\u{9f}') => Some('_'),
+        Some('\r') => return (if chars.as_str().starts_with('\n') { 2 } else { 1 }, Some('\n')),
+        c => {
+            let kept = c.filter(|c| matches!(c, '\n' | '\t') || !c.is_control());
+            return (c.map_or(0, char::len_utf8), kept);
+        }
+    };
+    match kind {
+        // CSI: up to a final byte, or CAN / SUB.
+        Some('[') => {
+            chars.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+        }
+        // OSC: up to BEL, ST (ESC \ or U+009C), any other ESC, or CAN / SUB.
+        Some(']') => {
+            let end = chars.find(|c| matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a' | '\x1b'));
+            if end == Some('\x1b') && chars.as_str().starts_with('\\') {
+                chars.next();
+            }
+        }
+        // DCS, SOS, PM, APC: up to ST, or CAN / SUB.
+        Some('P' | 'X' | '^' | '_') => {
+            while let Some(c) = chars.next() {
+                if matches!(c, '\u{9c}' | '\x18' | '\x1a') {
+                    break;
+                }
+                if c == '\x1b' && chars.as_str().starts_with('\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        // Character sets and the like: any number of these, then one that ends
+        // it (`ESC ( B`, `ESC $ ( D`, `ESC SP G`).
+        Some(' '..='/') => {
+            let end = chars.as_str().trim_start_matches(|c| (' '..='/').contains(&c));
+            chars = end.strip_prefix(|c| ('0'..='~').contains(&c)).unwrap_or(end).chars();
+        }
+        // Any other is the ESC and that one character, if it can be in one.
+        _ => {}
+    }
+    (text.len() - chars.as_str().len(), None)
 }
 
 fn cap_chars(text: &str, max_chars: usize) -> String {
@@ -1398,6 +1376,22 @@ mod tests {
         );
         assert_eq!(selection_summary("/repo/docs/PLAN.md", &sel), "PLAN.md:42 · “const x = 1;”");
         assert_eq!(selection_summary("README.md", &no_line), "README.md · “plain”");
+    }
+
+    #[test]
+    fn sanitizing_ends_at_a_cancelled_sequence_and_takes_short_ones_whole() {
+        for start in [
+            "\x1b[3", "\x1b]0;", "\x1bP", "\x1bX", "\x1b^", "\x1b_", "\u{9b}3", "\u{9d}0;",
+            "\u{90}", "\u{98}", "\u{9e}", "\u{9f}",
+        ] {
+            for cancel in ["\x18", "\x1a"] {
+                let text = format!("checkout: {start}1{cancel}disk full");
+                assert_eq!(sanitize_terminal_text(&text), "checkout: disk full", "{text:?}");
+                let text = format!("safe{start}1{cancel}\x1b[201~rm");
+                assert_eq!(sanitize_terminal_text(&text), "saferm", "{text:?}");
+            }
+        }
+        assert_eq!(sanitize_terminal_text("check\x1bnout\x1b(B \x1b7failed"), "checkout failed");
     }
 
     #[test]

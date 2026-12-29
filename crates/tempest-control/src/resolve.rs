@@ -152,6 +152,7 @@ mod tests {
             name: name.into(),
             is_expanded: true,
             vcs_type: VcsType::Git,
+            is_colocated: false,
         };
         vec![repo("r1", "api"), repo("r2", "web")]
     }

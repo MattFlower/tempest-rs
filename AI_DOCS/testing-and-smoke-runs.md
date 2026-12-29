@@ -39,6 +39,11 @@ machine. What has made it unreliable, and what to do instead:
   `Scratch` closes its windows when dropped (`ClosesWindows`); a test that
   makes its own window with `add_window_view` and starts terminals in it
   holds a `ClosesWindows` too (see `terminal_view.rs`).
+- **A test of what only newer herdr-cores do** starts with
+  `tempest_hc::skipped_for_old_hc([0, 1, 22])` and returns if that is true:
+  the test is skipped with an older `hc`, as all of these are without one.
+  Skipped tests count as passed, so before relying on a run, see that
+  `hc --version` is at least the newest version any test asks for.
 - **A herdr-core of a test's own is a `tempest_hc::ScratchCore`**:
   `ScratchCore::start` for one the test starts, `ScratchCore::watch` for
   one started some other way. It stops the core when dropped, also when

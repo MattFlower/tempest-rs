@@ -15,7 +15,7 @@ use tempest_core::config::Paths;
 use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
-use crate::args::{self, Command, Launch, ReviewStatsAction};
+use crate::args::{self, Command, Launch, ReviewSecondOpinionAction, ReviewStatsAction};
 use crate::browser::{
     BrowserClient, console_to_safe_json, eval_to_safe_json, format_console_quoted,
     format_eval_quoted, format_snapshot_quoted, quote_page_title, screenshot_metadata_json,
@@ -54,9 +54,14 @@ impl Io<'_> {
 
     fn json(&mut self, value: &impl Serialize) {
         let text = serde_json::to_value(value)
-            .and_then(|value| serde_json::to_string_pretty(&old_names::add(value)))
-            .unwrap_or_else(|_| "null".to_owned());
+            .map_or_else(|_| "null".to_owned(), |value| terminal_json(&old_names::add(value)));
         let _ = writeln!(self.out, "{text}");
+    }
+
+    /// Say on standard error what went wrong.
+    fn error(&mut self, error: &ControlError) {
+        let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+        let _ = writeln!(self.err, "Error: {safe}");
     }
 
     /// Print a result as JSON or as text.
@@ -113,6 +118,7 @@ fn launch_params(
         model: launch.model.clone(),
         effort: launch.effort.clone(),
         plan_mode: launch.plan_mode,
+        omlx: launch.omlx,
         permission_mode: None,
         label: launch.label.clone(),
         focus: launch.focus,
@@ -192,6 +198,7 @@ fn execute(
                 model: agent.model,
                 effort: agent.effort,
                 plan_mode: agent.plan_mode,
+                omlx: agent.omlx,
                 label: agent.label,
                 focus: agent.focus,
                 notify_on_complete: agent.notify_on_complete,
@@ -199,7 +206,14 @@ fn execute(
                 no_header: agent.no_header,
                 place,
             })?;
-            io.show(json, &created, format::created_worktree(&created));
+            io.show(json, &created.to_json(), format::created_worktree(&created));
+            if let Some(failure) = created.launch_failure() {
+                // As JSON, the result is the error too.
+                if !json {
+                    io.error(&failure);
+                }
+                return Ok(failure.exit_code);
+            }
         }
         Command::AgentLaunch { worktree, launch } => {
             let params = launch_params(&launch, worktree, io)?;
@@ -496,24 +510,109 @@ fn execute(
                 }
             }
         }
-        Command::Review { base, worktree, request, request_file, agents, all } => {
-            if schedule_env.on_host {
-                return Err(ControlError::bad_request(
-                    "Change review is not available on SSH hosts yet.",
-                ));
-            }
+        Command::Review { base, worktree, request, request_file, agents, backend, all, full } => {
             let request = read_prompt_source(&request, request_file.as_deref(), io)?;
+            let machine = std::env::var(tempest_core::agents::HOST_MACHINE_ENV).ok();
+            let machine = machine.as_deref().map(str::trim).filter(|_| schedule_env.on_host);
+            let named = worktree.as_deref().unwrap_or(schedule_env.cwd);
             let ask = review::Ask {
-                worktree: std::path::PathBuf::from(worktree.as_deref().unwrap_or(schedule_env.cwd)),
+                worktree: std::path::PathBuf::from(review::worktree_here(named, machine)?),
                 base,
                 request,
                 agents,
                 id: None,
                 source: tempest_core::review_stats::ReviewSource::Cli,
+                full,
+                backend,
             };
-            let report = review::run(schedule_env.paths, &ask)
-                .map_err(|message| ControlError::new(422, "review_failed", message))?;
+            let ran = if schedule_env.on_host {
+                review::run_on_host(schedule_env.paths, &review::HostKeys::kept(), &ask)
+            } else {
+                review::run(schedule_env.paths, &ask)
+            };
+            let report = ran.map_err(|message| ControlError::new(422, "review_failed", message))?;
             show_review(io, json, &report, all);
+        }
+        Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model } => {
+            let mut config = tempest_core::config::AppConfig::load(schedule_env.paths);
+            let mut changed = false;
+            if let Some(new_backend) = backend {
+                config.set_change_review_backend(new_backend);
+                changed = true;
+            }
+            if clear_endpoint || endpoint.is_some() || clear_model || model.is_some() {
+                let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
+                if clear_endpoint {
+                    local.endpoint = None;
+                    config.change_review_local_omlx_endpoint_invalid = false;
+                } else if let Some(raw_ep) = endpoint {
+                    let Some(normalized) =
+                        tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
+                    else {
+                        return Err(ControlError::new(
+                            400,
+                            "invalid_endpoint",
+                            "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
+                        ));
+                    };
+                    local.endpoint = Some(normalized);
+                    config.change_review_local_omlx_endpoint_invalid = false;
+                }
+                if clear_model {
+                    local.model = None;
+                } else if let Some(raw_model) = model {
+                    let trimmed = raw_model.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with('-')
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(ControlError::new(
+                            400,
+                            "invalid_model",
+                            format!("'{raw_model}' is not a valid oMLX model ID."),
+                        ));
+                    }
+                    local.model = Some(trimmed.to_owned());
+                }
+                config.change_review_local_omlx = local.normalized();
+                changed = true;
+            }
+            if changed {
+                config
+                    .save(schedule_env.paths)
+                    .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?;
+            }
+            let active = config.change_review_backend();
+            let endpoint_invalid = config.change_review_local_omlx_endpoint_invalid();
+            let resolved_endpoint =
+                (!endpoint_invalid).then(|| config.change_review_local_omlx_endpoint());
+            let resolved_model = config.change_review_local_omlx_model();
+            let payload = json!({
+                "ok": true,
+                "backend": active.key(),
+                "label": active.label(),
+                "localOmlx": {
+                    "endpoint": resolved_endpoint,
+                    "endpointInvalid": endpoint_invalid,
+                    "model": resolved_model,
+                },
+                "updated": changed,
+            });
+            let endpoint_line = match resolved_endpoint.as_deref() {
+                Some(ep) => ep.to_owned(),
+                None => format!(
+                    "(invalid in config.json; fix with --endpoint or --clear-endpoint — default {})",
+                    tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
+                ),
+            };
+            let text = format!(
+                "Change Review backend: {} ({})\nLocal oMLX endpoint: {}\nLocal oMLX model: {}",
+                active.label(),
+                active.key(),
+                endpoint_line,
+                resolved_model,
+            );
+            io.show(json, &payload, text);
         }
         Command::ReviewShow { id, all } => {
             let report = change_review::load_report(schedule_env.paths, &id)
@@ -523,6 +622,7 @@ fn execute(
         Command::ReviewFollowUp { id, finding, action, reference } => {
             let done = review::follow_up(
                 schedule_env.paths,
+                schedule_env.on_host,
                 &id,
                 &finding,
                 action.as_deref(),
@@ -594,6 +694,43 @@ fn execute(
                         "Cleared local review statistics.".to_owned()
                     } else {
                         "No local review statistics to clear.".to_owned()
+                    };
+                    io.show(json, &json!({ "ok": true, "cleared": cleared }), text);
+                }
+            }
+        }
+        Command::ReviewSecondOpinion { action } => {
+            let config = tempest_core::config::AppConfig::load(schedule_env.paths);
+            let enabled = config.change_review_second_opinion_enabled();
+            let log_path = schedule_env.paths.change_review_second_opinion_file();
+            match action {
+                ReviewSecondOpinionAction::Status => {
+                    let info = change_review::second_opinion::status(&log_path, enabled);
+                    let text = format!(
+                        "Change Review second opinion (shadow trial): {}\nModel: {} (effort: {})\nLog: {}\nRecords: {} review(s), {} owner decision(s)\nSize: {} bytes",
+                        if info.enabled { "enabled (opt-in)" } else { "disabled (opt-in)" },
+                        info.model,
+                        info.effort,
+                        info.log_path,
+                        info.review_records,
+                        info.owner_decision_records,
+                        info.size_bytes,
+                    );
+                    io.show(json, &json!({ "ok": true, "status": info }), text);
+                }
+                ReviewSecondOpinionAction::Summary => {
+                    let info = change_review::second_opinion::status(&log_path, enabled);
+                    let summary = change_review::second_opinion::summarize(&log_path);
+                    let text = change_review::second_opinion::format_summary(&info, &summary);
+                    io.show(json, &json!({ "ok": true, "status": info, "summary": summary }), text);
+                }
+                ReviewSecondOpinionAction::Clear => {
+                    let cleared = change_review::second_opinion::clear(&log_path)
+                        .map_err(|message| ControlError::new(500, "clear_failed", message))?;
+                    let text = if cleared {
+                        "Cleared local Change Review second-opinion shadow metrics.".to_owned()
+                    } else {
+                        "No local Change Review second-opinion shadow metrics to clear.".to_owned()
                     };
                     io.show(json, &json!({ "ok": true, "cleared": cleared }), text);
                 }
@@ -1458,19 +1595,31 @@ pub fn run_with_all(
         Ok(code) => code as i32,
         Err(error) => {
             if json {
-                io.json(&json!({
-                    "ok": false,
-                    "code": error.code,
-                    "error": error.message,
-                    "exitCode": error.exit_code,
-                }));
+                io.json(&error.to_json());
             } else {
-                let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
-                let _ = writeln!(io.err, "Error: {safe}");
+                io.error(&error);
             }
             error.exit_code as i32
         }
     }
+}
+
+/// `value` as indented JSON that is safe to print to a terminal. JSON itself
+/// escapes control characters only up to U+001F, and some terminals take
+/// U+009B for the start of an escape sequence, so U+007F to U+009F are
+/// escaped too. They can only be inside strings: whoever reads the JSON gets
+/// the same text.
+pub fn terminal_json(value: &Value) -> String {
+    let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_owned());
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}') {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Run one command and return the process's exit code. `connect` reaches
@@ -1519,34 +1668,89 @@ mod tests {
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
+    #[test]
+    fn json_output_has_no_raw_control_characters() {
+        let text: String = ('\0'..='\u{a0}').chain("\\ é 日本 🎉".chars()).collect();
+        let value = json!({ "text": text, "key\u{9b}31m": [text] });
+        let mut out = Vec::new();
+        let mut io = Io { out: &mut out, err: &mut Vec::new(), stdin: &mut &b""[..] };
+        io.json(&value);
+        let printed = String::from_utf8(out).unwrap();
+        assert!(!printed.contains(|c: char| c.is_control() && c != '\n'), "{printed:?}");
+        assert!(printed.contains(r"\u007f\u0080") && printed.contains(r"\u009b"), "{printed}");
+        assert!(printed.contains("\u{a0}") && printed.contains("é 日本 🎉"), "{printed}");
+        assert_eq!(serde_json::from_str::<Value>(&printed).unwrap(), value);
+    }
+
     /// A repository whose branch changes one line, a scratch data folder
     /// whose settings name a stand-in `claude` that reports `findings`,
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    fn review_scratch_template() -> &'static std::path::Path {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let repo = dir.path();
+                std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
+                let ok = std::process::Command::new("sh")
+                    .args([
+                        "-c",
+                        "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git config core.excludesFile /dev/null && git add -A && git commit -q -m base && git checkout -q -b work",
+                    ])
+                    .current_dir(repo)
+                    .env_remove("GIT_CONFIG")
+                    .env_remove("GIT_CONFIG_PARAMETERS")
+                    .envs([
+                        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ("GIT_CONFIG_COUNT", "0"),
+                        ("GIT_AUTHOR_NAME", "t"),
+                        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+                        ("GIT_COMMITTER_NAME", "t"),
+                        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "init review scratch template");
+                std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+                dir
+            })
+            .path()
+    }
+
     /// and what `tempest <line>` printed there.
     fn review_in_scratch(findings: Value, line: &str) -> (i32, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
-        let git = |script: &str| {
-            let ok = std::process::Command::new("sh")
-                .args(["-c", script])
-                .current_dir(&repo)
-                .envs([
-                    ("GIT_AUTHOR_NAME", "t"),
-                    ("GIT_AUTHOR_EMAIL", "t@example.com"),
-                    ("GIT_COMMITTER_NAME", "t"),
-                    ("GIT_COMMITTER_EMAIL", "t@example.com"),
-                ])
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{script}");
-        };
-        git(
-            "git init -q -b main && git add -A && git commit -q -m base && git checkout -q -b work",
-        );
-        std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+        copy_dir_all(review_scratch_template(), &repo);
 
         let reply = dir.path().join("reply.json");
         let review = json!({ "summary": "Read it.", "findings": findings });
@@ -1779,9 +1983,17 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("no branch or commit named nope"), "{err}");
 
-        let (code, _, err) = review_in_scratch(json!([]), "host review");
-        assert_eq!(code, 1);
-        assert!(err.contains("SSH hosts"), "{err}");
+        // On an SSH host it is run there, in the same way.
+        let (code, out, err) = review_in_scratch(json!([]), "host review --agent claude");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("No findings. Nothing here needs fixing"), "{out}");
+
+        // A folder on another machine is not taken for one here.
+        for line in ["review --worktree ssh://box/w", "host review --worktree ssh://other/w"] {
+            let (code, _, err) = review_in_scratch(json!([]), line);
+            assert_eq!(code, 1);
+            assert!(err.contains("the machine its worktree is on"), "{err}");
+        }
 
         let (code, _, err) = review_in_scratch(json!([]), "review show cr-none");
         assert_eq!(code, 1);
@@ -1861,6 +2073,203 @@ mod tests {
         let cleared: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(cleared["cleared"], json!(true));
         assert!(!paths.review_telemetry_file().exists());
+    }
+
+    #[test]
+    fn review_second_opinion_cli_reports_status_summary_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = tempest_core::config::Paths::new(dir.path());
+        let mut config = tempest_core::config::AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+        config.save(&paths).unwrap();
+
+        let review_event = change_review::second_opinion::SecondOpinionEvent::Review(
+            change_review::second_opinion::SecondOpinionReviewRecord {
+                schema_version: change_review::second_opinion::SCHEMA_VERSION,
+                review_id: "cr-1".to_owned(),
+                ts_ms: 1_000,
+                agent: "codex".to_owned(),
+                model: change_review::second_opinion::SECOND_OPINION_MODEL.to_owned(),
+                effort: change_review::second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+                eligible_count: 1,
+                batches_attempted: 1,
+                batches_failed: 0,
+                elapsed_ms: 420,
+                status: change_review::second_opinion::ReviewOutcome::Completed,
+                failure_kind: None,
+                candidates: vec![change_review::second_opinion::CandidateRecord {
+                    finding_id: "F2".to_owned(),
+                    status: change_review::second_opinion::CandidateStatus::Answered,
+                    holds: Some(change_review::second_opinion::HoldsVerdict::Yes),
+                    cause: Some(change_review::second_opinion::CauseVerdict::NewPath),
+                    intent: Some(change_review::second_opinion::IntentVerdict::None),
+                    raw_tier: Some(change_review::second_opinion::RawTier::Ask),
+                    proposed_action: Some(change_review::second_opinion::ProposedAction::WouldAsk),
+                    failure_kind: None,
+                    elapsed_ms: 420,
+                }],
+            },
+        );
+        let empty_event = change_review::second_opinion::SecondOpinionEvent::Review(
+            change_review::second_opinion::SecondOpinionReviewRecord {
+                schema_version: change_review::second_opinion::SCHEMA_VERSION,
+                review_id: "cr-2".to_owned(),
+                ts_ms: 2_000,
+                agent: "codex".to_owned(),
+                model: change_review::second_opinion::SECOND_OPINION_MODEL.to_owned(),
+                effort: change_review::second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+                eligible_count: 0,
+                batches_attempted: 0,
+                batches_failed: 0,
+                elapsed_ms: 0,
+                status: change_review::second_opinion::ReviewOutcome::Empty,
+                failure_kind: None,
+                candidates: Vec::new(),
+            },
+        );
+        let owner_event = change_review::second_opinion::SecondOpinionEvent::OwnerDecision(
+            change_review::second_opinion::SecondOpinionOwnerDecisionRecord {
+                schema_version: change_review::second_opinion::SCHEMA_VERSION,
+                review_id: "cr-1".to_owned(),
+                finding_id: "F2".to_owned(),
+                action: change_review::second_opinion::OwnerAction::Ticket,
+                ts_ms: 3_000,
+            },
+        );
+        let log_path = paths.change_review_second_opinion_file();
+        change_review::second_opinion::append_event_to(&log_path, &review_event).unwrap();
+        change_review::second_opinion::append_event_to(&log_path, &empty_event).unwrap();
+        change_review::second_opinion::append_event_to(&log_path, &owner_event).unwrap();
+
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        let (code, out, err) = run_cli("review second-opinion status --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["status"]["enabled"], json!(true));
+        assert_eq!(val["status"]["model"], json!("gpt-6.1-terra"));
+        assert_eq!(val["status"]["effort"], json!("medium"));
+        assert_eq!(val["status"]["reviewRecords"], json!(2));
+        assert_eq!(val["status"]["ownerDecisionRecords"], json!(1));
+
+        let (code, out, err) = run_cli("review second-opinion --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["summary"]["reviewsTotal"], json!(2));
+        assert_eq!(val["summary"]["emptyReviews"], json!(1));
+        assert_eq!(val["summary"]["wouldAskTotal"], json!(1));
+        assert_eq!(val["summary"]["ownerDecisionsMatched"], json!(1));
+
+        let (code, out, err) = run_cli("review second-opinion");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("gpt-6.1-terra (effort: medium)"), "{out}");
+        assert!(out.contains("1 empty"), "{out}");
+        assert!(out.contains("1 would ask"), "{out}");
+
+        let (code, out, err) = run_cli("review second-opinion clear --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let cleared: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cleared["cleared"], json!(true));
+        assert!(!paths.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn review_backend_cli_toggles_persists_and_rejects_non_loopback_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = tempest_core::config::Paths::new(dir.path());
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        // Defaults to Paid.
+        let (code, out, err) = run_cli("review backend --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("paid"));
+        assert_eq!(
+            val["localOmlx"]["endpoint"],
+            json!(tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT)
+        );
+        assert_eq!(
+            val["localOmlx"]["model"],
+            json!(tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_MODEL)
+        );
+
+        // Switch to Local oMLX with custom loopback endpoint and model.
+        let (code, out, err) = run_cli(
+            "review backend local-omlx --endpoint http://127.0.0.1:9090 --model Qwen4-35B-A3B-8bit --json",
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("localOmlx"));
+        assert_eq!(val["updated"], json!(true));
+        let persisted = tempest_core::config::AppConfig::load(&paths);
+        assert_eq!(
+            persisted.change_review_backend(),
+            tempest_core::config::ChangeReviewBackend::LocalOmlx
+        );
+        assert_eq!(persisted.change_review_local_omlx_endpoint(), "http://127.0.0.1:9090");
+        assert_eq!(persisted.change_review_local_omlx_model(), "Qwen4-35B-A3B-8bit");
+
+        // Non-loopback endpoints and credentialed URLs are rejected without echoing secrets.
+        let (code, _, _) = run_cli("review backend --endpoint https://evil.example:8989");
+        assert_ne!(code, 0);
+        let (code, out, err) =
+            run_cli("review backend --endpoint http://alice:secret-pass-42@127.0.0.1:8989");
+        assert_ne!(code, 0);
+        assert!(!out.contains("secret-pass-42") && !err.contains("secret-pass-42"), "{err}");
+        assert!(!out.contains("alice") && !err.contains("alice"), "{err}");
+
+        // Switch back to Paid and reset endpoint/model overrides.
+        let (code, out, err) = run_cli("review backend paid --clear-endpoint --clear-model --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("paid"));
+        let reverted = tempest_core::config::AppConfig::load(&paths);
+        assert_eq!(
+            reverted.change_review_backend(),
+            tempest_core::config::ChangeReviewBackend::Paid
+        );
+        assert_eq!(
+            reverted.change_review_local_omlx_endpoint(),
+            tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
+        );
     }
 
     #[test]

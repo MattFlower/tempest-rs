@@ -4,6 +4,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+pub use crate::redact::{page_without_secrets, percent_decode, without_secrets_in_output};
+
 static SCHEME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://").unwrap());
 static BARE_SCHEME: LazyLock<Regex> =
@@ -88,31 +90,6 @@ pub fn repo_name_from_url(url: &str) -> String {
     } else {
         name.to_owned()
     }
-}
-
-/// Text with its `%XX` escapes turned back into the bytes they stand
-/// for. A `%` that begins no escape is kept.
-pub fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let escaped = (bytes[at] == b'%')
-            .then(|| text.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match escaped {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Whether the browser pane will go to an address: web pages and local

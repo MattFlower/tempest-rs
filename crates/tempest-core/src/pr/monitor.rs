@@ -258,6 +258,12 @@ impl DraftManager {
         }
     }
 
+    /// Have `drafts` be the drafts of `worktree_path`.
+    fn restore(&mut self, worktree_path: &str, drafts: Vec<PrDraft>) {
+        self.clear(worktree_path);
+        self.drafts.extend(drafts);
+    }
+
     pub fn clear(&mut self, worktree_path: &str) -> bool {
         let before = self.drafts.len();
         self.drafts.retain(|d| d.worktree_path != worktree_path);
@@ -519,6 +525,33 @@ struct MonitorState {
     last_poll: Option<String>,
 }
 
+/// A monitor of a worktree that was stopped and may be wanted again.
+#[derive(Clone, Debug)]
+pub struct PausedMonitor {
+    state: MonitorState,
+    drafts: Vec<PrDraft>,
+}
+
+impl PausedMonitor {
+    pub fn config(&self) -> &PrMonitorConfig {
+        &self.state.config
+    }
+
+    /// As [`PrMonitorStore::finish_approve_draft`], for a reply that was being
+    /// posted when the monitor was stopped. Returns whether it is one of its.
+    pub fn finish_approve_draft(&mut self, draft_id: &str, result: &Result<(), String>) -> bool {
+        let Some(draft) = self.drafts.iter_mut().find(|draft| draft.id == draft_id) else {
+            return false;
+        };
+        draft.failure_message = result.as_ref().err().cloned();
+        draft.status = match result {
+            Ok(()) => DraftStatus::Sent,
+            Err(_) => DraftStatus::Failed,
+        };
+        true
+    }
+}
+
 /// Pure in-memory orchestrator for all active PR monitors and their drafts.
 #[derive(Clone, Debug, Default)]
 pub struct PrMonitorStore {
@@ -554,6 +587,21 @@ impl PrMonitorStore {
         let removed = self.monitors.remove(worktree_path).is_some();
         self.drafts.clear(worktree_path);
         removed
+    }
+
+    /// What [`Self::resume_monitor`] needs to go on with the monitor of
+    /// `worktree_path` after it was stopped: what it has seen, and its drafts.
+    pub fn paused_monitor(&self, worktree_path: &str) -> Option<PausedMonitor> {
+        let state = self.monitors.get(worktree_path)?.clone();
+        Some(PausedMonitor { state, drafts: self.drafts.get_drafts(worktree_path) })
+    }
+
+    /// Go on with a monitor where it was, in place of the one that
+    /// [`Self::start_monitor`] has just started.
+    pub fn resume_monitor(&mut self, paused: PausedMonitor) {
+        let path = paused.state.config.worktree_path.clone();
+        self.drafts.restore(&path, paused.drafts);
+        self.monitors.insert(path, paused.state);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1201,6 +1249,35 @@ esac
         let parsed: Value = serde_json::from_str(&reply_body).unwrap();
         assert_eq!(parsed["body"], "Added nil guard.");
         assert!(stub.log().contains("repos/owner/repo/pulls/7/comments/101/replies"));
+    }
+
+    #[test]
+    fn a_reply_that_was_being_posted_when_its_monitor_stopped_is_told_how_it_ended() {
+        let post = |result: Result<(), String>| {
+            let mut store = PrMonitorStore::new();
+            let path = "/tmp/wt";
+            store.start_monitor(PrMonitorConfig {
+                worktree_path: path.into(),
+                pr_number: 9,
+                pr_url: "https://github.com/owner/repo/pull/9".into(),
+                owner: "owner".into(),
+                repo: "repo".into(),
+            });
+            let at = "2026-04-01T10:06:30Z".to_owned();
+            let (_, draft, _) = store.receive_draft("wt", make_post_body("PRRC_1"), at).unwrap();
+            store.drafts.approve_draft(&draft.id);
+            let mut paused = store.paused_monitor(path).unwrap();
+            store.stop_monitor(path);
+            assert!(store.finish_approve_draft(&draft.id, result.clone()).is_none());
+            assert!(!paused.finish_approve_draft("another", &result));
+            assert!(paused.finish_approve_draft(&draft.id, &result));
+            store.resume_monitor(paused);
+            store.drafts.get_draft_by_id(&draft.id).unwrap().clone()
+        };
+        assert_eq!(post(Ok(())).status, DraftStatus::Sent);
+        let failed = post(Err("no network".into()));
+        assert_eq!(failed.status, DraftStatus::Failed);
+        assert_eq!(failed.failure_message.as_deref(), Some("no network"));
     }
 
     #[test]

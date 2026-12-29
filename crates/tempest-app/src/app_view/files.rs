@@ -444,7 +444,7 @@ impl AppCore {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.notice = Some(match outcome {
+                this.notice.set(match outcome {
                     Ok(()) => format!("Reverted {}", entry.name),
                     Err(error) => format!("Could not revert {}: {error}", entry.name),
                 });
@@ -662,7 +662,7 @@ impl AppView {
                         }
                     }
                     Err(error) => {
-                        this.notice = Some(format!("Could not delete {}: {error}", entry.name));
+                        this.notice.set(format!("Could not delete {}: {error}", entry.name));
                         cx.notify();
                     }
                 });
@@ -688,7 +688,7 @@ impl AppView {
                 .await;
             if let Err(error) = outcome {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(format!("Could not delete {}: {error}", entry.name));
+                    this.notice.set(format!("Could not delete {}: {error}", entry.name));
                     cx.notify();
                 });
             }

@@ -1,19 +1,23 @@
-//! Whole reviews, with shell scripts standing in for the agents.
+//! Whole reviews, with in-process stand-ins for the agents.
 
+use std::collections::HashMap;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 use super::scope::tests::repository;
 use super::*;
 use crate::config::{AppConfig, PathResolver};
-use crate::pr::understanding::ProcessRunner;
+use crate::pr::understanding::{AgentInvocation, CommandRunner};
 
 struct Agents {
     dir: tempfile::TempDir,
     resolver: PathResolver,
     config: AppConfig,
+    codes: Mutex<HashMap<String, i32>>,
 }
 
 impl Agents {
@@ -24,6 +28,7 @@ impl Agents {
         Agents {
             resolver: PathResolver::with_search_path(search),
             config: AppConfig::default(),
+            codes: Mutex::new(HashMap::new()),
             dir,
         }
     }
@@ -41,23 +46,14 @@ impl Agents {
             self.readings(name, &json!({ "findings": [] }));
             self.harms(name, &json!({ "findings": [] }));
             self.focused(name, &json!({ "findings": [] }));
+            self.standings(name, &json!({ "findings": [] }));
         }
-        let script = format!(
-            "#!/bin/sh\n\
-             prompt=$(cat)\n\
-             case \"$prompt\" in\n\
-             'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
-             'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
-             'You are deciding which review findings'*) printf '%s' \"$prompt\" >> '{root}/{name}.check-prompt'; if [ -f '{root}/{name}.check-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.check-when')\"; then cat '{root}/{name}.check-other'; else cat '{root}/{name}.check'; fi ;;\n\
-             'You are helping order'*) cat '{root}/{name}.harm' ;;\n\
-             'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; if [ -f '{root}/{name}.reading-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.reading-when')\"; then cat '{root}/{name}.reading-other'; else cat '{root}/{name}.reading'; fi ;;\n\
-             *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
-             esac\n\
-             exit {code}\n"
-        );
+        self.codes.lock().unwrap().insert(name.to_owned(), code);
         let path = self.dir.path().join("bin").join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !path.exists() {
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     /// What `name` answers when it is asked to check findings.
@@ -78,6 +74,12 @@ impl Agents {
         let root = self.dir.path().display();
         std::fs::write(format!("{root}/{name}.reading-when"), text).unwrap();
         std::fs::write(format!("{root}/{name}.reading-other"), reply.to_string()).unwrap();
+    }
+
+    /// What `name` answers when it is asked how an earlier review's findings stand.
+    fn standings(&self, name: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.standing"), reply.to_string()).unwrap();
     }
 
     /// What `name` answers when it is asked for the focused pass.
@@ -102,14 +104,101 @@ impl Agents {
         std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
     }
 
+    /// A review of the whole change, whatever was reviewed before.
     fn review(&self, worktree: &Path, request: &ReviewRequest<'_>) -> Result<ReviewReport, String> {
+        self.review_again(worktree, &ReviewRequest { full: true, ..request.clone() })
+    }
+
+    /// A review as it is asked for: a re-review where one has gone before.
+    fn review_again(
+        &self,
+        worktree: &Path,
+        request: &ReviewRequest<'_>,
+    ) -> Result<ReviewReport, String> {
         let context = AgentContext {
             config: &self.config,
             resolver: &self.resolver,
             secrets: None,
-            runner: &ProcessRunner,
+            runner: self,
         };
         run_review(&context, &Paths::new(self.dir.path().join("data")), worktree, request)
+    }
+}
+
+impl CommandRunner for Agents {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        _cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        let name = Path::new(&invocation.command[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "missing agent binary".to_owned())?;
+        let prompt = invocation.stdin.as_deref().unwrap_or("");
+        let root = self.dir.path();
+        let append = |file: &str| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join(file))
+                .unwrap();
+            f.write_all(prompt.as_bytes()).unwrap();
+        };
+        let reply_file = if prompt.starts_with("Two reviewers reviewed") {
+            std::fs::write(root.join(format!("{name}.pairing-prompt")), prompt).unwrap();
+            format!("{name}.pairing")
+        } else if prompt.starts_with("You are doing one focused pass") {
+            std::fs::write(root.join(format!("{name}.focused-prompt")), prompt).unwrap();
+            format!("{name}.focused")
+        } else if prompt.starts_with("You are deciding which review findings") {
+            append(&format!("{name}.check-prompt"));
+            let when_path = root.join(format!("{name}.check-when"));
+            if when_path.is_file()
+                && prompt.contains(&std::fs::read_to_string(&when_path).unwrap_or_default())
+            {
+                format!("{name}.check-other")
+            } else {
+                format!("{name}.check")
+            }
+        } else if prompt.starts_with("You are helping order") {
+            format!("{name}.harm")
+        } else if prompt.starts_with("You are checking whether an edit") {
+            append(&format!("{name}.standing-prompt"));
+            format!("{name}.standing")
+        } else if prompt.starts_with("You are helping decide which review findings") {
+            std::fs::write(root.join(format!("{name}.reading-prompt")), prompt).unwrap();
+            let when_path = root.join(format!("{name}.reading-when"));
+            if when_path.is_file()
+                && prompt.contains(&std::fs::read_to_string(&when_path).unwrap_or_default())
+            {
+                format!("{name}.reading-other")
+            } else {
+                format!("{name}.reading")
+            }
+        } else {
+            std::fs::write(root.join(format!("{name}.prompt")), prompt).unwrap();
+            format!("{name}.review")
+        };
+        let stdout = std::fs::read_to_string(root.join(&reply_file)).map_err(|error| {
+            crate::pr::understanding::format_agent_exit_error(
+                invocation,
+                "",
+                &error.to_string(),
+                Some(1),
+            )
+        })?;
+        let code = self.codes.lock().unwrap().get(name).copied().unwrap_or(0);
+        if code != 0 {
+            return Err(crate::pr::understanding::format_agent_exit_error(
+                invocation,
+                &stdout,
+                "",
+                Some(code),
+            ));
+        }
+        Ok(stdout)
     }
 }
 
@@ -557,6 +646,100 @@ fn one_reviewer_failing_leaves_one_reviewers_review() {
     assert!(report.notes[0].contains("Codex did not finish"), "{:?}", report.notes);
 }
 
+/// Claude is installed on many SSH hosts where it is not signed in.
+#[test]
+fn an_agent_that_could_not_review_is_not_left_to_check() {
+    let agents = Agents::new();
+    agents.install("claude", &json!("Not logged in"), &NO_PAIRS(), 1);
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("codex", &found, &NO_PAIRS(), 0);
+    let holds = json!({ "key": "F1", "holds": "yes", "cause": "change", "intent": "none" });
+    agents.checks("codex", &json!({ "findings": [holds] }));
+    let repo = repository();
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(one.checker.as_deref(), Some("Codex"));
+    assert_eq!(one.findings[0].tier, Tier::Fix);
+    assert_eq!(one.findings[0].check.as_ref().unwrap().holds, Holds::Yes);
+    let said = |report: &ReviewReport| {
+        report.notes.iter().any(|note| {
+            note == "Codex checked the findings, because Claude did not finish its review."
+        })
+    };
+    assert!(said(&one), "{:?}", one.notes);
+
+    // Nor to say how the earlier findings stand.
+    edit_after_review(repo.path());
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let still = json!({ "key": "F1", "standing": "still_present", "why": "It is a word yet." });
+    agents.standings("codex", &json!({ "findings": [still] }));
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    let carried = two.findings[0].carried.as_ref().unwrap();
+    assert_eq!(carried.standing, Standing::StillPresent, "{:?}", two.notes);
+    assert_eq!(two.checker.as_deref(), Some("Codex"));
+    assert!(said(&two), "{:?}", two.notes);
+}
+
+/// Named alone, Codex reviews twice and Claude is first asked to check.
+#[test]
+fn a_checker_that_was_not_a_reviewer_and_does_not_answer_is_replaced() {
+    let mut agents = Agents::new();
+    agents.config.set_review_telemetry_enabled(true);
+    agents.install("claude", &json!("Not logged in"), &NO_PAIRS(), 1);
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    let paired = json!({ "pairs": [{ "a": "A1", "b": "B1" }] });
+    agents.install("codex", &found, &paired, 0);
+    let holds = json!({ "key": "F1", "holds": "yes", "cause": "change", "intent": "none" });
+    agents.checks("codex", &json!({ "findings": [holds] }));
+    let repo = repository();
+    let request = ReviewRequest { reviewers: vec![ReviewAgentKind::Codex], ..Default::default() };
+    let one = agents.review_again(repo.path(), &request).unwrap();
+    let said = "Codex checked the findings, because Claude did not answer.";
+    assert_eq!(one.checker.as_deref(), Some("Codex"));
+    assert_eq!(one.findings[0].check.as_ref().unwrap().holds, Holds::Yes);
+    assert!(one.notes.iter().any(|note| note == said), "{:?}", one.notes);
+    // The attempt that failed is in the statistics, as its time is.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let events = crate::review_stats::read_events(&paths.review_telemetry_file());
+    let ReviewTelemetryEvent::ChangeReviewCompleted(counted) = &events[0] else {
+        panic!("{events:?}");
+    };
+    assert_eq!((counted.check_batches, counted.check_batch_failures), (2, 1));
+
+    // Nor does it leave the earlier findings unanswered for.
+    edit_after_review(repo.path());
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let still = json!({ "key": "F1", "standing": "still_present", "why": "It is a word yet." });
+    agents.standings("codex", &json!({ "findings": [still] }));
+    let two = agents.review_again(repo.path(), &request).unwrap();
+    let carried = two.findings[0].carried.as_ref().unwrap();
+    assert_eq!(carried.standing, Standing::StillPresent, "{:?}", two.notes);
+    assert_eq!(two.checker.as_deref(), Some("Codex"));
+    assert!(two.notes.iter().any(|note| note == said), "{:?}", two.notes);
+}
+
+/// A checker can answer for the earlier findings and still fail its review.
+#[test]
+fn the_one_who_said_how_earlier_findings_stand_is_named_as_the_checker() {
+    let agents = Agents::new();
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("claude", &found, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    agents.install("codex", &found, &NO_PAIRS(), 0);
+    let repo = repository();
+    agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+
+    edit_after_review(repo.path());
+    agents.install("claude", &json!("I would rather not."), &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let still = json!({ "key": "F1", "standing": "still_present", "why": "It is a word yet." });
+    agents.standings("claude", &json!({ "findings": [still] }));
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(two.reviewers[0].error.is_some());
+    let carried = two.findings[0].carried.as_ref().unwrap();
+    assert_eq!(carried.standing, Standing::StillPresent, "{:?}", two.notes);
+    assert_eq!(two.checker.as_deref(), Some("Claude"));
+    assert!(!two.notes.iter().any(|note| note.contains("Codex checked")), "{:?}", two.notes);
+}
+
 #[test]
 fn a_failed_pairing_step_falls_back_to_wording() {
     let agents = Agents::new();
@@ -761,6 +944,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
         why: String::new(),
         withheld_as: Some(WithheldAs::OutOfScope),
         check: None,
+        carried: None,
     };
     let ask_policy = Finding {
         architecture: false,
@@ -792,6 +976,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
             quote_found: true,
             ..Default::default()
         }),
+        carried: None,
     };
     snap.files.remove("policy.md");
     snapshot::augment_snapshot_for_findings(repo.path(), &[withheld_env, ask_policy], &mut snap);
@@ -842,8 +1027,12 @@ fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff(
         reviewers: Vec::new(),
         focused: None,
         checker: None,
+        stages: None,
         request: None,
         invoked_by: None,
+        reviewed_tree: None,
+        round: None,
+        harm_stage: None,
         findings: Vec::new(),
         notes: Vec::new(),
     };
@@ -1232,4 +1421,3324 @@ fn when_the_check_of_what_may_be_a_follow_up_does_not_finish_the_report_says_so(
     agents.checks_when("claude", "Old bug", &json!({ "findings": [] }));
     let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
     assert!(report.notes.iter().all(|note| !note.contains("follow-ups")));
+}
+
+/// The fix an agent makes after a first review of [`repository`]: line 20
+/// rewritten and a line added at the end, left uncommitted.
+fn edit_after_review(repo: &Path) {
+    let path = repo.join("src/lib.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("line twenty\n", "line 20 (twenty)\n") + "line 41\n")
+        .unwrap();
+}
+
+#[test]
+fn a_review_after_fixing_looks_only_at_the_fix_and_answers_for_the_first() {
+    let agents = Agents::new();
+    let in_new = json!({
+        "title": "New is empty", "file": "src/new.rs", "line": 1,
+        "caused_by_file": "src/new.rs", "caused_by_line": 1,
+        "failure_scenario": "A caller of new gets nothing.",
+        "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+        "evidence": "fn new() {}", "rule": "", "security": false
+    });
+    let first = review(json!([
+        finding("Crash on empty", 3, "crash", "normal_use"),
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        in_new,
+        finding("Old bug", 35, "data_loss", "normal_use"),
+    ]));
+    let all_paired = json!({ "pairs": [
+        { "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" },
+        { "a": "A3", "b": "B3" }, { "a": "A4", "b": "B4" },
+    ] });
+    agents.install("claude", &first, &all_paired, 0);
+    let holds = |key: &str, cause: &str| json!({ "key": key, "holds": "yes", "cause": cause, "intent": "none" });
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            holds("F1", "change"), holds("F2", "change"),
+            { "key": "F3", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request" },
+            holds("F4", "before"),
+        ] }),
+    );
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let one = agents.review_again(repo.path(), &request).unwrap();
+    let placed = |report: &ReviewReport| -> Vec<(String, Tier)> {
+        report.findings.iter().map(|f| (f.title.clone(), f.tier)).collect()
+    };
+    let named = |pairs: &[(&str, Tier)]| -> Vec<(String, Tier)> {
+        pairs.iter().map(|(title, tier)| ((*title).to_owned(), *tier)).collect()
+    };
+    assert_eq!(
+        placed(&one),
+        named(&[
+            ("Crash on empty", Tier::Fix),
+            ("Number lost", Tier::Fix),
+            ("New is empty", Tier::Ask),
+            ("Old bug", Tier::FollowUp),
+        ])
+    );
+    // The first review is of the whole change, says so, and records what it
+    // was of: the uncommitted edit is in no commit.
+    let round = one.round.clone().unwrap();
+    assert_eq!((round.number, round.new_findings, round.is_rereview()), (1, 3, false));
+    assert!(round.full_because.unwrap().contains("not been reviewed before"));
+    let tree = one.reviewed_tree.clone().unwrap();
+    let show = std::process::Command::new("git")
+        .args(["show", &format!("{tree}:src/lib.rs")])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&show.stdout).contains("line three\n"));
+    // Nothing of the user's was touched to record it.
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), " M src/lib.rs\n?? scratch.txt\n");
+
+    edit_after_review(repo.path());
+    // The reviewers now find one thing in the fix, and two things in what
+    // the first review already covered.
+    let second = review(json!([
+        {
+            "title": "The fix dropped the word", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "A reader of words gets digits again.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line 20 (twenty)", "rule": "", "security": false
+        },
+        finding("Line three is wrong too", 3, "data_loss", "normal_use"),
+        finding("Another old bug", 30, "data_loss", "normal_use"),
+    ]));
+    agents.install("claude", &second, &all_paired, 0);
+    agents.checks("claude", &json!({ "findings": [holds("F1", "change"), holds("F2", "change"), holds("F3", "change")] }));
+    agents.standings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "standing": "still_present", "why": "An empty file still crashes." },
+            { "key": "F2", "standing": "resolved", "quote": "line 20 (twenty)",
+              "source": "src/lib.rs:20", "why": "The number is back." },
+            // Nobody asked about this one: its file was not edited.
+            { "key": "F3", "standing": "resolved", "quote": "fn new() {}", "source": "src/new.rs:1" },
+        ] }),
+    );
+    std::fs::remove_file(agents.dir.path().join("claude.prompt")).unwrap();
+    // Asked for the same way, with no request: it is the same change.
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(two.request.as_deref(), Some("Spell out the numbers."));
+    assert_eq!(
+        placed(&two),
+        named(&[
+            ("Crash on empty", Tier::Fix),
+            ("The fix dropped the word", Tier::Fix),
+            ("New is empty", Tier::Ask),
+            ("Old bug", Tier::FollowUp),
+            ("Line three is wrong too", Tier::Withheld),
+            ("Another old bug", Tier::Withheld),
+            ("Number lost", Tier::Withheld),
+        ])
+    );
+    let standing = |report: &ReviewReport, title: &str| {
+        let found = report.findings.iter().find(|f| f.title == title).unwrap();
+        found.carried.as_ref().map(|carried| (carried.standing, carried.id.clone()))
+    };
+    assert_eq!(standing(&two, "Crash on empty"), Some((Standing::StillPresent, "F1".to_owned())));
+    assert_eq!(standing(&two, "Number lost"), Some((Standing::Resolved, "F2".to_owned())));
+    // Not asked about, so not resolved on anyone's word; and it keeps what
+    // the first check quoted.
+    assert_eq!(standing(&two, "New is empty"), Some((Standing::Unchanged, "F3".to_owned())));
+    assert_eq!(two.findings[2].check.as_ref().unwrap().quote, "Spell out the numbers.");
+    assert_eq!(standing(&two, "Old bug"), Some((Standing::Unchanged, "F4".to_owned())));
+    assert_eq!(standing(&two, "The fix dropped the word"), None);
+    assert_eq!(two.withheld_counts(), [(WithheldAs::Resolved, 1), (WithheldAs::OutsideFix, 2)]);
+    // What the round did: the growth of the change, in numbers.
+    assert_eq!(
+        two.round,
+        Some(Round {
+            number: 2,
+            full_because: None,
+            previous: Some(one.id.clone()),
+            fix_files: 1,
+            fix_additions: 2,
+            fix_deletions: 1,
+            resolved: 1,
+            still_open: 2,
+            new_findings: 1,
+        })
+    );
+    // The whole change is still what the report is of.
+    assert_eq!((two.files_changed, two.base.as_str()), (3, one.base.as_str()));
+
+    // Reviewers were shown the edit alone, and told what is already known.
+    let asked = agents.read("claude.prompt");
+    assert!(asked.starts_with("You are an adversarial code reviewer."));
+    assert!(asked.contains("# A re-review: only what was edited since the last review"), "{asked}");
+    assert!(asked.contains("   20 +line 20 (twenty)\n") && asked.contains("      -line twenty\n"));
+    assert!(!asked.contains("line three") && !asked.contains("fn new()"), "{asked}");
+    assert!(asked.contains("> - Crash on empty (src/lib.rs:3)\n"), "{asked}");
+    assert!(asked.contains(&format!("`git diff {}`", &tree[..12])), "{asked}");
+    assert!(asked.contains("> Spell out the numbers."));
+    // The checker was asked how the earlier findings stand only where the
+    // edit touched their file.
+    let stood = agents.read("claude.standing-prompt");
+    assert!(stood.contains("Crash on empty") && stood.contains("Number lost"), "{stood}");
+    assert!(!stood.contains("New is empty") && !stood.contains("Old bug"), "{stood}");
+    assert!(stood.contains("because the lines it names have changed"));
+    // Of the new findings only the one in the fix was checked: what is
+    // outside it is not offered as a follow-up either.
+    let checked = agents.read("claude.check-prompt");
+    assert!(checked.contains("The fix dropped the word"));
+    assert!(!checked.contains("Line three is wrong too") && !checked.contains("Another old bug"));
+
+    let text = page::report_markdown(&two);
+    assert!(text.contains(&format!("Re-review (round 2) of what was edited since review {}: 1 file, +2 -1. Of that review's findings, 1 resolved and 2 still open. 1 new finding.", one.id)), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Still present after the fix (F1 of review {}): An empty file still crashes. Found by",
+            one.id
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("src/new.rs has not been edited since, so it was not checked again."),
+        "{text}"
+    );
+    assert!(text.contains("## Resolved since the last review (1)\n\n- Number lost (`src/lib.rs`): The number is back."), "{text}");
+
+    // The user chooses for the follow-up, under the first review's id.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let (report, found) = follow_ups::find(&paths, &one.id, "F4").unwrap();
+    follow_ups::decide(&paths, &report, &found, follow_ups::Action::Discard, None).unwrap();
+
+    // With nothing edited since, nobody is run: what was found is carried.
+    std::fs::remove_file(agents.dir.path().join("claude.prompt")).unwrap();
+    let three = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(agents.read("claude.prompt"), "");
+    assert!(three.reviewers.is_empty());
+    let round = three.round.clone().unwrap();
+    assert_eq!(
+        (round.number, round.fix_files, round.resolved, round.still_open, round.new_findings),
+        (3, 0, 0, 3, 0)
+    );
+    assert_eq!(
+        placed(&three),
+        named(&[
+            ("Crash on empty", Tier::Fix),
+            ("The fix dropped the word", Tier::Fix),
+            ("New is empty", Tier::Ask),
+            ("Old bug", Tier::Withheld),
+        ])
+    );
+    assert_eq!(three.findings[3].withheld_as, Some(WithheldAs::AlreadyDecided));
+    assert_eq!(three.findings[0].carried.as_ref().unwrap().rounds, 2);
+    assert!(three.notes.iter().any(|note| note.contains("Nothing has been edited since review")));
+    assert!(page::report_markdown(&three).contains("Reviewers: none ran."));
+}
+
+#[test]
+fn resolved_takes_the_code_that_makes_it_so_and_an_unanswered_finding_stays_open() {
+    let agents = Agents::new();
+    let first = review(json!([
+        finding("Crash on empty", 3, "crash", "normal_use"),
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+    ]));
+    let paired = json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] });
+    agents.install("claude", &first, &paired, 0);
+    let repo = repository();
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(one.in_tier(Tier::Fix).count(), 2);
+
+    edit_after_review(repo.path());
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    // The lines it names changed, and the checker says resolved: without
+    // code that is there to show for it, that is not taken.
+    agents.standings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F2", "standing": "resolved", "quote": "numbers are parsed again",
+              "source": "src/lib.rs:20", "why": "Looks handled." },
+        ] }),
+    );
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    let fix: Vec<&Finding> = two.in_tier(Tier::Fix).collect();
+    assert_eq!(fix.len(), 2);
+    let standings: Vec<Standing> =
+        fix.iter().map(|f| f.carried.as_ref().unwrap().standing).collect();
+    assert_eq!(standings, [Standing::CannotTell, Standing::CannotTell]);
+    assert!(fix[1].carried.as_ref().unwrap().why.contains("was not found where it said"));
+    let round = two.round.clone().unwrap();
+    assert_eq!((round.resolved, round.still_open, round.new_findings), (0, 2, 0));
+    // The one nobody answered for is named in a note.
+    assert!(
+        two.notes
+            .iter()
+            .any(|note| note.contains("One finding from the earlier review was not checked again")),
+        "{:?}",
+        two.notes
+    );
+    assert_eq!(two.checker.as_deref(), Some("Claude"));
+}
+
+#[test]
+fn the_whole_change_is_reviewed_again_when_the_earlier_review_cannot_be_followed() {
+    let agents = Agents::new();
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let repo = repository();
+    let because = |report: &ReviewReport| report.round.clone().unwrap().full_because;
+    let paths = Paths::new(agents.dir.path().join("data"));
+
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(because(&one).unwrap().contains("not been reviewed before"));
+    assert!(
+        agents.read("codex.focused-prompt").contains("The change is everything in this worktree")
+    );
+
+    // Followed, Codex's focused pass is of the edit too.
+    edit_after_review(repo.path());
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(because(&two), None);
+    let focused = agents.read("codex.focused-prompt");
+    let tree = one.reviewed_tree.clone().unwrap();
+    assert!(focused.starts_with("You are doing one focused pass"), "{focused}");
+    assert!(focused.contains(&format!("`git diff {}` shows it", &tree[..12])), "{focused}");
+    assert!(two.focused.is_some());
+
+    // Asked for.
+    let asked = ReviewRequest { full: true, ..Default::default() };
+    let mut three = agents.review_again(repo.path(), &asked).unwrap();
+    assert!(because(&three).unwrap().contains("was asked for"));
+    assert!(agents.read("claude.prompt").contains("# The change under review"));
+
+    // A review from before reviews recorded what they were of.
+    three.reviewed_tree = None;
+    three.created_at_ms += 1;
+    save_report(&paths, &three).unwrap();
+    let four = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(because(&four).unwrap().contains("did not record the state"));
+
+    // The commit it was of is gone from the branch (amended, rebased).
+    super::scope::tests::sh(repo.path(), "git commit -q --amend -m again");
+    let five = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(
+        because(&five).unwrap().contains("no longer in this branch's history"),
+        "{:?}",
+        because(&five)
+    );
+
+    // Measured against something else.
+    let other = ReviewRequest { base: Some("work"), ..Default::default() };
+    let six = agents.review_again(repo.path(), &other).unwrap();
+    assert!(because(&six).unwrap().contains("another commit"), "{:?}", because(&six));
+    assert!(
+        page::report_markdown(&six).contains(
+            "The whole change was reviewed: the change is measured against another commit"
+        )
+    );
+}
+
+#[test]
+fn an_old_concern_restated_against_the_fix_is_withheld_on_the_reviewed_code() {
+    let agents = Agents::new();
+    let first = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    let paired = json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] });
+    agents.install("claude", &first, &paired, 0);
+    let holds =
+        |key: &str| json!({ "key": key, "holds": "yes", "cause": "change", "intent": "none" });
+    agents.checks("claude", &json!({ "findings": [holds("F1")] }));
+    let repo = repository();
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(one.findings[0].tier, Tier::Fix);
+    let asked = || std::fs::read_to_string(agents.dir.path().join("claude.check-prompt")).unwrap();
+    // A review of the whole change is not asked what the edit brought.
+    assert!(!asked().contains("since_review"));
+    std::fs::remove_file(agents.dir.path().join("claude.check-prompt")).unwrap();
+
+    edit_after_review(repo.path());
+    // Both are pinned to the line the fix rewrote. One was true of that
+    // line as it was reviewed; the other is claimed to be, on code the
+    // reviewed file did not have.
+    let on_the_fix = |title: &str| {
+        json!({
+            "title": title, "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": format!("{title}: a reader gets the wrong thing."),
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line 20 (twenty)", "rule": "", "security": false
+        })
+    };
+    let second =
+        review(json!([on_the_fix("Twenty has no unit"), on_the_fix("Digits and words mixed")]));
+    agents.install("claude", &second, &paired, 0);
+    let before = |key: &str, quote: &str| {
+        json!({ "key": key, "holds": "yes", "cause": "change", "intent": "none",
+                "since_review": "there_before", "reviewed_quote": quote,
+                "reviewed_source": "src/lib.rs:20" })
+    };
+    agents.checks(
+        "claude",
+        &json!({ "findings": [before("F1", "line 19\nline twenty\nline 21"), before("F2", "line 20 (twenty)")] }),
+    );
+    agents.standings(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "standing": "still_present", "why": "Still lost." }] }),
+    );
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    let tree = one.reviewed_tree.unwrap();
+    assert!(asked().contains(&format!("`git show {}:<path>`", &tree[..12])));
+    let found = |title: &str| two.findings.iter().find(|f| f.title == title).unwrap();
+    let restated = found("Twenty has no unit");
+    assert_eq!(
+        (restated.tier, restated.withheld_as),
+        (Tier::Withheld, Some(WithheldAs::OutsideFix))
+    );
+    assert!(restated.why.contains("when it was last reviewed"));
+    assert!(restated.check.as_ref().unwrap().reviewed_found);
+    // Said to be older, on code the reviewed file never had: it stays.
+    let new = found("Digits and words mixed");
+    assert_eq!(new.tier, Tier::Fix);
+    assert!(!new.check.as_ref().unwrap().reviewed_found);
+    assert_eq!(two.round.unwrap().new_findings, 1);
+}
+
+mod second_opinion_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::change_review::second_opinion::{
+        self, CandidateStatus, CauseVerdict, FailureKind, OwnerAction, ProposedAction, RawTier,
+        ReviewOutcome, SECOND_OPINION_EFFORT, SECOND_OPINION_MODEL, SecondOpinionEvent,
+        SecondOpinionReviewRecord,
+    };
+    use crate::pr::understanding::{AgentInvocation, CommandRunner, ReviewAgentKind};
+
+    type Handler =
+        dyn Fn(&AgentInvocation, &Path, Duration) -> Result<String, String> + Send + Sync;
+
+    struct RecordingRunner {
+        calls: Arc<Mutex<Vec<AgentInvocation>>>,
+        handler: Arc<Handler>,
+    }
+
+    impl RecordingRunner {
+        fn new(
+            handler: impl Fn(&AgentInvocation, &Path, Duration) -> Result<String, String>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self { calls: Arc::new(Mutex::new(Vec::new())), handler: Arc::new(handler) }
+        }
+
+        fn calls(&self) -> Vec<AgentInvocation> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn second_opinion_calls(&self) -> Vec<AgentInvocation> {
+            self.calls()
+                .into_iter()
+                .filter(|inv| {
+                    inv.agent == ReviewAgentKind::Codex
+                        && inv.command.iter().any(|arg| arg == SECOND_OPINION_MODEL)
+                })
+                .collect()
+        }
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(
+            &self,
+            invocation: &AgentInvocation,
+            cwd: &Path,
+            timeout: Duration,
+        ) -> Result<String, String> {
+            self.calls.lock().unwrap().push(invocation.clone());
+            (self.handler)(invocation, cwd, timeout)
+        }
+    }
+
+    fn setup_binaries(dir: &Path, names: &[&str]) -> PathResolver {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in names {
+            let path = bin.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        PathResolver::with_search_path(crate::config::stand_in_search_path(&bin, &["git"]))
+    }
+
+    fn is_route_prompt(inv: &AgentInvocation) -> bool {
+        inv.stdin.as_deref().is_some_and(|p| {
+            p.contains("Compare the described entry point, recipient, guard and effect")
+        })
+    }
+
+    fn focused_item(title: &str, file: &str, line: usize) -> Value {
+        json!({
+            "title": title,
+            "file": file,
+            "line": line,
+            "input": "CANARY_SECRET_INPUT=token123",
+            "trace": format!("{file}:{line} emits unfiltered secret"),
+            "consequence": "Secret leak via new output"
+        })
+    }
+
+    #[test]
+    fn second_opinion_off_by_default_and_on_keeps_visible_outputs_identical_and_logs_metadata_only()
+    {
+        let repo = repository();
+        // Add a second newly added tracked file so we test both `new_path` (raw Ask)
+        // and `change` (raw Fix) mapping to `would_ask`.
+        std::fs::write(repo.path().join("src/new_b.rs"), "fn b() { /* CANARY_SOURCE_CODE */ }\n")
+            .unwrap();
+        super::scope::tests::sh(repo.path(), "git add src/new_b.rs");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+
+        let make_runner = || {
+            RecordingRunner::new(|inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if is_route_prompt(inv) {
+                    return Ok(json!({
+                        "findings": [
+                            {
+                                "key": "F2", "holds": "yes", "cause": "new_path", "intent": "none",
+                                "hand_off": "ask", "why": "CANARY_RAW_RESPONSE_NEW_PATH"
+                            },
+                            {
+                                "key": "F3", "holds": "yes", "cause": "change", "intent": "none",
+                                "hand_off": "fix", "why": "CANARY_RAW_RESPONSE_FAULTY_EDIT"
+                            }
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [],
+                        "outputs": ["src/new.rs", "src/new_b.rs"],
+                        "findings": [
+                            focused_item("CANARY_TITLE_NEW_RECIPIENT", "src/new.rs", 1),
+                            focused_item("CANARY_TITLE_FAULTY_EDIT", "src/new_b.rs", 1)
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("Two reviewers reviewed") {
+                    return Ok(json!({ "pairs": [] }).to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    return Ok(json!({
+                        "findings": [
+                            {
+                                "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+                                "why": "Confirmed fix on modified file."
+                            },
+                            {
+                                "key": "F2", "holds": "yes", "cause": "before", "intent": "none",
+                                "why": "CANARY_FIRST_VERDICT_WHY_A"
+                            },
+                            {
+                                "key": "F3", "holds": "yes", "cause": "before", "intent": "none",
+                                "why": "CANARY_FIRST_VERDICT_WHY_B"
+                            }
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping decide which review findings") {
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "reading": "one" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                // General reviewers.
+                if inv.agent == ReviewAgentKind::Claude {
+                    Ok(review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]))
+                        .to_string())
+                } else {
+                    Ok(review(json!([])).to_string())
+                }
+            })
+        };
+
+        let request = ReviewRequest {
+            request: Some("CANARY_USER_REQUEST add new routes"),
+            id: Some("cr-parity"),
+            full: true,
+            ..Default::default()
+        };
+
+        // 1. Default (OFF): no second-opinion call, no metrics file created.
+        let paths_off = Paths::new(scratch.path().join("data-off"));
+        let config_off = AppConfig::default();
+        assert!(!config_off.change_review_second_opinion_enabled());
+        let runner_off = make_runner();
+        let ctx_off = AgentContext {
+            config: &config_off,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_off,
+        };
+        let report_off = run_review(&ctx_off, &paths_off, repo.path(), &request).unwrap();
+        assert!(runner_off.second_opinion_calls().is_empty());
+        assert!(!paths_off.change_review_second_opinion_file().exists());
+
+        // 2. Opt-in (ON): exact same visible report, ordering, notes, and markdown.
+        let paths_on = Paths::new(scratch.path().join("data-on"));
+        let mut config_on = AppConfig::default();
+        config_on.set_change_review_second_opinion_enabled(true);
+        config_on.save(&paths_on).unwrap();
+        let runner_on = make_runner();
+        let ctx_on = AgentContext {
+            config: &config_on,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_on,
+        };
+        let report_on = run_review(&ctx_on, &paths_on, repo.path(), &request).unwrap();
+
+        assert_eq!(report_on.findings, report_off.findings);
+        assert_eq!(report_on.notes, report_off.notes);
+        assert_eq!(report_on.reviewers, report_off.reviewers);
+        assert_eq!(report_on.focused, report_off.focused);
+        assert_eq!(report_on.checker, report_off.checker);
+        assert_eq!(report_on.round, report_off.round);
+        let mut norm_on = report_on.clone();
+        norm_on.created_at_ms = report_off.created_at_ms;
+        assert_eq!(page::report_markdown(&norm_on), page::report_markdown(&report_off));
+        // Both follow-ups remain in FollowUp (never promoted to Ask or Fix).
+        assert_eq!(report_on.in_tier(Tier::FollowUp).count(), 2);
+
+        // Verify exact independent invocation of `gpt-6.1-terra` medium without first verdict.
+        let so_calls = runner_on.second_opinion_calls();
+        assert_eq!(so_calls.len(), 1);
+        let so_inv = &so_calls[0];
+        assert!(so_inv.command.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert_impersonal(so_inv);
+        assert!(so_inv.command.windows(2).any(|w| w == ["-m", SECOND_OPINION_MODEL]));
+        assert!(
+            so_inv.command.windows(2).any(
+                |w| w == ["-c", &format!("model_reasoning_effort=\"{SECOND_OPINION_EFFORT}\"")]
+            )
+        );
+        let so_prompt = so_inv.stdin.as_deref().unwrap();
+        assert!(so_prompt.contains("CANARY_USER_REQUEST"));
+        assert!(so_prompt.contains("CANARY_TITLE_NEW_RECIPIENT"));
+        assert!(so_prompt.contains("CANARY_TITLE_FAULTY_EDIT"));
+        assert!(!so_prompt.contains("CANARY_FIRST_VERDICT_WHY_A"));
+        assert!(!so_prompt.contains("CANARY_FIRST_VERDICT_WHY_B"));
+        assert!(!so_prompt.contains("follow_up"));
+
+        // Verify separate private JSONL metrics without code, prompts, paths, or raw responses.
+        let log_path = paths_on.change_review_second_opinion_file();
+        assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        for forbidden in [
+            "CANARY_SOURCE_CODE",
+            "CANARY_SECRET_INPUT",
+            "CANARY_USER_REQUEST",
+            "CANARY_TITLE_NEW_RECIPIENT",
+            "CANARY_TITLE_FAULTY_EDIT",
+            "CANARY_RAW_RESPONSE_NEW_PATH",
+            "CANARY_RAW_RESPONSE_FAULTY_EDIT",
+            "CANARY_FIRST_VERDICT_WHY_A",
+            "src/new.rs",
+            "src/new_b.rs",
+        ] {
+            assert!(!raw_log.contains(forbidden), "metrics leaked {forbidden}: {raw_log}");
+        }
+
+        let events = second_opinion::read_events(&log_path);
+        assert_eq!(events.len(), 1);
+        let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+        assert_eq!(rec.review_id, "cr-parity");
+        assert_eq!(rec.model, SECOND_OPINION_MODEL);
+        assert_eq!(rec.effort, SECOND_OPINION_EFFORT);
+        assert_eq!(rec.status, ReviewOutcome::Completed);
+        assert_eq!(rec.eligible_count, 2);
+        assert_eq!(rec.candidates.len(), 2);
+        assert_eq!(rec.candidates[0].finding_id, "F2");
+        assert_eq!(rec.candidates[0].cause, Some(CauseVerdict::NewPath));
+        assert_eq!(rec.candidates[0].raw_tier, Some(RawTier::Ask));
+        assert_eq!(rec.candidates[0].proposed_action, Some(ProposedAction::WouldAsk));
+        // Raw Fix is capped at `would_ask`.
+        assert_eq!(rec.candidates[1].finding_id, "F3");
+        assert_eq!(rec.candidates[1].cause, Some(CauseVerdict::Change));
+        assert_eq!(rec.candidates[1].raw_tier, Some(RawTier::Fix));
+        assert_eq!(rec.candidates[1].proposed_action, Some(ProposedAction::WouldAsk));
+
+        // Subsequent owner decisions are recorded without leaking references or titles,
+        // and saved follow-up decisions stay untouched on disk.
+        let follow_up_finding = report_on.in_tier(Tier::FollowUp).next().unwrap().clone();
+        follow_ups::decide(
+            &paths_on,
+            &report_on,
+            &follow_up_finding,
+            follow_ups::Action::Ticket,
+            Some("https://linear.app/secret/TEM-999"),
+        )
+        .unwrap();
+        let raw_after = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!raw_after.contains("TEM-999"), "{raw_after}");
+        let summary = second_opinion::summarize(&log_path);
+        assert_eq!(summary.owner_decisions_matched, 1);
+        assert_eq!(summary.candidates[0].owner_action, Some(OwnerAction::Ticket));
+
+        follow_ups::undo(&paths_on, &report_on, &follow_up_finding).unwrap();
+        let summary_undone = second_opinion::summarize(&log_path);
+        assert_eq!(summary_undone.owner_decisions_matched, 0);
+        assert_eq!(summary_undone.candidates[0].owner_action, None);
+        let owner_records_after_undo =
+            second_opinion::status(&log_path, true).owner_decision_records;
+        // Undoing an already-absent decision (`NotFound`) does not add a spurious record.
+        follow_ups::undo(&paths_on, &report_on, &follow_up_finding).unwrap();
+        assert_eq!(
+            second_opinion::status(&log_path, true).owner_decision_records,
+            owner_records_after_undo
+        );
+
+        // Turning the trial off stops recording new owner decisions.
+        config_on.set_change_review_second_opinion_enabled(false);
+        config_on.save(&paths_on).unwrap();
+        follow_ups::decide(
+            &paths_on,
+            &report_on,
+            &follow_up_finding,
+            follow_ups::Action::Here,
+            Some("abc1234"),
+        )
+        .unwrap();
+        assert_eq!(
+            second_opinion::status(&log_path, false).owner_decision_records,
+            owner_records_after_undo
+        );
+
+        // When the trial was OFF, deciding a follow-up does not create the trial log.
+        let off_fu = report_off.in_tier(Tier::FollowUp).next().unwrap().clone();
+        follow_ups::decide(&paths_off, &report_off, &off_fu, follow_ups::Action::Discard, None)
+            .unwrap();
+        assert!(!paths_off.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn second_opinion_parity_excludes_renamed_prior_dismissed_explicit_intent_and_counts_empty_reviews()
+     {
+        let repo = repository();
+        // Create an existing file on main and rename it on work (respect rename detection).
+        super::scope::tests::sh(repo.path(), "git commit -q -am uncommitted_edit");
+        super::scope::tests::sh(repo.path(), "git checkout -q main");
+        std::fs::write(
+            repo.path().join("src/existing_route.rs"),
+            "fn route() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
+        )
+        .unwrap();
+        super::scope::tests::sh(
+            repo.path(),
+            "git add src/existing_route.rs && git commit -q -m existing_route",
+        );
+        super::scope::tests::sh(repo.path(), "git checkout -q work && git rebase -q main");
+        super::scope::tests::sh(repo.path(), "git mv src/existing_route.rs src/renamed_route.rs");
+        super::scope::tests::sh(repo.path(), "git config diff.renames false");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let paths = Paths::new(scratch.path().join("data"));
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+
+        // Record a prior dismissal for "Already dismissed route" in `src/new.rs`.
+        let prior_report = ReviewReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            id: "cr-prior".to_owned(),
+            worktree: repo.path().to_string_lossy().into_owned(),
+            repository: Some(follow_ups::repository_of(repo.path())),
+            base_name: "main".to_owned(),
+            base: "base".to_owned(),
+            head: "head".to_owned(),
+            created_at_ms: 1,
+            files_changed: 1,
+            additions: 1,
+            deletions: 0,
+            reviewers: Vec::new(),
+            focused: None,
+            checker: None,
+            stages: None,
+            request: None,
+            invoked_by: None,
+            reviewed_tree: None,
+            round: None,
+            harm_stage: None,
+            findings: Vec::new(),
+            notes: Vec::new(),
+        };
+        let dismissed = Finding {
+            architecture: false,
+            id: "F1".to_owned(),
+            tier: Tier::FollowUp,
+            severity: Severity::Major,
+            title: "Already dismissed route".to_owned(),
+            file: "src/new.rs".to_owned(),
+            line: 1,
+            failure_scenario: "Input: secret\nsrc/new.rs:1\nSecret leak".to_owned(),
+            consequence: Consequence::SecretLeak,
+            trigger: Trigger::Unusual,
+            origin: Origin::Introduced,
+            evidence: String::new(),
+            rule: String::new(),
+            security: true,
+            focused: true,
+            reviewers: vec!["Codex".to_owned()],
+            corroborated: false,
+            grounded: false,
+            why: String::new(),
+            withheld_as: None,
+            check: None,
+            carried: None,
+        };
+        follow_ups::decide(&paths, &prior_report, &dismissed, follow_ups::Action::Discard, None)
+            .unwrap();
+
+        // Case A: Every follow-up is disqualified:
+        // - F1: in renamed file `src/renamed_route.rs`
+        // - F2: prior dismissal in `src/new.rs` (matched by `already_decided` pairing)
+        // - F3: explicit `intent=stated` in `src/new.rs` (unverified quote -> stays FollowUp)
+        // - F4: non-focused finding in `src/new.rs`
+        // - F5: focused finding in modified file `src/lib.rs`
+        let runner_empty = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [
+                        focused_item("Renamed route leak", "src/renamed_route.rs", 1),
+                        focused_item("Already dismissed route", "src/new.rs", 1),
+                        focused_item("Explicitly intended route", "src/new.rs", 1),
+                        focused_item("Modified file leak", "src/lib.rs", 20),
+                    ]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                // Match "Already dismissed route" against prior decision B1.
+                if prompt.contains("Already dismissed route") {
+                    for line in prompt.lines() {
+                        if let Some(rest) = line.strip_prefix("- A")
+                            && rest.contains("Already dismissed route")
+                        {
+                            let num = rest.split(':').next().unwrap();
+                            return Ok(json!({ "pairs": [{ "a": format!("A{num}"), "b": "B1" }] })
+                                .to_string());
+                        }
+                    }
+                }
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                // Parse keys from the JSON payload inside the prompt to answer deterministically.
+                let start = prompt.find("```json\n").unwrap() + 8;
+                let end = prompt[start..].find("\n```").unwrap() + start;
+                let items: Vec<Value> = serde_json::from_str(&prompt[start..end]).unwrap();
+                let answers: Vec<Value> = items
+                    .iter()
+                    .map(|item| {
+                        let key = item["key"].as_str().unwrap();
+                        let title = item["title"].as_str().unwrap();
+                        if title == "Explicitly intended route" {
+                            json!({
+                                "key": key, "holds": "yes", "cause": "before",
+                                "intent": "stated", "quote": "not in file", "source": "src/new.rs:1"
+                            })
+                        } else {
+                            json!({ "key": key, "holds": "yes", "cause": "before", "intent": "none" })
+                        }
+                    })
+                    .collect();
+                return Ok(json!({ "findings": answers }).to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if inv.agent == ReviewAgentKind::Claude {
+                Ok(review(json!([{
+                    "title": "Non focused finding in new file",
+                    "file": "src/new.rs", "line": 1,
+                    "caused_by_file": "src/new.rs", "caused_by_line": 1,
+                    "failure_scenario": "General finding",
+                    "consequence": "wrong_result", "trigger": "normal_use",
+                    "origin": "introduced", "evidence": "fn new() {}",
+                    "rule": "", "security": false
+                }]))
+                .to_string())
+            } else {
+                Ok(review(json!([])).to_string())
+            }
+        });
+        let ctx = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_empty,
+        };
+        let report_a = run_review(
+            &ctx,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-empty"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        // Verify the renamed, explicit-intent, non-focused, and modified-file findings are
+        // indeed in FollowUp, and the dismissed one is Withheld(AlreadyDecided).
+        assert_eq!(report_a.in_tier(Tier::FollowUp).count(), 4);
+        assert!(report_a.findings.iter().any(|f| {
+            f.title == "Already dismissed route"
+                && f.tier == Tier::Withheld
+                && f.withheld_as == Some(WithheldAs::AlreadyDecided)
+        }));
+        // None qualified -> NO unnecessary call to `gpt-6.1-terra`, and empty review IS counted.
+        assert!(runner_empty.second_opinion_calls().is_empty());
+
+        // Case B: Equivalent route in newly added file (fresh review directory) -> eligible,
+        // model returns `before` -> `keep_follow_up`.
+        let paths_equiv = Paths::new(scratch.path().join("data-equiv"));
+        let runner_equiv = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Equivalent new name route", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_b = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_equiv,
+        };
+        let _report_b = run_review(
+            &ctx_b,
+            &paths_equiv,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-equiv"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(runner_equiv.second_opinion_calls().len(), 1);
+
+        let summary_empty = second_opinion::summarize(&paths.change_review_second_opinion_file());
+        assert_eq!(summary_empty.reviews_total, 1);
+        assert_eq!(summary_empty.empty_reviews, 1);
+        assert_eq!(summary_empty.reviews_with_candidates, 0);
+
+        let summary_equiv =
+            second_opinion::summarize(&paths_equiv.change_review_second_opinion_file());
+        assert_eq!(summary_equiv.reviews_total, 1);
+        assert_eq!(summary_equiv.empty_reviews, 0);
+        assert_eq!(summary_equiv.reviews_with_candidates, 1);
+        assert_eq!(summary_equiv.keep_follow_up_total, 1);
+        assert_eq!(summary_equiv.would_ask_total, 0);
+        assert_eq!(summary_equiv.causes.get("before"), Some(&1));
+    }
+
+    #[test]
+    fn second_opinion_skips_rereviews_and_incomplete_first_reviews() {
+        let repo = repository();
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let paths = Paths::new(scratch.path().join("data"));
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+
+        // 1. Incomplete first review (one reviewer fails) -> skipped, no call, no record.
+        let paths_inc = Paths::new(scratch.path().join("data-inc"));
+        let runner_incomplete = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Leak in new file", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if inv.agent == ReviewAgentKind::Claude {
+                Err("Claude failed".to_owned())
+            } else {
+                Ok(review(json!([])).to_string())
+            }
+        });
+        let ctx_inc = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_incomplete,
+        };
+        let _ = run_review(
+            &ctx_inc,
+            &paths_inc,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-inc"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(runner_incomplete.second_opinion_calls().is_empty());
+        assert!(!paths_inc.change_review_second_opinion_file().exists());
+
+        // 2. Complete first review (creates baseline for re-review), then edit and run re-review.
+        let runner_ok = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Leak in new file", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order")
+                || prompt.starts_with("You are checking whether an edit")
+            {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_ok = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_ok,
+        };
+        let first = run_review(
+            &ctx_ok,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-first"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!first.round.as_ref().unwrap().is_rereview());
+        assert_eq!(runner_ok.second_opinion_calls().len(), 1);
+
+        // Edit the newly added file and run a re-review (`full: false`).
+        std::fs::write(repo.path().join("src/new.rs"), "fn new() { let x = 1; }\n").unwrap();
+        let rereview = run_review(
+            &ctx_ok,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-second"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(rereview.round.as_ref().unwrap().is_rereview());
+        // Still only 1 call (the first review's); re-review made zero second-opinion calls.
+        assert_eq!(runner_ok.second_opinion_calls().len(), 1);
+
+        // A `--full` re-run on the same worktree and base is also skipped (not a first review).
+        let full_rerun = run_review(
+            &ctx_ok,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-full-rerun"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!full_rerun.round.as_ref().unwrap().is_rereview());
+        assert_eq!(runner_ok.second_opinion_calls().len(), 1);
+        let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+        assert_eq!(events.len(), 1);
+
+        // 3. Missing per-finding reading answer makes the baseline review incomplete -> skipped.
+        let paths_missing_reading = Paths::new(scratch.path().join("data-missing-reading"));
+        let runner_missing_reading = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Leak in new file", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [
+                        { "key": "F1", "holds": "yes", "cause": "change", "intent": "none" },
+                        { "key": "F2", "holds": "yes", "cause": "before", "intent": "none" }
+                    ]
+                })
+                .to_string());
+            }
+            // Omit F1 from reading response (valid JSON array, missing item).
+            if prompt.starts_with("You are helping decide which review findings") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if inv.agent == ReviewAgentKind::Claude {
+                Ok(review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]))
+                    .to_string())
+            } else {
+                Ok(review(json!([])).to_string())
+            }
+        });
+        let ctx_mr = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_missing_reading,
+        };
+        let _ = run_review(
+            &ctx_mr,
+            &paths_missing_reading,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-mr"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(runner_missing_reading.second_opinion_calls().is_empty());
+        assert!(!paths_missing_reading.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn second_opinion_isolates_partial_malformed_timeout_unavailable_and_never_falls_back() {
+        let repo = repository();
+        std::fs::write(repo.path().join("src/new_b.rs"), "fn b() {}\n").unwrap();
+        super::scope::tests::sh(repo.path(), "git add src/new_b.rs");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+
+        let run_case = |case_id: &str,
+                        so_reply: Result<String, String>|
+         -> (SecondOpinionReviewRecord, Vec<AgentInvocation>) {
+            let paths = Paths::new(scratch.path().join(format!("data-{case_id}")));
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if is_route_prompt(inv) {
+                    return so_reply.clone();
+                }
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [], "outputs": [],
+                        "findings": [
+                            focused_item("Leak A", "src/new.rs", 1),
+                            focused_item("Leak B", "src/new_b.rs", 1)
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("Two reviewers reviewed") {
+                    return Ok(json!({ "pairs": [] }).to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    return Ok(json!({
+                        "findings": [
+                            { "key": "F1", "holds": "yes", "cause": "before", "intent": "none" },
+                            { "key": "F2", "holds": "yes", "cause": "before", "intent": "none" }
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let report = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some(case_id), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(report.in_tier(Tier::FollowUp).count(), 2);
+            let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+            assert_eq!(events.len(), 1);
+            let SecondOpinionEvent::Review(rec) = events.into_iter().next().unwrap() else {
+                panic!("expected review record");
+            };
+            (rec, runner.calls())
+        };
+
+        // 1. Partial response: F1 answered as `new_path`, F2 omitted (`missing_answer`).
+        let (partial, _) = run_case(
+            "cr-partial",
+            Ok(json!({
+                "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+            })
+            .to_string()),
+        );
+        assert_eq!(partial.status, ReviewOutcome::Partial);
+        assert_eq!(partial.candidates[0].status, CandidateStatus::Answered);
+        assert_eq!(partial.candidates[0].proposed_action, Some(ProposedAction::WouldAsk));
+        assert_eq!(partial.candidates[1].status, CandidateStatus::Failed);
+        assert_eq!(partial.candidates[1].proposed_action, None);
+        assert_eq!(partial.candidates[1].failure_kind, Some(FailureKind::MissingAnswer));
+
+        // 2. Malformed JSON response -> `malformed_answer`, NOT `keep_follow_up`.
+        let (malformed, _) = run_case("cr-malformed", Ok("not valid json".to_owned()));
+        assert_eq!(malformed.status, ReviewOutcome::Failed);
+        assert_eq!(malformed.failure_kind, Some(FailureKind::MalformedAnswer));
+        assert!(malformed.candidates.iter().all(|c| {
+            c.status == CandidateStatus::Failed
+                && c.proposed_action.is_none()
+                && c.failure_kind == Some(FailureKind::MalformedAnswer)
+        }));
+
+        // 3. Timeout -> `timeout`, no retry/fallback.
+        let (timed_out, calls) =
+            run_case("cr-timeout", Err("Codex did not finish within 15 minutes.".to_owned()));
+        assert_eq!(timed_out.status, ReviewOutcome::Failed);
+        assert_eq!(timed_out.failure_kind, Some(FailureKind::Timeout));
+        assert_eq!(calls.iter().filter(|inv| is_route_prompt(inv)).count(), 1);
+
+        // 4. Unavailable model -> `unavailable_model`, never falls back to Claude or gpt-6.2-astra.
+        let (unavail, calls) = run_case(
+            "cr-unavail",
+            Err("Codex exited with code 1: model `gpt-6.1-terra` not found".to_owned()),
+        );
+        assert_eq!(unavail.status, ReviewOutcome::Failed);
+        assert_eq!(unavail.failure_kind, Some(FailureKind::UnavailableModel));
+        let route_calls: Vec<_> = calls.iter().filter(|inv| is_route_prompt(inv)).collect();
+        assert_eq!(route_calls.len(), 1);
+        assert_eq!(route_calls[0].agent, ReviewAgentKind::Codex);
+        assert!(route_calls[0].command.iter().any(|arg| arg == SECOND_OPINION_MODEL));
+
+        // 5. Missing Codex binary when running shadow pass directly -> `unavailable_model`,
+        //    ZERO fallback calls to Claude or any other agent.
+        let claude_only = tempfile::tempdir().unwrap();
+        let claude_resolver = setup_binaries(claude_only.path(), &["claude"]);
+        let claude_paths = Paths::new(claude_only.path().join("data"));
+        let claude_runner = RecordingRunner::new(|_inv, _cwd, _timeout| {
+            panic!("runner must not be called when codex binary is unavailable");
+        });
+        let claude_ctx = AgentContext {
+            config: &config,
+            resolver: &claude_resolver,
+            secrets: None,
+            runner: &claude_runner,
+        };
+        let scope_snap = ChangeScope::collect(repo.path(), Path::new("git"), None).unwrap();
+        let tree = scope::reviewed_tree(&scope_snap.worktree, Path::new("git"));
+        let fake_report = ReviewReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            id: "cr-no-codex".to_owned(),
+            worktree: scope_snap.worktree.to_string_lossy().into_owned(),
+            repository: None,
+            base_name: scope_snap.base_name.clone(),
+            base: scope_snap.base.clone(),
+            head: scope_snap.head.clone(),
+            created_at_ms: 1,
+            files_changed: scope_snap.files.len(),
+            additions: scope_snap.additions(),
+            deletions: scope_snap.deletions(),
+            reviewers: Vec::new(),
+            focused: None,
+            checker: Some("Claude".to_owned()),
+            stages: None,
+            request: None,
+            invoked_by: None,
+            reviewed_tree: tree,
+            round: None,
+            harm_stage: None,
+            findings: vec![Finding {
+                architecture: false,
+                id: "F1".to_owned(),
+                tier: Tier::FollowUp,
+                severity: Severity::Major,
+                title: "Leak".to_owned(),
+                file: "src/new.rs".to_owned(),
+                line: 1,
+                failure_scenario: "Leak".to_owned(),
+                consequence: Consequence::SecretLeak,
+                trigger: Trigger::Unusual,
+                origin: Origin::Introduced,
+                evidence: String::new(),
+                rule: String::new(),
+                security: true,
+                focused: true,
+                reviewers: vec!["Codex".to_owned()],
+                corroborated: false,
+                grounded: false,
+                why: String::new(),
+                withheld_as: None,
+                check: Some(Check {
+                    holds: Holds::Yes,
+                    cause: Cause::Before,
+                    intent: Intent::None,
+                    ..Default::default()
+                }),
+                carried: None,
+            }],
+            notes: Vec::new(),
+        };
+        run_second_opinion_shadow(
+            &claude_ctx,
+            &claude_paths,
+            &scope_snap,
+            Path::new("git"),
+            None,
+            &fake_report,
+        );
+        assert!(claude_runner.calls().is_empty());
+        let events = second_opinion::read_events(&claude_paths.change_review_second_opinion_file());
+        assert_eq!(events.len(), 1);
+        let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+        assert_eq!(rec.status, ReviewOutcome::Failed);
+        assert_eq!(rec.failure_kind, Some(FailureKind::UnavailableModel));
+        assert_eq!(rec.candidates[0].failure_kind, Some(FailureKind::UnavailableModel));
+        assert_eq!(rec.candidates[0].proposed_action, None);
+    }
+
+    #[test]
+    fn second_opinion_isolates_stale_snapshots_before_and_during_model_run() {
+        // Case 1: Worktree changes BEFORE second opinion starts -> no model call, `stale_snapshot`.
+        {
+            let repo = repository();
+            let repo_path = repo.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+            let paths = Paths::new(scratch.path().join("data-before"));
+            let mut config = AppConfig::default();
+            config.set_change_review_second_opinion_enabled(true);
+
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [], "outputs": [],
+                        "findings": [focused_item("Leak", "src/new.rs", 1)]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    // Mutate a tracked file while the main check runs -> snapshot is stale before shadow pass.
+                    std::fs::write(repo_path.join("src/new.rs"), "fn new() { /* mutated */ }\n")
+                        .unwrap();
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let _ = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some("cr-stale-before"), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert!(runner.second_opinion_calls().is_empty());
+            let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+            let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+            assert_eq!(rec.status, ReviewOutcome::StaleSnapshot);
+            assert_eq!(rec.batches_attempted, 0);
+            assert_eq!(rec.candidates[0].failure_kind, Some(FailureKind::StaleSnapshot));
+            assert_eq!(rec.candidates[0].proposed_action, None);
+        }
+
+        // Case 2: Worktree changes WHILE `gpt-6.1-terra` is running -> answer discarded as `stale_snapshot`.
+        {
+            let repo = repository();
+            let repo_path = repo.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+            let paths = Paths::new(scratch.path().join("data-during"));
+            let mut config = AppConfig::default();
+            config.set_change_review_second_opinion_enabled(true);
+
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if is_route_prompt(inv) {
+                    // Mutate tracked file mid-flight before returning `new_path`.
+                    std::fs::write(repo_path.join("src/new.rs"), "fn new() { /* midflight */ }\n")
+                        .unwrap();
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [], "outputs": [],
+                        "findings": [focused_item("Leak", "src/new.rs", 1)]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let _ = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some("cr-stale-during"), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(runner.second_opinion_calls().len(), 1);
+            let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+            let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+            assert_eq!(rec.status, ReviewOutcome::StaleSnapshot);
+            assert_eq!(rec.batches_attempted, 1);
+            assert_eq!(rec.candidates[0].failure_kind, Some(FailureKind::StaleSnapshot));
+            assert_eq!(rec.candidates[0].proposed_action, None);
+        }
+
+        // Case 3: Worktree changes BEFORE shadow pass when 0 candidates qualify ->
+        // recorded as `stale_snapshot`, NOT counted as an `empty` clean control.
+        {
+            let repo = repository();
+            let repo_path = repo.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+            let paths = Paths::new(scratch.path().join("data-stale-empty"));
+            let mut config = AppConfig::default();
+            config.set_change_review_second_opinion_enabled(true);
+
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if prompt.starts_with("You are doing one focused pass") {
+                    std::fs::write(
+                        repo_path.join("src/new.rs"),
+                        "fn new() { /* stale empty */ }\n",
+                    )
+                    .unwrap();
+                    return Ok(json!({ "filters": [], "outputs": [], "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let _ = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some("cr-stale-empty"), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert!(runner.second_opinion_calls().is_empty());
+            let summary = second_opinion::summarize(&paths.change_review_second_opinion_file());
+            assert_eq!(summary.reviews_total, 1);
+            assert_eq!(summary.empty_reviews, 0);
+            assert_eq!(summary.reviews_with_candidates, 0);
+            assert_eq!(summary.reviews_stale_snapshot, 1);
+        }
+    }
+
+    #[test]
+    fn eligibility_matches_screen_route_rule_exactly() {
+        let added = HashSet::from(["src/new_route.rs"]);
+        let base_follow_up = |id: &str, file: &str| Finding {
+            architecture: false,
+            id: id.to_owned(),
+            tier: Tier::FollowUp,
+            severity: Severity::Major,
+            title: "New output skips redaction".to_owned(),
+            file: file.to_owned(),
+            line: 12,
+            failure_scenario: "Secret reaches new output.".to_owned(),
+            consequence: Consequence::SecretLeak,
+            trigger: Trigger::Unusual,
+            origin: Origin::Introduced,
+            evidence: "emit(raw)".to_owned(),
+            rule: String::new(),
+            security: true,
+            focused: true,
+            reviewers: vec!["Codex".to_owned()],
+            corroborated: false,
+            grounded: true,
+            why: "it holds, and the code behaved this way before the change".to_owned(),
+            withheld_as: None,
+            check: Some(Check {
+                holds: Holds::Yes,
+                cause: Cause::Before,
+                intent: Intent::None,
+                ..Default::default()
+            }),
+            carried: None,
+        };
+
+        assert!(second_opinion_is_eligible(&base_follow_up("F1", "src/new_route.rs"), &added));
+
+        let mut req_other = base_follow_up("F2", "src/new_route.rs");
+        req_other.check.as_mut().unwrap().intent = Intent::RequiredOtherwise;
+        assert!(second_opinion_is_eligible(&req_other, &added));
+
+        let mut stated = base_follow_up("F3", "src/new_route.rs");
+        stated.check.as_mut().unwrap().intent = Intent::Stated;
+        assert!(!second_opinion_is_eligible(&stated, &added));
+
+        let mut unfocused = base_follow_up("F4", "src/new_route.rs");
+        unfocused.focused = false;
+        assert!(!second_opinion_is_eligible(&unfocused, &added));
+
+        assert!(!second_opinion_is_eligible(&base_follow_up("F5", "src/renamed.rs"), &added));
+
+        let mut arch = base_follow_up("F6", "src/new_route.rs");
+        arch.architecture = true;
+        assert!(!second_opinion_is_eligible(&arch, &added));
+
+        let mut carried = base_follow_up("F7", "src/new_route.rs");
+        carried.carried = Some(Carried {
+            review: "cr-prev".to_owned(),
+            id: "F1".to_owned(),
+            rounds: 1,
+            standing: Standing::Unchanged,
+            ..Default::default()
+        });
+        assert!(!second_opinion_is_eligible(&carried, &added));
+    }
+
+    #[test]
+    fn owner_decisions_on_carried_follow_ups_and_mid_shadow_decisions_are_recorded() {
+        let repo = repository();
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let paths = Paths::new(scratch.path().join("data"));
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+        config.save(&paths).unwrap();
+
+        // Case 1: Decision made AFTER `save_report` while `gpt-6.1-terra` is still running
+        // is reconciled as soon as the shadow `Review` record is appended.
+        let paths_mid = Paths::new(scratch.path().join("data-mid"));
+        config.save(&paths_mid).unwrap();
+        let paths_mid_hook = paths_mid.clone();
+        let runner_mid = RecordingRunner::new(move |inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                // Report is already saved on disk; simulate owner deciding F1 mid-shadow.
+                let (saved_report, saved_fu) =
+                    follow_ups::find(&paths_mid_hook, "cr-mid", "F1").unwrap();
+                follow_ups::decide(
+                    &paths_mid_hook,
+                    &saved_report,
+                    &saved_fu,
+                    follow_ups::Action::Discard,
+                    None,
+                )
+                .unwrap();
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Mid-shadow leak", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_mid = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_mid,
+        };
+        let _ = run_review(
+            &ctx_mid,
+            &paths_mid,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-mid"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        let summary_mid = second_opinion::summarize(&paths_mid.change_review_second_opinion_file());
+        assert_eq!(summary_mid.owner_decisions_matched, 1);
+        assert_eq!(summary_mid.candidates[0].owner_action, Some(OwnerAction::Discard));
+
+        // Case 2: First review -> re-review carries the Follow-up -> owner decides using the
+        // re-review's report ID -> logged against the originating first review's candidate.
+        let runner_carry = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Carried leak", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order")
+                || prompt.starts_with("You are checking whether an edit")
+            {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_carry = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_carry,
+        };
+        let first = run_review(
+            &ctx_carry,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-orig"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(first.in_tier(Tier::FollowUp).count(), 1);
+
+        // Edit an unrelated file and run a re-review so the Follow-up is carried into `cr-rerev`.
+        let lib = std::fs::read_to_string(repo.path().join("src/lib.rs")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), lib.replace("line 5\n", "line five\n"))
+            .unwrap();
+        let second = run_review(
+            &ctx_carry,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-rerev"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(second.round.as_ref().unwrap().is_rereview());
+        let carried_fu = second.in_tier(Tier::FollowUp).next().unwrap().clone();
+        assert_eq!(carried_fu.carried.as_ref().unwrap().review, "cr-orig");
+
+        // Owner decides via the re-review's report (`cr-rerev`), matching `cr-orig`'s tracked candidate.
+        follow_ups::decide(
+            &paths,
+            &second,
+            &carried_fu,
+            follow_ups::Action::Ticket,
+            Some("TEM-42"),
+        )
+        .unwrap();
+        let summary_carry = second_opinion::summarize(&paths.change_review_second_opinion_file());
+        assert_eq!(summary_carry.owner_decisions_matched, 1);
+        assert_eq!(summary_carry.candidates[0].review_id, "cr-orig");
+        assert_eq!(summary_carry.candidates[0].owner_action, Some(OwnerAction::Ticket));
+    }
+}
+
+/// Runs what it is given through an inner runner, and keeps each invocation.
+struct Kept<'a>(&'a dyn CommandRunner, std::sync::Mutex<Vec<AgentInvocation>>);
+
+impl CommandRunner for Kept<'_> {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.1.lock().unwrap().push(invocation.clone());
+        self.0.run(invocation, cwd, timeout)
+    }
+}
+
+impl Kept<'_> {
+    fn take(&self) -> Vec<AgentInvocation> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+    }
+}
+
+/// Codex is told once each to leave the user's memories and its session
+/// history alone, and still reads its prompt from standard input.
+fn assert_impersonal(invocation: &AgentInvocation) {
+    let command = &invocation.command;
+    assert_eq!(invocation.agent, ReviewAgentKind::Codex);
+    assert_eq!(command.iter().filter(|arg| *arg == "--ephemeral").count(), 1, "{command:?}");
+    let off = command.windows(2).filter(|two| *two == ["-c", "features.memories=false"]);
+    assert_eq!(off.count(), 1, "{command:?}");
+    assert_eq!(command.iter().filter(|arg| *arg == "-").count(), 1, "{command:?}");
+    assert_eq!(command.last().map(String::as_str), Some("-"), "{command:?}");
+}
+
+#[test]
+fn codex_uses_neither_memories_nor_session_history_in_a_review_or_a_replay() {
+    let agents = Agents::new();
+    let found = review(json!([
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        finding("Asked for", 20, "wrong_result", "normal_use"),
+    ]));
+    // Alone, Codex does every stage.
+    agents.install("codex", &found, &NO_PAIRS(), 0);
+    agents.checks(
+        "codex",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "It holds." },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "why": "It was asked for." },
+        ] }),
+    );
+    let kept = Kept(&agents, std::sync::Mutex::new(Vec::new()));
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: None,
+        runner: &kept,
+    };
+    let repo = repository();
+    let request =
+        ReviewRequest { request: Some("Spell out the numbers."), full: true, ..Default::default() };
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let report = run_review(&context, &paths, repo.path(), &request).unwrap();
+
+    let ran = kept.take();
+    for (stage, prompt) in [
+        ("focused pass", "You are doing one focused pass"),
+        ("pairing", "Two reviewers reviewed"),
+        ("check", "You are deciding which review findings"),
+        ("reading question", "You are helping decide which review findings"),
+        ("harm question", "You are helping order"),
+    ] {
+        assert!(
+            ran.iter().any(|run| run.stdin.as_deref().unwrap().starts_with(prompt)),
+            "no {stage}"
+        );
+    }
+    // Those five, and the two reviewers.
+    assert!(ran.len() >= 7, "{}", ran.len());
+    ran.iter().for_each(assert_impersonal);
+
+    let scope = ChangeScope::collect(repo.path(), Path::new("git"), None).unwrap();
+    let findings: Vec<&Finding> = report.findings.iter().filter(|f| f.check.is_some()).collect();
+    let settings = settings::for_agent(ReviewAgentKind::Codex, settings::Stage::Check);
+    replay::check(&context, &scope, None, &findings, ReviewAgentKind::Codex, &settings);
+    let replayed = kept.take();
+    assert_eq!(replayed.len(), 1);
+    assert_impersonal(&replayed[0]);
+    // A replay runs what the review ran.
+    let checked = ran
+        .iter()
+        .find(|run| run.stdin.as_deref().unwrap().starts_with("You are deciding which"))
+        .unwrap();
+    assert_eq!(replayed[0].command, checked.command);
+
+    assert_impersonal(&settings::second_opinion_invocation(&context, "PROMPT").unwrap());
+}
+
+#[test]
+fn run_review_records_exact_harm_stage_and_replays_open_location_follow_up_unanswered_and_renumbered()
+ {
+    let agents = Agents::new();
+    // Claude reports:
+    // - "Fix bug" (line 20, corroborated with Codex -> pre-sort F1, stays Fix)
+    // - "Open scope bug" (line 20 -> pre-sort F2, becomes open-reading Ask)
+    // - "Stated intent bug" (line 20 -> pre-sort F3, Ask via stated intent, unanswered in harm)
+    // - "Pre-existing from diff" (line 20 -> pre-sort F4, FollowUp via cause=before)
+    // - "Out of scope bug" (line 35 -> withheld OutOfScope by rules -> may_be_follow_up ->
+    //   checked in to_follow -> checker says cause=change -> location-based Ask!)
+    // - "Tiny nit" (line 20, style -> withheld Nit, never checked)
+    let claude = review(json!([
+        finding("Fix bug", 20, "data_loss", "normal_use"),
+        finding("Open scope bug", 20, "wrong_result", "normal_use"),
+        finding("Stated intent bug", 20, "wrong_result", "normal_use"),
+        finding("Pre-existing from diff", 20, "wrong_result", "normal_use"),
+        finding("Out of scope bug", 35, "wrong_result", "normal_use"),
+        finding("Tiny nit", 20, "style", "normal_use"),
+    ]));
+    let codex = review(json!([finding("Fix bug", 20, "data_loss", "normal_use")]));
+    agents.install("claude", &claude, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+
+    // Pre-sort order from `decide::decide`:
+    //   F1: Fix bug (corroborated, Blocker)
+    //   F2: Open scope bug (Major, Fix)
+    //   F3: Stated intent bug (Major, Fix)
+    //   F4: Pre-existing from diff (Major, Fix)
+    //   F5: Out of scope bug (Major, Withheld OutOfScope -> to_follow)
+    //   F6: Tiny nit (Nit, Withheld Nit)
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "fix bug holds" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "open scope holds" },
+            { "key": "F3", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "why": "stated intent holds" },
+            { "key": "F4", "holds": "yes", "cause": "before", "intent": "none", "why": "older issue" },
+            { "key": "F5", "holds": "yes", "cause": "change", "intent": "none", "why": "location-based ask" }
+        ] }),
+    );
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "reading": "one", "why": "plain defect" },
+            { "key": "F2", "reading": "open", "quote": "Spell out the numbers.",
+              "source": "request", "other_reading": "only line 20 was requested" }
+        ] }),
+    );
+    // Harm receives F2, F3, F4, F5 in pre-sort order.
+    // - F2 (open reading) -> limited
+    // - F3 (stated intent) -> OMITTED (unanswered!)
+    // - F4 (follow-up) -> serious
+    // - F5 (location-based Ask) -> serious (causes F5 to sort FIRST under Ask, becoming final F2!)
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F2", "harm": "limited", "because": "Minor inconvenience." },
+            { "key": "F4", "harm": "serious", "because": "Corrupts persisted state." },
+            { "key": "F5", "harm": "serious", "because": "Bypasses validation on caller path." }
+        ] }),
+    );
+
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let report = agents.review(repo.path(), &request).unwrap();
+
+    // Confirm final renumbered tiers and IDs:
+    //   F1: Fix ("Fix bug")
+    //   F2: Ask serious ("Out of scope bug", pre-sort F5!)
+    //   F3: Ask limited ("Open scope bug", pre-sort F2!)
+    //   F4: Ask unrated ("Stated intent bug", pre-sort F3!)
+    //   F5: FollowUp serious ("Pre-existing from diff", pre-sort F4!)
+    //   F6: Withheld Nit ("Tiny nit")
+    let by_title = |title: &str| {
+        report
+            .findings
+            .iter()
+            .find(|f| f.title == title)
+            .unwrap_or_else(|| panic!("missing {title}"))
+    };
+    assert_eq!(by_title("Fix bug").id, "F1");
+    assert_eq!(by_title("Fix bug").tier, Tier::Fix);
+    assert_eq!(by_title("Out of scope bug").id, "F2");
+    assert_eq!(by_title("Out of scope bug").tier, Tier::Ask);
+    assert_eq!(by_title("Open scope bug").id, "F3");
+    assert_eq!(by_title("Open scope bug").tier, Tier::Ask);
+    assert_eq!(by_title("Stated intent bug").id, "F4");
+    assert_eq!(by_title("Stated intent bug").tier, Tier::Ask);
+    assert_eq!(by_title("Stated intent bug").check.as_ref().unwrap().harm, Harm::Unrated);
+    assert_eq!(by_title("Pre-existing from diff").id, "F5");
+    assert_eq!(by_title("Pre-existing from diff").tier, Tier::FollowUp);
+
+    // Exact recorded harmStage metadata preserves pre-sort keys, order, batch,
+    // missing answer status, and final IDs without duplicating source text.
+    let record = report.harm_stage.as_ref().expect("new report records harmStage");
+    assert_eq!(record.batch_size, Some(CHECK_BATCH));
+    assert!(record.failed_batches.is_empty());
+    assert_eq!(
+        record.inputs,
+        vec![
+            HarmInputRecord {
+                input_key: "F2".into(),
+                finding_id: "F3".into(),
+                batch: 0,
+                answered: true
+            },
+            HarmInputRecord {
+                input_key: "F3".into(),
+                finding_id: "F4".into(),
+                batch: 0,
+                answered: false
+            },
+            HarmInputRecord {
+                input_key: "F4".into(),
+                finding_id: "F5".into(),
+                batch: 0,
+                answered: true
+            },
+            HarmInputRecord {
+                input_key: "F5".into(),
+                finding_id: "F2".into(),
+                batch: 0,
+                answered: true
+            },
+        ]
+    );
+    let record_json = serde_json::to_string(record).unwrap();
+    assert!(!record_json.contains("Open scope bug"));
+    assert!(!record_json.contains("line twenty"));
+    assert!(!record_json.contains("Spell out the numbers"));
+
+    // Production Markdown page is identical with or without harm_stage metadata.
+    let mut legacy_report = report.clone();
+    legacy_report.harm_stage = None;
+    assert_eq!(page::report_markdown(&report), page::report_markdown(&legacy_report));
+
+    // Exact replay plan + offline mock replay maps pre-sort answers back to final IDs.
+    let exact_plan = replay::harm_plan(&report);
+    assert_eq!(exact_plan.mode, replay::HarmReplayMode::Exact);
+    assert!(exact_plan.mismatches.is_empty(), "{:?}", exact_plan.mismatches);
+    let scope = ChangeScope::collect(repo.path(), Path::new("git"), None).unwrap();
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: None,
+        runner: &agents,
+    };
+    let runs = replay::harm_for_plan(
+        &context,
+        &scope,
+        &exact_plan,
+        ReviewAgentKind::Claude,
+        &settings::RunSettings::default(),
+    );
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].asked, vec!["F2", "F3", "F4", "F5"]);
+    assert_eq!(runs[0].finding_ids, vec!["F3", "F4", "F5", "F2"]);
+    let replayed = replay::harms(&runs);
+    assert_eq!(replayed.get("F3"), Some(&Harm::Limited));
+    assert_eq!(replayed.get("F4"), None);
+    assert_eq!(replayed.get("F5"), Some(&Harm::Serious));
+    assert_eq!(replayed.get("F2"), Some(&Harm::Serious));
+
+    // Legacy reconstruction on the same report without harmStage recovers all 4
+    // weighed findings (including open reading, unanswered Ask, location-based Ask,
+    // and Follow-up) and excludes Fix and Nit.
+    let legacy_plan = replay::harm_plan(&legacy_report);
+    assert_eq!(legacy_plan.mode, replay::HarmReplayMode::Reconstructed);
+    assert!(legacy_plan.mismatches.is_empty(), "{:?}", legacy_plan.mismatches);
+    assert_eq!(legacy_plan.finding_ids(), vec!["F2", "F3", "F4", "F5"]);
+}
+
+#[test]
+fn rereview_harm_stage_excludes_carried_findings_and_tracks_new_finding_final_id() {
+    let agents = Agents::new();
+    let repo = repository();
+
+    // Round 1: one stated-intent Ask (line 20) and one Follow-up (line 20).
+    let round1_findings = review(json!([
+        finding("Carried ask", 20, "wrong_result", "normal_use"),
+        finding("Carried follow-up", 20, "wrong_result", "normal_use"),
+    ]));
+    agents.install("claude", &round1_findings, &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "why": "round 1 ask" },
+            { "key": "F2", "holds": "yes", "cause": "before", "intent": "none", "why": "round 1 fu" }
+        ] }),
+    );
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "harm": "serious", "because": "Serious round 1 ask." },
+            { "key": "F2", "harm": "limited", "because": "Limited round 1 fu." }
+        ] }),
+    );
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let first = agents.review_again(repo.path(), &request).unwrap();
+    assert_eq!(first.harm_stage.as_ref().unwrap().inputs.len(), 2);
+
+    // Edit line 5 (keeping line 20's carried findings still_present) and add a
+    // new open-reading Ask finding on line 5 in round 2.
+    let lib = std::fs::read_to_string(repo.path().join("src/lib.rs")).unwrap();
+    std::fs::write(repo.path().join("src/lib.rs"), lib.replace("line 5\n", "line five\n")).unwrap();
+    let round2_findings = review(json!([finding("New edit ask", 5, "wrong_result", "normal_use")]));
+    agents.install("claude", &round2_findings, &NO_PAIRS(), 0);
+    agents.standings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "standing": "still_present", "why": "still there" }
+        ] }),
+    );
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+              "since_review": "edit", "why": "new edit issue" }
+        ] }),
+    );
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "reading": "open", "quote": "Spell out the numbers.",
+              "source": "request", "other_reading": "line 5 is optional" }
+        ] }),
+    );
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "harm": "limited", "because": "Limited new ask." }
+        ] }),
+    );
+
+    let second = agents.review_again(repo.path(), &request).unwrap();
+    assert!(second.round.as_ref().unwrap().is_rereview());
+    // Carried serious Ask sorts ahead of the new limited Ask, so the new finding
+    // is renumbered from pre-sort F1 to final F2.
+    let new_finding = second.findings.iter().find(|f| f.title == "New edit ask").unwrap();
+    assert_eq!(new_finding.id, "F2");
+    assert!(new_finding.carried.is_none());
+
+    let record = second.harm_stage.as_ref().unwrap();
+    assert_eq!(
+        record.inputs,
+        vec![HarmInputRecord {
+            input_key: "F1".into(),
+            finding_id: "F2".into(),
+            batch: 0,
+            answered: true,
+        }]
+    );
+    let exact_plan = replay::harm_plan(&second);
+    assert_eq!(exact_plan.mode, replay::HarmReplayMode::Exact);
+    assert!(exact_plan.mismatches.is_empty(), "{:?}", exact_plan.mismatches);
+    assert_eq!(exact_plan.finding_ids(), vec!["F2"]);
+
+    // Legacy reconstruction on the same re-review report also excludes carried
+    // items and selects only the new Ask finding.
+    let mut legacy_second = second.clone();
+    legacy_second.harm_stage = None;
+    let legacy_plan = replay::harm_plan(&legacy_second);
+    assert_eq!(legacy_plan.mode, replay::HarmReplayMode::Reconstructed);
+    assert!(legacy_plan.mismatches.is_empty(), "{:?}", legacy_plan.mismatches);
+    assert_eq!(legacy_plan.finding_ids(), vec!["F2"]);
+}
+
+#[test]
+fn opt_in_eval_pair_capture_preserves_identity_across_renumbering_and_leaves_live_reports_identical()
+ {
+    let agents = Agents::new();
+    let repo = repository();
+
+    // Two pairs with identical displayed titles/lines and opposite grounded sides.
+    // Non-lead private scenario text must stay strictly in the isolated capture file.
+    let claude = review(json!([
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_CLAUDE_SLOT0_UNGROUNDED",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A0", "rule": "", "security": false
+        },
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Grounded Claude lead scenario slot 1.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        }
+    ]));
+    let codex = review(json!([
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Grounded Codex lead scenario slot 0.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_CODEX_SLOT1_UNGROUNDED",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file B1", "rule": "", "security": false
+        }
+    ]));
+    let pairs = json!({
+        "pairs": [
+            { "a": "A99", "b": "B1" },
+            { "a": "A1", "b": "B1" },
+            { "a": "A1", "b": "B2" },
+            { "a": "A2", "b": "B2" }
+        ]
+    });
+    agents.install("claude", &claude, &pairs, 0);
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+    // Settlement moves pre-sort F1 -> Ask (new_path) and keeps pre-sort F2 -> Fix (change),
+    // renumbering pre-sort F2 to final F1 and pre-sort F1 to final F2.
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none", "why": "older path" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "new bug" }
+        ] }),
+    );
+    agents.readings("claude", &json!({ "findings": [{ "key": "F2", "reading": "one" }] }));
+    agents.harms(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "harm": "limited", "because": "Limited impact." }] }),
+    );
+
+    // 1. Default run (eval_capture = None): no capture written.
+    let eval_dir = tempfile::tempdir().unwrap();
+    let stock_request = ReviewRequest {
+        base: Some("main"),
+        id: Some("cr-stock-pair-test"),
+        full: true,
+        ..Default::default()
+    };
+    assert!(stock_request.eval_capture.is_none());
+    let stock = agents.review(repo.path(), &stock_request).unwrap();
+    assert!(!eval_dir.path().join("captures").exists());
+
+    // 2. Opt-in dev capture run: identical live report + isolated private capture file.
+    let capture_request = ReviewRequest {
+        base: Some("main"),
+        id: Some("cr-captured-pair-test"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: eval_dir.path().to_path_buf(),
+            split: "dev".to_owned(),
+            case_id: "syn-pair-001".to_owned(),
+            repeat: 2,
+        }),
+        ..Default::default()
+    };
+    let captured_report = agents.review(repo.path(), &capture_request).unwrap();
+
+    // Live findings, reviewers, notes, and harm_stage are byte-identical to stock.
+    assert_eq!(stock.findings, captured_report.findings);
+    assert_eq!(
+        serde_json::to_vec(&stock.findings).unwrap(),
+        serde_json::to_vec(&captured_report.findings).unwrap()
+    );
+    assert_eq!(stock.reviewers, captured_report.reviewers);
+    assert_eq!(stock.notes, captured_report.notes);
+    assert_eq!(stock.harm_stage, captured_report.harm_stage);
+
+    // Normal saved report on disk never includes non-lead private scenario text.
+    let saved_report_text = std::fs::read_to_string(
+        agents.dir.path().join("data/change-reviews/cr-captured-pair-test.json"),
+    )
+    .unwrap();
+    assert!(!saved_report_text.contains("PRIVATE_CLAUDE_SLOT0_UNGROUNDED"));
+    assert!(!saved_report_text.contains("PRIVATE_CODEX_SLOT1_UNGROUNDED"));
+    assert!(!saved_report_text.contains("acceptedPairs"));
+
+    // Isolated capture file exists with mode 0600 inside a 0700 directory.
+    let captures_dir = eval_dir.path().join("captures");
+    let capture_path = captures_dir.join("syn-pair-001.2.json");
+    assert_eq!(std::fs::metadata(&captures_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&capture_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let capture: EvalPairCapture =
+        serde_json::from_slice(&std::fs::read(&capture_path).unwrap()).unwrap();
+    assert_eq!(capture.schema_version, eval_capture::PAIR_CAPTURE_SCHEMA_VERSION);
+    assert_eq!(capture.case_id, "syn-pair-001");
+    assert_eq!(capture.repeat, 2);
+    assert_eq!(capture.split, "dev");
+    assert_eq!(capture.report_id, "cr-captured-pair-test");
+    assert_eq!(capture.pairing_mode, "model");
+    assert_eq!(capture.reviewer_finding_counts, [2, 2]);
+    assert_eq!(capture.accepted_pairs.len(), 2);
+
+    // Pair 0 (A0/B0): Codex (reviewer 1) won lead because Claude (reviewer 0) was ungrounded.
+    // Pre-sort F1 moved to Ask -> renumbered to final F2.
+    let p0 = &capture.accepted_pairs[0];
+    assert_eq!((p0.slot_a, p0.slot_b, p0.lead_reviewer), (0, 0, 1));
+    assert_eq!((p0.side_a.grounded, p0.side_b.grounded), (false, true));
+    assert_eq!(p0.side_a.failure_scenario, "PRIVATE_CLAUDE_SLOT0_UNGROUNDED");
+    assert_eq!(p0.side_b.failure_scenario, "Grounded Codex lead scenario slot 0.");
+    assert_eq!(
+        (p0.pre_sort_id.as_str(), p0.finding_id.as_str(), p0.final_tier.as_str()),
+        ("F1", "F2", "ask")
+    );
+
+    // Pair 1 (A1/B1): Claude (reviewer 0) won lead because Codex (reviewer 1) was ungrounded.
+    // Pre-sort F2 stayed Fix -> renumbered to final F1.
+    let p1 = &capture.accepted_pairs[1];
+    assert_eq!((p1.slot_a, p1.slot_b, p1.lead_reviewer), (1, 1, 0));
+    assert_eq!((p1.side_a.grounded, p1.side_b.grounded), (true, false));
+    assert_eq!(p1.side_a.failure_scenario, "Grounded Claude lead scenario slot 1.");
+    assert_eq!(p1.side_b.failure_scenario, "PRIVATE_CODEX_SLOT1_UNGROUNDED");
+    assert_eq!(
+        (p1.pre_sort_id.as_str(), p1.finding_id.as_str(), p1.final_tier.as_str()),
+        ("F2", "F1", "fix")
+    );
+}
+
+#[test]
+fn eval_pair_capture_fails_closed_before_running_reviewers_on_invalid_scope() {
+    let agents = Agents::new();
+    let repo = repository();
+    let eval_dir = tempfile::tempdir().unwrap();
+
+    // No agents installed at all: fail-closed validation must reject immediately
+    // before attempting to launch reviewers or create capture files.
+    let heldout = ReviewRequest {
+        base: Some("main"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: eval_dir.path().to_path_buf(),
+            split: "heldout".to_owned(),
+            case_id: "case-held".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &heldout).unwrap_err();
+    assert!(err.contains("heldout"), "{err}");
+    assert!(!eval_dir.path().join("captures").exists());
+
+    // Non-full review (re-review) fails closed.
+    let non_full = ReviewRequest {
+        base: Some("main"),
+        full: false,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: eval_dir.path().to_path_buf(),
+            split: "dev".to_owned(),
+            case_id: "case-dev".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &non_full).unwrap_err();
+    assert!(err.contains("full review"), "{err}");
+
+    // Capture inside Tempest data dir or worktree fails closed.
+    let in_data = ReviewRequest {
+        base: Some("main"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: agents.dir.path().join("data"),
+            split: "dev".to_owned(),
+            case_id: "case-dev".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &in_data).unwrap_err();
+    assert!(err.contains("data directory"), "{err}");
+
+    let in_worktree = ReviewRequest {
+        base: Some("main"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: repo.path().to_path_buf(),
+            split: "dev".to_owned(),
+            case_id: "case-dev".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &in_worktree).unwrap_err();
+    assert!(err.contains("worktree"), "{err}");
+}
+
+#[test]
+fn eval_pair_capture_preserves_unchanged_secondary_only_sources_and_keeps_live_snapshots_unchanged()
+{
+    let agents = Agents::new();
+    let repo = repository();
+    let repo_root = std::fs::canonicalize(repo.path()).unwrap();
+
+    // Seed unchanged tracked files on main before the branch change:
+    // - src/unchanged_fix_secondary.rs: cited ONLY by non-lead of a Fix pair
+    // - src/unchanged_ask_secondary.rs: cited ONLY by non-lead of an Ask pair
+    // - src/unchanged_followup_secondary.rs: cited ONLY by non-lead of a FollowUp pair
+    // - src/withheld_only.rs: cited ONLY by a Withheld accepted pair
+    // - src/same_file.rs: changed in the branch alongside src/lib.rs
+    let fix_sec_orig = "pub fn unchanged_fix_caller() -> usize { 42 }\n";
+    let ask_sec_orig = "pub fn unchanged_ask_caller() -> bool { true }\n";
+    let follow_sec_orig = "pub fn unchanged_followup_caller() -> &'static str { \"old\" }\n";
+    let withheld_only_orig = "pub fn withheld_only_helper() {}\n";
+
+    std::fs::write(repo_root.join("src/unchanged_fix_secondary.rs"), fix_sec_orig).unwrap();
+    std::fs::write(repo_root.join("src/unchanged_ask_secondary.rs"), ask_sec_orig).unwrap();
+    std::fs::write(repo_root.join("src/unchanged_followup_secondary.rs"), follow_sec_orig).unwrap();
+    std::fs::write(repo_root.join("src/withheld_only.rs"), withheld_only_orig).unwrap();
+    std::fs::write(repo_root.join("src/same_file.rs"), "pub fn same_file() -> usize { 1 }\n")
+        .unwrap();
+    super::scope::tests::sh(
+        &repo_root,
+        "git stash push -q -- src/lib.rs && git checkout -q main && git add src/unchanged_fix_secondary.rs src/unchanged_ask_secondary.rs src/unchanged_followup_secondary.rs src/withheld_only.rs src/same_file.rs && git commit -q -m 'base unchanged files' && git checkout -q - && git merge -q --no-edit main && git stash pop -q",
+    );
+    std::fs::write(repo_root.join("src/same_file.rs"), "pub fn same_file() -> usize { 2 }\n")
+        .unwrap();
+    super::scope::tests::sh(&repo_root, "git add src/same_file.rs && git commit -q -m 'edit same'");
+
+    // Claude (reviewer 0) reports the unchanged secondary files (ungrounded or non-lead),
+    // Codex (reviewer 1) reports the changed files (grounded lead).
+    let claude = review(json!([
+        {
+            "title": "Different-file Fix defect",
+            "file": "src/unchanged_fix_secondary.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_SECONDARY_FIX_SCENARIO",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A0", "rule": "", "security": false
+        },
+        {
+            "title": "Same-file Fix defect",
+            "file": "src/same_file.rs", "line": 1,
+            "caused_by_file": "src/same_file.rs", "caused_by_line": 1,
+            "failure_scenario": "Claude same-file scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "same_file() -> usize { 2 }", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file Ask defect",
+            "file": "src/unchanged_ask_secondary.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_SECONDARY_ASK_SCENARIO",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A2", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file FollowUp defect",
+            "file": "src/unchanged_followup_secondary.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_SECONDARY_FOLLOWUP_SCENARIO",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A3", "rule": "", "security": false
+        },
+        {
+            "title": "Withheld minor nit",
+            "file": "src/withheld_only.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Minor nit in withheld-only file.",
+            "consequence": "style", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "withheld_only_helper", "rule": "", "security": false
+        }
+    ]));
+    let codex = review(json!([
+        {
+            "title": "Different-file Fix defect",
+            "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Lead Codex Fix scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Same-file Fix defect",
+            "file": "src/same_file.rs", "line": 1,
+            "caused_by_file": "src/same_file.rs", "caused_by_line": 1,
+            "failure_scenario": "Codex same-file scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "same_file() -> usize { 2 }", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file Ask defect",
+            "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Lead Codex Ask scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file FollowUp defect",
+            "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Lead Codex FollowUp scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Withheld minor nit",
+            "file": "src/withheld_only.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Codex minor nit in withheld-only file.",
+            "consequence": "style", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "withheld_only_helper", "rule": "", "security": false
+        }
+    ]));
+    let pairs = json!({
+        "pairs": [
+            { "a": "A1", "b": "B1" },
+            { "a": "A2", "b": "B2" },
+            { "a": "A3", "b": "B3" },
+            { "a": "A4", "b": "B4" },
+            { "a": "A5", "b": "B5" }
+        ]
+    });
+    agents.install("claude", &claude, &pairs, 0);
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "fix diff-file" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "fix same-file" },
+            { "key": "F3", "holds": "yes", "cause": "new_path", "intent": "none", "why": "ask diff-file" },
+            { "key": "F4", "holds": "yes", "cause": "before", "intent": "none", "why": "followup diff-file" }
+        ] }),
+    );
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "reading": "one" },
+            { "key": "F2", "reading": "one" }
+        ] }),
+    );
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F3", "harm": "limited", "because": "Limited." },
+            { "key": "F4", "harm": "limited", "because": "Limited." }
+        ] }),
+    );
+
+    let paths = Paths::new(agents.dir.path().join("data"));
+
+    // 1. Ordinary/live review (eval_capture = None): unchanged secondary-only files
+    // and withheld-only files MUST NOT be added to the live snapshot.
+    let stock = agents
+        .review(
+            &repo_root,
+            &ReviewRequest {
+                base: Some("main"),
+                id: Some("cr-live-snapshot-unchanged"),
+                full: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let live_snap = snapshot::load_snapshot(&paths, &stock.id).unwrap();
+    assert!(live_snap.files.contains_key("src/lib.rs"));
+    assert!(live_snap.files.contains_key("src/same_file.rs"));
+    assert!(!live_snap.files.contains_key("src/unchanged_fix_secondary.rs"));
+    assert!(!live_snap.files.contains_key("src/unchanged_ask_secondary.rs"));
+    assert!(!live_snap.files.contains_key("src/unchanged_followup_secondary.rs"));
+    assert!(!live_snap.files.contains_key("src/withheld_only.rs"));
+
+    // 2. Opt-in dev capture review: mutate an unchanged secondary file on disk
+    // MID-REVIEW to prove augmentation reads exact review-start Git bytes, never live disk.
+    let eval_dir = tempfile::tempdir().unwrap();
+    let mutated_path = repo_root.join("src/unchanged_fix_secondary.rs");
+    let mutate_mid_review = |stage: &str| {
+        if stage == "Reviewing" {
+            let _ = std::fs::write(&mutated_path, "LIVE_POST_EDIT_MUST_NOT_BE_ARCHIVED\n");
+        }
+    };
+    let captured_report = agents
+        .review(
+            &repo_root,
+            &ReviewRequest {
+                base: Some("main"),
+                id: Some("cr-dev-capture-secondary"),
+                full: true,
+                on_stage: Some(&mutate_mid_review),
+                eval_capture: Some(EvalCaptureConfig {
+                    eval_dir: eval_dir.path().to_path_buf(),
+                    split: "dev".to_owned(),
+                    case_id: "syn-secondary-001".to_owned(),
+                    repeat: 1,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Live findings, ranking, notes, and harm_stage remain byte-identical to stock.
+    assert_eq!(stock.findings, captured_report.findings);
+    assert_eq!(stock.notes, captured_report.notes);
+    assert_eq!(stock.harm_stage, captured_report.harm_stage);
+
+    let snap_path =
+        agents.dir.path().join("data/change-reviews/cr-dev-capture-secondary.snapshot.json");
+    assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let dev_snap = snapshot::load_snapshot(&paths, &captured_report.id).unwrap();
+
+    // Visible accepted pair sources preserved for ALL visible tiers (Fix, Ask, FollowUp)
+    // using exact review-start bytes (not the mid-review live disk edit!).
+    assert_eq!(dev_snap.files.get("src/unchanged_fix_secondary.rs").unwrap().content, fix_sec_orig);
+    assert!(!dev_snap.files.get("src/unchanged_fix_secondary.rs").unwrap().truncated);
+    assert_eq!(dev_snap.files.get("src/unchanged_ask_secondary.rs").unwrap().content, ask_sec_orig);
+    assert_eq!(
+        dev_snap.files.get("src/unchanged_followup_secondary.rs").unwrap().content,
+        follow_sec_orig
+    );
+    assert!(dev_snap.files.contains_key("src/lib.rs"));
+    assert!(dev_snap.files.contains_key("src/same_file.rs"));
+
+    // Withheld-only path MUST NOT be archived into the snapshot.
+    assert!(!dev_snap.files.contains_key("src/withheld_only.rs"));
+}
+
+#[test]
+fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
+    use std::collections::BTreeMap;
+
+    let repo = repository();
+    let repo_root = std::fs::canonicalize(repo.path()).unwrap();
+
+    // Seed clean-filtered, binary (NUL past 8 KiB), invalid UTF-8, symlink, executable,
+    // normal unchanged, oversized (>512 KiB), and withheld-only files.
+    std::fs::write(repo_root.join(".gitattributes"), "filtered.cfg filter=redact\n").unwrap();
+    std::fs::write(repo_root.join(".gitignore"), ".env.local\n").unwrap();
+    std::fs::write(repo_root.join("filtered.cfg"), "SECRET=raw-plaintext\n").unwrap();
+    std::fs::write(repo_root.join(".env.local"), "PRIVATE_TOKEN=never-archive\n").unwrap();
+    std::fs::write(repo_root.join("untracked_live.rs"), "LIVE_UNTRACKED_BYTES\n").unwrap();
+    let mut late_nul = vec![b'a'; 9_000];
+    late_nul.push(0);
+    std::fs::write(repo_root.join("late_nul.txt"), &late_nul).unwrap();
+    std::fs::write(repo_root.join("bad_utf8.txt"), [0x61, 0xff, 0xfe, 0x0a]).unwrap();
+    std::fs::write(repo_root.join("unchanged_ok.rs"), "pub fn ok() -> usize { 7 }\n").unwrap();
+    std::fs::write(repo_root.join("exec_helper.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(
+        repo_root.join("exec_helper.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(repo_root.join("shared_withheld_and_fix.rs"), "pub fn shared() {}\n").unwrap();
+    std::fs::write(repo_root.join("withheld_only.rs"), "pub fn withheld_only() {}\n").unwrap();
+    // Oversized text file (> MAX_FILE_BYTES = 512 KiB) with a multi-byte UTF-8 boundary.
+    let mut oversized = "x".repeat(snapshot::MAX_FILE_BYTES - 1);
+    oversized.push('é'); // 2-byte UTF-8 char straddling MAX_FILE_BYTES boundary
+    oversized.push_str("tail\n");
+    std::fs::write(repo_root.join("oversized.rs"), &oversized).unwrap();
+    // Binary blob whose NUL byte lands right on the lookahead byte (MAX_FILE_BYTES + 1).
+    let mut lookahead_nul = vec![b'a'; snapshot::MAX_FILE_BYTES];
+    lookahead_nul.push(0);
+    std::fs::write(repo_root.join("lookahead_nul.bin"), &lookahead_nul).unwrap();
+    std::os::unix::fs::symlink("unchanged_ok.rs", repo_root.join("link_to_ok.rs")).unwrap();
+
+    super::scope::tests::sh(
+        &repo_root,
+        "git add .gitattributes .gitignore filtered.cfg late_nul.txt bad_utf8.txt unchanged_ok.rs exec_helper.sh shared_withheld_and_fix.rs withheld_only.rs oversized.rs lookahead_nul.bin link_to_ok.rs && git commit -q -m 'safeguard fixtures'",
+    );
+    let git_out = |args: &[&str]| -> String {
+        let out =
+            std::process::Command::new("git").args(args).current_dir(&repo_root).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let hist_commit = git_out(&["rev-parse", "HEAD"]);
+    let hist_tree = git_out(&["rev-parse", "HEAD^{tree}"]);
+    let base_commit = git_out(&["rev-parse", "main"]);
+
+    let make_side = |reviewer: usize, slot: usize, file: &str| CapturedPairSide {
+        reviewer,
+        agent: if reviewer == 0 { "Claude" } else { "Codex" }.to_owned(),
+        slot,
+        grounded: true,
+        shown: true,
+        severity: "major".to_owned(),
+        focused: false,
+        file: file.to_owned(),
+        line: 1,
+        title: "CANARY_SECRET_TITLE".to_owned(),
+        failure_scenario: "CANARY_SECRET_SCENARIO".to_owned(),
+    };
+    let make_pair = |idx: usize, tier: &str, file_a: &str, file_b: &str| CapturedPair {
+        slot_a: idx,
+        slot_b: idx,
+        lead_reviewer: 0,
+        lead_agent: "Claude".to_owned(),
+        pre_sort_id: format!("F{}", idx + 1),
+        finding_id: format!("F{}", idx + 1),
+        final_tier: tier.to_owned(),
+        side_a: make_side(0, idx, file_a),
+        side_b: make_side(1, idx, file_b),
+    };
+    let make_capture = |split: &str, pairs: Vec<CapturedPair>| EvalPairCapture {
+        schema_version: eval_capture::PAIR_CAPTURE_SCHEMA_VERSION,
+        case_id: "syn-safeguards".to_owned(),
+        repeat: 1,
+        split: split.to_owned(),
+        report_id: "cr-safeguard-1".to_owned(),
+        base: base_commit.clone(),
+        head: hist_commit.clone(),
+        reviewers: ["Claude".to_owned(), "Codex".to_owned()],
+        pairing_mode: "model".to_owned(),
+        reviewer_finding_counts: [pairs.len(), pairs.len()],
+        accepted_pairs: pairs,
+    };
+    let make_snapshot = || snapshot::ReviewSnapshot {
+        review_id: "cr-safeguard-1".to_owned(),
+        worktree: repo_root.to_string_lossy().into_owned(),
+        base: base_commit.clone(),
+        head: hist_commit.clone(),
+        diff_text: String::new(),
+        diff_truncated: false,
+        files: BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            snapshot::SnapshotFile { content: "changed\n".to_owned(), truncated: false },
+        )]),
+    };
+
+    // 1. Fail closed on non-dev split, wrong schema, mismatched IDs/SHAs, bad tier,
+    //    missing reviewedTree, arbitrary refs (HEAD/main), and non-tree OIDs (commit SHA).
+    let valid_pairs = vec![make_pair(0, "fix", "src/lib.rs", "unchanged_ok.rs")];
+    for bad_split in ["heldout", "legacy", "prod", ""] {
+        let mut snap = make_snapshot();
+        let err = snapshot::augment_snapshot_for_eval_capture(
+            &repo_root,
+            Some(&hist_tree),
+            &make_capture(bad_split, valid_pairs.clone()),
+            &mut snap,
+        )
+        .unwrap_err();
+        assert!(!err.contains("CANARY_SECRET"), "{err}");
+        assert!(!snap.files.contains_key("unchanged_ok.rs"));
+    }
+    {
+        let mut cap = make_capture("dev", valid_pairs.clone());
+        cap.schema_version = 99;
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    {
+        let mut cap = make_capture("dev", valid_pairs.clone());
+        cap.report_id = "cr-other".to_owned();
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    {
+        let mut cap = make_capture("dev", valid_pairs.clone());
+        cap.head = "deadbeef".to_owned();
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    {
+        let cap =
+            make_capture("dev", vec![make_pair(0, "bogus_tier", "src/lib.rs", "unchanged_ok.rs")]);
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    // Missing reviewedTree (None) MUST fail closed (no snapshot.head fallback!).
+    {
+        let cap = make_capture("dev", valid_pairs.clone());
+        let mut snap = make_snapshot();
+        let err = snapshot::augment_snapshot_for_eval_capture(&repo_root, None, &cap, &mut snap)
+            .unwrap_err();
+        assert!(err.contains("reviewedTree"), "{err}");
+        assert!(!snap.files.contains_key("unchanged_ok.rs"));
+    }
+    // Arbitrary refs (HEAD, main, HEAD^{tree}), commit OIDs, and missing OIDs MUST fail closed!
+    for bad_tree in [
+        "",
+        "HEAD",
+        "main",
+        "HEAD^{tree}",
+        "--option",
+        hist_commit.as_str(),
+        "0000000000000000000000000000000000000000",
+    ] {
+        let cap = make_capture("dev", valid_pairs.clone());
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(bad_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err(),
+            "bad_tree={bad_tree:?}"
+        );
+        assert!(!snap.files.contains_key("unchanged_ok.rs"));
+    }
+
+    // 2. Conflicting live working-copy bytes AND conflicting working-copy .gitattributes
+    //    (remove .gitattributes and overwrite unchanged_ok.rs on a newer commit AND in dirty
+    //    working tree): augment_snapshot_for_eval_capture(Some(&hist_tree)) MUST still read
+    //    exact hist_tree bytes and enforce hist_tree's .gitattributes!
+    std::fs::remove_file(repo_root.join(".gitattributes")).unwrap();
+    std::fs::write(repo_root.join("unchanged_ok.rs"), "LIVE_EDITED_NEWER_COMMIT\n").unwrap();
+    super::scope::tests::sh(&repo_root, "git add -A && git commit -q -m 'live newer commit'");
+    // Also add conflicting dirty working-copy .gitattributes marking unchanged_ok.rs as filtered:
+    // because we strictly query --source <hist_tree>, live working-copy attributes must NOT interfere!
+    std::fs::write(repo_root.join(".gitattributes"), "unchanged_ok.rs filter=redact\n").unwrap();
+    std::fs::write(repo_root.join("unchanged_ok.rs"), "LIVE_DIRTY_WORKING_COPY\n").unwrap();
+
+    let safeguard_pairs = vec![
+        make_pair(0, "fix", "src/lib.rs", "unchanged_ok.rs"),
+        make_pair(1, "fix", "src/lib.rs", "exec_helper.sh"),
+        make_pair(2, "fix", "src/lib.rs", "filtered.cfg"),
+        make_pair(3, "fix", "src/lib.rs", "late_nul.txt"),
+        make_pair(4, "fix", "src/lib.rs", "bad_utf8.txt"),
+        make_pair(5, "fix", "src/lib.rs", "link_to_ok.rs"),
+        make_pair(6, "fix", "src/lib.rs", "src"),
+        make_pair(7, "fix", "src/lib.rs", "untracked_live.rs"),
+        make_pair(8, "fix", "src/lib.rs", ".env.local"),
+        make_pair(9, "fix", "src/lib.rs", "../escape.rs"),
+        make_pair(10, "fix", "src/lib.rs", "/etc/passwd"),
+        make_pair(11, "fix", "src/lib.rs", ".git/config"),
+        make_pair(12, "fix", "src/lib.rs", "sub/.GIT/HEAD"),
+        make_pair(13, "fix", "src/lib.rs", "src\\backslash.rs"),
+        make_pair(14, "fix", "src/lib.rs", "oversized.rs"),
+        make_pair(15, "fix", "src/lib.rs", "lookahead_nul.bin"),
+        make_pair(16, "withheld", "src/lib.rs", "withheld_only.rs"),
+        make_pair(17, "withheld", "src/lib.rs", "shared_withheld_and_fix.rs"),
+        make_pair(18, "ask", "src/lib.rs", "shared_withheld_and_fix.rs"),
+    ];
+    let cap = make_capture("dev", safeguard_pairs);
+    let mut snap = make_snapshot();
+    snapshot::augment_snapshot_for_eval_capture(&repo_root, Some(&hist_tree), &cap, &mut snap)
+        .unwrap();
+
+    // Valid regular/executable/shared files preserved with exact hist_tree bytes.
+    assert_eq!(snap.files.get("unchanged_ok.rs").unwrap().content, "pub fn ok() -> usize { 7 }\n");
+    assert!(!snap.files.get("unchanged_ok.rs").unwrap().truncated);
+    assert_eq!(snap.files.get("exec_helper.sh").unwrap().content, "#!/bin/sh\necho ok\n");
+    assert_eq!(
+        snap.files.get("shared_withheld_and_fix.rs").unwrap().content,
+        "pub fn shared() {}\n"
+    );
+
+    // Oversized file capped cleanly at UTF-8 boundary <= MAX_FILE_BYTES with truncated=true.
+    let over = snap.files.get("oversized.rs").unwrap();
+    assert!(over.truncated);
+    assert_eq!(over.content.len(), snapshot::MAX_FILE_BYTES - 1);
+
+    // All unsafe, clean-filtered, binary, symlink, directory, untracked, gitignored,
+    // and withheld-only paths MUST NOT be present.
+    for forbidden in [
+        "filtered.cfg",
+        "late_nul.txt",
+        "lookahead_nul.bin",
+        "bad_utf8.txt",
+        "link_to_ok.rs",
+        "src",
+        "untracked_live.rs",
+        ".env.local",
+        "../escape.rs",
+        "/etc/passwd",
+        ".git/config",
+        "sub/.GIT/HEAD",
+        "src\\backslash.rs",
+        "withheld_only.rs",
+    ] {
+        assert!(!snap.files.contains_key(forbidden), "forbidden path archived: {forbidden}");
+    }
+
+    // 3. Total byte budget (MAX_TOTAL_FILE_BYTES = 4 MiB) is never exceeded.
+    let mut near_cap = make_snapshot();
+    near_cap.files.insert(
+        "filler.txt".to_owned(),
+        snapshot::SnapshotFile {
+            content: "a".repeat(snapshot::MAX_TOTAL_FILE_BYTES - 16),
+            truncated: false,
+        },
+    );
+    let budget_cap = make_capture(
+        "dev",
+        vec![
+            make_pair(0, "fix", "src/lib.rs", "exec_helper.sh"),
+            make_pair(1, "fix", "src/lib.rs", "unchanged_ok.rs"),
+        ],
+    );
+    snapshot::augment_snapshot_for_eval_capture(
+        &repo_root,
+        Some(&hist_tree),
+        &budget_cap,
+        &mut near_cap,
+    )
+    .unwrap();
+    let total_bytes: usize = near_cap.files.values().map(|f| f.content.len()).sum();
+    assert!(total_bytes <= snapshot::MAX_TOTAL_FILE_BYTES, "total_bytes={total_bytes}");
+    // exec_helper.sh (sorted before unchanged_ok.rs) hits remaining 8-byte cap -> truncated=true;
+    // unchanged_ok.rs hits exhausted budget -> omitted.
+    let exec_trunc = near_cap.files.get("exec_helper.sh").unwrap();
+    assert!(exec_trunc.truncated);
+    assert!(!near_cap.files.contains_key("unchanged_ok.rs"));
+
+    // 4. Configured git executable is honored by augment_snapshot_for_eval_capture_with_git.
+    let missing_git = repo_root.join("nonexistent-git-binary");
+    let mut git_snap = make_snapshot();
+    assert!(
+        snapshot::augment_snapshot_for_eval_capture_with_git(
+            &repo_root,
+            &missing_git,
+            Some(&hist_tree),
+            &make_capture("dev", valid_pairs),
+            &mut git_snap,
+        )
+        .is_err()
+    );
+    assert!(!git_snap.files.contains_key("unchanged_ok.rs"));
+
+    // 5. Pre-existing snapshot entries (e.g. inserted earlier by finding augmentation from HEAD)
+    //    for visible paired paths MUST still pass reviewedTree filter and regular-blob checks:
+    //    clean-filtered, symlinked, and deleted/missing entries are scrubbed while valid entries stay.
+    let mut pre_snap = make_snapshot();
+    pre_snap.files.insert(
+        "filtered.cfg".to_owned(),
+        snapshot::SnapshotFile { content: "SECRET=from-head\n".to_owned(), truncated: false },
+    );
+    pre_snap.files.insert(
+        "link_to_ok.rs".to_owned(),
+        snapshot::SnapshotFile { content: "unchanged_ok.rs".to_owned(), truncated: false },
+    );
+    pre_snap.files.insert(
+        "deleted_in_reviewed_tree.rs".to_owned(),
+        snapshot::SnapshotFile { content: "stale HEAD bytes\n".to_owned(), truncated: false },
+    );
+    let pre_cap = make_capture(
+        "dev",
+        vec![
+            make_pair(0, "fix", "src/lib.rs", "filtered.cfg"),
+            make_pair(1, "fix", "src/lib.rs", "link_to_ok.rs"),
+            make_pair(2, "fix", "src/lib.rs", "deleted_in_reviewed_tree.rs"),
+            make_pair(3, "fix", "src/lib.rs", "unchanged_ok.rs"),
+        ],
+    );
+    snapshot::augment_snapshot_for_eval_capture(
+        &repo_root,
+        Some(&hist_tree),
+        &pre_cap,
+        &mut pre_snap,
+    )
+    .unwrap();
+    assert!(pre_snap.files.contains_key("src/lib.rs"));
+    assert_eq!(
+        pre_snap.files.get("unchanged_ok.rs").unwrap().content,
+        "pub fn ok() -> usize { 7 }\n"
+    );
+    assert!(!pre_snap.files.contains_key("filtered.cfg"));
+    assert!(!pre_snap.files.contains_key("link_to_ok.rs"));
+    assert!(!pre_snap.files.contains_key("deleted_in_reviewed_tree.rs"));
+}
+
+#[test]
+fn local_omlx_hybrid_routes_check_and_harm_sequentially_and_keeps_paid_stages_intact() {
+    use crate::config::{ChangeReviewBackend, ChangeReviewLocalOmlxConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex};
+
+    let repo = repository();
+    let mut agents = Agents::new();
+
+    // 10 findings (> CHECK_BATCH = 8) so Stage::Check spans 2 batches and proves
+    // sequential execution (concurrency = 1).
+    let claude_findings: Vec<Value> = (0..10)
+        .map(|i| finding(&format!("Defect {i}"), 20, "wrong_result", "normal_use"))
+        .collect();
+    let codex_findings = vec![finding("Defect 0", 20, "wrong_result", "normal_use")];
+
+    agents.install(
+        "claude",
+        &json!({ "summary": "Claude reviewed.", "findings": claude_findings }),
+        &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }),
+        0,
+    );
+    agents.install(
+        "codex",
+        &json!({ "summary": "Codex reviewed.", "findings": codex_findings }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    // Paid check/harm replies intentionally distinct so we can prove whether paid or local ran.
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": (1..=10).map(|i| json!({
+                "key": format!("F{i}"), "holds": "yes", "cause": "change", "intent": "none",
+                "quote": "", "source": "", "hand_off": "fix", "why": "PAID_CHECK_SENTINEL"
+            })).collect::<Vec<_>>()
+        }),
+    );
+    agents.readings(
+        "claude",
+        &json!({
+            "findings": (1..=10).map(|i| json!({
+                "key": format!("F{i}"), "reading": "one", "quote": "", "source": "",
+                "other_reading": "", "why": "PAID_READING_SENTINEL"
+            })).collect::<Vec<_>>()
+        }),
+    );
+    agents.harms(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F2", "harm": "limited", "reach": "unusual",
+                "because": "PAID_HARM_SENTINEL"
+            }]
+        }),
+    );
+    agents.focused("codex", &json!({ "filters": [], "outputs": [], "findings": [] }));
+
+    // Fake local oMLX server that serves /v1/models/status and /v1/chat/completions,
+    // tracks concurrent requests, exercises a Stage::Check tool turn + post-tool user
+    // synthesis turn, and serves Stage::Harm directly with reasoning_effort="off".
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let request_log: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let in_flight_bg = in_flight.clone();
+    let max_in_flight_bg = max_in_flight.clone();
+    let log_bg = request_log.clone();
+    let stop_bg = stop.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_bg.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let current = in_flight_bg.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            max_in_flight_bg.fetch_max(current, AtomicOrdering::SeqCst);
+
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("").to_owned();
+            let req_body = header_end
+                .and_then(|end| serde_json::from_slice::<Value>(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+            log_bg.lock().unwrap().push((first_line.clone(), req_body.clone()));
+
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({
+                    "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }]
+                })
+                .to_string()
+            } else if req_body.get("tools").is_some() {
+                // Stage::Check tool turn: request one tool call on turn 1, then stop on turn 2.
+                let msgs = req_body["messages"].as_array().unwrap();
+                if msgs.len() == 1 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_read_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"base/src/lib.rs\",\"start_line\":19,\"end_line\":21}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Finished inspecting base and head."
+                            }
+                        }]
+                    })
+                    .to_string()
+                }
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                let keys =
+                    req_body["response_format"]["json_schema"]["schema"]["properties"]["findings"]
+                        ["items"]["properties"]["key"]["enum"]
+                        .as_array()
+                        .unwrap();
+                let entries: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        let key = k.as_str().unwrap();
+                        let cause = if key == "F2" { "new_path" } else { "change" };
+                        let hand_off = if key == "F2" { "ask" } else { "fix" };
+                        json!({
+                            "key": key,
+                            "holds": "yes",
+                            "cause": cause,
+                            "intent": "none",
+                            "quote": "",
+                            "source": "",
+                            "hand_off": hand_off,
+                            "why": "LOCAL_OMLX_CHECK_SENTINEL"
+                        })
+                    })
+                    .collect();
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({ "findings": entries }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                // Stage::Harm direct call.
+                let keys =
+                    req_body["response_format"]["json_schema"]["schema"]["properties"]["findings"]
+                        ["items"]["properties"]["key"]["enum"]
+                        .as_array()
+                        .unwrap();
+                let entries: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        json!({
+                            "key": k.as_str().unwrap(),
+                            "harm": "serious",
+                            "reach": "ordinary",
+                            "because": "LOCAL_OMLX_HARM_SENTINEL"
+                        })
+                    })
+                    .collect();
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({ "findings": entries }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            in_flight_bg.fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+    });
+
+    let endpoint = format!("http://{addr}");
+    agents.config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(endpoint.clone()),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+        api_key: None,
+    }
+    .normalized();
+
+    let report = agents
+        .review(repo.path(), &ReviewRequest { request: Some("Keep line 20"), ..Default::default() })
+        .unwrap();
+
+    // Paid Discovery, Focused pass, Stage::Pair, and Stage::Reading all ran on paid agents.
+    assert!(!agents.read("claude.prompt").is_empty(), "Discovery Claude must run");
+    assert!(!agents.read("codex.prompt").is_empty(), "Discovery Codex must run");
+    assert!(!agents.read("codex.focused-prompt").is_empty(), "Focused pass must run on Codex");
+    assert!(!agents.read("claude.pairing-prompt").is_empty(), "Stage::Pair must stay paid");
+    assert!(!agents.read("claude.reading-prompt").is_empty(), "Stage::Reading must stay paid");
+    // Stage::Check did NOT hit paid Claude!
+    assert!(agents.read("claude.check-prompt").is_empty(), "Stage::Check must run on local oMLX");
+
+    // Local oMLX executed Stage::Check (2 batches sequentially) and Stage::Harm.
+    assert_eq!(max_in_flight.load(AtomicOrdering::SeqCst), 1, "local stages must run sequentially");
+    assert_eq!(report.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+    let stages = report.stages.as_ref().expect("stages provenance must be recorded");
+    let check_stage = stages.check.as_ref().expect("check stage provenance");
+    assert_eq!(check_stage.backend, "local_omlx");
+    assert_eq!(check_stage.provider, "oMLX");
+    assert_eq!(check_stage.model.as_deref(), Some("Qwen4-35B-A3B-8bit"));
+    assert_eq!(check_stage.effort.as_deref(), Some("low"));
+    assert_eq!(check_stage.endpoint.as_deref(), Some(endpoint.as_str()));
+    assert_eq!(check_stage.fallback_reason, None);
+
+    let harm_stage = stages.harm.as_ref().expect("harm stage provenance");
+    assert_eq!(harm_stage.backend, "local_omlx");
+    assert_eq!(harm_stage.provider, "oMLX");
+    assert_eq!(harm_stage.model.as_deref(), Some("Qwen4-35B-A3B-8bit"));
+    assert_eq!(harm_stage.effort.as_deref(), Some("off"));
+
+    // Findings carry local check and local harm answers (not paid sentinels).
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| { f.check.as_ref().is_some_and(|c| c.why == "LOCAL_OMLX_CHECK_SENTINEL") })
+    );
+    let ask_finding = report.in_tier(Tier::Ask).next().expect("F2 new_path goes to Ask");
+    assert_eq!(ask_finding.check.as_ref().unwrap().harm, Harm::Serious);
+    assert_eq!(ask_finding.check.as_ref().unwrap().harm_why, "LOCAL_OMLX_HARM_SENTINEL");
+
+    // Inspect local HTTP traffic: preflight + 2 check batches (tool, stop, synth) + 1 harm call.
+    let local_calls_before_paid = {
+        let log = request_log.lock().unwrap();
+        assert!(log[0].0.starts_with("GET /v1/models/status"));
+        let harm_calls: Vec<&Value> = log
+            .iter()
+            .filter(|(_, body)| {
+                body["response_format"]["json_schema"]["name"] == "change_review_harm"
+            })
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(harm_calls.len(), 1);
+        assert_eq!(harm_calls[0]["reasoning_effort"], "off");
+        assert_eq!(harm_calls[0]["temperature"], 0.0);
+        assert!(harm_calls[0].get("tools").is_none());
+        log.len()
+    };
+
+    // Switching back to Paid restores exact paid pipeline with zero local oMLX calls.
+    agents.config.set_change_review_backend(ChangeReviewBackend::Paid);
+    let paid_report = agents
+        .review(repo.path(), &ReviewRequest { request: Some("Keep line 20"), ..Default::default() })
+        .unwrap();
+    assert_eq!(
+        request_log.lock().unwrap().len(),
+        local_calls_before_paid,
+        "switching back to Paid must make zero oMLX requests"
+    );
+    assert!(!agents.read("claude.check-prompt").is_empty(), "Paid Stage::Check must run");
+    assert_eq!(paid_report.checker.as_deref(), Some("Claude"));
+    let paid_stages = paid_report.stages.as_ref().unwrap();
+    assert_eq!(paid_stages.check.as_ref().unwrap().backend, "paid");
+    assert_eq!(paid_stages.check.as_ref().unwrap().fallback_reason, None);
+    assert!(paid_report.notes.iter().all(|n| !n.contains("oMLX")));
+
+    stop.store(true, AtomicOrdering::Relaxed);
+    let _ = server_handle.join();
+}
+
+#[test]
+fn local_omlx_preflight_unavailable_or_missing_model_falls_back_cleanly_to_paid() {
+    use crate::config::{ChangeReviewBackend, ChangeReviewLocalOmlxConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let repo = repository();
+    let mut agents = Agents::new();
+    agents.install(
+        "claude",
+        &json!({ "summary": "Claude reviewed.", "findings": [finding("Bug A", 20, "wrong_result", "normal_use")] }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none",
+                "quote": "", "source": "", "hand_off": "ask", "why": "Checked by paid fallback."
+            }]
+        }),
+    );
+    agents.harms(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F1", "harm": "serious", "reach": "ordinary",
+                "because": "Paid fallback harm."
+            }]
+        }),
+    );
+
+    // Case 1: Port closed (oMLX unreachable).
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    agents.config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(format!("http://127.0.0.1:{closed_port}")),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+        api_key: None,
+    }
+    .normalized();
+
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    // Findings were NOT dropped: paid fallback checked and ordered them.
+    assert_eq!(report.in_tier(Tier::Ask).count(), 1);
+    assert_eq!(report.checker.as_deref(), Some("Claude"));
+    assert!(
+        report.notes.iter().any(|n| n.contains("Local oMLX") && n.contains("fell back to paid")),
+        "expected visible fallback note: {:?}",
+        report.notes
+    );
+    let stages = report.stages.as_ref().unwrap();
+    assert_eq!(stages.check.as_ref().unwrap().backend, "paid");
+    assert!(stages.check.as_ref().unwrap().fallback_reason.is_some());
+    assert_eq!(stages.harm.as_ref().unwrap().backend, "paid");
+    assert!(stages.harm.as_ref().unwrap().fallback_reason.is_some());
+
+    // Case 2: Server reachable, but configured model is missing from /v1/models/status.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"models":[{"id":"other-model","status":"loaded"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(format!("http://{addr}")),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+        api_key: None,
+    }
+    .normalized();
+
+    let missing_model_report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    let _ = handle.join();
+    assert_eq!(missing_model_report.in_tier(Tier::Ask).count(), 1);
+    assert!(
+        missing_model_report
+            .notes
+            .iter()
+            .any(|n| n.contains("Qwen4-35B-A3B-8bit") && n.contains("fell back to paid")),
+        "expected missing-model fallback note: {:?}",
+        missing_model_report.notes
+    );
+    assert!(
+        missing_model_report
+            .stages
+            .as_ref()
+            .unwrap()
+            .check
+            .as_ref()
+            .unwrap()
+            .fallback_reason
+            .is_some()
+    );
 }

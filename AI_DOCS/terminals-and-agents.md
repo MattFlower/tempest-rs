@@ -15,7 +15,7 @@ they outlive the app. The app is one client of it among several:
 | The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
 | `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
 | `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
-| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events, and reading and answering agents (never a shell). Run by launchd once Settings → Phone turns it on (see below) |
+| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events, reading and answering agents, and live terminal streams (a watch-only attach, typing into a shell only if Settings → Phone allows it). Run by launchd once Settings → Phone turns it on (see below) |
 
 There is no server inside the app and no socket of the app's own
 (PLAN.md, Phase 4). Everything they need to share is in herdr-core:
@@ -107,6 +107,9 @@ them they survive the app. The ones to know:
 - `tempest.show`: a page an agent asked to be shown (a counter, a colon, a file).
 - `tempest.titled`: when the terminal's agent last gave a worktree a title. A
   nudge only: see "Worktree titles" below.
+- `tempest.archive`, `tempest.archive-answer`: the terminal's agent asks for its
+  worktree to be archived, and what the app said: see "An agent archiving its
+  worktree" below.
 - `tempest.status`, `tempest.status-at`: see "Status" below.
 
 ## Worktree titles
@@ -149,6 +152,191 @@ user (the row's menu, Rename…) or from an agent (`set_worktree_title`, the
   it reaches the app only while the terminal is on screen (a hidden hosted
   terminal has no emulator), it belongs to a tab rather than a worktree, and
   the other agents do not set one.
+
+## An agent archiving its worktree
+
+`archive_worktree` (MCP only) archives the worktree its caller works in, and no
+other. Unlike `create_worktree` it needs the app open, because only the app knows
+of scripts in the Run pane (local ones are not in herdr-core) and of editors with
+unsaved changes, and because archiving takes what it shows with it.
+
+- The tool sets `tempest.archive` on its own terminal to an `ArchiveRequest`
+  (`tempest_core::archive_request`), waits up to 20 seconds for a
+  `tempest.archive-answer` naming the same request, and then clears both, unless
+  another call has written its own there since. A terminal that ends while waiting
+  counts as "archiving".
+- The app (`app_view/fan_out.rs`, `archive_asked`) looks in the background, then
+  decides and starts archiving in one update on the main thread, and answers after.
+  **Do not put a wait between the deciding and the archiving**: a tab that got busy
+  meanwhile would be ended without a word.
+- **Nothing is archived until what is in the way is confirmed.** Busy tabs need
+  `confirm_busy`: an agent working, waiting for an answer or reporting nothing
+  (`service::busy_doing`), a program or a script in a shell, a running script, an
+  editor with unsaved changes. Uncommitted changes need `discard_changes`, and so
+  does a worktree whose changes could not be looked up (`changes_unknown` in the
+  answer says why) and one with a submodule's commits (`submodule_commits`). One answer names them all, and confirming one says nothing of the
+  other. The asking terminal is never counted.
+- **A confirmation counts only for what an answer told the same terminal**
+  (`ArchiveReport`, kept in `AppCore::archives_told`). Given on a first call it
+  counts for nothing: the answer names what is in the way, as it does without. With
+  nothing in the way there is nothing to confirm, and the worktree is archived.
+  - Busy tabs are told apart by the ID of their terminal (an editor's by its tab),
+    not by what they are doing, which changes all the time. One that got busy since
+    was never told of, so it is asked about, alone. Those an answer had no room for
+    (it lists 20) come in later ones. Changes are not told apart: more of them, once
+    it was told that there are some, are covered.
+  - It lasts 5 minutes (`REPORT_LIFETIME`) from the last answer. What was confirmed
+    in time counts for the next call too, though the answer in between left it out:
+    were each to age on its own, a user slow to answer could be asked about one after
+    the other for ever.
+  - **Only an answer that was read counts.** The tool takes `tempest.archive-answer`
+    off the terminal once it has read it, and leaves it there when it gave up or lost
+    herdr-core first. An answer still there at the next request was therefore never
+    read, and the app tells everything again. Do not clear one that was not read.
+  - The app keeps one report for each terminal, made anew with every answer: what that
+    answer named, and what was confirmed then and is still in the way. A tab that was
+    idle at the last answer is not in it, nor are changes if there were none. After a
+    refusal there is no report. It is gone too when the app quits, which then tells
+    once more.
+- **A label outlives an app that never saw it.** A request therefore lapses after 15
+  seconds, less than its asker waits: once the agent has been told that nothing was
+  archived, nothing will be. It is also ignored when the label no longer holds it by
+  the time the app has looked at the tabs, and when its answer is already there: an
+  app started again has forgotten that it said no.
+- **Changes that turn up after the answer stop the archive** unless losing changes
+  was confirmed (`ArchiveReport::confirms_loss`): `discard_changes` where the agent
+  was told of none counts for nothing here either. The agent is gone by then, so a notice tells the user:
+  see "What archiving may delete" below.
+- A request is found in `labels` events and in every listing of the terminals, which
+  is how one made while the app was starting or cut off is heard.
+- The caller's terminal is found by `HC_TERMINAL_ID`, then by `TEMPEST_AGENT_ID`,
+  then by process ancestry, which is what finds a Codex agent's (its MCP servers
+  get neither variable).
+- **Which worktree a terminal is in is what its tab says**, in an open tree or in the
+  saved session, and only without a tab what its label says. A renamed worktree's
+  terminals keep the label with the old path, which a new worktree may have by now.
+  A tab in a host's folder says nothing of a terminal here that has its id.
+- Afterwards the app ends every terminal of the worktree by its address.
+  `forget_worktree` ends only those with a tab, and looks for them by the
+  worktree's path now, so it misses those of a worktree not shown since the app
+  started and of a renamed one. Ending by terminal id would also end another
+  worktree's terminal with the same id.
+- The branch is always kept. The repository's own folder, a worktree that holds
+  others and folders on SSH hosts are refused, whatever is confirmed.
+
+## What archiving may delete
+
+The repository's archive script runs after the look for uncommitted changes, and it
+or a program that is still ending can write files. So every way in (the dialogs,
+`archive_worktree`, automatic archiving) says what may be lost with an `UnsavedWork`
+(`tempest_core::worktree`), and `archive_worktree_deleting_branch` goes by it **after
+the script, right before the removal**. `Discard` is only for what somebody was told
+of (the dialog's warning, its checkbox, a confirmed `discard_changes`), and says
+separately whether that was uncommitted changes and a submodule's commits. All of them
+look for both before anything is ended.
+
+- **The tabs are ended before the script runs**, so that nothing is at work in the
+  folder during the last look. A worktree that is then kept gets them back from the
+  saved session (`set_worktree_aside`, `put_worktree_back`), in the windows that show
+  it, as after a restart of the app. While a dialog asks, they wait for the answer.
+  So they do when the dialog's window is closed. What could not be made again, or not
+  after the app was quit while the dialog asked, is not dropped until the worktree is
+  gone (`forget_for_good`): the sign-ins of its agents' browser, where it was moved
+  to, and pull request comments that wait for an agent to connect.
+  Its pull request monitor is resumed with the drafts that were not sent. How posting
+  one ended is noted on the paused monitor (`finish_pr_monitor_draft`).
+- **Unsaved edits in the built-in editor are the one thing that cannot be given back**,
+  so nothing is begun while there are any: the dialogs refuse, and automatic archiving
+  is put off. An agent can confirm the tab as busy (`confirm_busy`), which ends it.
+- The tabs of its detached windows are only in `set_aside` meanwhile, so
+  `snapshot_windows_for_persistence` takes them from there: the app can be quit.
+- **A removal that fails may still have removed the worktree**: Git and Jujutsu drop it
+  even if its directory cannot be deleted. If it was listed before and is not after, it
+  is archived, with a warning about what is left (`ArchivedWorktree::leftover`).
+- With a dialog open, the changes are looked for once more before the tabs are ended:
+  the user may have had it open for long.
+- **The script runs once per archive** (`ArchiveScript::Skip`). Confirming in the
+  dialog, which remembers that it has run, goes on from the last look. So does
+  automatic archiving when it is tried again: the script would only write the same
+  files again. Closing the dialog ends the archive, and the next one runs it.
+- **Automatic archiving is tried again after a late stop**, once
+  (`auto_archive_ended`). The watch ends only when the archive has, and until then it
+  is put off as for a busy agent: nothing is begun while the first look finds
+  something in the way. Both looks are the same one (`work_to_lose`), or what stopped
+  it the first time could go unseen before the second. A second late stop ends the
+  watch, or tabs could be ended and brought back at every poll. Which of this has
+  happened is not saved: an app started again begins anew.
+- **"Uncommitted" is not the test for a pull request that is done.** In Jujutsu its
+  changes can be the working-copy commit itself. Automatic archiving passes
+  `UnsavedWork::KeepIf` with `watch::archive_blocker`, which also finds commits that
+  are not in the pull request. Files that no commit has, such as ones too large for
+  Jujutsu to take in, are looked for besides, but first: each look takes the files as
+  they are into the working-copy commit, so the last one has to be the one checked.
+- **A worktree that was made inside the one being archived keeps it**, whatever was
+  confirmed: the script, or a command still running, can make one after the app has
+  looked (`kept_for_nested`, which goes by the app's list). `git status` says nothing
+  of it in a folder that is ignored, such as `.claude/worktrees`. So
+  `refuse_if_it_holds_others` asks the VCS of every open repository right before the
+  removal. It asks once more after the script, before changes are looked for: in a
+  folder that is not ignored the worktree would be taken for uncommitted changes, and
+  the user asked to discard them. Trying again from the dialog skips the script
+  (`NotArchived::HoldsOthers`), which could make the worktree again. Jujutsu's own
+  list has to be used for this (`all_worktree_paths`): the sidebar shows only
+  workspaces where Tempest makes them. Jujutsu before 0.40 cannot say where the
+  others are, so they are not found there.
+- Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
+  first looks for changes, and for a submodule with commits or stashes of its own
+  (`has_commits_only_in_submodules`): its repository is deleted with the worktree, and
+  `git status` says nothing of them. It then lets Git try unforced, and forces it only after
+  that has failed and a second look for both has found nothing new, for changes last, as a
+  file can be saved while it looks for commits. When it was agreed to
+  lose the commits but no changes (`Removal::CleanButCommits`, on hosts
+  `HostRemoval::WithCommits`), only changes are looked for, but those again too: that is no
+  leave to force it past a file written since. What is written between that look and the
+  removal is still lost, as it is when Git looks itself: no command of its does both at once.
+  **Any repository in the worktree counts, not only submodules**: one that a commit took
+  out stays in its folder. In a folder that is ignored, Git deletes it unforced and without
+  a word, so nothing may rely on Git refusing: `archive_worktree_checked` looks before every
+  unforced removal, and so does every question, also without uncommitted changes. All that is
+  ignored is searched, however deep, with `git ls-files --others --ignored`, which names a
+  repository as a folder and does not go into it. That goes through `target/` and
+  `node_modules` too (a third of a second for 150,000 files), so do not look while the
+  manager is locked if you can help it. No folder is left out as a cache: `venv/src` has
+  checkouts that people commit in. A scratch repository with commits is therefore asked
+  about, which loses nothing.
+  A commit on no remote branch may still have come from the remote, as with a
+  submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
+  what was made there counts, and without a whole log the commit it is on and all tagged ones do.
+  Git drops old entries from the middle and the end of a log too, so one is whole only
+  if each entry starts where the one before it ended, and the last ends at the commit
+  the worktree is on. In a reftable repository git does not print where one started, and
+  a log older than `gc.reflogExpireUnreachable`, but at most 30 days, is not whole.
+  If nothing is found, but a log cannot be read or has a line that is not as git writes
+  it, or a worktree of the submodule lost its `HEAD`, the answer is an error, not "none".
+  So it is in a reftable repository on a branch without a commit that was on others
+  before: git does not show its log.
+  Two entries of a log file can have run together in one line, and the second can have
+  lost its start. A line that ends like an entry without a message is damage, unless it
+  can be the subject of a commit and the next line starts where it ended. So is one with a
+  tab after what looks like that end, which git writes in no message. Where it passes for
+  a subject, its commit counts as one that was left without a branch.
+  Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
+  coming back to it were dropped.
+  "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
+  losing its uncommitted changes or the commits in it was confirmed. The dialog names both
+  at once, and asks again about what turns up later.
+  On hosts the same goes for "Keep this one" and for deleting a worktree
+  (`ssh-hosts.md`, "Removing").
+- **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):
+  a commit made after the look is on the branch and nowhere else. From a dialog that is
+  where it was when the dialog opened. With `UnsavedWork::KeepIf` it is read again
+  right **before** the check, never after: a commit made between the two then counts
+  as one the check did not see. Git compares and deletes in one step
+  (`git update-ref -d`), so what `git branch -D` does besides is done by hand. Jujutsu
+  compares the change, as the commit is made anew with every edit, and in two steps:
+  the commits of a forgotten bookmark stay in the repository.
+- `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide
+  untracked files or changes in submodules.
 
 ## From output to paint
 

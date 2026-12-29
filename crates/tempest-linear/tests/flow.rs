@@ -3,13 +3,14 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tempest_core::config::{LinearRepoConfig, LinearTicketScope};
+use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
-use tempest_linear::credentials::MemoryStore;
+use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, browser_get, comment_json, issue_json};
-use tempest_linear::oauth::{CLIENT_ID, SignIn};
+use tempest_linear::oauth::{CLIENT_ID, SignIn, exchange_code, redirect_uri, refresh};
 use tempest_linear::{
     Auth, ClaimOutcome, Connection, Credentials, Error, LinearClient, LinearIssueProvider,
     StateTransition,
@@ -126,7 +127,7 @@ fn tokens_about_to_run_out_are_refreshed_once_across_threads() {
     auth.disconnect().unwrap();
     assert_eq!(fake.revoked(), [refresh_token]);
     assert_eq!(auth.connection().unwrap(), Connection::NotConnected);
-    assert_eq!(client.issue("TEM-1").unwrap_err(), Error::NotConnected);
+    assert_eq!(client.issue("TEM-1").unwrap_err(), Error::NotConnected(IssueTracker::Linear));
 }
 
 #[test]
@@ -139,7 +140,7 @@ fn personal_api_keys_are_sent_as_they_are_and_refusals_say_so() {
     let good = Credentials::ApiKey { key: "lin_api_good".into() };
     assert_eq!(client.viewer_for(&good).unwrap().name, "Matt");
     let bad = Credentials::ApiKey { key: "lin_api_bad".into() };
-    assert!(matches!(client.viewer_for(&bad), Err(Error::SignInExpired(_))));
+    assert!(matches!(client.viewer_for(&bad), Err(Error::SignInExpired(..))));
 
     auth.save(good, None).unwrap();
     assert!(matches!(auth.connection().unwrap(), Connection::ApiKey(None)));
@@ -203,7 +204,7 @@ fn the_browser_hears_connected_only_once_the_sign_in_is_kept() {
     let (page, outcome) = std::thread::scope(|scope| {
         let page = scope.spawn(|| fake.approve(&url));
         let outcome = sign_in.finish_with(Duration::from_secs(10), &|| false, |_| {
-            Err::<(), _>(Error::Store("the Keychain is locked".into()))
+            Err::<(), _>(Error::Store(IssueTracker::Linear, "the Keychain is locked".into()))
         });
         (page.join().unwrap(), outcome)
     });
@@ -310,11 +311,13 @@ fn lists_teams_finds_available_tickets_and_transitions_states() {
     match claimed {
         ClaimOutcome::Claimed {
             issue,
+            moved,
             previous_state_id,
             claim_attachment_id,
             comments_warning,
         } => {
             assert_eq!(issue.summary.state.name, "In Progress");
+            assert!(moved);
             assert_eq!(previous_state_id.as_deref(), Some("state-tem-todo"));
             assert!(claim_attachment_id.is_some());
             assert!(comments_warning.is_none());
@@ -323,6 +326,17 @@ fn lists_teams_finds_available_tickets_and_transitions_states() {
     }
     assert_eq!(fake.issue_state("TEM-12").as_deref(), Some("In Progress"));
     assert_eq!(fake.attachment_claim_id("TEM-12").as_deref(), Some("claim-1"));
+
+    // One that already has the status it is to get is claimed where it is.
+    for target in [None, Some("Todo")] {
+        let kept = client
+            .claim_issue_for_worktree("TEM-13", "Todo", target, "inst-a", "c", Duration::ZERO)
+            .unwrap();
+        assert!(
+            matches!(kept, ClaimOutcome::Claimed { moved: false, previous_state_id: None, .. }),
+            "{target:?}: {kept:?}"
+        );
+    }
 
     // Claiming the same ticket again reports NoLongerAvailable.
     let second = client
@@ -711,4 +725,674 @@ fn fetches_paginated_comments_on_issue_and_claim_and_handles_comment_errors() {
     assert_eq!(deduped.len(), 50);
     assert!(repeat_truncated);
     fake.set_comments_repeat_cursor(false);
+}
+
+#[test]
+fn labels_past_the_first_page_are_read_when_listing_fetching_and_claiming() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    // `linux` is on the third page: 50 come with the issue, then 250.
+    let mut names: Vec<String> = (1..=300).map(|n| format!("label-{n}")).collect();
+    names.push("linux".into());
+    let labels: Vec<_> = names.iter().map(|name| serde_json::json!({ "name": name })).collect();
+    let mut many = issue_json("TEM-75", "Many labels", "", "me/tem-75");
+    many["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(many);
+    let mut few = issue_json("TEM-76", "One label", "", "me/tem-76");
+    few["labels"] = serde_json::json!({ "nodes": [{ "name": "Bug" }] });
+    fake.add_issue(few);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let of = |issue: &tempest_linear::api::IssueSummary| -> Vec<String> {
+        issue.labels.nodes.iter().map(|label| label.name.clone()).collect()
+    };
+    let label_reads = || fake.requests().iter().filter(|r| r.body.contains("labels(")).count();
+
+    let cfg = LinearRepoConfig { team_key: Some("TEM".into()), ..Default::default() };
+    let listed = client.find_available_issues(&cfg).unwrap();
+    assert_eq!(of(&listed[0]), names);
+    assert_eq!(of(&listed[1]), ["Bug"]);
+    assert_eq!(label_reads(), 2, "only the issue with more labels is asked about");
+    assert_eq!(of(&client.issue("TEM-75").unwrap().unwrap().summary), names);
+
+    let claim = |target: Option<&str>| {
+        client.claim_issue_for_worktree("TEM-75", "Todo", target, "mac", "c-1", Duration::ZERO)
+    };
+    let labels_of_claim = |target| match claim(target).unwrap() {
+        ClaimOutcome::Claimed { issue, .. } => of(&issue.summary),
+        other => panic!("expected Claimed, got {other:?}"),
+    };
+    assert_eq!(labels_of_claim(None), names);
+    assert_eq!(labels_of_claim(Some("In Progress")), names);
+}
+
+#[test]
+fn a_claim_stopped_while_the_issue_is_looked_up_changes_nothing() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    // More labels than come with an issue, so that there is a second lookup.
+    let labels: Vec<_> =
+        (1..=60).map(|n| serde_json::json!({ "name": format!("label-{n}") })).collect();
+    let mut issue = issue_json("TEM-76", "Many labels", "", "me/tem-76");
+    issue["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(issue);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let claim = |target: Option<&str>, stopped: &AtomicBool| {
+        client
+            .claim_issue_for_worktree_unless(
+                "TEM-76",
+                "Todo",
+                target,
+                "mac",
+                "c-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap()
+    };
+
+    // Whichever lookup it happens in, also when claiming changes no status.
+    for (target, lookup) in [
+        (Some("In Progress"), "query IssueWithStates("),
+        (Some("In Progress"), "query IssueLabels("),
+        (None, "query IssueLabels("),
+        (None, "query IssueComments("),
+    ] {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        fake.before_answering(lookup, move || stop.store(true, Ordering::SeqCst));
+        assert_eq!(claim(target, &stopped), ClaimOutcome::Stopped, "{target:?}, {lookup}");
+        assert!(stopped.load(Ordering::SeqCst), "{lookup} was asked");
+    }
+    let changes = || fake.requests().iter().filter(|r| r.body.contains("mutation")).count();
+    assert_eq!(changes(), 0);
+    assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("Todo"));
+
+    // Stopped after the first change, the claim is carried through.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = stopped.clone();
+    fake.before_answering("attachmentCreate(", move || stop.store(true, Ordering::SeqCst));
+    assert!(matches!(claim(Some("In Progress"), &stopped), ClaimOutcome::Claimed { .. }));
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("In Progress"));
+}
+
+#[test]
+fn everything_waiting_for_a_request_is_done_before_it_is_answered() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let done = Arc::new(AtomicUsize::new(0));
+    for text in ["query Viewer", "viewer {", "never sent"] {
+        let done = done.clone();
+        fake.before_answering(text, move || {
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    LinearClient::new(auth).viewer().unwrap();
+    assert_eq!(done.load(Ordering::SeqCst), 2);
+}
+
+/// The sign-in is renewed when it is about to run out, or when Linear refuses
+/// it, and that can be right before the first change to the issue.
+#[test]
+fn a_claim_stopped_while_the_sign_in_is_renewed_changes_nothing() {
+    for refused in [false, true] {
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-77", "Task", "", "me/tem-77"));
+        let (_, credentials) = signed_in(&fake);
+        let store = Arc::new(MemoryStore::default());
+        let auth = Auth::new(store.clone(), fake.endpoints.clone());
+        auth.save(credentials.clone(), None).unwrap();
+        let client = LinearClient::new(auth);
+
+        // Once the issue has been looked up, the sign-in is no longer good.
+        let mut stale = credentials;
+        let Credentials::OAuth { access_token, expires_at, .. } = &mut stale else {
+            panic!("expected OAuth credentials, got {stale:?}");
+        };
+        if refused {
+            *access_token = "revoked".into();
+        } else {
+            *expires_at = 0;
+        }
+        fake.before_answering("query IssueWithStates(", move || {
+            store.save(&Saved { credentials: stale, account: None }).unwrap();
+        });
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        fake.before_answering("grant_type=refresh_token", move || {
+            stop.store(true, Ordering::SeqCst);
+        });
+
+        let outcome = client
+            .claim_issue_for_worktree_unless(
+                "TEM-77",
+                "Todo",
+                Some("In Progress"),
+                "mac",
+                "c-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert_eq!(outcome, ClaimOutcome::Stopped, "refused: {refused}");
+        assert_eq!(fake.refreshes(), 1, "the sign-in was renewed");
+        let sent = fake.requests().iter().filter(|r| r.body.contains("mutation")).count();
+        assert_eq!(sent, usize::from(refused), "only what Linear refused was sent");
+        assert_eq!(fake.issue_state("TEM-77").as_deref(), Some("Todo"));
+        assert_eq!(fake.attachment_claim_id("TEM-77"), None);
+    }
+}
+
+#[test]
+fn labels_that_cannot_all_be_read_are_an_error_and_nothing_is_claimed() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    let labels: Vec<_> =
+        (1..=60).map(|n| serde_json::json!({ "name": format!("label-{n}") })).collect();
+    let mut issue = issue_json("TEM-75", "Many labels", "", "me/tem-75");
+    issue["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(issue);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let cfg = LinearRepoConfig { team_key: Some("TEM".into()), ..Default::default() };
+    let claim = || {
+        client
+            .claim_issue_for_worktree(
+                "TEM-75",
+                "Todo",
+                Some("In Progress"),
+                "mac",
+                "c-1",
+                Duration::ZERO,
+            )
+            .unwrap_err()
+            .to_string()
+    };
+
+    // "Not found" is about the page here: the issue is not taken for missing.
+    fake.set_labels_page_error(Some((0, "Label cursor not found")));
+    for error in [
+        client.find_available_issues(&cfg).unwrap_err().to_string(),
+        client.issue("TEM-75").unwrap_err().to_string(),
+        claim(),
+    ] {
+        assert!(error.contains("Label cursor not found"), "{error}");
+    }
+    assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-75"), None);
+
+    // Nor is it kept if they can be read before it is claimed but not after.
+    fake.set_labels_page_error(Some((1, "Label page timed out")));
+    let error = claim();
+    assert!(error.contains("Label page timed out"), "{error}");
+    assert!(!error.contains("rollback incomplete"), "{error}");
+    let moves = fake.requests().iter().filter(|r| r.body.contains("issueUpdate(")).count();
+    assert_eq!(moves, 2, "to In Progress and back");
+    assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-75"), None);
+    fake.set_labels_page_error(None);
+
+    // A tracker that does not say whether or where there are more, or never
+    // comes to the end of them, is not taken to have given them all.
+    let more = |cursor| serde_json::json!({ "hasNextPage": true, "endCursor": cursor });
+    for (page_info, why) in [
+        (serde_json::Value::Null, "missing field `pageInfo`"),
+        (more(None), "all the labels of TEM-75"),
+        (more(Some("50")), "all the labels of TEM-75"),
+    ] {
+        fake.set_labels_page_info(page_info);
+        for error in [client.find_available_issues(&cfg).unwrap_err().to_string(), claim()] {
+            assert!(error.contains(why), "{error}");
+        }
+        assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+        assert_eq!(fake.attachment_claim_id("TEM-75"), None);
+    }
+}
+
+#[test]
+fn a_key_the_tracker_repeats_in_an_issue_is_not_shown() {
+    const KEY: &str = "lin_api_example12345";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let mut issue = issue_json("TEM-83", "Repeats the key", "", "me/tem-83");
+    issue["identifier"] = serde_json::json!(KEY);
+    issue["description"] = serde_json::json!(format!("Sent with \"{KEY}\"."));
+    issue["labels"] = serde_json::json!({ "nodes": [{ "name": "Bug" }, { "name": KEY }] });
+    fake.add_issue(issue);
+    let claim = |target: Option<&str>| {
+        client.claim_issue_for_worktree("id-TEM-83", "Todo", target, "mac", "c-1", Duration::ZERO)
+    };
+
+    // In what is read of the issue, however deep.
+    let read = client.issue("id-TEM-83").unwrap().unwrap();
+    assert_eq!(read.summary.identifier, "[REDACTED]");
+    assert_eq!(read.description.as_deref(), Some("Sent with \"[REDACTED]\"."));
+    let labels: Vec<_> = read.summary.labels.nodes.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(labels, ["Bug", "[REDACTED]"]);
+
+    // In a warning that names the issue.
+    fake.set_comments_error(Some("Comments timed out"));
+    let ClaimOutcome::Claimed { comments_warning: Some(warning), .. } = claim(None).unwrap() else {
+        panic!("expected a claim with a warning");
+    };
+    assert!(warning.contains("issue [REDACTED]: "), "{warning}");
+    assert!(!warning.contains(KEY), "{warning}");
+    fake.set_comments_error(None);
+
+    // In an error that lists what the team has.
+    let named = serde_json::json!({ "id": "s-1", "name": KEY, "type": "started" });
+    fake.set_team_states("TEM", vec![named]);
+    let error = claim(Some("In Progress")).unwrap_err().to_string();
+    assert!(error.contains("Available statuses: [REDACTED]."), "{error}");
+    assert!(!error.contains(KEY), "{error}");
+
+    // In an error that names the issue.
+    fake.set_labels_page_info(serde_json::json!({ "hasNextPage": true, "endCursor": null }));
+    let error = client.issue("id-TEM-83").unwrap_err().to_string();
+    assert_eq!(error, "Linear: Could not read all the labels of [REDACTED].");
+
+    // In why an answer could not be read, which quotes it.
+    let mut unreadable = issue_json("TEM-84", "Not a priority", "", "me/tem-84");
+    unreadable["priority"] = serde_json::json!(KEY);
+    fake.add_issue(unreadable);
+    let error = client.issue("TEM-84").unwrap_err().to_string();
+    assert!(error.contains("could not read") && error.contains("[REDACTED]"), "{error}");
+    assert!(!error.contains(KEY), "{error}");
+}
+
+#[test]
+fn what_a_sign_in_sends_is_not_shown_when_it_is_refused() {
+    let fake = FakeLinear::start();
+    let refused = |result: tempest_linear::Result<Credentials>| match result {
+        Err(Error::SignInExpired(IssueTracker::Linear, detail)) => detail,
+        other => panic!("{other:?}"),
+    };
+
+    let detail = refused(refresh(&fake.endpoints, CLIENT_ID, "lin_refresh_example"));
+    assert!(detail.starts_with("grant is not valid: "), "{detail}");
+    assert!(detail.contains("&refresh_token=[REDACTED]&"), "{detail}");
+
+    let (code, verifier) = ("code-example-1", "verifier-example-1");
+    let detail =
+        refused(exchange_code(&fake.endpoints, CLIENT_ID, code, verifier, &redirect_uri()));
+    assert!(detail.contains("&code=[REDACTED]&"), "{detail}");
+    assert!(detail.ends_with("&code_verifier=[REDACTED]"), "{detail}");
+
+    // Repeated as the form had them, encoded.
+    let detail = refused(refresh(&fake.endpoints, CLIENT_ID, "demo+token/42="));
+    assert!(detail.contains("&refresh_token=[REDACTED]&"), "{detail}");
+    let (code, verifier) = ("demo+code/42=", "demo~verifier/42=");
+    let detail =
+        refused(exchange_code(&fake.endpoints, CLIENT_ID, code, verifier, &redirect_uri()));
+    assert!(detail.contains("&code=[REDACTED]&redirect_uri=http%3A%2F%2F"), "{detail}");
+    assert!(detail.ends_with("&code_verifier=[REDACTED]"), "{detail}");
+}
+
+#[test]
+fn archiving_with_a_link_saved_with_the_key_does_not_show_it() {
+    const KEY: &str = "lin_api_example12345";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let trackers = tempest_core::config::PerTracker {
+        linear: LinearIssueProvider::new(client.clone()),
+        ptrack: LinearIssueProvider::new(client),
+    };
+    // Saved by an earlier version, as a server that repeated the key gave it.
+    let linked = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 0,
+        title: "Repeats the key".into(),
+        url: String::new(),
+        repo_slug: None,
+        identifier: Some(format!("TEM-83 {KEY}")),
+    };
+    let archive = || {
+        let settings = tempest_core::config::RepoSettings::default();
+        tempest_linear::finish_issue(&trackers, &settings, Some(linked.clone()), "tem-83")
+    };
+
+    // The tracker answers that there is no such issue, naming it in the error.
+    let (Some(warning), None) = archive() else { panic!("expected a warning") };
+    assert_eq!(
+        warning,
+        "Archived tem-83, but could not move Linear issue TEM-83 [REDACTED] to \"Done\": \
+         Linear: No Linear issue TEM-83 [REDACTED] found."
+    );
+
+    // The tracker cannot be reached.
+    drop(fake);
+    let (Some(warning), None) = archive() else { panic!("expected a warning") };
+    assert!(
+        warning
+            .starts_with("Archived tem-83, but could not move Linear issue TEM-83 [REDACTED] to"),
+        "{warning}"
+    );
+    assert!(!warning.contains(KEY), "{warning}");
+}
+
+/// Keeps a sign-in it cannot read, as a Keychain that is locked does.
+struct Unreadable;
+
+impl CredentialStore for Unreadable {
+    fn load(&self) -> tempest_linear::Result<Option<Saved>> {
+        Err(Error::Store(IssueTracker::Linear, "it is locked".into()))
+    }
+
+    fn save(&self, _: &Saved) -> tempest_linear::Result<()> {
+        unreachable!("nothing is saved")
+    }
+
+    fn clear(&self) -> tempest_linear::Result<()> {
+        unreachable!("nothing is cleared")
+    }
+
+    fn lock(&self) -> tempest_linear::Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+}
+
+/// What is said when the worktree `name`, made from the issue `identifier` at
+/// `url`, is archived and its issue cannot be moved.
+fn archive_warning(auth: &Auth, identifier: &str, url: &str, name: &str) -> String {
+    let client = LinearClient::new(auth.clone());
+    let trackers = tempest_core::config::PerTracker {
+        linear: LinearIssueProvider::new(client.clone()),
+        ptrack: LinearIssueProvider::new(client),
+    };
+    let linked = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 0,
+        title: String::new(),
+        url: url.into(),
+        repo_slug: None,
+        identifier: Some(identifier.into()),
+    };
+    let settings = tempest_core::config::RepoSettings::default();
+    match tempest_linear::finish_issue(&trackers, &settings, Some(linked), name) {
+        (Some(warning), None) => warning,
+        other => panic!("expected a warning, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_archive_warning_does_not_show_a_key_that_cannot_be_read_or_is_gone() {
+    let fake = FakeLinear::start();
+    let stores: [(Arc<dyn CredentialStore>, &str); 2] = [
+        (Arc::new(Unreadable), "Could not keep the Linear sign-in: it is locked"),
+        (
+            Arc::new(MemoryStore::default()),
+            "Tempest is not connected to Linear. Connect it in Settings → Linear.",
+        ),
+    ];
+    for (store, why) in stores {
+        let auth = Auth::new(store, fake.endpoints.clone());
+        // Whatever is not an identifier alone may have the key in it.
+        let (identifier, name) = ("TEM-83 lin_api_example12345", "tem-83-lin-api-example12345");
+        for (identifier, shown, name) in
+            [(identifier, "[REDACTED]", name), ("TEM-83", "TEM-83", "tem-83")]
+        {
+            assert_eq!(
+                archive_warning(&auth, identifier, "", name),
+                format!(
+                    "Archived the worktree, but could not move Linear issue {shown} to \"Done\": {why}"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn an_archive_warning_does_not_show_the_key_in_the_link_or_the_worktree_s_name() {
+    const KEY: &str = "lin_api_Example_1234567890_abcdefghijklmnopqrstu";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    fake.add_issue(issue_json("TEM-83", "Fix it", "", "me/tem-83"));
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+
+    // In the address, whose workspace is read in small letters.
+    let url = format!("https://linear.app/{KEY}/issue/TEM-83/fix-it");
+    assert_eq!(
+        archive_warning(&auth, "TEM-83", &url, "tem-83"),
+        "Archived tem-83, but could not move Linear issue TEM-83 to \"Done\": Linear: This \
+         worktree belongs to Linear workspace \"[REDACTED]\", but Tempest is connected to \
+         \"acme\", where TEM-83 is a different issue."
+    );
+
+    // In the address the tracker answers with, in small letters there.
+    let mut answered = issue_json("TEM-85", "Fix it", "", "me/tem-85");
+    let url = format!("https://linear.app/{}/issue/TEM-85/x", KEY.to_lowercase());
+    answered["url"] = serde_json::json!(url);
+    fake.add_issue(answered);
+    let url = "https://linear.app/acme/issue/TEM-85/x";
+    let warning = archive_warning(&auth, "TEM-85", url, "tem-85");
+    assert!(warning.contains("Tempest is connected to \"[REDACTED]\", where"), "{warning}");
+
+    // In the name the worktree was given for an identifier with the key, which
+    // has it in small letters and without its end.
+    let detail: tempest_core::issue::IssueDetail = serde_json::from_value(serde_json::json!({
+        "source": "linear", "repoSlug": "", "number": 83, "title": "Fix it", "body": "",
+        "url": "", "state": "Todo", "author": "", "identifier": format!("TEM-83 {KEY}"),
+    }))
+    .unwrap();
+    let name = detail.worktree_name();
+    assert_eq!(name, "tem-83-lin-api-example-1234567890-abcdefghijklmnop");
+    for name in [name.as_str(), "tem-83-lin-api-example12345-2", "x-LIN_API_Example1"] {
+        let warning = archive_warning(&auth, "TEM-84", "", name);
+        assert!(warning.starts_with("Archived the worktree, but could not move"), "{warning}");
+    }
+    for name in ["tem-84-replace-lin-api-key", "my-app", "é"] {
+        let warning = archive_warning(&auth, "TEM-84", "", name);
+        assert!(warning.starts_with(&format!("Archived {name}, but could")), "{warning}");
+    }
+}
+
+#[test]
+fn releasing_an_interrupted_claim_only_undoes_our_own_active_claim() {
+    use tempest_linear::ReleaseClaimOutcome;
+
+    let fake = FakeLinear::start();
+    fake.accept_api_key("lin_api_rel");
+    for id in ["TEM-1", "TEM-2", "TEM-3", "TEM-4", "TEM-5"] {
+        fake.add_issue(issue_json(id, "Task", "Desc", &format!("me/{id}")));
+    }
+    let store = MemoryStore::with(Saved {
+        credentials: Credentials::ApiKey { key: "lin_api_rel".into() },
+        account: None,
+    });
+    let client = LinearClient::new(Auth::new(Arc::new(store), fake.endpoints.clone()));
+
+    // 1. Normal interrupted claim: restored to Todo and attachment deleted.
+    let ClaimOutcome::Claimed { issue, moved, previous_state_id, claim_attachment_id, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-1",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-1",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-1 claimed");
+    };
+    assert!(moved);
+    assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("In Progress"));
+    let released = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-1",
+            true,
+            moved,
+            "In Progress",
+            "Todo",
+            previous_state_id.as_deref(),
+            claim_attachment_id.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(
+        released,
+        ReleaseClaimOutcome::Released {
+            restored: true,
+            restored_to: Some("Todo".into()),
+            warnings: vec![],
+        }
+    );
+    assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+
+    // 2. User manually moved the issue to Done while Tempest was closed:
+    //    do NOT revert status, only remove our stale claim attachment.
+    let ClaimOutcome::Claimed { issue, moved, previous_state_id, claim_attachment_id, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-2",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-2",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-2 claimed");
+    };
+    client.update_issue_state_by_name("TEM-2", "Done").unwrap();
+    let released = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-2",
+            true,
+            moved,
+            "In Progress",
+            "Todo",
+            previous_state_id.as_deref(),
+            claim_attachment_id.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(
+        released,
+        ReleaseClaimOutcome::Released { restored: false, restored_to: None, warnings: vec![] }
+    );
+    assert_eq!(fake.issue_state("TEM-2").as_deref(), Some("Done"));
+    assert_eq!(fake.attachment_claim_id("TEM-2"), None);
+
+    // 3. Another Tempest overwrote the claim attachment: leave untouched.
+    let ClaimOutcome::Claimed { issue, moved, previous_state_id, claim_attachment_id, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-3",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-3",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-3 claimed");
+    };
+    // Simulate a competing claim ID.
+    let released = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-other",
+            true,
+            moved,
+            "In Progress",
+            "Todo",
+            previous_state_id.as_deref(),
+            claim_attachment_id.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(released, ReleaseClaimOutcome::AlreadySettled);
+    assert_eq!(fake.issue_state("TEM-3").as_deref(), Some("In Progress"));
+    assert_eq!(fake.attachment_claim_id("TEM-3").as_deref(), Some("claim-3"));
+
+    // 4. Quit mid-claim (`confirmed = false`):
+    //    - Before any mutation (no attachment): untouched (`AlreadySettled`).
+    let unmutated = client
+        .release_interrupted_claim(
+            "TEM-4",
+            "https://linear.app/acme/issue/TEM-4",
+            "claim-4",
+            false,
+            false,
+            "In Progress",
+            "Todo",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(unmutated, ReleaseClaimOutcome::AlreadySettled);
+    assert_eq!(fake.issue_state("TEM-4").as_deref(), Some("Todo"));
+    //    - After attachment and move were written (e.g. quit during verify delay):
+    //      resolves fallback available status and restores it.
+    let ClaimOutcome::Claimed { issue, .. } = client
+        .claim_issue_for_worktree(
+            "TEM-5",
+            "Todo",
+            Some("In Progress"),
+            "mac-1",
+            "claim-5",
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected TEM-5 claimed");
+    };
+    let mid_claim = client
+        .release_interrupted_claim(
+            &issue.summary.id,
+            &issue.summary.url,
+            "claim-5",
+            false,
+            false,
+            "In Progress",
+            "Todo",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        mid_claim,
+        ReleaseClaimOutcome::Released {
+            restored: true,
+            restored_to: Some("Todo".into()),
+            warnings: vec![],
+        }
+    );
+    assert_eq!(fake.issue_state("TEM-5").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-5"), None);
+
+    // 5. Different workspace URL is refused without mutating.
+    let err = client
+        .release_interrupted_claim(
+            "TEM-3",
+            "https://linear.app/other-org/issue/TEM-3",
+            "claim-3",
+            true,
+            true,
+            "In Progress",
+            "Todo",
+            Some("todo"),
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("different issue"), "{err}");
+    assert_eq!(fake.issue_state("TEM-3").as_deref(), Some("In Progress"));
 }

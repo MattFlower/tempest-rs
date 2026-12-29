@@ -947,6 +947,7 @@ fn kind_name(kind: &str) -> String {
         "codex" => "Codex",
         "pi" => "Pi",
         "antigravity" => "Antigravity",
+        "vibe" => "Mistral Vibe",
         "shell" => "Shell",
         "run" => "Run script",
         other => return other.to_owned(),

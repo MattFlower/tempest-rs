@@ -19,7 +19,7 @@ use super::checks;
 use super::review::{self, Check, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, PrDefaultsConfig, read_json, to_pretty_json, write_atomic};
 use crate::time::parse_iso8601;
-use crate::types::VcsType;
+use crate::types::{UNCOMMITTED_CHANGES, UNCOMMITTED_STATUS, VcsType};
 
 /// How long a head must go without any checks before it is taken to have
 /// none, and merged.
@@ -83,6 +83,11 @@ pub struct Watch {
     pub quiet_since: Option<u64>,
     /// Merged or closed, and dealt with.
     pub finished: bool,
+    /// User (or worktree removal) explicitly turned off watch options for this
+    /// pull request, so PR defaults will not re-enable them without hiding the
+    /// pull request from the Session panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defaults_opted_out: bool,
 }
 
 impl Watch {
@@ -99,6 +104,7 @@ impl Watch {
             && !self.auto_archive
             && !self.dismissed
             && !self.finished
+            && !self.defaults_opted_out
             && self.fix_since.is_none()
             && self.agent_id.is_none()
             && self.worktree_path.is_none()
@@ -320,6 +326,7 @@ fn merge_duplicate_watch(
     other_is_canonical: bool,
 ) {
     let dismissed = into.dismissed || other.dismissed;
+    let defaults_opted_out = into.defaults_opted_out || other.defaults_opted_out;
     if prefer_candidate_watch(into, *into_is_canonical, &other, other_is_canonical) {
         std::mem::swap(into, &mut other);
         *into_is_canonical = other_is_canonical;
@@ -328,6 +335,9 @@ fn merge_duplicate_watch(
         let head = checks::check_run_key_head(&key).to_owned();
         into.manually_sent_check_runs.insert(key);
         into.touch_check_run_head(&head);
+    }
+    if defaults_opted_out {
+        into.defaults_opted_out = true;
     }
     if dismissed {
         into.dismissed = true;
@@ -340,6 +350,12 @@ fn merge_duplicate_watch(
 impl WatchStore {
     pub fn file(paths: &Paths) -> PathBuf {
         paths.root().join("pr-watch.json")
+    }
+
+    /// Normalize a pull request URL using the exact key policy used by
+    /// [`WatchStore::load`], [`WatchStore::get`], and [`WatchStore::entry`].
+    pub fn store_key(url: &str) -> String {
+        watch_key(url)
     }
 
     /// An empty store that saves to `path`.
@@ -909,6 +925,9 @@ pub fn fetch(
     Ok((detail, feedback))
 }
 
+/// Why a worktree is not archived when looking for unsaved work failed.
+pub const UNSURE: &str = "it could not be told whether it has unsaved work";
+
 /// Why archiving a worktree would lose work, if it would: changes not
 /// committed, or commits that are not in the pull request's head (which
 /// deleting the branch would drop). `None` when it is safe.
@@ -918,15 +937,14 @@ pub fn archive_blocker(
     vcs: VcsType,
     head_oid: &str,
 ) -> Option<&'static str> {
-    const UNSURE: &str = "it could not be told whether it has unsaved work";
-    const DIRTY: &str = "it has uncommitted changes";
+    const DIRTY: &str = UNCOMMITTED_CHANGES;
     const AHEAD: &str = "it has commits that are not in the pull request";
     if !review::is_commit_oid(head_oid) {
         return Some(UNSURE);
     }
     match vcs {
         VcsType::Git => {
-            let Ok(status) = tools.git.output(&["status", "--porcelain"], worktree) else {
+            let Ok(status) = tools.git.output(&UNCOMMITTED_STATUS, worktree) else {
                 return Some(UNSURE);
             };
             if status.code != 0 {

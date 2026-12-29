@@ -318,4 +318,5 @@ if shells are watch-only. Decided: **input goes only to agent
 terminals.** Shell terminals can be watched but not typed into, unless
 the user turns on "Allow typing into shells" in Settings → Phone. The
 daemon refuses input to a shell with `kind: "shell_input_off"` while
-that setting is off.
+that setting is off. That switch now exists, off by default
+(`docs/companion-api.md`, "Live terminals").

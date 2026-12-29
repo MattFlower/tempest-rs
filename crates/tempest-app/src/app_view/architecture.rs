@@ -35,8 +35,11 @@ pub(super) fn keeps_architecture(command_id: &str) -> bool {
             | "open-settings"
             | "console-log"
             | "notifications.toggle-silence"
+            | "pr-auto-review.toggle"
+            | "ticket-pickup.toggle"
             | "add-repo"
             | "clone-repo"
+            | "create-repo"
             | "add-host"
             | "install-herdr-core"
             | "check-for-updates"
@@ -68,12 +71,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(selected) = self.selected.clone() else {
-            self.notice = Some("Choose a worktree to see its architecture.".to_owned());
+            self.notice.set("Choose a worktree to see its architecture.".to_owned());
             cx.notify();
             return;
         };
         if !tempest_core::cloud_worktrees::is_local_path(&selected) {
-            self.notice = Some(
+            self.notice.set(
                 "Architecture works on worktrees on this Mac; run tempest arch on the host."
                     .to_owned(),
             );
@@ -116,6 +119,7 @@ impl AppView {
         let own_id = self.window_id.clone();
         let others = self.core.update(cx, |core, cx| {
             core.forget_worktree(path, cx);
+            core.unbind_pr_watches_for_worktree(path, cx);
             for list in core.worktrees.values_mut() {
                 list.retain(|w| w.path != path);
             }
@@ -231,7 +235,7 @@ impl AppView {
                         }
                         // Closed meanwhile: the screen cannot say how it went.
                         if this.architecture.as_ref() != Some(emitter) {
-                            this.notice = Some(match outcome {
+                            this.notice.set(match outcome {
                                 Ok(message) => message.clone(),
                                 Err(e) => format!("The Gardener survivor was left as it was: {e}"),
                             });
@@ -290,7 +294,7 @@ impl AppView {
                             )
                         });
                     }
-                    Err(e) => this.notice = Some(e),
+                    Err(e) => this.notice.set(e),
                 }
                 cx.notify();
             });

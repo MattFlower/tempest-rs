@@ -1,6 +1,7 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
+use tempest_core::issue::one_line;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
 
 use crate::schedule::{
@@ -88,10 +89,12 @@ fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// A new worktree. That its agent could not be started is not in it: it is an
+/// error, [`CreateWorktreeResult::launch_failure`].
 pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     let worktree = &result.worktree;
     let mut lines = vec![
-        format!("Created worktree {}/{}", worktree.repo_name, worktree.name),
+        format!("Created worktree {}/{}", one_line(&worktree.repo_name), worktree.name),
         format!("  id:   {}", worktree.id),
     ];
     lines.extend(worktree.title.iter().map(|title| format!("  title: {title}")));
@@ -103,13 +106,14 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         lines.push(format!("  note: {placement}"));
     }
     if let Some(issue) = &result.issue {
-        lines.push(format!("  issue: {} {} ({})", issue.label(), issue.title, issue.url));
+        let (title, url) = (one_line(&issue.title), one_line(&issue.url));
+        lines.push(format!("  issue: {} {title} ({url})", issue.label()));
     }
     if let Some(url) = &result.pr_url {
         lines.push(format!("  pr:   {url}"));
     }
     if let Some(summary) = result.worktree_include.as_ref().and_then(|r| r.summary()) {
-        lines.push(format!("  .worktreeinclude: {summary}"));
+        lines.push(format!("  .worktreeinclude: {}", sanitize_terminal_text(&summary)));
     }
     if result.prepare_script_skipped {
         lines.push(
@@ -118,13 +122,13 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         );
     }
     if let Some(error) = &result.prepare_script_error {
-        lines.push(format!("  warning: {error}"));
+        lines.push(format!("  warning: {}", sanitize_terminal_lines(error)));
     }
     if let Some(note) = &result.title_note {
         lines.push(format!("  note: {note}"));
     }
     for warning in &result.warnings {
-        lines.push(format!("  warning: {warning}"));
+        lines.push(format!("  warning: {}", sanitize_terminal_lines(warning)));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
@@ -318,6 +322,13 @@ fn sanitize_terminal_text(text: &str) -> String {
     out
 }
 
+/// [`sanitize_terminal_text`] for what a host or a program said, which can be
+/// of several lines: line breaks stay, and so do tabs, which git indents with.
+fn sanitize_terminal_lines(text: &str) -> String {
+    let line = |line: &str| line.split('\t').map(sanitize_terminal_text).collect::<Vec<_>>();
+    text.lines().map(|said| line(said).join("\t")).collect::<Vec<_>>().join("\n")
+}
+
 pub fn fan_out_run(run: &FanOutRun) -> String {
     let mut lines = vec![format!(
         "Fan-out run {} ({}) in {} from {} ({})",
@@ -332,9 +343,9 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
         .iter()
         .map(|c| {
             let status = if let Some(err) = &c.launch_error {
-                format!("launch error: {err}")
+                format!("launch error: {}", sanitize_terminal_lines(err))
             } else if let Some(err) = &c.prepare_error {
-                format!("running (prepare warning: {err})")
+                format!("running (prepare warning: {})", sanitize_terminal_lines(err))
             } else {
                 "launched".to_owned()
             };
@@ -493,6 +504,8 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
         ),
         format!("Reviewers: {}", page::reviewers_line(report, &reviewers)),
     ];
+    lines.extend(page::stages_text(report));
+    lines.extend(page::round_text(report));
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
     if fix.is_empty() && ask.is_empty() {
@@ -543,7 +556,7 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
             .any(|(kind, _)| matches!(kind, WithheldAs::Unconfirmed | WithheldAs::BesideChange));
         if all {
             lines.push(
-                "Withheld: minor, pre-existing, not part of this change, or not confirmed."
+                "Withheld: minor, pre-existing, not part of this change, not confirmed, or resolved since the last review."
                     .to_owned(),
             );
             report.in_tier(Tier::Withheld).for_each(|finding| review_finding(&mut lines, finding));
@@ -665,10 +678,10 @@ pub fn schedule_run(result: &RunScheduleResult) -> String {
         lines.push(format!("  agent:    {agent_id}"));
     }
     if let Some(warning) = &r.warning {
-        lines.push(format!("  warning:  {warning}"));
+        lines.push(format!("  warning:  {}", sanitize_terminal_lines(warning)));
     }
     if let Some(error) = &r.error {
-        lines.push(format!("  detail:   {error}"));
+        lines.push(format!("  detail:   {}", sanitize_terminal_lines(error)));
     }
     lines.join("\n")
 }
@@ -680,6 +693,7 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
     let rows: Vec<Vec<String>> = records
         .iter()
         .map(|r| {
+            let detail = r.error.as_deref().or(r.warning.as_deref()).unwrap_or("-");
             vec![
                 r.started_at.clone(),
                 r.schedule_name.clone(),
@@ -687,7 +701,7 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
                 r.outcome.label().to_owned(),
                 r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
                 r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
-                r.error.clone().or_else(|| r.warning.clone()).unwrap_or_else(|| "-".to_owned()),
+                sanitize_terminal_lines(detail),
             ]
         })
         .collect();
@@ -748,6 +762,8 @@ pub fn browser_forwards(resp: &tempest_core::browser::protocol::ForwardsResponse
 
 #[cfg(test)]
 mod tests {
+    use tempest_core::worktree_include::{SkippedEntry, WorktreeIncludeReport};
+
     use super::*;
     use crate::types::{
         ActivityCapabilities, ActivityLabel, AgentKind, ExitCode, InboxMessage, InboxStatus,
@@ -771,6 +787,7 @@ mod tests {
             ),
             header_attached: true,
             notify_on_complete: true,
+            omlx: false,
         }
     }
 
@@ -787,6 +804,23 @@ mod tests {
             reason: None,
             limitations: None,
         }
+    }
+
+    #[test]
+    fn what_a_scheduled_runs_script_said_cannot_act_on_the_terminal() {
+        let record: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1", "scheduleId": "s1", "scheduleName": "Nightly", "startedAt": "now",
+            "trigger": "manual", "outcome": "launched", "warning": "exit 1:\nno\u{1b}]0;x",
+            "agentId": "a1",
+        }))
+        .unwrap();
+        let history = schedule_history(&[record.clone(), record.clone()]);
+        assert_eq!(history.matches("exit 1:\nno\\u{1b}]0;x").count(), 2, "{history}");
+        let failed = RunRecord { error: record.warning.clone(), ..record };
+        let run = RunScheduleResult { record: failed, agent: None, prepare_script_error: None };
+        let shown = schedule_run(&run);
+        assert!(shown.contains("  warning:  exit 1:\nno\\u{1b}]0;x\n"), "{shown}");
+        assert!(shown.ends_with("  detail:   exit 1:\nno\\u{1b}]0;x"), "{shown}");
     }
 
     #[test]
@@ -829,12 +863,90 @@ mod tests {
             pr_url: None,
             title_note: None,
             agent: None,
+            launch_error: None,
+            agent_may_be_running: false,
             machine: None,
             placement: None,
         };
         assert_eq!(
             created_worktree(&result),
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  warning: prepare failed"
+        );
+        let issue = tempest_core::issue::LinkedIssue {
+            source: tempest_core::issue::IssueSource::Linear,
+            number: 7,
+            title: "Fix \x1b[31mlogin\n  host: staging".into(),
+            url: "https://example.test/OPS-7\n".into(),
+            repo_slug: None,
+            identifier: Some("OPS-7".into()),
+        };
+        let linked =
+            CreateWorktreeResult { issue: Some(issue), prepare_script_error: None, ..result };
+        assert_eq!(
+            created_worktree(&linked),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  issue: OPS-7 Fix login   \
+             host: staging (https://example.test/OPS-7)"
+        );
+        // A tab in the repository's folder name does not split the line.
+        let mut tabbed = linked.clone();
+        tabbed.worktree.repo_name = "my\tapi".into();
+        assert!(created_worktree(&tabbed).starts_with("Created worktree my api/fix\n"));
+        // That no agent could be started is an error of its own.
+        let alone = CreateWorktreeResult {
+            issue: None,
+            launch_error: Some("box is out of reach.".into()),
+            ..linked
+        };
+        assert_eq!(
+            created_worktree(&alone),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix"
+        );
+        assert_eq!(
+            alone.launch_failure().unwrap().message,
+            "The worktree was created at /ws/fix, but the agent could not be started in it. Do \
+             not create it again: launch an agent in that worktree instead. The agent's error: \
+             box is out of reach."
+        );
+        let mut hostile = alone.clone();
+        hostile.worktree.path = "/ws\x1b]0;x/fix".into();
+        let message = hostile.launch_failure().unwrap().message;
+        assert!(message.starts_with("The worktree was created at /ws\\u{1b}]0;x/fix, but"));
+        // It may be running: nobody is told to start another.
+        let unsure = CreateWorktreeResult { agent_may_be_running: true, ..alone };
+        let answer = unsure.to_json();
+        assert_eq!(answer["agentMayBeRunning"], true);
+        assert_eq!(
+            answer["error"],
+            "The worktree was created at /ws/fix, but it is not known whether the agent started \
+             in it. Do not create it again. The agent's error: box is out of reach."
+        );
+        // A name in the repository cannot act on the terminal.
+        let include = WorktreeIncludeReport {
+            skipped: vec![SkippedEntry {
+                path: "../\x1b[32mup\n".into(),
+                reason: "'..' pattern refused".into(),
+            }],
+            ..Default::default()
+        };
+        let skipped = CreateWorktreeResult { worktree_include: Some(include), ..unsure.clone() };
+        assert!(
+            created_worktree(&skipped)
+                .ends_with("skipped 1 (../\\u{1b}[32mup\\n: '..' pattern refused)"),
+            "{}",
+            created_worktree(&skipped)
+        );
+        // What a host said keeps its lines, and cannot write over the warning.
+        let told = CreateWorktreeResult {
+            launch_error: None,
+            prepare_script_error: Some("Prepare script failed (exit 1):\nno\x1b[2K\rfine".into()),
+            warnings: vec!["Fetching failed:\r\n\tnotes.txt\nfatal: \u{9b}2J403\x07\n".into()],
+            ..unsure
+        };
+        assert_eq!(
+            created_worktree(&told),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  \
+             warning: Prepare script failed (exit 1):\nno\\u{1b}[2K\\rfine\n  \
+             warning: Fetching failed:\n\tnotes.txt\nfatal: \\u{9b}2J403\\u{7}"
         );
         let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
         assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));
@@ -955,6 +1067,7 @@ mod tests {
             kept_worktree_path: None,
             contestants: vec![
                 FanOutContestant {
+                    host_repo: None,
                     id: "c1".into(),
                     agent: AgentKind::Claude,
                     model: None,
@@ -978,6 +1091,7 @@ mod tests {
                     }),
                 },
                 FanOutContestant {
+                    host_repo: None,
                     id: "c2".into(),
                     agent: AgentKind::Codex,
                     model: None,
@@ -1044,7 +1158,14 @@ mod tests {
             skipped_overflow: 0,
             limit_reached: None,
         });
+        tricky.contestants[0].prepare_error = Some("exit 1:\nno\x1b[2K\rfine".into());
+        tricky.contestants[1].launch_error = Some("box:\n\u{9b}2Jgone".into());
         let safe_text = fan_out_run(&tricky);
+        assert!(
+            safe_text.contains("running (prepare warning: exit 1:\nno\\u{1b}[2K\\rfine)\n"),
+            "{safe_text:?}"
+        );
+        assert!(safe_text.contains("launch error: box:\n\\u{9b}2Jgone\n"), "{safe_text:?}");
         assert!(
             !safe_text.contains('\x1b') && !safe_text.contains('\u{9b}'),
             "raw ANSI/C1 escape sequences must be neutralized in CLI text: {safe_text:?}"

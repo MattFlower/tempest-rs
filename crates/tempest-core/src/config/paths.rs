@@ -90,6 +90,12 @@ impl Paths {
         self.bounded_socket("pr-channel.sock", "p")
     }
 
+    /// Unix domain socket for agents' computer use (`computer.sock`, `0600`),
+    /// there only while the user has it on (`docs/computer-use.md`).
+    pub fn computer_socket(&self) -> PathBuf {
+        self.bounded_socket("computer.sock", "c")
+    }
+
     fn bounded_socket(&self, filename: &str, tag: &str) -> PathBuf {
         let direct = self.root.join(filename);
         if direct.as_os_str().len() <= 96 {
@@ -124,12 +130,15 @@ paths! {
     session_state_file => "session-state.json";
     /// Links from worktree paths to the issues they were started from.
     issue_links_file => "issue-links.json";
+    /// Links from worktree paths to the pull requests they were checked out from.
+    pr_checkouts_file => "pr-checkouts.json";
     ccusage_state_file => "ccusage-state.json";
     subscription_usage_file => "subscription-usage.json";
     history_cache_file => "history-cache.json";
     pi_history_cache_file => "pi-history-cache.json";
     codex_history_cache_file => "codex-history-cache.json";
     antigravity_history_cache_file => "antigravity-history-cache.json";
+    vibe_history_cache_file => "vibe-history-cache.json";
     hook_socket => "hook.sock";
     webpage_previews_dir => "webpage-previews";
     /// Screenshots and full captures of what was picked in a browser pane.
@@ -146,12 +155,16 @@ paths! {
     review_state_dir => "review-state";
     /// Which agent session PR Review started for each pull request.
     review_sessions_file => "review-sessions.json";
+    /// Coding-agent sessions launched through oMLX, so Chat History resumes them through oMLX.
+    omlx_sessions_file => "omlx-sessions.json";
     /// Cached verified PR understanding guides keyed by commit range.
     review_cache_dir => "review-cache";
     /// Cached PR Triage classifications keyed by commit and triage setup hash.
     pr_triage_cache_dir => "pr-triage-cache";
     /// Local-only opt-in statistics for PR Review and Change Review.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Local-only opt-in shadow trial metrics for Change Review second opinion.
+    change_review_second_opinion_file => "change-review-second-opinion.jsonl";
     /// Redacted review-statistics bundles exported for sharing or Tempest sessions.
     review_telemetry_exports_dir => "review-stats-exports";
     /// Reverse patches saved before discarding hunks or lines in the Git view.
@@ -195,6 +208,7 @@ mod tests {
             paths.webpage_previews_dir(),
             paths.browser_captures_dir(),
             paths.perf_log_file(),
+            paths.change_review_second_opinion_file(),
         ] {
             assert!(path.starts_with("/data/tempest"), "{path:?}");
         }

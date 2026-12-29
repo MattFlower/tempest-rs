@@ -7,6 +7,7 @@
 //! ever logged.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,9 +15,10 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tempest_control::service::{Caller, Control};
+use tempest_control::service::{Caller, Control, Withdrawal};
 use tempest_control::text::sanitize_message;
 use tempest_control::types::{AgentKind, ControlError, SendMessageParams};
+use tempest_core::companion::Files;
 use tempest_core::config::Paths;
 use tempest_hc::{HcClient, HcError, HcTerminal, labels};
 use tokio::sync::watch;
@@ -42,6 +44,9 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(20);
 const REDRAW: Duration = Duration::from_millis(300);
 /// How often a message that waits is looked after.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long another machine has to take a message back before the connection
+/// is given up. It then does so by itself, for want of a word from here.
+const TAKES_BACK_WITHIN: Duration = Duration::from_secs(5);
 /// How long an agent has to stop after each Esc.
 const STOPS_WITHIN: Duration = Duration::from_millis(1500);
 
@@ -55,17 +60,44 @@ pub struct Agents {
     typed: Mutex<HashMap<String, u64>>,
     /// Held while a key is checked and pressed, one lock an agent.
     pressing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Where Settings → Phone keeps "Allow typing into shells".
+    files: Files,
+    /// When a stream last typed into each terminal, and whether it stopped
+    /// part-way through an escape sequence.
+    pub(crate) streamed: Mutex<HashMap<String, Streamed>>,
 }
 
-fn failure(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Failure {
+/// What a stream last typed into a terminal, and what it may have left in
+/// the agent's prompt (`typing.rs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Streamed {
+    pub(crate) at: Instant,
+    /// When the terminal it was typed into was made.
+    pub(crate) created_ms: u64,
+    /// It stopped part-way through an escape sequence.
+    pub(crate) unfinished: bool,
+    /// How much was typed since a line was last submitted: bytes, and
+    /// much more for each key that could move the cursor or add a line.
+    pub(crate) weight: usize,
+    /// A `!` was among it.
+    pub(crate) bang: bool,
+    /// The last byte was a backslash, which makes an Enter a new line.
+    pub(crate) backslash: bool,
+}
+
+pub(crate) fn failure(
+    status: StatusCode,
+    kind: &'static str,
+    message: impl Into<String>,
+) -> Failure {
     Failure(status, kind, message.into())
 }
 
-fn not_running() -> Failure {
+pub(crate) fn not_running() -> Failure {
     failure(StatusCode::CONFLICT, "agent_not_running", "This agent is not running")
 }
 
-fn shell_input_off(message: &str) -> Failure {
+pub(crate) fn shell_input_off(message: &str) -> Failure {
     failure(StatusCode::FORBIDDEN, "shell_input_off", message)
 }
 
@@ -77,11 +109,49 @@ fn needs_input() -> Failure {
     )
 }
 
+/// The core at `socket` would type a message after it was withdrawn.
+fn core_too_old(socket: &Path) -> Failure {
+    too_old_to_send("", &update_command(socket))
+}
+
+/// The core on `machine` would. The core at `socket`, which reaches it, copies
+/// its own `hc` there, so that one must be new enough first.
+fn host_core_too_old(socket: &Path, itself_too_old: bool, machine: &str) -> Failure {
+    let session = session_of(socket);
+    let first =
+        if itself_too_old { format!("{} && ", update_command(socket)) } else { String::new() };
+    too_old_to_send(
+        &format!(" on {machine}"),
+        &format!("{first}HC_SESSION={session} hc machine update {machine}"),
+    )
+}
+
+fn too_old_to_send(on: &str, command: &str) -> Failure {
+    failure(
+        StatusCode::CONFLICT,
+        "herdr_core_too_old",
+        format!(
+            "Sending messages needs herdr-core 0.1.20 or later{on}, so nothing was typed. \
+             Run `{command}` on the Mac"
+        ),
+    )
+}
+
+/// Names the core's session: a plain `hc update` restarts only the core of
+/// `hc`'s own default session, and leaves this one as old as it was.
+fn update_command(socket: &Path) -> String {
+    format!("HC_SESSION={} hc update", session_of(socket))
+}
+
+fn session_of(socket: &Path) -> std::borrow::Cow<'_, str> {
+    socket.file_stem().unwrap_or_default().to_string_lossy()
+}
+
 fn delivery_unknown(message: &str) -> Failure {
     failure(StatusCode::CONFLICT, "delivery_unknown", message)
 }
 
-fn core_unavailable() -> Failure {
+pub(crate) fn core_unavailable() -> Failure {
     failure(
         StatusCode::SERVICE_UNAVAILABLE,
         "herdr_core_unavailable",
@@ -99,7 +169,7 @@ fn host_unreachable() -> Failure {
 
 /// What an error of herdr-core's about terminal `address` means, when
 /// nothing can have been typed.
-fn core_failure(error: HcError, address: &str) -> Failure {
+pub(crate) fn core_failure(error: HcError, address: &str) -> Failure {
     match error.kind() {
         Some("not_found" | "finished") => not_running(),
         Some(_) if address.contains('/') => host_unreachable(),
@@ -138,7 +208,7 @@ fn control_failure(error: ControlError) -> Failure {
     }
 }
 
-fn changed() -> Failure {
+pub(crate) fn changed() -> Failure {
     failure(StatusCode::CONFLICT, "agent_changed", "Another terminal has this agent's place now")
 }
 
@@ -165,14 +235,23 @@ impl Agents {
         Arc::new(Agents {
             hub,
             core,
-            paths,
             client: Mutex::default(),
             typed: Mutex::default(),
             pressing: Mutex::default(),
+            files: Files::of(&paths),
+            streamed: Mutex::default(),
+            paths,
         })
     }
 
-    fn client(&self) -> Result<HcClient, Failure> {
+    /// Whether the Mac's user has turned on "Allow typing into shells", as
+    /// `settings.json` says this moment. It is read every time something
+    /// is to be typed, so that turning it off holds at once.
+    pub fn shell_input(&self) -> bool {
+        self.files.read_settings().shell_input
+    }
+
+    pub(crate) fn client(&self) -> Result<HcClient, Failure> {
         let mut client = self.client.lock();
         if let Some(client) = client.as_ref().filter(|client| client.is_connected()) {
             return Ok(client.clone());
@@ -188,6 +267,24 @@ impl Agents {
 
     /// The terminal of agent `id`, as herdr-core has it now.
     fn find(&self, client: &HcClient, id: &str) -> Result<(HcTerminal, AgentKind), Failure> {
+        let (terminal, kind) = self.find_any(client, id)?;
+        match kind {
+            Some(kind) => Ok((terminal, kind)),
+            None => Err(failure(
+                StatusCode::FORBIDDEN,
+                "not_an_agent",
+                "This terminal does not run an agent",
+            )),
+        }
+    }
+
+    /// The terminal with `id`, an agent's or not, as herdr-core has it now;
+    /// and which agent it is labelled as, if any.
+    pub(crate) fn find_any(
+        &self,
+        client: &HcClient,
+        id: &str,
+    ) -> Result<(HcTerminal, Option<AgentKind>), Failure> {
         let wanted = BTreeMap::from([
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), id.to_owned()),
@@ -214,7 +311,9 @@ impl Agents {
         let Some(terminal) =
             found.into_iter().max_by_key(|terminal| (terminal.is_live(), terminal.created_ms))
         else {
-            let remote = self.hub.agent(id).is_some_and(|agent| agent.host.is_some());
+            // An agent's or a shell's: a machine out of reach lists none.
+            let remote = self.hub.agent(id).is_some_and(|agent| agent.host.is_some())
+                || self.hub.terminals().iter().any(|shell| shell.id == id && shell.host.is_some());
             return Err(if remote {
                 host_unreachable()
             } else {
@@ -222,14 +321,7 @@ impl Agents {
             });
         };
         let kind = terminal.labels.get(labels::KIND).and_then(|kind| AgentKind::parse(kind));
-        match kind {
-            Some(kind) => Ok((terminal, kind)),
-            None => Err(failure(
-                StatusCode::FORBIDDEN,
-                "not_an_agent",
-                "This terminal does not run an agent",
-            )),
-        }
+        Ok((terminal, kind))
     }
 
     /// The terminal of agent `id`, if a phone may type into it now.
@@ -238,11 +330,15 @@ impl Agents {
         client: &HcClient,
         id: &str,
     ) -> Result<(HcTerminal, AgentKind), Failure> {
+        // With typing into shells allowed, what is refused here is only
+        // that these requests are an agent's: a shell is typed into on its
+        // stream.
+        let shells = self.shell_input();
         let (terminal, kind) = self.find(client, id).map_err(|failure| match failure.1 {
-            "not_an_agent" => shell_input_off("This terminal is not an agent's"),
+            "not_an_agent" if !shells => shell_input_off("This terminal is not an agent's"),
             _ => failure,
         })?;
-        may_type(&terminal, kind)?;
+        may_type(&terminal, kind, shells)?;
         Ok((terminal, kind))
     }
 
@@ -251,7 +347,7 @@ impl Agents {
     }
 
     /// Phones have typed into `id`: no screen read before this is current.
-    fn note_typing(&self, id: &str) {
+    pub(crate) fn note_typing(&self, id: &str) {
         *self.typed.lock().entry(id.to_owned()).or_default() += 1;
     }
 
@@ -277,8 +373,9 @@ impl Agents {
         let address = &terminal.address;
         let text = client.read(address, 0).map_err(|error| core_failure(error, address))?;
         let screen = self.fingerprint(typed, &terminal, kind, &text).token();
-        let refused = may_type(&terminal, kind)
-            .and_then(|()| not_in_shell_mode(&text))
+        let shells = self.shell_input();
+        let refused = may_type(&terminal, kind, shells)
+            .and_then(|()| if shells { Ok(()) } else { not_in_shell_mode(&text) })
             .err()
             .map(|Failure(_, kind, _)| kind.to_owned());
         let (text, truncated) = end_of(&text, MAX_SCREEN);
@@ -339,7 +436,7 @@ impl Agents {
 
     // --- Answering ---
 
-    fn pressing_lock(&self, id: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn pressing_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut pressing = self.pressing.lock();
         // Agents come and go; a lock nobody holds is not worth keeping.
         if pressing.len() > 256 {
@@ -386,7 +483,7 @@ impl Agents {
             ));
         }
         // These can only leave that mode; another might run what is typed.
-        if !matches!(key, Key::Esc | Key::CtrlC | Key::Backspace) {
+        if !matches!(key, Key::Esc | Key::CtrlC | Key::Backspace) && !self.shell_input() {
             not_in_shell_mode(&text)?;
         }
         if cut_off(ended) {
@@ -448,7 +545,9 @@ impl Agents {
                 "There is nothing in the message to type",
             ));
         }
-        if runs_in_a_shell(&message) {
+        // Asked once: what was allowed when it was asked is what is typed.
+        let shells = self.shell_input();
+        if runs_in_a_shell(&message) && !shells {
             return Err(shell_input_off(
                 "A message with a line starting with ! could be run as a shell command",
             ));
@@ -459,10 +558,30 @@ impl Agents {
         let machine = self.machine_of(&watcher, id)?;
         let (terminal, kind) = self.find_to_type(&watcher, id)?;
         let address = terminal.address.clone();
-        let screen = watcher.read(&address, 0).map_err(|error| core_failure(error, &address))?;
-        not_in_shell_mode(&screen)?;
+        let screen = {
+            // In turn with what a stream types, and not before the agent
+            // has drawn it: a `!` typed there a moment ago must be seen.
+            let lock = self.pressing_lock(id);
+            let _typing = lock.lock();
+            if !shells {
+                self.wait_for_what_was_streamed(id);
+            }
+            watcher.read(&address, 0).map_err(|error| core_failure(error, &address))?
+        };
+        if !shells {
+            not_in_shell_mode(&screen)?;
+        }
+        // Whether only the switch lets this message be typed.
+        let needs_shells = shells && (runs_in_a_shell(&message) || in_shell_mode(&screen));
         if terminal.reported_state() == Some("blocked") || looks_like_a_prompt(&screen) {
             return Err(needs_input());
+        }
+        // It may have to wait for a draft, which cannot be told from here,
+        // and an older core types it even after it is withdrawn. (On another
+        // machine that machine's core does the waiting, and is asked there.)
+        let host = address.split_once('/').map(|(machine, _)| machine);
+        if host.is_none() && !client.withdraws_on_hang_up() {
+            return Err(core_too_old(&self.core.socket));
         }
         if cut_off(ended) {
             return Err(session_over());
@@ -483,6 +602,8 @@ impl Agents {
         // Nobody in particular: the user, not an agent.
         let caller = Caller { cwd: "/".into(), ..Caller::default() };
         let mut control = Control::new(client.clone(), self.paths.clone(), caller);
+        let withdrawal = Withdrawal::default();
+        control.withdrawal = Some(withdrawal.clone());
         self.note_typing(id);
         let done = AtomicBool::new(false);
         let withdrawn = AtomicBool::new(false);
@@ -495,8 +616,20 @@ impl Agents {
                     if done.load(Ordering::Acquire) {
                         return;
                     }
-                    if cut_off(ended) || became_a_shell(&watcher, &address, kind) {
+                    // Allowed into shells when it was asked, perhaps not now.
+                    if cut_off(ended)
+                        || (!(shells && self.shell_input())
+                            && (needs_shells || became_a_shell(&watcher, &address, kind)))
+                    {
                         withdrawn.store(true, Ordering::Release);
+                        if host.is_some() {
+                            // Not heard of there if this hung up at once.
+                            withdrawal.withdraw();
+                            let until = Instant::now() + TAKES_BACK_WITHIN;
+                            while !done.load(Ordering::Acquire) && Instant::now() < until {
+                                std::thread::park_timeout(LOOK_AGAIN);
+                            }
+                        }
                         client.hang_up();
                         return;
                     }
@@ -509,8 +642,33 @@ impl Agents {
         });
         match sent {
             Ok(_) => Ok(()),
+            Err(error) if error.code == "herdr_core_too_old" => Err(host_core_too_old(
+                &self.core.socket,
+                !client.withdraws_on_hang_up(),
+                host.unwrap_or_default(),
+            )),
+            // The waiting is done on the host, which did not say that it
+            // heard of it.
+            Err(error)
+                if withdrawn.load(Ordering::Acquire)
+                    && host.is_some()
+                    && error.code != "withdrawn" =>
+            {
+                Err(delivery_unknown(
+                    "The message stopped being allowed while it waited to be typed. The \
+                     agent's machine did not confirm that it was withdrawn, so it may still be \
+                     typed there",
+                ))
+            }
+            // A core that typed it just before it heard of this may not say
+            // so, neither here nor on a host.
             Err(_) if withdrawn.load(Ordering::Acquire) => Err(delivery_unknown(
-                "The agent changed while the message was waiting to be typed, so it was withdrawn",
+                "The message stopped being allowed while it waited to be typed, so it was \
+                 withdrawn. It may or may not have been typed before that",
+            )),
+            Err(error) if error.code == "withdrawn" => Err(delivery_unknown(
+                "The agent's machine heard nothing from the Mac while the message waited to be \
+                 typed, so it was withdrawn. It may or may not have been typed before that",
             )),
             Err(error) => Err(control_failure(error)),
         }
@@ -573,17 +731,22 @@ fn runs_in_a_shell(message: &str) -> bool {
     })
 }
 
-fn session_over() -> Failure {
+pub(crate) fn session_over() -> Failure {
     failure(StatusCode::UNAUTHORIZED, "unauthorized", "This phone's session has ended")
 }
 
 /// Whether a phone may type into this terminal now: the agent must be
-/// running, and be what would read it.
-fn may_type(terminal: &HcTerminal, kind: AgentKind) -> Result<(), Failure> {
+/// running, and, unless typing into `shells` is allowed, be what would
+/// read it.
+pub(crate) fn may_type(
+    terminal: &HcTerminal,
+    kind: AgentKind,
+    shells: bool,
+) -> Result<(), Failure> {
     if !terminal.is_live() {
         return Err(not_running());
     }
-    if !is_the_agent(terminal, kind) {
+    if !shells && !is_the_agent(terminal, kind) {
         return Err(shell_input_off(
             "What runs in this terminal now is not the agent, so nothing can be typed into it from a phone",
         ));
@@ -591,7 +754,7 @@ fn may_type(terminal: &HcTerminal, kind: AgentKind) -> Result<(), Failure> {
     Ok(())
 }
 
-fn not_in_shell_mode(screen: &str) -> Result<(), Failure> {
+pub(crate) fn not_in_shell_mode(screen: &str) -> Result<(), Failure> {
     if in_shell_mode(screen) {
         return Err(shell_input_off(
             "This agent is taking a shell command (its prompt is in ! mode)",

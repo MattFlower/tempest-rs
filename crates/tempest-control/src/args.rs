@@ -22,6 +22,14 @@ pub enum ReviewStatsAction {
     Clear,
 }
 
+/// What `tempest review second-opinion` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewSecondOpinionAction {
+    Summary,
+    Status,
+    Clear,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArchAction {
     Survivor {
@@ -142,8 +150,21 @@ pub enum Command {
         request: Option<String>,
         request_file: Option<String>,
         agents: Vec<ReviewAgentKind>,
+        /// Optional per-run override for the Change Review backend (`paid` or `local-omlx`).
+        backend: Option<tempest_core::config::ChangeReviewBackend>,
         /// Also list what the review withheld.
         all: bool,
+        /// Review the whole change, not only what was edited since the
+        /// last review of it.
+        full: bool,
+    },
+    /// Inspect or switch the persisted Change Review backend (`paid` or `local-omlx`).
+    ReviewBackend {
+        backend: Option<tempest_core::config::ChangeReviewBackend>,
+        endpoint: Option<String>,
+        clear_endpoint: bool,
+        model: Option<String>,
+        clear_model: bool,
     },
     /// Show a review that was run earlier.
     ReviewShow {
@@ -160,6 +181,10 @@ pub enum Command {
     /// Inspect, export, or clear opt-in PR Review & Change Review statistics.
     ReviewStats {
         action: ReviewStatsAction,
+    },
+    /// Inspect status, summary, or clear local Change Review second-opinion shadow trial metrics.
+    ReviewSecondOpinion {
+        action: ReviewSecondOpinionAction,
     },
     RunFanOut {
         prompt: Option<String>,
@@ -371,6 +396,7 @@ pub struct Launch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    pub omlx: bool,
     pub label: Option<String>,
     pub from: Option<String>,
     pub no_header: bool,
@@ -520,12 +546,13 @@ fn parse_flags(args: &[String], spec: &[Flag]) -> Result<Flags, ArgError> {
 const ONE_PROMPT: &str =
     "Provide the prompt either positionally, via --prompt, or via --prompt-file (not multiple)";
 
-const LAUNCH_FLAGS: [Flag; 10] = [
+const LAUNCH_FLAGS: [Flag; 11] = [
     Flag("prompt", Some('p'), true),
     Flag("prompt-file", None, true),
     Flag("model", Some('m'), true),
     Flag("effort", Some('e'), true),
     Flag("plan-mode", None, false),
+    Flag("omlx", None, false),
     Flag("label", None, true),
     Flag("from", None, true),
     Flag("no-header", None, false),
@@ -541,6 +568,7 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
         model: flags.take("model"),
         effort: flags.take("effort"),
         plan_mode: flags.has("plan-mode"),
+        omlx: flags.has("omlx"),
         label: flags.take("label"),
         from: flags.take("from"),
         no_header: flags.has("no-header"),
@@ -556,7 +584,7 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
 fn scheduled_agent_kind(text: &str, json: bool) -> Result<ScheduledAgent, ArgError> {
     ScheduledAgent::parse(text).ok_or_else(|| ArgError {
         message: format!(
-            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity"
+            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity, vibe"
         ),
         json,
     })
@@ -645,9 +673,13 @@ const SCHEDULE_SPEC_FLAGS: [Flag; 17] = [
 ];
 
 fn agent_kind(text: &str, json: bool) -> Result<AgentKind, ArgError> {
-    AgentKind::parse(text).ok_or_else(|| ArgError {
+    let normalized = match text.trim().to_ascii_lowercase().as_str() {
+        "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral" => "vibe",
+        _ => text,
+    };
+    AgentKind::parse(normalized).ok_or_else(|| ArgError {
         message: format!(
-            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity"
+            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity, vibe"
         ),
         json,
     })
@@ -767,11 +799,12 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 || options.model.is_some()
                 || options.effort.is_some()
                 || options.plan_mode
+                || options.omlx
                 || options.label.is_some()
                 || options.notify_on_complete.is_some();
             if agent.is_none() && wants_agent {
                 return Err(ArgError {
-                    message: "--prompt, --prompt-file, --model, --effort, --plan-mode, --label and --no-notify require --agent".into(),
+                    message: "--prompt, --prompt-file, --model, --effort, --plan-mode, --omlx, --label and --no-notify require --agent".into(),
                     json,
                 });
             }
@@ -819,7 +852,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             let Some(agent) = flags.positionals.first() else {
                 return Err(ArgError {
                     message:
-                        "Usage: tempest agent launch <claude|codex|pi|antigravity> [prompt] [options]"
+                        "Usage: tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt] [options]"
                             .into(),
                     json,
                 });
@@ -1221,6 +1254,87 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 }
             }
         }
+        ("review", Some("second-opinion")) => {
+            let sub = rest.first().map(String::as_str);
+            match sub {
+                Some("status") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Status },
+                        json,
+                    )
+                }
+                Some("clear") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Clear },
+                        json,
+                    )
+                }
+                _ => {
+                    let mut flags = parse_flags(rest, &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Summary },
+                        json,
+                    )
+                }
+            }
+        }
+        ("review", Some("backend")) => {
+            let spec = [
+                Flag("endpoint", None, true),
+                Flag("clear-endpoint", None, false),
+                Flag("model", None, true),
+                Flag("clear-model", None, false),
+                JSON,
+            ];
+            let mut flags = parse_flags(rest, &spec)?;
+            let json = flags.has("json");
+            let backend = match flags.positionals.first() {
+                None => None,
+                Some(raw) => {
+                    let Some(parsed) = tempest_core::config::ChangeReviewBackend::from_cli_key(raw)
+                    else {
+                        return Err(ArgError {
+                            message: format!(
+                                "'{raw}' is not a valid Change Review backend. Expected: paid, local-omlx"
+                            ),
+                            json,
+                        });
+                    };
+                    Some(parsed)
+                }
+            };
+            if flags.positionals.len() > 1 {
+                no_extra(&flags.positionals[1..], json)?;
+            }
+            let endpoint = flags.take("endpoint");
+            let clear_endpoint = flags.has("clear-endpoint");
+            if endpoint.is_some() && clear_endpoint {
+                return Err(ArgError {
+                    message: "Use --endpoint or --clear-endpoint, not both.".into(),
+                    json,
+                });
+            }
+            let model = flags.take("model");
+            let clear_model = flags.has("clear-model");
+            if model.is_some() && clear_model {
+                return Err(ArgError {
+                    message: "Use --model or --clear-model, not both.".into(),
+                    json,
+                });
+            }
+            done(
+                Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model },
+                json,
+            )
+        }
         ("review", _) => {
             let spec = [
                 Flag("base", Some('b'), true),
@@ -1228,7 +1342,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("request", None, true),
                 Flag("request-file", None, true),
                 Flag("agent", Some('a'), true),
+                Flag("backend", None, true),
                 Flag("all", None, false),
+                Flag("full", None, false),
                 JSON,
             ];
             // No verb: everything after `review` is an option.
@@ -1243,15 +1359,36 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     json,
                 });
             }
+            let backend = match flags.take("backend") {
+                None => None,
+                Some(raw) => {
+                    let Some(parsed) =
+                        tempest_core::config::ChangeReviewBackend::from_cli_key(&raw)
+                    else {
+                        return Err(ArgError {
+                            message: format!(
+                                "'{raw}' is not a valid Change Review backend. Expected: paid, local-omlx"
+                            ),
+                            json,
+                        });
+                    };
+                    Some(parsed)
+                }
+            };
             let mut agents = Vec::new();
             for raw in flags.take_all("agent") {
                 let name = raw.trim().to_ascii_lowercase();
                 let Some(agent) = ReviewAgentKind::ALL.into_iter().find(|agent| {
-                    agent.as_str() == name || (name == "agy" && agent.as_str() == "antigravity")
+                    agent.as_str() == name
+                        || (name == "agy" && agent.as_str() == "antigravity")
+                        || (matches!(
+                            name.as_str(),
+                            "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral"
+                        ) && agent.as_str() == "vibe")
                 }) else {
                     return Err(ArgError {
                         message: format!(
-                            "'{raw}' cannot review. Expected: claude, codex, antigravity"
+                            "'{raw}' cannot review. Expected: claude, codex, antigravity, vibe"
                         ),
                         json,
                     });
@@ -1271,7 +1408,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     request,
                     request_file,
                     agents,
+                    backend,
                     all: flags.has("all"),
+                    full: flags.has("full"),
                 },
                 json,
             )
@@ -1398,7 +1537,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             let json = flags.has("json");
             let Some(name) = flags.positionals.first().cloned() else {
                 return Err(ArgError {
-                    message: "Usage: tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (--hourly <min>|--daily <HH:MM>|--weekdays <HH:MM>|--weekly <day@HH:MM>|--calendar <spec>) [options]".into(),
+                    message: "Usage: tempest schedule add <name> --agent <claude|codex|pi|antigravity|vibe> --prompt <text> (--hourly <min>|--daily <HH:MM>|--weekdays <HH:MM>|--weekly <day@HH:MM>|--calendar <spec>) [options]".into(),
                     json,
                 });
             };
@@ -1420,7 +1559,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             }
             let Some(agent_raw) = flags.take("agent") else {
                 return Err(ArgError {
-                    message: "--agent <claude|codex|pi|antigravity> is required".into(),
+                    message: "--agent <claude|codex|pi|antigravity|vibe> is required".into(),
                     json,
                 });
             };
@@ -2544,6 +2683,23 @@ mod tests {
         assert_eq!(launch.notify_on_complete, Some(false));
         assert!(error("worktree create x --no-notify").ends_with("require --agent"));
 
+        let Command::AgentLaunch { launch, .. } =
+            command("agent launch claude --omlx --model qwen3.5 fix tests")
+        else {
+            panic!("expected omlx launch");
+        };
+        assert!(launch.omlx);
+        assert_eq!(launch.model.as_deref(), Some("qwen3.5"));
+        assert_eq!(launch.prompt.as_deref(), Some("fix tests"));
+
+        let Command::WorktreeCreate { launch: Some(launch), .. } =
+            command("worktree create local-run --agent vibe --omlx")
+        else {
+            panic!("expected worktree create with omlx launch");
+        };
+        assert!(launch.omlx);
+        assert!(error("worktree create x --omlx").ends_with("require --agent"));
+
         let Command::AgentLaunch { launch, .. } = command("agent launch pi -") else { panic!() };
         assert_eq!(launch.prompt_file.as_deref(), Some("-"));
         assert_eq!(error("agent launch claude hello --prompt hi"), ONE_PROMPT);
@@ -2690,18 +2846,69 @@ mod tests {
                 request: None,
                 request_file: None,
                 agents: vec![],
+                backend: None,
                 all: false,
+                full: false,
             }
         );
         assert_eq!(
-            command("review --base develop -w /repo --request-file - --agent codex -a agy --all"),
+            command(
+                "review --base develop -w /repo --request-file - --agent codex -a agy --backend local-omlx --all --full"
+            ),
             Command::Review {
                 base: Some("develop".into()),
                 worktree: Some("/repo".into()),
                 request: None,
                 request_file: Some("-".into()),
                 agents: vec![ReviewAgentKind::Codex, ReviewAgentKind::Antigravity],
+                backend: Some(tempest_core::config::ChangeReviewBackend::LocalOmlx),
                 all: true,
+                full: true,
+            }
+        );
+        assert_eq!(
+            command("review --agent vibe -a mistral-vibe"),
+            Command::Review {
+                base: None,
+                worktree: None,
+                request: None,
+                request_file: None,
+                agents: vec![ReviewAgentKind::Vibe, ReviewAgentKind::Vibe],
+                backend: None,
+                all: false,
+                full: false,
+            }
+        );
+        assert_eq!(
+            command("review backend"),
+            Command::ReviewBackend {
+                backend: None,
+                endpoint: None,
+                clear_endpoint: false,
+                model: None,
+                clear_model: false,
+            }
+        );
+        assert_eq!(
+            command(
+                "review backend local-omlx --endpoint http://127.0.0.1:9000 --model Qwen4-35B-A3B-8bit --json"
+            ),
+            Command::ReviewBackend {
+                backend: Some(tempest_core::config::ChangeReviewBackend::LocalOmlx),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                clear_endpoint: false,
+                model: Some("Qwen4-35B-A3B-8bit".into()),
+                clear_model: false,
+            }
+        );
+        assert_eq!(
+            command("review backend paid --clear-endpoint --clear-model"),
+            Command::ReviewBackend {
+                backend: Some(tempest_core::config::ChangeReviewBackend::Paid),
+                endpoint: None,
+                clear_endpoint: true,
+                model: None,
+                clear_model: true,
             }
         );
         assert_eq!(
@@ -2748,6 +2955,22 @@ mod tests {
             command("review stats clear"),
             Command::ReviewStats { action: ReviewStatsAction::Clear }
         );
+        assert_eq!(
+            command("review second-opinion"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Summary }
+        );
+        assert_eq!(
+            command("review second-opinion --json"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Summary }
+        );
+        assert_eq!(
+            command("review second-opinion status --json"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Status }
+        );
+        assert_eq!(
+            command("review second-opinion clear"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Clear }
+        );
         for bad in [
             "review --agent pi",
             "review -a claude -a codex -a claude",
@@ -2756,6 +2979,8 @@ mod tests {
             "review show",
             "review stats export a.json b.json",
             "review stats status extra",
+            "review second-opinion extra",
+            "review second-opinion status extra",
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }

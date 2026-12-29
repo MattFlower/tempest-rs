@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod arch;
+pub mod archive_request;
 pub mod attention;
 pub mod bookmarks;
 pub mod browser;
@@ -24,6 +25,7 @@ pub mod find_in_files;
 pub mod formatters;
 pub mod fuzzy;
 pub mod host_helpers;
+pub mod host_os;
 pub mod host_worktrees;
 pub mod hosts;
 pub mod html_preview;
@@ -42,8 +44,11 @@ pub mod perf_trace;
 pub mod placement;
 pub mod port_forward;
 pub mod pr;
+pub mod pr_auto_review;
 pub mod previous_sessions;
 pub mod process;
+pub mod redact;
+pub mod repo_sources;
 pub mod review_stats;
 pub mod schedule;
 pub mod scripts;

@@ -5,10 +5,14 @@
 use std::path::{Path, PathBuf};
 
 use tempest_control::cli::{self, Io};
+use tempest_control::review::{HostKeys, Reviews};
 use tempest_control::schedule::{ScheduleEnv, SystemFailureNotifier};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
-use tempest_core::agents::{HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV};
+use tempest_core::agents::{
+    CHANGE_REVIEW_ENV, HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV,
+    host_change_review,
+};
 use tempest_core::config::{McpToolConfig, PathResolver, Paths, home_dir};
 use tempest_core::host_helpers::REMOTE_DATA_REL;
 use tempest_core::hosts;
@@ -248,6 +252,11 @@ fn main() {
     if args.first().map(String::as_str) == Some("companion") {
         std::process::exit(companion(&args[1..]));
     }
+    let on_host = host_machine.is_some();
+    // A review on a host gives them to its own runs of that agent.
+    if on_host {
+        HostKeys::from_env(&|name| std::env::var(name).ok()).keep();
+    }
     // Run by an agent, this inherits the keys Tempest gave that agent. They
     // are the agent's alone: what this starts (a prepare script, git, jj)
     // must not see them. An agent launched from here is given its own,
@@ -258,6 +267,7 @@ fn main() {
         &config.pi_env_var_names,
         &config.codex_env_var_names,
         &config.antigravity_env_var_names,
+        &config.vibe_env_var_names,
     ];
     // Those the settings name now, and those the agent was started with,
     // which the settings may since have stopped naming.
@@ -283,12 +293,15 @@ fn main() {
         .as_ref()
         .and_then(|_| std::env::var(HOST_AGENT_ARGS_ENV).ok())
         .and_then(|raw| serde_json::from_str(&raw).ok());
+    let change_review = match on_host {
+        true => host_change_review(std::env::var(CHANGE_REVIEW_ENV).ok().as_deref()),
+        false => config.change_review.unwrap_or_default(),
+    };
     let cwd =
         std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
     let connect_paths = paths.clone();
     let connect_mcp_tools = mcp_tools_override.clone();
     let connect_host_args = host_agent_args.clone();
-    let on_host = host_machine.is_some();
     let mut connect = || {
         let (hc, own) = connect_core(on_host)?;
         // The caller's own terminal is an address in its own core alone.
@@ -303,6 +316,7 @@ fn main() {
         control.mcp_hint = control.mcp_binary.is_some();
         control.mcp_tools_override = connect_mcp_tools.clone();
         control.host_agent_args = connect_host_args.clone();
+        control.host_change_review = change_review;
         Ok(control)
     };
     // `tempest pr-channel`: MCP channel server bridging `pr-channel.sock` SSE
@@ -320,25 +334,25 @@ fn main() {
     }
     // `tempest mcp`: serve Tempest's tools to the agent that started this.
     if args.first().map(String::as_str) == Some("mcp") {
-        let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };
+        let mcp_config = if on_host { mcp_tools_override } else { config.mcp_tools };
         let pages = paths.root().join("mcp-pages");
         // Embedded browser panes exist on macOS and on SSH hosts (relayed to the Mac).
         let browser = (cfg!(target_os = "macos") || on_host)
             .then(|| tempest_control::browser::BrowserClient::from_env(&paths, on_host, true));
-        // Change Review needs the agents and the repository on this machine.
-        let reviews = (!on_host).then(|| {
-            tempest_control::review::Reviews::with_installed_agents(
-                config.change_review.unwrap_or_default(),
-                paths.clone(),
-                std::path::PathBuf::from(&cwd),
-            )
-        });
+        // Run by the agents of this machine, where the repository is.
+        let folder = PathBuf::from(&cwd);
+        let reviews = match host_machine.clone() {
+            Some(machine) => {
+                Reviews::on_host(change_review, paths.clone(), folder, machine, HostKeys::kept())
+            }
+            None => Reviews::with_installed_agents(change_review, paths.clone(), folder),
+        };
         let mut server = tempest_control::mcp::Server {
             config: mcp_config,
             pages: &pages,
             host_machine,
             browser,
-            reviews,
+            reviews: Some(reviews),
             connect: &mut connect,
         };
         let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());
@@ -377,6 +391,7 @@ fn main() {
         control.mcp_hint = control.mcp_binary.is_some();
         control.mcp_tools_override = session_mcp_tools.clone();
         control.host_agent_args = session_host_args.clone();
+        control.host_change_review = change_review;
         Ok(Some(control))
     };
     let schedule_env = ScheduleEnv {
@@ -412,7 +427,7 @@ fn companion(args: &[String]) -> i32 {
     // whatever TEMPEST_CONFIG_DIR says (Tempest sets it in its terminals).
     let report = tempest_core::companion::Report::gather(&tempest_core::companion::launchd_paths());
     if json {
-        println!("{}", serde_json::to_string_pretty(&report.json()).unwrap_or_default());
+        println!("{}", cli::terminal_json(&report.json()));
     } else {
         print!("{}", report.text());
     }

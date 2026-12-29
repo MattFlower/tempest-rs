@@ -6,7 +6,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempest_hc::{AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc};
+use tempest_hc::{
+    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, Spoilt, find_hc,
+    skipped_for_old_hc,
+};
 
 /// A core of its own, with its state in a scratch directory, stopped at the end.
 struct Scratch {
@@ -175,6 +178,31 @@ fn lists_by_label_and_survives_the_client_going_away() {
     let missing = later.get("t999").unwrap_err();
     assert_eq!(missing.kind(), Some("not_found"), "{missing:?}");
     assert!(matches!(missing, HcError::Refused { .. }));
+}
+
+/// Whoever asks what is running must not take it for nothing.
+#[test]
+fn an_answer_without_a_list_of_terminals_is_not_an_empty_list() {
+    let Some(scratch) = Scratch::start("nolist") else { return };
+    let none = labels(&[("tempest", "nobody")]);
+    assert_eq!(scratch.client.list(&none), Ok(Vec::new()));
+    assert_eq!(scratch.client.list_all(&none), Ok(Vec::new()));
+    assert_eq!(scratch.client.list_with_machines(&none), Ok((Vec::new(), Vec::new())));
+
+    for how in [Spoilt::Unreadable, Spoilt::Replaced(r#"{"terminals":null,"machines":[]}"#)] {
+        let socket =
+            scratch.core.spoiling_answers(move |method| (method == "terminal.list").then_some(how));
+        let client = HcClient::connect_socket(&socket).unwrap();
+        for error in [
+            client.list(&none).unwrap_err(),
+            client.list_all(&none).unwrap_err(),
+            client.list_with_machines(&none).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "herdr-core did not say which terminals there are");
+            // It is also asked for before something that is then not sent.
+            assert!(!error.may_be_done(), "{how:?}");
+        }
+    }
 }
 
 #[test]
@@ -433,7 +461,9 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
     assert!(client.list(&ours).unwrap().is_empty());
     let mut another = shell("true", &[]);
     another.on = Some("box".into());
-    assert_eq!(client.run(another).unwrap_err().kind(), Some("unavailable"));
+    let refused = client.run(another).unwrap_err();
+    assert_eq!(refused.kind(), Some("unavailable"));
+    assert!(!refused.may_be_done(), "{refused}");
     let refused = client.exec(Some("box"), "true", None, Duration::from_secs(5)).unwrap_err();
     assert_eq!(refused.kind(), Some("unavailable"));
     // The stream is not ended either: it waits.
@@ -445,6 +475,41 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
     // The same stream carries on.
     attachment.write(b"hello\n");
     read_until(&stream, "got hello");
+}
+
+/// The core has the same kind for this as for a machine that was out of reach
+/// before the call, though what was asked may have been done.
+#[test]
+fn a_call_under_way_when_the_line_is_lost_may_have_been_done() {
+    let Some(scratch) = Scratch::start("midway") else {
+        return;
+    };
+    let client = &scratch.client;
+    let far = Far::new("midway", &scratch);
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client.machines().unwrap().first().is_some_and(|machine| machine.is_connected())
+    });
+    // The line is held, so that the call goes out and no answer comes back.
+    let noted = std::fs::read_to_string(far.state.path().join("link.pid")).unwrap();
+    let signal = |signal: &str| {
+        let sent = std::process::Command::new("kill").args([signal, noted.trim()]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    let lost = std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            let mut params = shell("sleep 60", &[]);
+            params.on = Some("box".into());
+            client.run(params).unwrap_err()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        far.reachable(false);
+        signal("-KILL");
+        call.join().unwrap()
+    });
+    assert_eq!(lost.kind(), Some("unavailable"));
+    assert!(lost.may_be_done(), "{lost}");
 }
 
 #[test]
@@ -520,7 +585,58 @@ fn exec_argv_and_file_read_write_work_on_another_machine() {
 }
 
 #[test]
+fn a_machine_with_a_shell_of_its_own_is_not_taken_for_a_windows_one() {
+    let Some(scratch) = Scratch::start("posix") else { return };
+    let far = Far::new("posix", &scratch);
+    let client = &scratch.client;
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client.machines().unwrap().iter().any(|machine| machine.is_connected())
+    });
+
+    // What cannot be started is what is said, not that Windows lacks it.
+    for client in [client.clone(), client.posix_only()] {
+        let none = BTreeMap::new();
+        let within = Duration::from_secs(10);
+        let argv = ["/bin/sh", "-c", ":"];
+        let nowhere = client
+            .exec_argv(Some("box"), &argv, Some("/no/such/folder"), &none, None, within)
+            .unwrap_err();
+        assert_eq!(nowhere.kind(), Some("spawn_failed"), "{nowhere}");
+        assert!(nowhere.to_string().contains("/no/such/folder"), "{nowhere}");
+        assert!(
+            client.exec_argv(Some("box"), &argv, None, &none, None, within).unwrap().succeeded()
+        );
+    }
+    assert_eq!(client.windows_machine("box").unwrap(), None);
+    assert_eq!(client.known_windows("box"), None);
+    let unknown = client.windows_machine("nobody").unwrap_err();
+    assert_eq!(unknown.kind(), Some("machine_unknown"), "{unknown}");
+}
+
+/// Listing a host's worktrees goes by what was said before one of them hung.
+#[test]
+fn what_a_program_printed_before_it_ran_out_of_time_is_told() {
+    let Some(scratch) = Scratch::start("cut-off") else {
+        return;
+    };
+    let argv = ["/bin/sh", "-c", "echo one; { sleep 30; echo never; } & echo two; wait"];
+    let within = Duration::from_secs(1);
+    let started = Instant::now();
+    let out = scratch.client.exec_argv(None, &argv, None, &Default::default(), None, within);
+    let out = out.unwrap();
+    assert!(out.timed_out);
+    // Not once what still runs in the background has ended.
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(out.stdout, b"one\ntwo\n");
+}
+
+#[test]
 fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
+    // Older ones also tell a subscriber of documents it did not ask for.
+    if skipped_for_old_hc([0, 1, 22]) {
+        return;
+    }
     let Some(scratch) = Scratch::start("doc-remote") else {
         return;
     };

@@ -12,9 +12,11 @@ pub mod git_patch;
 mod jj;
 pub mod jj_changes;
 
-pub use git::{GitProvider, parse_worktree_list};
+pub use git::GitProvider;
+pub(crate) use git::{GITLINK_HISTORY, Head, LogText, has_own_commits};
 pub use jj::{JjProvider, parse_workspace_name};
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -27,6 +29,48 @@ use crate::types::VcsType;
 /// uncommitted changes, so the UI can re-prompt with explicit confirmation.
 pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
 
+/// As [`DIRTY_WORKTREE_ERROR`], for commits that only a submodule in the
+/// worktree has.
+pub const SUBMODULE_COMMITS_ERROR: &str = "Worktree has a submodule with commits of its own";
+
+/// Work in submodules or other repositories in a worktree that removing it
+/// would delete and that the worktree's own `git status` does not report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubmoduleWork {
+    /// Commits or stashes in a submodule or other repository that are on no
+    /// remote branch.
+    pub commits: bool,
+    /// Uncommitted changes in an ignored repository.
+    pub uncommitted: bool,
+}
+
+impl SubmoduleWork {
+    /// Combine whether the outer worktree has uncommitted changes with whether
+    /// an ignored repository does, staying `None` when either could not be told
+    /// and the other found none.
+    pub fn uncommitted_with(work: Option<Self>, outer: Option<bool>) -> Option<bool> {
+        match (outer, work) {
+            (Some(true), _) | (_, Some(Self { uncommitted: true, .. })) => Some(true),
+            (Some(false), Some(Self { uncommitted: false, .. })) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Why a branch was not deleted: it is not where it was when what is on it was
+/// looked at.
+pub const BRANCH_MOVED_ERROR: &str =
+    "it has changed since Tempest looked at it, and may have new commits";
+
+/// A branch (Git) or local bookmark (Jujutsu), and where it was when somebody
+/// looked at what is on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchAt {
+    pub name: String,
+    /// As [`VcsProvider::branch_target`] tells it.
+    pub at: String,
+}
+
 /// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]
@@ -35,6 +79,12 @@ pub struct VcsError(pub String);
 impl VcsError {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
+    }
+}
+
+impl From<String> for VcsError {
+    fn from(message: String) -> Self {
+        Self(message)
     }
 }
 
@@ -206,6 +256,12 @@ pub trait VcsProvider: Send + Sync {
     /// Whether `worktree_path` currently has uncommitted working-tree changes.
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError>;
 
+    /// Whether `worktree_path` has changes that no commit holds, not even
+    /// the working-copy commit of Jujutsu.
+    fn has_changes_in_no_commit(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+        self.has_uncommitted_changes(worktree_path)
+    }
+
     /// Create a worktree at `at_path` with a fresh branch named `name`,
     /// starting from `base_branch` (or the repository's current HEAD when `None`).
     fn create_worktree_from_base(
@@ -234,21 +290,88 @@ pub trait VcsProvider: Send + Sync {
     /// not record worktree paths.
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError>;
 
+    /// Every worktree path registered in VCS metadata for this repository,
+    /// including entries whose directories are currently offline or missing on
+    /// disk.
+    fn all_worktree_paths(&self, worktree_root: &Path) -> Result<Vec<PathBuf>, VcsError> {
+        self.list_worktrees(worktree_root)
+            .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+    }
+
+    /// Whether the directory at `path` is a worktree of this repository. The
+    /// VCS can still list one there after something else took its place.
+    fn is_worktree_at(&self, path: &Path) -> bool;
+
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
+
+    /// Whether removing the worktree would delete work in a submodule or
+    /// another repository in it that the worktree's own `git status` does not
+    /// report: commits or stashes on no remote branch, or uncommitted changes
+    /// in an ignored repository.
+    fn submodule_work(&self, _worktree_path: &Path) -> Result<SubmoduleWork, VcsError> {
+        Ok(SubmoduleWork::default())
+    }
+
+    /// As [`Self::submodule_work`], checking only the requested kinds of work.
+    fn submodule_work_for(
+        &self,
+        worktree_path: &Path,
+        uncommitted: bool,
+        commits: bool,
+    ) -> Result<SubmoduleWork, VcsError> {
+        if !uncommitted && !commits {
+            return Ok(SubmoduleWork::default());
+        }
+        let work = self.submodule_work(worktree_path)?;
+        Ok(SubmoduleWork {
+            commits: commits && work.commits,
+            uncommitted: uncommitted && work.uncommitted,
+        })
+    }
+
+    /// Whether removing the worktree would delete the only copy of commits or
+    /// stashes made in a submodule, or in another repository that is in it. No
+    /// status tells of them.
+    fn has_commits_only_in_submodules(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+        Ok(self.submodule_work_for(worktree_path, false, true)?.commits)
+    }
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
     /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
-    /// changes and avoids forced removal.
+    /// changes, and with [`SUBMODULE_COMMITS_ERROR`] if
+    /// [`Self::has_commits_only_in_submodules`], and avoids forced removal.
     fn archive_worktree_checked(
         &self,
         name: &str,
         path: &Path,
         allow_dirty: bool,
     ) -> Result<(), VcsError> {
-        if !allow_dirty && self.has_uncommitted_changes(path)? {
-            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        if !allow_dirty {
+            if self.has_uncommitted_changes(path)? {
+                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+            }
+            let work = self.submodule_work(path)?;
+            if work.uncommitted {
+                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+            }
+            if work.commits {
+                return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+            }
         }
         self.archive_worktree(name, path)
+    }
+
+    /// [`Self::archive_worktree_checked`] for a worktree without uncommitted
+    /// changes whose submodules may go with it. Git keeps one that has any
+    /// unless it is told otherwise. One of them with commits that are nowhere
+    /// else stops it with [`SUBMODULE_COMMITS_ERROR`], unless `lose_commits`.
+    fn archive_clean_worktree(
+        &self,
+        name: &str,
+        path: &Path,
+        _lose_commits: bool,
+    ) -> Result<(), VcsError> {
+        self.archive_worktree_checked(name, path, false)
     }
 
     fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)
@@ -263,9 +386,15 @@ pub trait VcsProvider: Send + Sync {
     /// the main worktree).
     fn deletable_branch(&self, worktree_path: &Path) -> Option<String>;
 
+    /// What a local branch or bookmark points at, or `None` if there is none of
+    /// that name. For Git, its commit. For Jujutsu, its change: the commit
+    /// is made anew whenever a file in the worktree changes.
+    fn branch_target(&self, branch: &str) -> Result<Option<String>, VcsError>;
+
     /// Delete a local branch (Git) or forget a local bookmark (Jujutsu) after
-    /// its worktree has been removed.
-    fn delete_branch(&self, branch: &str) -> Result<(), VcsError>;
+    /// its worktree has been removed, but only if it is still where it was
+    /// seen: otherwise it is kept, with [`BRANCH_MOVED_ERROR`].
+    fn delete_branch(&self, branch: &BranchAt) -> Result<(), VcsError>;
 
     /// When the worktree's latest commit was made, in seconds since the
     /// epoch (committer time). For Jujutsu, the newest non-empty change
@@ -297,6 +426,14 @@ pub trait VcsProvider: Send + Sync {
     /// The same branches as [`Self::list_branches`], each saying whether it
     /// exists locally or only on a remote.
     fn list_branch_options(&self) -> Result<Vec<BranchOption>, VcsError>;
+
+    /// Every local branch (Git) or bookmark (Jujutsu): the names a new one
+    /// cannot take. Unlike [`Self::list_branch_options`], this never leaves out
+    /// one that is checked out.
+    fn local_branches(&self) -> Result<Vec<String>, VcsError> {
+        let options = self.list_branch_options()?;
+        Ok(options.into_iter().filter(|option| option.local).map(|option| option.name).collect())
+    }
 
     /// Whether `branch` exists on the remote, so a link to it would resolve.
     fn is_branch_pushed(&self, branch: &str) -> bool;
@@ -351,6 +488,10 @@ pub struct Output {
 impl Tool {
     pub fn new(binary: &str, configured: Option<String>, resolver: PathResolver) -> Self {
         Self { binary: binary.to_owned(), configured, resolver }
+    }
+
+    pub(crate) fn resolved_path(&self) -> Option<std::path::PathBuf> {
+        self.resolver.resolve(&self.binary, self.configured.as_deref()).ok()
     }
 
     /// Build a [`Command`] with the resolved binary and login-shell `PATH`.
@@ -434,7 +575,8 @@ impl Tool {
         env: &[(&str, &str)],
         input: Option<&[u8]>,
     ) -> Result<Output, VcsError> {
-        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, env, input)?;
+        let env: Vec<_> = env.iter().map(|(name, value)| (*name, OsStr::new(*value))).collect();
+        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, &env, input)?;
         Ok(Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
     }
 
@@ -442,7 +584,7 @@ impl Tool {
         &self,
         args: &[&str],
         cwd: &Path,
-        env: &[(&str, &str)],
+        env: &[(&str, &OsStr)],
         input: Option<&[u8]>,
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
         use std::io::Write;
@@ -1028,8 +1170,44 @@ pub(crate) mod test_support {
         Tool::new(binary, None, resolver())
     }
 
+    /// As [`resolver`], but finds first a git, made in `dir`, that refuses
+    /// `check-attr --source` as one before 2.40 does.
+    pub fn old_git_resolver(dir: &Path) -> PathResolver {
+        use std::os::unix::fs::PermissionsExt;
+        const GIT: &str = r#"#!/bin/sh
+PATH=${PATH#*:}
+before=
+for arg; do
+  case "$before $arg" in
+  'check-attr --source') echo "error: unknown option \`source'" >&2; exit 129 ;;
+  esac
+  before=$arg
+done
+exec git "$@"
+"#;
+        let bin = dir.join("old-git");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("git"), GIT).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        PathResolver::with_search_path(format!("{}:{path}", bin.display()))
+    }
+
     pub fn has(binary: &str) -> bool {
         resolver().resolve(binary, None).is_ok()
+    }
+
+    /// Whether the installed Jujutsu, 0.40 or newer, says where the workspaces
+    /// of `repo` are.
+    pub fn jj_records_roots(repo: &Path) -> bool {
+        let jj = resolver().resolve("jj", None).unwrap();
+        let list = ["workspace", "list", "--ignore-working-copy", "-T", "root"];
+        let listed = Command::new(jj).args(list).current_dir(repo).output().unwrap();
+        let said = VcsError::new(String::from_utf8_lossy(&listed.stderr).into_owned());
+        let too_old = jj_changes::is_unsupported_template_flag(&said)
+            || said.0.contains("Failed to parse template");
+        assert!(listed.status.success() || too_old, "{}: {said:?}", listed.status);
+        !too_old
     }
 
     /// Run a setup command, panicking with its output if it fails.

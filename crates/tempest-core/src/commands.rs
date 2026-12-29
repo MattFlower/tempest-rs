@@ -95,9 +95,14 @@ pub const COMMANDS: &[Command] = &[
     // The id keeps tempest2's name for the built-in editor.
     command("open-with-monaco", "Open with Built-in Editor", Palette, None, false),
     command("new-claude", "Claude", Tabs, Some("cmd+t"), true),
+    command("new-claude-omlx", "Claude (oMLX)", Tabs, None, true),
     command("new-pi", "Pi", Tabs, None, true),
+    command("new-pi-omlx", "Pi (oMLX)", Tabs, None, true),
     command("new-codex", "Codex", Tabs, None, true),
+    command("new-codex-omlx", "Codex (oMLX)", Tabs, None, true),
     command("new-antigravity", "Antigravity", Tabs, None, true),
+    command("new-vibe", "Mistral Vibe", Tabs, None, true),
+    command("new-vibe-omlx", "Mistral Vibe (oMLX)", Tabs, None, true),
     command("new-shell", "New Shell Tab", Tabs, Some("cmd+enter"), true),
     command("new-browser", "Browser", Tabs, Some("cmd+shift+b"), true),
     command("history", "Chat History", Tabs, Some("cmd+shift+h"), true),
@@ -138,6 +143,8 @@ pub const COMMANDS: &[Command] = &[
         false,
     ),
     command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
+    command("pr-auto-review.toggle", "Toggle PR Auto-Review Globally", App, None, false),
+    command("ticket-pickup.toggle", "Toggle Automatic Ticket Pickup Globally", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
     command("dashboard-view", "Toggle PR Review View", View, Some("cmd+4"), false),
     // Not in tempest2: triage incoming PRs into straightforward vs needs human review.
@@ -187,8 +194,11 @@ pub const COMMANDS: &[Command] = &[
     command("run-pane.toggle", "Toggle Run Pane", View, None, false),
     // Not in tempest2: pop-out window showing captured process console output.
     command("console-log", "Console Log", View, None, false),
-    command("add-repo", "Add Repository", Repo, None, false),
-    command("clone-repo", "Add Remote Repository", Repo, None, false),
+    // The three under "Add repository" at the foot of the sidebar.
+    command("add-repo", "Add Repository: Existing Folder…", Repo, None, false),
+    command("clone-repo", "Add Repository: Clone from GitHub or URL…", Repo, None, false),
+    // Not in tempest2.
+    command("create-repo", "Add Repository: Create on GitHub…", Repo, None, false),
     // Not in tempest2: another machine to run terminals and agents on.
     command("add-host", "Add SSH Host…", Repo, None, false),
     command("host.forward-port", "Forward Port from Host…", Worktree, None, false),

@@ -1248,6 +1248,7 @@ pub fn run_schedule_with_hooks(
         model: schedule.model.clone(),
         effort: schedule.effort.clone(),
         plan_mode: schedule.permission_mode == PermissionMode::Plan,
+        omlx: false,
         permission_mode: Some(schedule.permission_mode),
         label: Some(schedule.name.clone()),
         focus: false,
@@ -1323,6 +1324,7 @@ pub fn run_schedule_with_hooks(
                                 .get(labels::NOTIFY_ON_COMPLETE)
                                 .map(String::as_str)
                                 != Some("0"),
+                            omlx: found.labels.get(labels::OMLX).map(String::as_str) == Some("1"),
                         }
                     } else if error.status < 500 {
                         // Authoritative pre-submission or client-side rejection (4xx)

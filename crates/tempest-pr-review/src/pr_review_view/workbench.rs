@@ -2291,6 +2291,7 @@ impl PrReviewView {
             ReviewAgentKind::Claude => PaneTabKind::Claude,
             ReviewAgentKind::Codex => PaneTabKind::Codex,
             ReviewAgentKind::Antigravity => PaneTabKind::Antigravity,
+            ReviewAgentKind::Vibe => PaneTabKind::Vibe,
         };
         cx.emit(PrReviewEvent::AskAgent {
             worktree,

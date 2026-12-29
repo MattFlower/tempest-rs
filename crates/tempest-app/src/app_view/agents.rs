@@ -11,16 +11,14 @@ use gpui_kit::{Context, Hsla, SharedString, Window, div, px};
 use std::path::Path;
 
 use tempest_core::agents::{AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust};
-use tempest_core::attention::{
-    Activity, DeliveredBanner, Effect, Subject, describe_busy, elapsed, is_shell_name,
-};
+use tempest_core::attention::{Activity, DeliveredBanner, Effect, Subject, describe_busy, elapsed};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths, SessionsOnQuit};
 use tempest_core::files::editor_command;
 use tempest_core::pane::PaneTab;
 use tempest_core::pane::default_worktree_tab;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
-use tempest_hc::{HcEvent, HcTerminal, labels};
+use tempest_hc::{HcEvent, HcTerminal, is_shell_name, labels};
 use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE};
 
 use super::AppView;
@@ -50,6 +48,9 @@ pub(super) fn launch_labels(
     if let Some(reason) = &launch.hooks_disabled_reason {
         recorded.insert(labels::HOOKS_REASON.to_owned(), reason.clone());
     }
+    if tab.use_omlx {
+        recorded.insert(labels::OMLX.to_owned(), "1".to_owned());
+    }
     recorded
 }
 
@@ -61,9 +62,16 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
         Some("codex") => PaneTabKind::Codex,
         Some("pi") => PaneTabKind::Pi,
         Some("antigravity") => PaneTabKind::Antigravity,
+        Some("vibe") => PaneTabKind::Vibe,
         _ => PaneTabKind::Shell,
     };
-    let mut tab = default_worktree_tab(Some(kind));
+    let use_omlx =
+        kind.supports_omlx() && terminal.labels.get(labels::OMLX).map(String::as_str) == Some("1");
+    let mut tab = if use_omlx {
+        tempest_core::pane::default_omlx_tab(kind)
+    } else {
+        default_worktree_tab(Some(kind))
+    };
     if let Some(label) = terminal.labels.get(labels::LABEL).filter(|label| !label.is_empty()) {
         tab.label = label.clone();
     }
@@ -179,6 +187,7 @@ fn tab_matches_agent_kind(tab_kind: PaneTabKind, kind: &str) -> bool {
             | (PaneTabKind::Codex, "codex")
             | (PaneTabKind::Pi, "pi")
             | (PaneTabKind::Antigravity, "antigravity")
+            | (PaneTabKind::Vibe, "vibe")
     )
 }
 
@@ -276,6 +285,16 @@ impl AppCore {
         self.hosted = hosted;
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
+        self.hosted_omlx = terminals
+            .iter()
+            .filter_map(|t| {
+                let id = t.labels.get(LABEL_TERMINAL)?;
+                let hosted = self.hosted.get(id)?;
+                (hosted.address == t.address
+                    && t.labels.get(labels::OMLX).map(String::as_str) == Some("1"))
+                .then(|| id.clone())
+            })
+            .collect();
         // Never seed `trusted_terminal_worktrees` from mutable `herdr-core` labels!
         // Only prune grants/pins for terminals no longer alive.
         let live_local_ids: std::collections::HashSet<&str> = self
@@ -334,6 +353,16 @@ impl AppCore {
             .collect();
         for (worktree, id) in ready_ids {
             self.confirm_hosted_agent_ready(&worktree, &id, cx);
+        }
+        // Asked for while the app was starting or cut off, when no event told it.
+        for terminal in &terminals {
+            let label = |name| terminal.labels.get(name).map(String::as_str);
+            if let (Some(id), Some(archive)) = (label(LABEL_TERMINAL), label(labels::ARCHIVE))
+                && !tempest_term::hosted::is_remote(&terminal.address)
+                && self.hosted.get(id).is_some_and(|hosted| hosted.address == terminal.address)
+            {
+                self.archive_asked(id, archive, cx);
+            }
         }
         // Reconcile any remote `tempest.show` pages present in the snapshot or
         // awaiting retry after a transient disconnect.
@@ -429,6 +458,13 @@ impl AppCore {
                     self.revoke_terminal_browser_grant(&id);
                 }
                 self.hosted_addresses.insert(address, id.clone());
+                if record.as_ref().and_then(|t| t.labels.get(labels::OMLX)).map(String::as_str)
+                    == Some("1")
+                {
+                    self.hosted_omlx.insert(id.clone());
+                } else {
+                    self.hosted_omlx.remove(&id);
+                }
                 let created_worktree =
                     self.hosted.get(&id).map(|h| h.worktree.clone()).unwrap_or_default();
                 if self
@@ -464,6 +500,7 @@ impl AppCore {
             "finished" | "removed" => {
                 let removed = self.hosted.remove(&id);
                 self.hosted_addresses.remove(&address);
+                self.hosted_omlx.remove(&id);
                 self.remote_show.remove(&id);
                 self.revoke_terminal_browser_grant(&id);
                 let exit_code =
@@ -486,6 +523,8 @@ impl AppCore {
                     self.on_pending_move_handover_exited(&h.worktree, &id, exit_code, cx);
                 }
                 self.titles_read.remove(&id);
+                self.archives_asked.remove(&id);
+                self.archives_told.remove(&id);
             }
             "status" => {
                 let mut finished_turn = false;
@@ -564,6 +603,7 @@ impl AppCore {
                 if let Some(value) = event.data["labels"][labels::NOTIFY_ON_COMPLETE].as_str() {
                     hosted.notify_on_complete = value != "0";
                 }
+                let omlx_label = event.data["labels"][labels::OMLX].as_str().map(str::to_owned);
                 let worktree = hosted.worktree.clone();
                 let kind = hosted.kind.clone();
                 let address = hosted.address.clone();
@@ -588,6 +628,17 @@ impl AppCore {
                     .then(|| event.data["labels"][labels::TITLED].as_str())
                     .flatten()
                     .map(str::to_owned);
+                let archive = (!remote)
+                    .then(|| event.data["labels"][labels::ARCHIVE].as_str())
+                    .flatten()
+                    .map(str::to_owned);
+                if let Some(value) = omlx_label {
+                    if value == "1" {
+                        self.hosted_omlx.insert(id.clone());
+                    } else {
+                        self.hosted_omlx.remove(&id);
+                    }
+                }
                 if let Some(session) = session {
                     self.remember_session(&id, &worktree, &kind, &session, cx);
                 }
@@ -605,6 +656,9 @@ impl AppCore {
                     && self.titles_read.insert(id.clone(), titled.clone()) != Some(titled)
                 {
                     self.refresh_worktrees(cx);
+                }
+                if let Some(archive) = archive {
+                    self.archive_asked(&id, &archive, cx);
                 }
                 if let Some(page) = local_page {
                     self.pages_to_show.push(page);
@@ -688,7 +742,7 @@ impl AppCore {
                     state.pending.push_back(RemoteShowRequest { counter, uuid, machine, worktree });
                 }
                 if evicted {
-                    self.notice = Some(
+                    self.notice.set(
                         "Remote agent opened more than 16 pages at once; dropped the oldest queued page."
                             .to_owned(),
                     );
@@ -894,7 +948,7 @@ impl AppCore {
                                 });
                             }
                             eprintln!("tempest: could not show remote page: {}", error.message);
-                            this.notice = Some(format!(
+                            this.notice.set(format!(
                                 "Could not load page from remote host: {}",
                                 error.message
                             ));
@@ -1420,17 +1474,20 @@ impl AppCore {
             self.save_review_sessions(cx);
         }
         let mut updated = false;
+        let mut is_omlx = self.hosted_omlx.contains(terminal_id);
         if let Some(tree) = self.trees.get(expected_worktree)
-            && let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
-                pane.tabs
-                    .iter()
-                    .find(|tab| {
-                        tab.terminal_id.as_deref() == Some(terminal_id)
-                            && tab_matches_agent_kind(tab.kind, expected_kind)
-                    })
-                    .map(|tab| (pane.id.clone(), tab.id.clone()))
-            })
+            && let Some((pane_id, tab_id, tab_omlx)) =
+                tree.all_panes().into_iter().find_map(|pane| {
+                    pane.tabs
+                        .iter()
+                        .find(|tab| {
+                            tab.terminal_id.as_deref() == Some(terminal_id)
+                                && tab_matches_agent_kind(tab.kind, expected_kind)
+                        })
+                        .map(|tab| (pane.id.clone(), tab.id.clone(), tab.use_omlx))
+                })
         {
+            is_omlx |= tab_omlx;
             let already = tree.find_pane(&pane_id).is_some_and(|pane| {
                 pane.tabs
                     .iter()
@@ -1457,17 +1514,18 @@ impl AppCore {
             let Some(tree) = record.detached_tree.as_ref() else {
                 continue;
             };
-            let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
+            let Some((pane_id, tab_id, tab_omlx)) = tree.all_panes().into_iter().find_map(|pane| {
                 pane.tabs
                     .iter()
                     .find(|tab| {
                         tab.terminal_id.as_deref() == Some(terminal_id)
                             && tab_matches_agent_kind(tab.kind, expected_kind)
                     })
-                    .map(|tab| (pane.id.clone(), tab.id.clone()))
+                    .map(|tab| (pane.id.clone(), tab.id.clone(), tab.use_omlx))
             }) else {
                 continue;
             };
+            is_omlx |= tab_omlx;
             let already = tree.find_pane(&pane_id).is_some_and(|pane| {
                 pane.tabs
                     .iter()
@@ -1484,6 +1542,9 @@ impl AppCore {
                 record.detached_tree = Some(next);
                 updated = true;
             }
+        }
+        if is_omlx {
+            self.record_omlx_session(expected_kind, session, cx);
         }
         if updated {
             self.save_windows_state(cx);
@@ -1637,6 +1698,7 @@ impl AppCore {
             PaneTabKind::Codex => "codex",
             PaneTabKind::Pi => "pi",
             PaneTabKind::Antigravity => "antigravity",
+            PaneTabKind::Vibe => "vibe",
             // A file in the user's terminal editor.
             PaneTabKind::Editor => {
                 let path = tab.editor_file_path.as_deref()?;
@@ -1680,6 +1742,25 @@ impl AppCore {
         let launch_override = self.launch_overrides.remove(&launch_key);
         let teleport_session_id =
             launch_override.as_ref().and_then(|o| o.teleport_session_id.clone());
+        let mut mcp_env = BTreeMap::new();
+        if tab_kind == PaneTabKind::Vibe {
+            let worktree =
+                self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
+            let repo =
+                worktree.and_then(|wt| self.repos.iter().find(|repo| repo.path == wt.repo_path));
+            mcp_env.extend(tempest_core::agents::terminal_context_env(
+                terminal_id,
+                worktree_path,
+                worktree.map(|wt| (wt.id.as_str(), wt.name.as_str())),
+                repo.map(|repo| repo.id.as_str()),
+                kind,
+            ));
+            mcp_env.insert(
+                "TEMPEST_CONFIG_DIR".to_owned(),
+                self.paths.root().to_string_lossy().into_owned(),
+            );
+            mcp_env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
+        }
         let params = LaunchParams {
             worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
@@ -1698,6 +1779,8 @@ impl AppCore {
             effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
             with_channel: tab_kind == PaneTabKind::Claude
                 && self.pr_monitor.store.is_monitoring(worktree_path),
+            mcp_env,
+            use_omlx: tab.use_omlx,
             ..Default::default()
         };
         let tab_id = tab.id.clone();
@@ -2319,7 +2402,7 @@ impl AppView {
                     let is_agent = |terminal: &HcTerminal| {
                         matches!(
                             terminal.labels.get(LABEL_KIND).map(String::as_str),
-                            Some("claude" | "codex" | "pi" | "antigravity")
+                            Some("claude" | "codex" | "pi" | "antigravity" | "vibe")
                         )
                     };
                     let agents = hosted
@@ -2494,6 +2577,7 @@ fn build_command(
         PaneTabKind::Codex => launcher.codex(params),
         PaneTabKind::Pi => launcher.pi(params),
         PaneTabKind::Antigravity => launcher.antigravity(params),
+        PaneTabKind::Vibe => launcher.vibe(params),
         other => return Err(format!("{other:?} tabs do not run a program.")),
     }
     .map_err(|error| error.to_string())
@@ -3423,6 +3507,110 @@ mod tests {
             assert!(core.hosted["review-1"].notify_on_complete);
             assert_eq!(core.attention.waiting().len(), 1);
             assert!(core.performed_effects.contains(&Effect::Badge("1".into())));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn omlx_command_opens_labelled_tab_and_adopts_stray_omlx_terminal(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = app_on_repo(cx);
+        let worktree = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("new-claude-omlx", window, cx);
+        });
+
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap();
+            let pane = tree.all_panes()[0];
+            let tab = pane.selected_tab().expect("selected oMLX tab");
+            assert_eq!(tab.kind, PaneTabKind::Claude);
+            assert_eq!(tab.label, "Claude (oMLX)");
+            assert!(tab.use_omlx);
+
+            let cmd = tempest_core::agents::AgentCommand {
+                command: vec!["/bin/sh".into()],
+                hooks_active: true,
+                ..Default::default()
+            };
+            let recorded = super::launch_labels(tab, "claude", &cmd);
+            assert_eq!(recorded.get(labels::OMLX).map(String::as_str), Some("1"));
+            assert_eq!(recorded.get(labels::LABEL).map(String::as_str), Some("Claude (oMLX)"));
+        });
+
+        // Adopting a stray terminal launched with `tempest agent launch codex --omlx`
+        // preserves `use_omlx = true` so restarting Tempest keeps it on oMLX.
+        let mut stray = launched_terminal(
+            "local/t-omlx",
+            "omlx-1",
+            &worktree,
+            "codex",
+            "Codex (oMLX)",
+            false,
+            100,
+        );
+        stray.labels.insert(labels::OMLX.to_owned(), "1".to_owned());
+        let adopted = super::tab_for_stray("omlx-1", &stray);
+        assert_eq!(adopted.kind, PaneTabKind::Codex);
+        assert_eq!(adopted.label, "Codex (oMLX)");
+        assert!(adopted.use_omlx);
+    }
+
+    #[gpui_kit::test]
+    fn chat_history_resumes_recorded_omlx_session_through_omlx(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = app_on_repo(cx);
+        let worktree = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+
+        // Start a Claude (oMLX) tab and record a session ID via `remember_session`.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("new-claude-omlx", window, cx);
+        });
+        let term_id = view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap();
+            let tab = tree.all_panes()[0].selected_tab().unwrap();
+            tab.terminal_id.clone().expect("oMLX tab terminal_id")
+        });
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.remember_session(&term_id, &worktree, "claude", "sess-omlx-1", cx);
+            });
+        });
+
+        // Resuming the recorded oMLX session from Chat History opens a Claude (oMLX) tab.
+        view.update_in(cx, |app, window, cx| {
+            app.resume_session(
+                tempest_history::ProviderId::Claude,
+                "sess-omlx-1".into(),
+                window,
+                cx,
+            );
+        });
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap();
+            let tab = tree.all_panes()[0].selected_tab().unwrap();
+            assert_eq!(tab.kind, PaneTabKind::Claude);
+            assert_eq!(tab.label, "Claude (oMLX)");
+            assert!(tab.use_omlx);
+            assert!(tab.resume);
+            assert_eq!(tab.session_id.as_deref(), Some("sess-omlx-1"));
+        });
+
+        // Resuming an ordinary Claude session not in `omlx_sessions` opens a non-oMLX tab.
+        view.update_in(cx, |app, window, cx| {
+            app.resume_session(
+                tempest_history::ProviderId::Claude,
+                "sess-cloud-1".into(),
+                window,
+                cx,
+            );
+        });
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap();
+            let tab = tree.all_panes()[0].selected_tab().unwrap();
+            assert_eq!(tab.kind, PaneTabKind::Claude);
+            assert_eq!(tab.label, "Claude");
+            assert!(!tab.use_omlx);
+            assert!(tab.resume);
+            assert_eq!(tab.session_id.as_deref(), Some("sess-cloud-1"));
         });
     }
 }

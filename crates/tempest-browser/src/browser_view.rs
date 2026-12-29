@@ -601,8 +601,16 @@ pub struct BrowserView {
     console: ConsoleBuffer,
     /// True between `didStartProvisionalNavigation` and `didCommitNavigation` / finish / fail.
     provisional_loading: bool,
-    /// Last time an agent drove this tab (keeps background tabs painting behind GPUI for 30 s).
-    last_agent_activity: Option<Instant>,
+    /// Whether an agent is using this tab: its page is kept running while
+    /// one is, drawn or not (see [`Self::keep_live`]).
+    use_by_agent: Rc<AgentUse>,
+    /// How often the page went to the off-screen window, and the last of
+    /// those times it was seen to paint after.
+    parks: u64,
+    painted_park: u64,
+    /// Whether the task that moves the page between its pane and the
+    /// off-screen window is running.
+    keeper_running: bool,
     /// Waiters keyed by navigation generation (`(nav_gen, tx)`).
     load_waiters: Vec<(u64, oneshot::Sender<Result<(), String>>)>,
     /// Active `browser_request_user` handoff waiter resolved on Hand back / Cancel / Stop / Close.
@@ -779,7 +787,10 @@ impl BrowserView {
             console_dropped_native,
             console: ConsoleBuffer::new(),
             provisional_loading: false,
-            last_agent_activity: agent_tab.then(Instant::now),
+            use_by_agent: Rc::new(AgentUse::new(agent_tab)),
+            parks: 0,
+            painted_park: 0,
+            keeper_running: false,
             load_waiters: Vec::new(),
             pending_handoff: None,
             automation_config,
@@ -803,6 +814,7 @@ impl BrowserView {
             // host worktrees check for loopback offers once wired in `sync_browsers`.
             view.navigate_direct(url, window, cx);
         }
+        view.start_keeper(cx);
         view
     }
 
@@ -2705,8 +2717,89 @@ pub fn pick_text(pick: &Pick, screenshot: Option<&Path>, full_capture: Option<&P
     format_pick(pick, &attachments).text
 }
 
+/// How long after an agent's last action its page is kept running. A page
+/// kept running costs what a visible one does, so not for ever.
+const AGENT_IDLE: Duration = Duration::from_secs(30);
+/// How long a page may take to paint once it is off screen.
+const WAKE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often a page an agent uses is checked for being drawn.
+const KEEPER_INTERVAL: Duration = Duration::from_millis(100);
+
+/// An agent's use of a page: actions under way, and a while after the last.
+#[derive(Debug)]
+struct AgentUse {
+    under_way: Cell<usize>,
+    idle_from: Cell<Option<Instant>>,
+}
+
+impl AgentUse {
+    fn new(in_use: bool) -> Self {
+        Self { under_way: Cell::new(0), idle_from: Cell::new(in_use.then(Instant::now)) }
+    }
+
+    fn touch(&self, now: Instant) {
+        self.idle_from.set(Some(now));
+    }
+
+    fn is_current(&self, now: Instant) -> bool {
+        self.under_way.get() > 0
+            || self.idle_from.get().is_some_and(|from| now.duration_since(from) < AGENT_IDLE)
+    }
+
+    fn hold(this: &Rc<Self>) -> AgentUseGuard {
+        this.under_way.set(this.under_way.get() + 1);
+        AgentUseGuard(this.clone())
+    }
+}
+
+/// An agent's action under way on a page; see [`BrowserView::hold_live`].
+#[derive(Debug)]
+#[must_use]
+pub struct AgentUseGuard(Rc<AgentUse>);
+
+impl Drop for AgentUseGuard {
+    fn drop(&mut self) {
+        self.0.under_way.set(self.0.under_way.get().saturating_sub(1));
+        self.0.touch(Instant::now());
+    }
+}
+
+/// Where an agent's page goes next, between its pane and the off-screen window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageMove {
+    Stay,
+    /// To the off-screen window, where WebKit keeps it running.
+    Park,
+    /// Back to its pane.
+    Return,
+}
+
+/// `parked`: the page is in the off-screen window. `drawn`: its pane is on
+/// screen. `live`: an agent is using it. `capturing`: a screenshot is being
+/// taken, which moves the page itself.
+fn page_move(parked: bool, drawn: bool, live: bool, capturing: bool) -> PageMove {
+    match (parked, live && !drawn) {
+        _ if capturing => PageMove::Stay,
+        (false, true) => PageMove::Park,
+        (true, false) => PageMove::Return,
+        _ => PageMove::Stay,
+    }
+}
+
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.capture_in_flight && self.page.as_ref().is_some_and(native::Page::is_parked) {
+            // The pane is shown again. After this draw, as moving the page
+            // calls back into the window; the keeper would do it too, later.
+            cx.defer_in(window, |this, _, _| {
+                if let Some(page) = &this.page
+                    && !this.capture_in_flight
+                    && page.is_home_window_on_screen()
+                {
+                    page.return_home();
+                }
+            });
+        }
         if self.attached_window != window.window_handle()
             || (self.pending_reattach && !self.capture_in_flight)
         {
@@ -3631,13 +3724,78 @@ impl BrowserView {
 
     /// True while an agent tab should remain painted behind GPUI's content in its
     /// pane when unselected so background screenshots stay live (`docs/phase0-spikes.md`).
+    /// Whether the tab should be painted behind the one in front of it, so
+    /// that its page keeps running. Not while the page is in the off-screen
+    /// window, where it runs already.
     pub fn should_paint_behind(&self) -> bool {
-        self.control.is_agent_driving()
-            && self.last_agent_activity.is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        self.is_live() && !self.page.as_ref().is_some_and(native::Page::is_parked)
     }
 
-    pub fn mark_agent_activity(&mut self) {
-        self.last_agent_activity = Some(Instant::now());
+    /// Whether an agent is using the page, or was a moment ago.
+    fn is_live(&self) -> bool {
+        self.control.is_agent_driving() && self.use_by_agent.is_current(Instant::now())
+    }
+
+    /// Keep the page running for an agent's action and a while after. WebKit
+    /// pauses a page that is not drawn (no animation frames, timers at 1 Hz),
+    /// and the pane of a worktree that is not in front is not drawn at all,
+    /// so the page then moves to the off-screen window.
+    fn keep_live(&mut self, cx: &mut Context<Self>) {
+        self.use_by_agent.touch(Instant::now());
+        cx.notify();
+        self.place_page(self.is_live());
+        self.start_keeper(cx);
+    }
+
+    /// [`Self::keep_live`] for an action that may take long: the page runs
+    /// until the guard is dropped, and a while after.
+    pub fn hold_live(&mut self, cx: &mut Context<Self>) -> AgentUseGuard {
+        let guard = AgentUse::hold(&self.use_by_agent);
+        self.keep_live(cx);
+        guard
+    }
+
+    /// Put the page where it runs, or back.
+    fn place_page(&mut self, live: bool) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        match page_move(page.is_parked(), page.is_home_drawn(), live, self.capture_in_flight) {
+            PageMove::Park => {
+                if page.park() {
+                    self.parks += 1;
+                }
+            }
+            PageMove::Return => page.return_home(),
+            PageMove::Stay => {}
+        }
+    }
+
+    /// Follow the pane while an agent uses the page: the user may switch
+    /// worktrees or minimise the window in the middle of an action, and
+    /// nothing tells the tab. Ends once the agent has left the page alone.
+    fn start_keeper(&mut self, cx: &mut Context<Self>) {
+        if self.keeper_running || self.page.is_none() || !self.is_live() {
+            return;
+        }
+        self.keeper_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(KEEPER_INTERVAL).await;
+                let going = this.update(cx, |this, _| {
+                    // Read once: were the time to run out in between, the
+                    // page would be left off screen with no keeper.
+                    let live = this.is_live();
+                    this.place_page(live);
+                    this.keeper_running = live || this.capture_in_flight;
+                    this.keeper_running
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn overlay_accent_hex(&self) -> String {
@@ -3667,6 +3825,11 @@ impl BrowserView {
         };
 
         if let Some(page) = &self.page {
+            page.keep_from_keyboard(self.control.is_agent_driving());
+            if !self.control.is_agent_driving() {
+                // The user's page belongs in its pane.
+                page.return_home();
+            }
             if let Some(scope) = scope.as_deref() {
                 page.set_loopback_rule_list(Some(scope), &extra);
             }
@@ -3862,7 +4025,7 @@ impl BrowserView {
         };
         self.bump_control_epoch();
         self.set_console_paused(false);
-        self.mark_agent_activity();
+        self.keep_live(cx);
         self.sync_overlay_and_gate();
         if let Some(waiter) = self.pending_handoff.take() {
             let _ = waiter.send(RequestUserResponse {
@@ -4024,7 +4187,7 @@ impl BrowserView {
         if self.control_epoch != expected_epoch || !self.control.is_agent_driving() {
             return Err(self.state_changed_error());
         }
-        self.mark_agent_activity();
+        self.keep_live(cx);
         match target {
             NavigateTarget::Url { url } => {
                 let allowed = self.control.allowed_origins().cloned().unwrap_or_default();
@@ -4108,8 +4271,9 @@ impl BrowserView {
         filter: ConsoleFilter,
         since: Option<u64>,
         clear: bool,
+        cx: &mut Context<Self>,
     ) -> ConsoleResponse {
-        self.mark_agent_activity();
+        self.keep_live(cx);
         let (entries, failed_requests, last_seq) = self.console.query(filter, since, clear);
         ConsoleResponse {
             tab_id,
@@ -4130,9 +4294,8 @@ impl BrowserView {
         action_verb: Option<String>,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<serde_json::Value, BrowserError>> {
-        self.mark_agent_activity();
+        self.keep_live(cx);
         self.control.set_action(action_verb);
-        cx.notify();
         let (tx, rx) = oneshot::channel();
         let Some(page) = &self.page else {
             let _ = tx.send(Err(BrowserError::new(
@@ -4237,10 +4400,9 @@ impl BrowserView {
         check_eval_allowed(&committed, mcp_config, self.automation_config.as_ref())
             .map_err(|msg| BrowserError::forbidden("eval_not_allowed", msg))?;
         let expected_origin = Origin::parse(&committed).map(|o| o.canonical());
-        self.mark_agent_activity();
+        self.keep_live(cx);
         self.eval_tainted_document = true;
         self.control.set_action(Some("Evaluating script…".into()));
-        cx.notify();
         let (tx, rx) = oneshot::channel();
         #[cfg(any(test, feature = "test-support"))]
         if self.page.is_none()
@@ -4308,14 +4470,6 @@ impl BrowserView {
                 if hidden { "true" } else { "false" }
             ));
         }
-    }
-
-    pub fn is_window_hidden_or_minimized(&self) -> bool {
-        self.page.as_ref().is_some_and(native::Page::is_window_hidden_or_minimized)
-    }
-
-    pub fn move_to_offscreen_host(&self) -> Option<Box<dyn FnOnce()>> {
-        self.page.as_ref().and_then(native::Page::move_to_offscreen_host)
     }
 
     pub fn snapshot_tiff_receiver(
@@ -4883,6 +5037,35 @@ fn clamp_element_capture_rect(x: f64, y: f64, w: f64, h: f64) -> Result<Rect, Br
     Ok(Rect { x: x.max(0.0), y: y.max(0.0), width, height })
 }
 
+/// Before an agent acts on a page: if it was paused, get it running and let it
+/// catch up (animation frames, `IntersectionObserver`, transitions that were
+/// waiting), so that the action finds the page a visible one would be.
+/// Takes `limit` at most.
+async fn wake_page(
+    browser: &Entity<BrowserView>,
+    limit: Duration,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) {
+    // Whoever moved the page off screen, and whether or not another action
+    // is waiting for it too.
+    let (park, painted) = browser.update(cx, |b, cx| {
+        b.keep_live(cx);
+        (b.parks, b.painted_park)
+    });
+    if park == painted {
+        return;
+    }
+    let ready = browser.update(cx, |b, cx| {
+        b.call_agent_helper("awaitPaintReady", serde_json::json!({}), None, cx)
+    });
+    let painted = await_with_timeout(cx, limit.min(WAKE_TIMEOUT), ready).await.is_ok();
+    // A page that cannot be woken is acted on as it is, from now on without
+    // this wait. One that was only given less time may still be waking.
+    if painted || limit >= WAKE_TIMEOUT {
+        browser.update(cx, |b, _| b.painted_park = b.painted_park.max(park));
+    }
+}
+
 /// Helper to execute a full `BrowserRequest` against an entity `Entity<BrowserView>`
 /// asynchronously from `AppView` without ever blocking the main thread.
 #[allow(clippy::too_many_arguments)]
@@ -4921,6 +5104,8 @@ pub async fn run_agent_snapshot(
         }));
     }
 
+    wake_page(&browser, WAKE_TIMEOUT, cx).await;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let rx = browser.update(cx, |b, cx| {
         let ref_start = b.next_ref_id;
         b.call_agent_helper(
@@ -5014,6 +5199,9 @@ pub async fn run_agent_action(
         }));
     }
 
+    native::note_agent_input();
+    wake_page(&browser, WAKE_TIMEOUT, cx).await;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let rx = browser.update(cx, |b, cx| b.call_agent_helper(method, args, Some(verb), cx));
     let val = match await_with_timeout(cx, Duration::from_secs(15), rx).await {
         Ok(val) => val,
@@ -5023,6 +5211,34 @@ pub async fn run_agent_action(
             return Err(err);
         }
     };
+    if let Some((x, y)) = val.get("native").and_then(|at| {
+        Some((at.get("x").and_then(|v| v.as_f64())?, at.get("y").and_then(|v| v.as_f64())?))
+    }) {
+        let still = verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx);
+        let sent = still.is_ok()
+            && browser.read_with(cx, |b, _| b.page.as_ref().is_some_and(|p| p.click_at(x, y)));
+        if still.is_ok() {
+            let rx = browser.update(cx, |b, cx| {
+                b.call_agent_helper("finishClick", serde_json::json!({ "sent": sent }), None, cx)
+            });
+            match await_with_timeout(cx, Duration::from_secs(5), rx).await {
+                // The click was made. That its page is gone, or too busy with
+                // it to answer, does not make it fail.
+                Err(err)
+                    if sent
+                        && matches!(
+                            err.code.as_str(),
+                            "timeout" | "js_error" | "agent_helper_missing"
+                        ) => {}
+                Err(err) => {
+                    browser.update(cx, |b, cx| b.clear_action_verb(cx));
+                    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+                    return Err(err);
+                }
+                Ok(_) => {}
+            }
+        }
+    }
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let detail = val.get("detail").and_then(|v| v.as_str()).map(str::to_owned);
@@ -5054,10 +5270,11 @@ pub async fn run_agent_wait(
     let AgentWaitOptions { selector, text, load, network_idle, timeout_ms } = opts;
     let limit_ms = timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).clamp(100, MAX_WAIT_TIMEOUT_MS);
     let started = Instant::now();
+    // Runs the page for as long as the wait does.
+    let _live = browser.update(cx, |b, cx| b.hold_live(cx));
 
     if load {
         let rx = browser.update(cx, |b, cx| {
-            b.mark_agent_activity();
             b.control.set_action(Some("Waiting for page load…".into()));
             cx.notify();
             b.wait_for_load_receiver()
@@ -5099,6 +5316,17 @@ pub async fn run_agent_wait(
     }
 
     let remaining = limit_ms.saturating_sub(started.elapsed().as_millis() as u64).max(100);
+    // A page that was paused may still show what its next frame replaces, so
+    // it paints before the first look, in the time the wait has.
+    let waking = Instant::now();
+    wake_page(&browser, Duration::from_millis(remaining), cx).await;
+    verify_still_agent_driving(&browser, post_load_epoch, &cancelled, cx)?;
+    let remaining = remaining.saturating_sub(waking.elapsed().as_millis() as u64);
+    if remaining == 0 {
+        return Err(BrowserError::timeout(format!(
+            "Timed out after {limit_ms} ms waiting for condition."
+        )));
+    }
     let rx = browser.update(cx, |b, cx| {
         b.call_agent_helper(
             "wait",
@@ -5133,10 +5361,8 @@ pub async fn run_agent_wait(
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
     verify_still_agent_driving(&browser, post_load_epoch, &cancelled, cx)?;
     let matched = val.get("matched").and_then(|v| v.as_str()).unwrap_or("condition").to_owned();
-    let elapsed_ms = val
-        .get("elapsedMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(started.elapsed().as_millis() as u64);
+    // The page's own count starts only once it was woken.
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(browser.read_with(cx, |b, _| WaitResponse {
         tab_id,
         url: b.committed_url().to_owned(),
@@ -5155,6 +5381,9 @@ pub async fn run_agent_eval(
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<EvalResponse, BrowserError> {
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+    native::note_agent_input();
+    wake_page(&browser, WAKE_TIMEOUT, cx).await;
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let rx = browser.update(cx, |b, cx| {
         b.call_agent_eval(&expression, dispatch_epoch, mcp_config.as_ref(), cx)
@@ -5234,6 +5463,8 @@ pub async fn run_agent_screenshot(
         }));
     }
 
+    wake_page(&browser, WAKE_TIMEOUT, cx).await;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     // Serialize screenshot captures per tab so reparenting / overlay hiding never overlap.
     let acquired = browser.update(cx, |b, _| {
         if b.capture_in_flight {
@@ -5265,6 +5496,7 @@ pub async fn run_agent_screenshot(
 
     browser.update(cx, |b, cx| {
         b.capture_in_flight = false;
+        b.place_page(b.is_live());
         b.set_overlay_hidden_for_snapshot(false);
         b.clear_action_verb(cx);
     });
@@ -5327,21 +5559,13 @@ async fn run_agent_screenshot_serialized(
 
     verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
 
-    // 2. Keep background agent tabs live (`docs/phase0-spikes.md`): mark activity so
-    // `render_pane` paints behind GPUI, and if window is minimized/hidden, move to
-    // the off-screen host window for the duration of the snapshot.
+    // 2. The page is running: `wake_page` moved it to the off-screen window if
+    // its pane is not drawn, and it stays put while `capture_in_flight`.
     browser.update(cx, |b, cx| {
-        b.mark_agent_activity();
+        b.use_by_agent.touch(Instant::now());
         b.set_overlay_hidden_for_snapshot(true);
         cx.notify();
     });
-
-    let need_host = browser.read_with(cx, |b, _| b.is_window_hidden_or_minimized());
-    let mut host_restore =
-        if need_host { browser.read_with(cx, |b, _| b.move_to_offscreen_host()) } else { None };
-    if host_restore.is_some() {
-        cx.background_executor().timer(Duration::from_millis(80)).await;
-    }
 
     // Read synchronous viewport metrics first (never blocks on rAF, so even paused
     // tabs know exact scrollX/scrollY/innerWidth/innerHeight for PDF cropping).
@@ -5381,16 +5605,7 @@ async fn run_agent_screenshot_serialized(
         }
     }
 
-    let cleanup_host = |host_restore: &mut Option<Box<dyn FnOnce()>>| {
-        if let Some(restore) = host_restore.take() {
-            restore();
-        }
-    };
-
-    if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
-        cleanup_host(&mut host_restore);
-        return Err(err);
-    }
+    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
 
     // 3. Take snapshot (with retry in off-screen host + PDF fallback on failure or blank).
     let attempt_shot = |browser: &Entity<BrowserView>, cx: &mut gpui_kit::AsyncWindowContext| {
@@ -5407,10 +5622,7 @@ async fn run_agent_screenshot_serialized(
     if !force_pdf {
         let rx = attempt_shot(&browser, cx);
         if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), rx).await {
-            if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
-                cleanup_host(&mut host_restore);
-                return Err(err);
-            }
+            verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
             if let Ok((png, w, h, blank)) = cx
                 .background_executor()
                 .spawn(async move { encode_snapshot_tiff_to_png(&tiff, None) })
@@ -5423,15 +5635,15 @@ async fn run_agent_screenshot_serialized(
     }
 
     // Retry in off-screen host window if first snapshot failed or looked blank.
-    if !force_pdf && encoded.is_none() && host_restore.is_none() {
+    // `run_agent_screenshot` puts the page back.
+    if !force_pdf && encoded.is_none() {
         verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
-        host_restore = browser.read_with(cx, |b, _| b.move_to_offscreen_host());
-        if host_restore.is_some() {
+        let moved = browser.read_with(cx, |b, _| {
+            b.page.as_ref().is_some_and(|page| !page.is_parked() && page.park())
+        });
+        if moved {
             cx.background_executor().timer(Duration::from_millis(80)).await;
-            if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
-                cleanup_host(&mut host_restore);
-                return Err(err);
-            }
+            verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
             let rx = attempt_shot(&browser, cx);
             if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), rx).await
                 && let Ok((png, w, h, blank)) = cx
@@ -5449,10 +5661,7 @@ async fn run_agent_screenshot_serialized(
     // and rasterized/scaled to PNG (`docs/phase0-spikes.md`). Fails closed if
     // document/viewport bounds are unknown so we never capture an unbounded full document.
     if encoded.is_none() {
-        if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
-            cleanup_host(&mut host_restore);
-            return Err(err);
-        }
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         let pdf_rect = match (doc_rect, css_rect, viewport_metrics) {
             (Some(r), _, _) => Some(r),
             (None, Some(r), Some((sx, sy, _, _))) => {
@@ -5473,10 +5682,7 @@ async fn run_agent_screenshot_serialized(
             let pdf_rx =
                 browser.read_with(cx, |b, _| b.create_pdf_tiff_receiver(Some(bounded_pdf_rect)));
             if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), pdf_rx).await {
-                if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
-                    cleanup_host(&mut host_restore);
-                    return Err(err);
-                }
+                verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
                 if let Ok((png, w, h, blank)) = cx
                     .background_executor()
                     .spawn(async move { encode_snapshot_tiff_to_png(&tiff, Some(1280)) })
@@ -5489,8 +5695,6 @@ async fn run_agent_screenshot_serialized(
             }
         }
     }
-
-    cleanup_host(&mut host_restore);
 
     // Final ownership check before persisting pixels to disk or returning them.
     verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
@@ -5595,6 +5799,7 @@ pub async fn run_agent_navigate(
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<NavigateResponse, BrowserError> {
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+    let _live = browser.update(cx, |b, cx| b.hold_live(cx));
     let rx = browser
         .update_in(cx, |b, window, cx| b.start_agent_navigation(target, dispatch_epoch, window, cx))
         .map_err(|_| BrowserError::not_found("tab_not_found", "Browser tab closed."))??;
@@ -5833,6 +6038,60 @@ impl BrowserView {
 }
 
 #[cfg(test)]
+mod page_move_tests {
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use super::{AGENT_IDLE, AgentUse, PageMove, page_move};
+
+    #[test]
+    fn a_long_action_keeps_the_page_until_it_ends_and_the_idle_time_after() {
+        let page = Rc::new(AgentUse::new(true));
+        let much_later = Instant::now() + Duration::from_secs(600);
+        assert!(!page.is_current(much_later));
+        let (wait, load) = (AgentUse::hold(&page), AgentUse::hold(&page));
+        drop(wait);
+        assert!(page.is_current(much_later), "the other action is under way");
+        drop(load);
+        // Nothing is left of the time the actions could have taken.
+        let ended = Instant::now();
+        assert!(page.is_current(ended));
+        assert!(!page.is_current(ended + AGENT_IDLE));
+    }
+
+    #[test]
+    fn a_page_no_agent_opened_is_not_in_use() {
+        assert!(!AgentUse::new(false).is_current(Instant::now()));
+    }
+
+    #[test]
+    fn a_page_in_use_runs_off_screen_only_while_its_pane_is_not_drawn() {
+        // (parked, drawn, live)
+        assert_eq!(page_move(false, false, true, false), PageMove::Park);
+        assert_eq!(page_move(true, false, true, false), PageMove::Stay);
+        assert_eq!(page_move(true, true, true, false), PageMove::Return);
+        assert_eq!(page_move(false, true, true, false), PageMove::Stay);
+    }
+
+    #[test]
+    fn a_page_no_agent_uses_goes_back_and_is_left_alone() {
+        assert_eq!(page_move(true, false, false, false), PageMove::Return);
+        assert_eq!(page_move(true, true, false, false), PageMove::Return);
+        assert_eq!(page_move(false, false, false, false), PageMove::Stay);
+        assert_eq!(page_move(false, true, false, false), PageMove::Stay);
+    }
+
+    #[test]
+    fn a_page_stays_put_during_a_screenshot() {
+        for (parked, drawn, live) in
+            [(false, false, true), (true, true, true), (true, false, false)]
+        {
+            assert_eq!(page_move(parked, drawn, live, true), PageMove::Stay);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5935,9 +6194,9 @@ mod native {
         /// Cached per-worktree persistent `WKWebsiteDataStore` instances (macOS 14+).
         static WORKTREE_STORES: RefCell<HashMap<uuid::Uuid, Retained<AnyObject>>> =
             RefCell::new(HashMap::new());
-        /// Lazily created off-screen borderless `NSWindow` for screenshotting agent
-        /// tabs while Tempest is minimized or hidden (`docs/phase0-spikes.md`).
-        static SNAPSHOT_HOST_WINDOW: RefCell<Option<Retained<AnyObject>>> =
+        /// Lazily created off-screen borderless `NSWindow` where the pages agents
+        /// use run while their panes are not drawn (`docs/phase0-spikes.md`).
+        static HOST_WINDOW: RefCell<Option<Retained<AnyObject>>> =
             const { RefCell::new(None) };
         /// Pre-compiled static default-deny `WKContentRuleList` (`.*` -> `block`)
         /// installed synchronously on revocation before SSH listener teardown.
@@ -6024,6 +6283,35 @@ mod native {
         /// `WKContentRuleList` synchronization state for host loopback confinement
         /// across subresources, redirects, fetch/XHR, WebSockets, and subframes.
         rule_list: Rc<RefCell<RuleListState>>,
+        /// Where the page came from while it is in the off-screen window.
+        home: RefCell<Option<Home>>,
+    }
+
+    /// Where a page in the off-screen window belongs.
+    struct Home {
+        /// The view GPUI keeps the page in: hidden when the pane is not drawn.
+        container: Retained<AnyObject>,
+        frame: CgRect,
+        /// The page had the keyboard in its window.
+        had_keyboard: bool,
+    }
+
+    /// Where a page sits in the off-screen window. GPUI lays a page out at or
+    /// before its container's origin, never here, so a page found elsewhere
+    /// has been given a new frame by GPUI in the meantime.
+    const PARKED_ORIGIN: f64 = 16.0;
+
+    /// `CGPoint`, as AppKit takes it.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    // SAFETY: the layout and encoding of CGPoint on a 64-bit Mac.
+    unsafe impl Encode for CgPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
     }
 
     /// `CGRect`, as WebKit takes it.
@@ -6129,6 +6417,72 @@ mod native {
         menu_actions: RefCell<HashMap<isize, ContextMenuAction>>,
     }
 
+    thread_local! {
+        /// Set while an agent's own click is handed to its page, which the
+        /// input gate otherwise keeps from it.
+        static AGENT_CLICKING: Cell<bool> = const { Cell::new(false) };
+        /// Whether an agent, rather than the user, was the last to act on a
+        /// page. Decides whose paste menu [`dismiss_agents_paste_menus`] sees.
+        static LAST_INPUT_BY_AGENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Close the "Paste" menu WebKit opens when a page an agent acts on reads
+    /// the clipboard. Nobody may see it, and the page stands still until it is
+    /// closed. The page is told it may not read the clipboard.
+    fn dismiss_agents_paste_menus() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let block = RcBlock::new(|note: *mut AnyObject| {
+                if !LAST_INPUT_BY_AGENT.get() {
+                    return;
+                }
+                // SAFETY: AppKit posts this on the main thread, about a live
+                // NSMenu.
+                unsafe {
+                    let menu: *mut AnyObject = msg_send![note, object];
+                    let owner: *mut AnyObject = msg_send![menu, delegate];
+                    if owner.is_null()
+                        || (*owner).class().name().to_bytes() != b"WKDOMPasteMenuDelegate"
+                    {
+                        return;
+                    }
+                    // Not at once: a menu still opening ignores it. In the
+                    // common modes, which a menu's own loop runs.
+                    let Some(modes) = ns_string("kCFRunLoopCommonModes") else { return };
+                    let modes: Retained<AnyObject> =
+                        msg_send![class!(NSArray), arrayWithObject: &*modes];
+                    let _: () = msg_send![
+                        menu,
+                        performSelector: sel!(cancelTrackingWithoutAnimation),
+                        withObject: std::ptr::null_mut::<AnyObject>(),
+                        afterDelay: 0f64,
+                        inModes: &*modes
+                    ];
+                }
+            });
+            // SAFETY: main thread. The centre copies the block, and the
+            // observer is kept for as long as the app runs.
+            unsafe {
+                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+                let Some(name) = ns_string("NSMenuDidBeginTrackingNotification") else { return };
+                let observer: Retained<AnyObject> = msg_send![
+                    center,
+                    addObserverForName: &*name,
+                    object: std::ptr::null_mut::<AnyObject>(),
+                    queue: std::ptr::null_mut::<AnyObject>(),
+                    usingBlock: &*block
+                ];
+                std::mem::forget(observer);
+            }
+        });
+    }
+
+    /// Note that an agent acts on a page.
+    pub fn note_agent_input() {
+        dismiss_agents_paste_menus();
+        LAST_INPUT_BY_AGENT.set(true);
+    }
+
     /// A `WKWebView` subclass whose `willOpenMenu:withEvent:` lets our delegate
     /// tailor WebKit's native context menu before it opens.
     fn web_view_class() -> &'static AnyClass {
@@ -6199,7 +6553,11 @@ mod native {
                     ) {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                             if is_agent_driving_view(this) {
-                                return;
+                                if !AGENT_CLICKING.get() {
+                                    return;
+                                }
+                            } else {
+                                LAST_INPUT_BY_AGENT.set(false);
                             }
                             let _: () = msg_send![super(this, class!(WKWebView)), $sel: event];
                         }));
@@ -6230,6 +6588,7 @@ mod native {
                     if is_agent_driving_view(this) {
                         return Bool::NO;
                     }
+                    LAST_INPUT_BY_AGENT.set(false);
                     msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event]
                 }))
                 .unwrap_or(Bool::NO)
@@ -7482,10 +7841,10 @@ mod native {
         }
     }
 
-    /// Lazily create the off-screen borderless host `NSWindow` for snapshotting
-    /// agent tabs while Tempest is minimized or hidden (`docs/phase0-spikes.md`).
-    fn snapshot_host_window() -> Option<Retained<AnyObject>> {
-        if let Some(existing) = SNAPSHOT_HOST_WINDOW.with(|slot| slot.borrow().clone()) {
+    /// Lazily create the off-screen borderless host `NSWindow` where the pages
+    /// agents use run while their panes are not drawn (`docs/phase0-spikes.md`).
+    fn host_window() -> Option<Retained<AnyObject>> {
+        if let Some(existing) = HOST_WINDOW.with(|slot| slot.borrow().clone()) {
             return Some(existing);
         }
         // SAFETY: AppKit window created on main thread, borderless so it can never become key.
@@ -7507,7 +7866,7 @@ mod native {
             let _: () = msg_send![&*win, orderFrontRegardless];
             win
         };
-        SNAPSHOT_HOST_WINDOW.with(|slot| {
+        HOST_WINDOW.with(|slot| {
             *slot.borrow_mut() = Some(host.clone());
         });
         Some(host)
@@ -7686,8 +8045,15 @@ mod native {
                 failed: false,
                 pending_url: None,
             }));
-            let page =
-                Self { view: Some(view), web_view, delegate, console_delegate, world, rule_list };
+            let page = Self {
+                view: Some(view),
+                web_view,
+                delegate,
+                console_delegate,
+                world,
+                rule_list,
+                home: RefCell::new(None),
+            };
             if let Some(scope) = initial_scope.as_deref() {
                 page.set_loopback_rule_list(Some(scope), &initial_extra);
             }
@@ -7713,6 +8079,7 @@ mod native {
         /// Detach the `WKWebView` from its previous window's `NativeView` and
         /// attach the same live `WKWebView` to `window`, preserving all web state.
         pub fn reattach(&mut self, window: &mut Window, cx: &mut App) -> bool {
+            self.return_home();
             // Drop the old NativeView first so GPUI synchronously detaches the
             // NSView from its previous container/superview while `self.web_view`
             // keeps it alive.
@@ -8232,27 +8599,60 @@ mod native {
             }
         }
 
-        /// True when the owning `NSWindow` is missing/minimized or the app is hidden.
-        pub fn is_window_hidden_or_minimized(&self) -> bool {
+        /// Whether the page is in the off-screen window.
+        pub fn is_parked(&self) -> bool {
+            self.home.borrow().is_some()
+        }
+
+        /// The view GPUI keeps the page in, whether or not the page is there.
+        fn container(&self) -> Option<Retained<AnyObject>> {
+            if let Some(home) = &*self.home.borrow() {
+                return Some(home.container.clone());
+            }
+            // SAFETY: AppKit property read on the main thread.
+            unsafe {
+                let superview: *mut AnyObject = msg_send![&*self.web_view, superview];
+                Retained::retain(superview)
+            }
+        }
+
+        /// Whether the window the page belongs to can be seen: not minimised,
+        /// and the app not hidden. A covered window counts, as agents' pages
+        /// do not mind being covered (`_setWindowOcclusionDetectionEnabled:`).
+        pub fn is_home_window_on_screen(&self) -> bool {
+            let Some(container) = self.container() else {
+                return false;
+            };
             // SAFETY: AppKit property reads on the main thread.
             unsafe {
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                 let app_hidden: Bool =
                     if app.is_null() { Bool::NO } else { msg_send![app, isHidden] };
-                if app_hidden.as_bool() {
-                    return true;
-                }
-                let win: *mut AnyObject = msg_send![&*self.web_view, window];
-                if win.is_null() {
-                    return true;
-                }
-                let bounds: CgRect = msg_send![&*self.web_view, bounds];
-                if bounds.width <= 1.0 || bounds.height <= 1.0 {
-                    return true;
+                let win: *mut AnyObject = msg_send![&*container, window];
+                if app_hidden.as_bool() || win.is_null() {
+                    return false;
                 }
                 let mini: Bool = msg_send![win, isMiniaturized];
                 let visible: Bool = msg_send![win, isVisible];
-                mini.as_bool() || !visible.as_bool()
+                visible.as_bool() && !mini.as_bool()
+            }
+        }
+
+        /// Whether the page's pane is drawn. GPUI hides the container of a view
+        /// it did not paint: a tab behind another, or any pane of a worktree
+        /// that is not in front.
+        pub fn is_home_drawn(&self) -> bool {
+            if !self.is_home_window_on_screen() {
+                return false;
+            }
+            let Some(container) = self.container() else {
+                return false;
+            };
+            // SAFETY: AppKit property reads on the main thread.
+            unsafe {
+                let hidden: Bool = msg_send![&*container, isHiddenOrHasHiddenAncestor];
+                let bounds: CgRect = msg_send![&*container, bounds];
+                !hidden.as_bool() && bounds.width > 1.0 && bounds.height > 1.0
             }
         }
 
@@ -8331,33 +8731,138 @@ mod native {
             }
         }
 
-        /// Temporarily move `web_view` into the off-screen host window (approach 4
-        /// from `docs/phase0-spikes.md`) for taking a live snapshot while Tempest
-        /// is minimized or hidden, returning a restore guard closure.
-        pub fn move_to_offscreen_host(&self) -> Option<Box<dyn FnOnce()>> {
-            let host = snapshot_host_window()?;
-            let view = self.web_view.clone();
-            // SAFETY: AppKit view hierarchy manipulation on main thread.
-            let (superview, frame) = unsafe {
-                let sv: *mut AnyObject = msg_send![&*view, superview];
-                let superview = Retained::retain(sv);
-                let frame: CgRect = msg_send![&*view, frame];
-                let w = if frame.width > 1.0 { frame.width } else { 1280.0 };
-                let h = if frame.height > 1.0 { frame.height } else { 800.0 };
-                let content: *mut AnyObject = msg_send![&*host, contentView];
-                let _: () = msg_send![&*view, removeFromSuperview];
-                let _: () = msg_send![content, addSubview: &*view];
-                let _: () =
-                    msg_send![&*view, setFrame: CgRect { x: 0.0, y: 0.0, width: w, height: h }];
-                (superview, frame)
-            };
-            Some(Box::new(move || unsafe {
-                let _: () = msg_send![&*view, removeFromSuperview];
-                if let Some(sv) = superview {
-                    let _: () = msg_send![&*sv, addSubview: &*view];
+        /// Keep a page an agent clicks in from taking the keyboard from what
+        /// the user is typing in: WebKit makes the page first responder when
+        /// a click focuses a field.
+        pub fn keep_from_keyboard(&self, keep: bool) {
+            if responds(&self.web_view, sel!(_setShouldSuppressFirstResponderChanges:)) {
+                // SAFETY: WebKit private API (macOS 10.13), just checked for.
+                unsafe {
+                    let _: () = msg_send![
+                        &*self.web_view,
+                        _setShouldSuppressFirstResponderChanges: Bool::new(keep)
+                    ];
                 }
-                let _: () = msg_send![&*view, setFrame: frame];
-            }))
+            }
+        }
+
+        /// Click at a point of the page, in CSS pixels, as a mouse would: the
+        /// page gets trusted events. The user's pointer stays where it is.
+        /// False if the click could not be made.
+        pub fn click_at(&self, x: f64, y: f64) -> bool {
+            // Without it the click could take the user's keyboard.
+            if !responds(&self.web_view, sel!(_setShouldSuppressFirstResponderChanges:)) {
+                return false;
+            }
+            const MOVED: usize = 5;
+            const DOWN: usize = 1;
+            const UP: usize = 2;
+            let view = &*self.web_view;
+            // SAFETY: AppKit and WebKit on the main thread, with live objects.
+            unsafe {
+                let win: *mut AnyObject = msg_send![view, window];
+                if win.is_null() {
+                    return false;
+                }
+                let number: isize = msg_send![win, windowNumber];
+                let zoom: f64 = msg_send![view, pageZoom];
+                // WKWebView counts from the top, as the page does.
+                let at = CgPoint { x: x * zoom, y: y * zoom };
+                let at: CgPoint = msg_send![
+                    view,
+                    convertPoint: at,
+                    toView: std::ptr::null_mut::<AnyObject>()
+                ];
+                let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                let now: f64 = msg_send![info, systemUptime];
+                let event = |kind: usize| -> Option<Retained<AnyObject>> {
+                    msg_send![
+                        class!(NSEvent),
+                        mouseEventWithType: kind,
+                        location: at,
+                        modifierFlags: 0usize,
+                        timestamp: now,
+                        windowNumber: number,
+                        context: std::ptr::null_mut::<AnyObject>(),
+                        eventNumber: 0isize,
+                        clickCount: isize::from(kind != MOVED),
+                        pressure: if kind == DOWN { 1f32 } else { 0f32 }
+                    ]
+                };
+                let (Some(moved), Some(down), Some(up)) = (event(MOVED), event(DOWN), event(UP))
+                else {
+                    return false;
+                };
+                AGENT_CLICKING.set(true);
+                let _: () = msg_send![view, mouseMoved: &*moved];
+                let _: () = msg_send![view, mouseDown: &*down];
+                let _: () = msg_send![view, mouseUp: &*up];
+                AGENT_CLICKING.set(false);
+            }
+            true
+        }
+
+        /// Move the page to the off-screen window (approach 4 in
+        /// `docs/phase0-spikes.md`), where WebKit keeps it running. False if it
+        /// could not be moved. [`Self::return_home`] undoes it.
+        pub fn park(&self) -> bool {
+            if self.is_parked() {
+                return true;
+            }
+            let (Some(host), Some(container)) = (host_window(), self.container()) else {
+                return false;
+            };
+            let view = &*self.web_view;
+            // SAFETY: AppKit view hierarchy manipulation on the main thread.
+            // `addSubview:` takes the view out of its old superview.
+            unsafe {
+                let frame: CgRect = msg_send![view, frame];
+                let win: *mut AnyObject = msg_send![view, window];
+                let had_keyboard = !win.is_null() && {
+                    let responder: *mut AnyObject = msg_send![win, firstResponder];
+                    std::ptr::eq(responder, view)
+                };
+                let width = if frame.width > 1.0 { frame.width } else { 1280.0 };
+                let height = if frame.height > 1.0 { frame.height } else { 800.0 };
+                let mut host_frame: CgRect = msg_send![&*host, frame];
+                let needed = (width + PARKED_ORIGIN, height + PARKED_ORIGIN);
+                if host_frame.width < needed.0 || host_frame.height < needed.1 {
+                    host_frame.width = host_frame.width.max(needed.0);
+                    host_frame.height = host_frame.height.max(needed.1);
+                    let _: () = msg_send![&*host, setFrame: host_frame, display: Bool::NO];
+                }
+                let content: *mut AnyObject = msg_send![&*host, contentView];
+                let _: () = msg_send![content, addSubview: view];
+                let parked = CgRect { x: PARKED_ORIGIN, y: PARKED_ORIGIN, width, height };
+                let _: () = msg_send![view, setFrame: parked];
+                *self.home.borrow_mut() = Some(Home { container, frame, had_keyboard });
+            }
+            true
+        }
+
+        /// Put the page back in its pane, if it is in the off-screen window.
+        pub fn return_home(&self) {
+            let Some(Home { container, frame, had_keyboard }) = self.home.borrow_mut().take()
+            else {
+                return;
+            };
+            let view = &*self.web_view;
+            // SAFETY: AppKit view hierarchy manipulation on the main thread.
+            unsafe {
+                let now: CgRect = msg_send![view, frame];
+                let _: () = msg_send![&*container, addSubview: view];
+                if now.x == PARKED_ORIGIN && now.y == PARKED_ORIGIN {
+                    let _: () = msg_send![view, setFrame: frame];
+                }
+                // Only if nothing else has taken the keyboard since.
+                let win: *mut AnyObject = msg_send![view, window];
+                if had_keyboard && !win.is_null() {
+                    let responder: *mut AnyObject = msg_send![win, firstResponder];
+                    if std::ptr::eq(responder, win) {
+                        let _: Bool = msg_send![win, makeFirstResponder: view];
+                    }
+                }
+            }
         }
 
         /// Last-resort fallback from `docs/phase0-spikes.md`: render PDF cropped to
@@ -8526,6 +9031,8 @@ mod native {
 
     pub(super) struct Page;
 
+    pub fn note_agent_input() {}
+
     /// There are no requests where there are no pages.
     pub struct Request;
 
@@ -8584,12 +9091,23 @@ mod native {
         ) {
             done(Err("Browser view is unavailable on this platform.".into()));
         }
-        pub fn is_window_hidden_or_minimized(&self) -> bool {
+        pub fn is_parked(&self) -> bool {
             false
         }
-        pub fn move_to_offscreen_host(&self) -> Option<Box<dyn FnOnce()>> {
-            None
+        pub fn is_home_window_on_screen(&self) -> bool {
+            true
         }
+        pub fn is_home_drawn(&self) -> bool {
+            true
+        }
+        pub fn park(&self) -> bool {
+            false
+        }
+        pub fn keep_from_keyboard(&self, _: bool) {}
+        pub fn click_at(&self, _: f64, _: f64) -> bool {
+            false
+        }
+        pub fn return_home(&self) {}
         pub fn snapshot_tiff(
             &self,
             _: Option<tempest_core::browser::pick::Rect>,

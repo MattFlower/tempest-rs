@@ -34,7 +34,7 @@ use tempest_core::hosts::{
 };
 use tempest_core::scripts::{self, BuildFiles};
 use tempest_core::vcs::git_changes::{
-    ChangeType, GitHost, HunkActionRequest, HunkActionResult, RestorePatchSpec,
+    ChangeType, GitChanges, GitHost, HunkActionRequest, HunkActionResult, RestorePatchSpec,
     parse_status_z_bytes,
 };
 use tempest_core::vcs::git_patch::{
@@ -1077,13 +1077,15 @@ fn parse_untracked_options_from_raw(
     }
 }
 
+/// What to say of an error of herdr-core's. Its own words can have an address in
+/// them, or a folder named after one, and so a password.
 pub fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
         Some("unavailable") => format!("{machine} is out of reach."),
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => error.to_string(),
+        _ => tempest_core::hosts::shown_reason(&error.to_string()),
     }
 }
 
@@ -1171,7 +1173,7 @@ pub struct HostFs {
 
 impl HostFs {
     pub fn new(client: HcClient, machine: impl Into<String>) -> Self {
-        Self { client: Arc::new(RwLock::new(client)), machine: machine.into() }
+        Self { client: Arc::new(RwLock::new(client.posix_only())), machine: machine.into() }
     }
 
     pub fn machine(&self) -> &str {
@@ -1180,7 +1182,7 @@ impl HostFs {
 
     /// Swap in a freshly connected client after local herdr-core restarts.
     pub fn rebind_client(&self, client: HcClient) {
-        *self.client.write() = client;
+        *self.client.write() = client.posix_only();
     }
 
     fn client(&self) -> HcClient {
@@ -1408,6 +1410,18 @@ impl HostFs {
                 }))
             }
         }
+    }
+
+    /// Run a `/bin/sh` script that only reads, and give all it printed.
+    pub fn run_script(&self, script: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = self.exec_sh(script, args, None).map_err(|e| hc_error(&self.machine, e))?;
+        if out.timed_out {
+            return Err(format!("{} took too long to answer.", self.machine));
+        }
+        if !out.succeeded() || out.truncated {
+            return Err(format!("{} could not read it.", self.machine));
+        }
+        Ok(out.stdout)
     }
 
     /// Read a regular file strictly inside `remote_worktree` on the host using
@@ -3068,7 +3082,7 @@ pub struct RemoteGit {
 impl RemoteGit {
     pub fn new(client: HcClient, machine: impl Into<String>, worktree: impl Into<String>) -> Self {
         Self {
-            client: Arc::new(RwLock::new(client)),
+            client: Arc::new(RwLock::new(client.posix_only())),
             machine: machine.into(),
             worktree: worktree.into(),
             verified_root: Arc::new(Mutex::new(false)),
@@ -3129,7 +3143,7 @@ impl RemoteGit {
 
     /// Swap in a freshly connected client after local herdr-core restarts.
     pub fn rebind_client(&self, client: HcClient) {
-        *self.client.write() = client;
+        *self.client.write() = client.posix_only();
         *self.verified_root.lock() = false;
     }
 
@@ -3824,6 +3838,45 @@ impl RemoteGit {
         };
         parsed.source_machine_id = Some(core_id);
         Ok(parsed)
+    }
+}
+
+impl RemoteGit {
+    /// The branch checked out (none when `HEAD` is detached) and what the
+    /// folder has changed since the trunk: as the sidebar counts it for a
+    /// worktree here, but for what a `.gitattributes` says is generated. The
+    /// changes are none when they could not be counted.
+    pub fn branch_and_changes(&self) -> Result<(Option<String>, Option<vcs::DiffStats>), String> {
+        let head = self
+            .run_git(&["symbolic-ref", "--short", "-q", "HEAD"])
+            .map_err(|error| error.to_string())?;
+        // Only Git's newline: a name can end in what Rust takes for a space.
+        let name = head.stdout.strip_suffix('\n').unwrap_or(&head.stdout);
+        let branch = Some(name.to_owned()).filter(|b| head.code == 0 && !b.is_empty());
+        let changes = || {
+            // A repository without a trunk by one of the usual names: from the
+            // last commit, as for a worktree here.
+            let base = GitChanges::on_host(self)
+                .trunk_merge_base()
+                .map_or_else(|_| "HEAD".to_owned(), |(base, _)| base);
+            let args = [
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-relative",
+                "--submodule=short",
+                "-M",
+                &base,
+            ];
+            let (code, raw, _) = self.run_git_raw_bounded(&args, MAX_REMOTE_BYTES as u64).ok()?;
+            (code == 0).then(|| {
+                vcs::diff_filter::parse_numstat_z(&raw, |path| {
+                    !vcs::diff_filter::is_excluded_from_diff_stats(path)
+                })
+            })
+        };
+        Ok((branch, changes()))
     }
 }
 
@@ -4568,13 +4621,13 @@ pub fn fetch_remote_mcp_page(
 }
 
 pub use tempest_control::host_launch::{
-    HostAgentLaunchRequest, PreparedHostAgent, clear_codex_host_trust_cache,
-    prepare_host_agent_launch,
+    HostAgentLaunchRequest, HostAgentOptions, PreparedHostAgent, clear_codex_host_trust_cache,
+    prepare_host_agent_launch, prepare_host_agent_launch_with, probe_remote_omlx,
 };
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use tempest_hc::{HcClient, ScratchCore, find_hc};
@@ -4586,14 +4639,61 @@ pub mod test_support {
         pub machine: String,
         // Both cores are stopped when this is dropped, before their
         // directories go: the far one's guard stops the local one first.
-        _far_core: ScratchCore,
+        far: FarCore,
         pub local_core: ScratchCore,
         /// Optional isolated `$HOME` on the far core (used when tests install
         /// host helpers or write remote runtime files).
         pub far_home: Option<tempfile::TempDir>,
         _local_state: tempfile::TempDir,
-        far_state: tempfile::TempDir,
-        far_session: String,
+    }
+
+    /// A far core, stopped when this is dropped, as is the local one that
+    /// reaches it.
+    pub struct FarCore {
+        _core: ScratchCore,
+        state: tempfile::TempDir,
+        session: String,
+    }
+
+    impl FarCore {
+        /// Have `local_core` reach a new far core as `machine`, with `home`
+        /// for its `HOME` if given.
+        fn start(
+            session: String,
+            machine: &str,
+            home: Option<&Path>,
+            local_core: &ScratchCore,
+        ) -> Option<Self> {
+            let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+            let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
+            let core = ScratchCore::watch_far(&hc, &session, state.path(), local_core);
+            let script = state.path().join("link.sh");
+            let noted = state.path().join("link.pid");
+            let home_env = home.map(|dir| format!("HOME={} ", dir.display())).unwrap_or_default();
+            std::fs::write(
+                &script,
+                format!(
+                    "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n{2}XDG_STATE_HOME={1} HC_SOCKET={3} exec sh -c \"$1\"\n",
+                    noted.display(),
+                    state.path().display(),
+                    home_env,
+                    tempest_hc::scratch_socket(state.path(), &session).display(),
+                ),
+            )
+            .unwrap();
+            let via = format!("sh {}", script.display());
+            let client = local_core.connect().unwrap();
+            client.add_machine_via(&via, machine, Some(&session)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut wait = Duration::from_millis(5);
+            while !client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+            {
+                assert!(Instant::now() < deadline, "machine never connected");
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(25));
+            }
+            Some(Self { _core: core, state, session })
+        }
     }
 
     impl ScratchHost {
@@ -4614,53 +4714,25 @@ pub mod test_support {
             let local_core = ScratchCore::start(&hc, &local_session, local_state.path()).unwrap();
             let client = local_core.connect().unwrap();
 
-            let far_state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
             let far_home = isolate_home
                 .then(|| tempfile::Builder::new().prefix("hh").tempdir_in("/tmp").unwrap());
-            let far_session = format!("t3-far-{name}-{}", std::process::id());
-            let far_core = ScratchCore::watch_far(&hc, &far_session, far_state.path(), &local_core);
-            let script = far_state.path().join("link.sh");
-            let noted = far_state.path().join("link.pid");
-            let home_env = match &far_home {
-                Some(dir) => format!("HOME={} ", dir.path().display()),
-                None => String::new(),
-            };
-            std::fs::write(
-                &script,
-                format!(
-                    "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n{2}XDG_STATE_HOME={1} HC_SOCKET={3} exec sh -c \"$1\"\n",
-                    noted.display(),
-                    far_state.path().display(),
-                    home_env,
-                    tempest_hc::scratch_socket(far_state.path(), &far_session).display(),
-                ),
-            )
-            .unwrap();
-            let via = format!("sh {}", script.display());
             let machine = "box".to_owned();
-            client.add_machine_via(&via, &machine, Some(&far_session)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut wait = Duration::from_millis(5);
-            while !client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
-            {
-                assert!(Instant::now() < deadline, "machine never connected");
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(25));
-            }
-            Some(Self {
-                client,
-                machine,
-                _far_core: far_core,
-                local_core,
-                far_home,
-                _local_state: local_state,
-                far_state,
-                far_session,
-            })
+            let far_session = format!("t3-far-{name}-{}", std::process::id());
+            let home = far_home.as_ref().map(tempfile::TempDir::path);
+            let far = FarCore::start(far_session, &machine, home, &local_core)?;
+            Some(Self { client, machine, far, local_core, far_home, _local_state: local_state })
+        }
+
+        /// Add a second machine, with the same home as the first. Drop it
+        /// before this: with it goes the local core.
+        pub fn add_machine(&self, machine: &str) -> FarCore {
+            let session = format!("{}-{machine}", self.far.session);
+            let home = self.far_home.as_ref().map(tempfile::TempDir::path);
+            FarCore::start(session, machine, home, &self.local_core).expect("hc is installed")
         }
 
         pub fn reachable(&self, reachable: bool) {
-            let flag = self.far_state.path().join("link.pid.down");
+            let flag = self.far.state.path().join("link.pid.down");
             if reachable {
                 let _ = std::fs::remove_file(flag);
             } else {
@@ -4669,27 +4741,28 @@ pub mod test_support {
         }
 
         pub fn cut(&self) {
-            if let Ok(noted) = std::fs::read_to_string(self.far_state.path().join("link.pid")) {
+            if let Ok(noted) = std::fs::read_to_string(self.far.state.path().join("link.pid")) {
                 let pid = noted.trim();
                 let _ = std::process::Command::new("pkill").args(["-P", pid]).status();
                 let _ = std::process::Command::new("kill").arg(pid).status();
             }
         }
 
-        pub fn far_state_dir(&self) -> &std::path::Path {
-            self.far_state.path()
+        pub fn far_state_dir(&self) -> &Path {
+            self.far.state.path()
         }
 
         pub fn far_session_name(&self) -> &str {
-            &self.far_session
+            &self.far.session
         }
 
         pub fn far_socket(&self) -> PathBuf {
-            self.far_state
+            self.far
+                .state
                 .path()
                 .join("herdr-core")
-                .join(&self.far_session)
-                .join(format!("{}.sock", self.far_session))
+                .join(&self.far.session)
+                .join(format!("{}.sock", self.far.session))
         }
     }
 }
@@ -4698,7 +4771,7 @@ pub mod test_support {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
-    use tempest_core::vcs::git_changes::{ChangeType, GitChanges};
+    use tempest_core::vcs::git_changes::ChangeType;
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
@@ -4736,6 +4809,82 @@ mod tests {
         assert!(failed.matches.is_empty());
         assert!(failed.error.is_some(), "{failed:?}");
         host.reachable(true);
+    }
+
+    #[test]
+    fn a_host_that_runs_windows_is_said_to_and_its_files_are_left_alone() {
+        let Some(host) = test_support::ScratchHost::start("hostwin") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        git(&folder, &["init", "-q", "-b", "main"]);
+        let windows = tempest_hc::WindowsMachine {
+            arch: "x86_64".into(),
+            home: "C:/Users/me".into(),
+            git_root: Some("C:/Program Files/Git".into()),
+        };
+        host.client.remember_windows(&host.machine, windows).unwrap();
+
+        // All of it would work on this machine, if it were tried.
+        let there = folder.to_string_lossy().into_owned();
+        let (file, new) = (format!("{there}/a.txt"), format!("{there}/new.txt"));
+        let fs = HostFs::new(host.client.clone(), &host.machine);
+        let why = "box runs Windows, where Tempest cannot do this yet".to_owned();
+        assert_eq!(fs.read_file_checked(&file), Err(RemoteReadError::Other(why.clone())));
+        assert_eq!(fs.file_stat(&file), None);
+        let other = Err(RemoteWriteError::Other(why.clone()));
+        assert_eq!(fs.write_file_checked(&file, b"two\n", None), other);
+        assert_eq!(fs.write_file_checked(&new, b"two\n", Some("MISSING")), other);
+        let read = fs.read_contained_regular_file(&there, "a.txt", 1024);
+        assert!(matches!(read, Err(said) if said == why));
+        let git = RemoteGit::new(host.client.clone(), &host.machine, &there);
+        assert_eq!(GitChanges::on_host(&git).status().unwrap_err().0, why);
+        assert_eq!(std::fs::read_to_string(folder.join("a.txt")).unwrap(), "one\n");
+        assert!(!folder.join("new.txt").exists());
+    }
+
+    #[test]
+    fn what_the_core_says_is_shown_without_passwords() {
+        for address in [
+            "https://sam:demo-pass@example.test/repo",
+            r"https:\/\/sam:demo-pass@example.test\/repo",
+        ] {
+            let message = format!("Cannot open {address}");
+            let said = hc_error("box", HcError::Refused { kind: "blocked".into(), message });
+            assert!(said.contains("example.test/repo") && !said.contains("demo-pass"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_folders_changes_are_from_the_trunk_or_without_one_from_the_last_commit() {
+        let Some(host) = test_support::ScratchHost::start("hostwork") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "more"];
+        git(&repo, &["init", "-q", "-b", "production"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &commit);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        let there = RemoteGit::new(host.client.clone(), &host.machine, repo.to_string_lossy());
+        let ask = || {
+            let (branch, diff) = there.branch_and_changes().unwrap();
+            let diff = diff.expect("counted");
+            (branch.unwrap(), diff.additions, diff.deletions, diff.files_changed)
+        };
+        assert_eq!(ask(), ("production".to_owned(), 1, 0, 1));
+        git(&repo, &["branch", "main"]);
+        git(&repo, &commit);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(ask(), ("production".to_owned(), 2, 0, 1));
+        git(&repo, &["checkout", "-q", "-b", "release\u{a0}"]);
+        assert_eq!(ask().0, "release\u{a0}");
     }
 
     #[test]
@@ -5400,6 +5549,85 @@ mod tests {
                 assert!(agy_settings.get("customProvider").is_none());
             }
         }
+
+        // Change Review is offered there as the setting here says: told to the
+        // host's `tempest mcp`, and as a command where the agent has those.
+        let runtime = std::path::PathBuf::from(
+            HostHelperPaths::from_home(&far_home_str).unwrap().runtime_dir(),
+        );
+        use tempest_core::config::{ChangeReviewMode, McpToolConfig};
+        for mode in [ChangeReviewMode::Always, ChangeReviewMode::Off] {
+            let on = mode != ChangeReviewMode::Off;
+            // With every other tool off, the server is there for it alone.
+            let config = AppConfig {
+                change_review: Some(mode),
+                mcp_tools: Some(McpToolConfig::all_disabled()),
+                ..Default::default()
+            };
+            for kind in ["claude", "pi", "vibe", "antigravity"] {
+                let launch = prepare_host_agent_launch(
+                    &host.client,
+                    &HostAgentLaunchRequest {
+                        machine: &host.machine,
+                        remote_folder: &project_str,
+                        remote_cwd: &project_str,
+                        worktree_path: &worktree,
+                        folder_name: "proj",
+                        terminal_id: "11111111-2222-3333-4444-555555555555",
+                        kind,
+                        resume: false,
+                        session_id: None,
+                        require_exact_session: false,
+                        expected_session_sha256: None,
+                        prompt: None,
+                        config: &config,
+                        forward_keys: false,
+                        secrets: None,
+                        known_helpers: Some(ready.clone()),
+                    },
+                )
+                .unwrap()
+                .command;
+                assert_eq!(launch.env["TEMPEST_CHANGE_REVIEW"], mode.key(), "{kind}");
+                let line = &launch.command[2];
+                // The directory of plugins the line names, which is quoted twice.
+                let added = || {
+                    let rest = line.split_once("--add-dir").expect("--add-dir").1;
+                    let start = rest.find('/').unwrap();
+                    let end = rest[start..].find('\'').unwrap();
+                    std::path::PathBuf::from(&rest[start..start + end])
+                };
+                let skill = "plugins/tempest/skills/change-review/SKILL.md";
+                match kind {
+                    "claude" => assert_eq!(launch.mcp_active, on),
+                    "pi" => assert_eq!(line.contains("/pi-change-review-"), on, "{line}"),
+                    "vibe" => {
+                        assert_eq!(launch.mcp_active, on);
+                        assert_eq!(added().join(".vibe").join(skill).is_file(), on, "{line}");
+                    }
+                    // Where its directory cannot sort after the project's there is none.
+                    _ if !launch.hooks_active => {}
+                    _ => {
+                        assert_eq!(launch.mcp_active, on);
+                        assert_eq!(added().join(".agents").join(skill).is_file(), on, "{line}");
+                    }
+                }
+            }
+        }
+        let written = std::fs::read_dir(&runtime).unwrap().filter_map(Result::ok);
+        let review_extension = written
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().contains("pi-change-review-"))
+            .unwrap();
+        // It runs the `tempest` of the host.
+        let source = std::fs::read_to_string(review_extension).unwrap();
+        let named = source.lines().find(|line| line.starts_with("const TEMPEST_BIN")).unwrap();
+        let bin = std::path::Path::new(named.split('"').nth(1).unwrap());
+        assert_eq!(
+            bin.canonicalize().unwrap().to_string_lossy(),
+            HostHelperPaths::from_home(&far_home_str).unwrap().tempest(),
+            "{named}"
+        );
 
         // 11. Wrong-version checksum-valid helper pair fails BEFORE overwriting
         //     the existing working binaries on the host.

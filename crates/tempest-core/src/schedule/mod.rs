@@ -54,14 +54,16 @@ pub enum ScheduledAgent {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 impl ScheduledAgent {
-    pub const ALL: [ScheduledAgent; 4] = [
+    pub const ALL: [ScheduledAgent; 5] = [
         ScheduledAgent::Claude,
         ScheduledAgent::Codex,
         ScheduledAgent::Pi,
         ScheduledAgent::Antigravity,
+        ScheduledAgent::Vibe,
     ];
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -70,6 +72,9 @@ impl ScheduledAgent {
             "codex" => Some(ScheduledAgent::Codex),
             "pi" => Some(ScheduledAgent::Pi),
             "antigravity" | "agy" => Some(ScheduledAgent::Antigravity),
+            "vibe" | "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral" => {
+                Some(ScheduledAgent::Vibe)
+            }
             _ => None,
         }
     }
@@ -80,6 +85,7 @@ impl ScheduledAgent {
             ScheduledAgent::Codex => "codex",
             ScheduledAgent::Pi => "pi",
             ScheduledAgent::Antigravity => "antigravity",
+            ScheduledAgent::Vibe => "vibe",
         }
     }
 }
@@ -91,6 +97,7 @@ impl From<ScheduledAgent> for crate::types::AgentKind {
             ScheduledAgent::Codex => crate::types::AgentKind::Codex,
             ScheduledAgent::Pi => crate::types::AgentKind::Pi,
             ScheduledAgent::Antigravity => crate::types::AgentKind::Antigravity,
+            ScheduledAgent::Vibe => crate::types::AgentKind::Vibe,
         }
     }
 }
@@ -102,6 +109,7 @@ impl From<crate::types::AgentKind> for ScheduledAgent {
             crate::types::AgentKind::Codex => ScheduledAgent::Codex,
             crate::types::AgentKind::Pi => ScheduledAgent::Pi,
             crate::types::AgentKind::Antigravity => ScheduledAgent::Antigravity,
+            crate::types::AgentKind::Vibe => ScheduledAgent::Vibe,
         }
     }
 }
@@ -113,6 +121,7 @@ impl ScheduledAgent {
             ScheduledAgent::Codex => "Codex",
             ScheduledAgent::Pi => "Pi",
             ScheduledAgent::Antigravity => "Antigravity",
+            ScheduledAgent::Vibe => "Mistral Vibe",
         }
     }
 
@@ -122,10 +131,16 @@ impl ScheduledAgent {
             (_, PermissionMode::Default) => true,
             (ScheduledAgent::Claude, PermissionMode::Plan) => true,
             (_, PermissionMode::Plan) => false,
-            (ScheduledAgent::Claude | ScheduledAgent::Codex, PermissionMode::AutoEdit) => true,
+            (
+                ScheduledAgent::Claude | ScheduledAgent::Codex | ScheduledAgent::Vibe,
+                PermissionMode::AutoEdit,
+            ) => true,
             (_, PermissionMode::AutoEdit) => false,
             (
-                ScheduledAgent::Claude | ScheduledAgent::Codex | ScheduledAgent::Antigravity,
+                ScheduledAgent::Claude
+                | ScheduledAgent::Codex
+                | ScheduledAgent::Antigravity
+                | ScheduledAgent::Vibe,
                 PermissionMode::Bypass,
             ) => true,
             (ScheduledAgent::Pi, PermissionMode::Bypass) => false,
@@ -1466,6 +1481,17 @@ mod tests {
         s.permission_mode = PermissionMode::Bypass;
         assert!(validate_schedule(&s).is_ok());
         s.agent = ScheduledAgent::Pi;
+        assert!(validate_schedule(&s).is_err());
+
+        // Mistral Vibe accepts Default, AutoEdit, and Bypass, and rejects Plan.
+        s.agent = ScheduledAgent::Vibe;
+        s.permission_mode = PermissionMode::Default;
+        assert!(validate_schedule(&s).is_ok());
+        s.permission_mode = PermissionMode::AutoEdit;
+        assert!(validate_schedule(&s).is_ok());
+        s.permission_mode = PermissionMode::Bypass;
+        assert!(validate_schedule(&s).is_ok());
+        s.permission_mode = PermissionMode::Plan;
         assert!(validate_schedule(&s).is_err());
 
         // Path traversal in NewWorktree pattern rejected.

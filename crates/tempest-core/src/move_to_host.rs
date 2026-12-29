@@ -35,8 +35,11 @@ use sha2::{Digest, Sha256};
 use crate::agents::claude_project_dir_name;
 use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
-use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
-use crate::hosts::{self, ListedHostWorktree};
+use crate::host_worktrees::{
+    self, HostRemoval, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW, Source,
+};
+use crate::hosts::{self, HostListing, ListedHostWorktree};
+use crate::url_utils::percent_decode;
 use crate::worktree::is_valid_worktree_name;
 use crate::worktree_include::WORKTREE_INCLUDE_FILE;
 
@@ -266,6 +269,8 @@ pub struct HostMoveInspect {
     /// Reason `python3` 3.6+ is unavailable on this host (if any); when `Some`, exact
     /// transcript resume is greyed out in the Move dialog with this explanation.
     pub python3_unavailable_reason: Option<String>,
+    /// Resolved `omlx-cli` / `omlx` path on this host, if installed.
+    pub omlx_cli_path: Option<String>,
 }
 
 /// Plain-English reasons a move cannot start yet.
@@ -284,6 +289,7 @@ pub enum MoveBlocker {
     AgentBusy { summary: String, needs_permission: bool },
     MoveAlreadyInFlight,
     ExistingHostWorktreeConflict { path: String, reason: String },
+    OmlxUnavailableOnHost { machine: String, agent_name: String },
 }
 
 impl MoveBlocker {
@@ -340,6 +346,9 @@ impl MoveBlocker {
             Self::ExistingHostWorktreeConflict { path, reason } => {
                 format!("Existing host worktree at {path} cannot be reused: {reason}")
             }
+            Self::OmlxUnavailableOnHost { machine, agent_name } => format!(
+                "oMLX was not found on '{machine}'. Check the option above to continue without oMLX (using {machine}'s ordinary {agent_name} provider), or choose another host."
+            ),
         }
     }
 }
@@ -396,6 +405,38 @@ pub fn normalize_remote_endpoint(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{host_key}/{path}"))
+}
+
+/// Whether two remotes' addresses lead to the same repository on the same
+/// server. Stricter than [`host_worktrees::same_remote`]: another port can be
+/// another server, and paths that differ in case, or start in the homes of
+/// different users, other repositories.
+pub fn same_endpoint(a: &str, b: &str) -> bool {
+    let leads_to = |url| Some((normalize_remote_endpoint(url)?, home_started_from(url)));
+    leads_to(a).is_some_and(|a| leads_to(b) == Some(a))
+}
+
+/// Whose home on the server the path of an ssh address starts from, if it does:
+/// `alice` for `alice@host:app.git`, and nobody's name where it gives none. None
+/// for `git` too: that is how forges are reached, where the path says it all.
+fn home_started_from(url: &str) -> Option<&str> {
+    let url = url.trim();
+    // `~` alone is the home of who asks, `~team` that of `team`.
+    let first_is_home = |path: &str| path.split('/').next() == Some("~");
+    let (authority, from_home) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            let from_home = first_is_home(&percent_decode(path));
+            (authority, from_home && crate::redact::is_over_ssh(scheme))
+        }
+        None => {
+            let (authority, path) = url.split_once(':')?;
+            (authority, first_is_home(path) || !path.starts_with(['/', '~']))
+        }
+    };
+    let sign_in = authority.rsplit_once('@').map_or("", |(sign_in, _)| sign_in);
+    let user = sign_in.split_once(':').map_or(sign_in, |(user, _)| user);
+    (from_home && user != "git").then_some(user)
 }
 
 fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
@@ -1108,14 +1149,34 @@ pub fn find_shared_remote(
     None
 }
 
+/// The worktree of a listing of `host_repo` that has `branch` out. `Err` when git
+/// lists one, but the host does not say whether it is another repository's by now.
+fn worktree_on_branch<'a>(
+    runner: &dyn HostRunner,
+    host_repo: &str,
+    listed: &'a mut HostListing,
+    branch: &str,
+) -> Result<Option<&'a ListedHostWorktree>, String> {
+    let on_branch = |w: &&ListedHostWorktree| w.branch.as_deref() == Some(branch);
+    if listed.worktrees.iter().find(on_branch).is_none() {
+        let unsure = listed.unsure.iter().filter(on_branch);
+        let unsure: Vec<String> = unsure.map(|w| w.path.clone()).collect();
+        for path in unsure {
+            host_worktrees::ask_whose(runner, host_repo, listed, &path)?;
+        }
+    }
+    Ok(listed.worktrees.iter().find(on_branch))
+}
+
 /// Sanitize a worktree name for creation on the host, picking a free `-2`, `-3` suffix if
-/// another branch already occupies that destination path.
+/// another branch already occupies that destination path, or anything else is there.
 fn pick_host_worktree_name(
+    runner: &dyn HostRunner,
     home: &str,
     host_repo: &str,
     preferred: &str,
     listed: &[ListedHostWorktree],
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let base: String = preferred
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
@@ -1127,8 +1188,9 @@ fn pick_host_worktree_name(
     let mut n = 2u32;
     loop {
         let dest = host_worktrees::worktree_dest(home, host_repo, &candidate);
-        if !listed.iter().any(|w| w.path == dest) {
-            return (candidate, dest);
+        // One of another repository there is not listed for this one.
+        if !listed.iter().any(|w| w.path == dest) && host_worktrees::is_free(runner, &dest)? {
+            return Ok((candidate, dest));
         }
         candidate = format!("{base}-{n}");
         n += 1;
@@ -1144,10 +1206,7 @@ pub fn inspect_host(
     local_worktree_name: &str,
     local: &LocalMoveInspect,
 ) -> Result<HostMoveInspect, String> {
-    let probe =
-        host_worktrees::probe_repo(runner, host_repo)?.filter(|p| p.main == host_repo).ok_or_else(
-            || format!("{host_repo} is not a Git repository's main checkout on the host"),
-        )?;
+    let probe = host_worktrees::probe_main_checkout(runner, host_repo)?;
     let h_remotes = host_remotes(runner, host_repo)?;
     let mut shared_remote =
         find_shared_remote(&local.remotes, local.branch_remote.as_deref(), &h_remotes);
@@ -1192,9 +1251,9 @@ pub fn inspect_host(
     };
 
     let home = canonical_host_home(runner)?;
-    let listed = host_worktrees::list_worktrees(runner, host_repo)?;
+    let mut listed = host_worktrees::list_worktrees(runner, host_repo)?;
     let existing_worktree = if let Some(branch) = local.branch.as_deref() {
-        if let Some(found) = listed.iter().find(|w| w.branch.as_deref() == Some(branch)) {
+        if let Some(found) = worktree_on_branch(runner, host_repo, &mut listed, branch)? {
             let head_commit = host_rev_parse_commit(runner, &found.path, "HEAD^{commit}")?;
             let uncommitted_count = host_worktrees::uncommitted_count(runner, &found.path)?;
             Some(ExistingHostWorktree {
@@ -1219,10 +1278,13 @@ pub fn inspect_host(
             .to_owned();
         (name, existing.path.clone())
     } else {
-        pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed)
+        // Git lists it, so none is made there although its folder may be gone.
+        let known = [listed.worktrees.as_slice(), &listed.unsure].concat();
+        pick_host_worktree_name(runner, &home, host_repo, local_worktree_name, &known)?
     };
 
     let python3_unavailable_reason = probe_host_python3(runner);
+    let omlx_cli_path = probe_host_omlx(runner);
 
     Ok(HostMoveInspect {
         shared_remote,
@@ -1233,6 +1295,41 @@ pub fn inspect_host(
         remote_home: home,
         repo_origin: probe.origin,
         python3_unavailable_reason,
+        omlx_cli_path,
+    })
+}
+
+/// Probe whether `omlx-cli` (or `omlx`) is installed on the target host using
+/// the remote login shell so custom `PATH` entries match host agent launches.
+pub fn probe_host_omlx(runner: &dyn HostRunner) -> Option<String> {
+    let argv_owned = crate::hosts::remote_omlx_probe_argv();
+    let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+    let out = runner.run(&argv, None, QUICK).ok()?;
+    if !out.succeeded() {
+        return None;
+    }
+    crate::hosts::parse_remote_omlx_probe_output(&out.stdout)
+}
+
+/// Blocker returned when moving an oMLX agent session to a host where oMLX was
+/// not found and the user has not explicitly opted in to continue without oMLX.
+pub fn evaluate_omlx_blocker(
+    machine: &str,
+    host: Option<&HostMoveInspect>,
+    agent_uses_omlx: bool,
+    agent_name: Option<&str>,
+    continue_without_omlx: bool,
+) -> Option<MoveBlocker> {
+    if !agent_uses_omlx || continue_without_omlx {
+        return None;
+    }
+    let host = host?;
+    if host.omlx_cli_path.is_some() {
+        return None;
+    }
+    Some(MoveBlocker::OmlxUnavailableOnHost {
+        machine: machine.to_owned(),
+        agent_name: agent_name.unwrap_or("agent").to_owned(),
     })
 }
 
@@ -1815,7 +1912,7 @@ pub struct HostWorktreeSetup {
     /// path, branch, and commit SHA.
     pub host_common_dir_id: Option<String>,
     pub warnings: Vec<String>,
-    pub listed: Vec<ListedHostWorktree>,
+    pub listed: HostListing,
 }
 
 fn host_rev_parse_commit(
@@ -1924,14 +2021,13 @@ pub fn setup_host_worktree(
     let fetched = runner
         .run(&["git", "fetch", "--prune", "--", host_remote], Some(host_repo), NETWORK)
         .map_err(|e| {
+            let e = crate::host_worktrees::without_secrets(&e);
             make_err(format!("Could not reach host to fetch '{host_remote}': {e}"), None, false)
         })?;
     if !fetched.succeeded() {
-        return Err(make_err(
-            format!("Host failed to fetch '{host_remote}':\n{}", fetched.reason()),
-            None,
-            false,
-        ));
+        let source = Source::Remote(host_remote);
+        let why = crate::host_worktrees::failed_with(runner, host_repo, source, &fetched);
+        return Err(make_err(format!("Host failed to fetch '{host_remote}':\n{why}"), None, false));
     }
 
     // 2. Confirm the remote tracking ref on the host matches the pushed commit.
@@ -1952,11 +2048,12 @@ pub fn setup_host_worktree(
     }
 
     // 3. Check if a worktree on the host already has this branch checked out (resuming a retry).
-    let listed_before = host_worktrees::list_worktrees(runner, host_repo)
+    let mut listed_before = host_worktrees::list_worktrees(runner, host_repo)
         .map_err(|e| make_err(format!("Could not list worktrees on host: {e}"), None, false))?;
 
     let (host_worktree_path, created_new, warnings) = if let Some(existing) =
-        listed_before.iter().find(|w| w.branch.as_deref() == Some(&push.branch))
+        worktree_on_branch(runner, host_repo, &mut listed_before, &push.branch)
+            .map_err(|e| make_err(e, None, false))?
     {
         let dirty = host_worktrees::uncommitted_count(runner, &existing.path).map_err(|e| {
             make_err(format!("Could not check existing host worktree: {e}"), None, false)
@@ -2028,6 +2125,7 @@ pub fn setup_host_worktree(
                 name: worktree_name,
                 branch: Some(&push.branch),
                 use_existing_branch: true,
+                start_from: None,
             },
         )
         .map_err(|e| make_err(format!("Could not create worktree on host:\n{e}"), None, false))?;
@@ -2104,13 +2202,15 @@ pub fn setup_host_worktree(
             })?;
     }
 
-    let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
+    let mut listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
         make_err(
             format!("Worktree was created at {host_worktree_path}, but listing host worktrees failed: {e}"),
             created_identity(&host_worktree_path),
             false,
         )
     })?;
+
+    listed.is_known(&host_worktree_path);
 
     let host_common_dir_id = host_git_common_dir_identity(runner, host_repo).ok();
 
@@ -2163,22 +2263,23 @@ fn host_canonical_dir(runner: &dyn HostRunner, dir: &str) -> Result<String, Stri
     Ok(resolved)
 }
 
+/// Prints the folder git names for the flag `$1`, links resolved. Git is not asked
+/// for a full path: one before 2.31 prints that option back, and does not fail.
+/// What it gives leads there from where this is run, unless `CDPATH` has `cd` look
+/// elsewhere first. A flag it does not know it prints back too, as one before 2.5
+/// does with `--git-common-dir`, and a folder can be called that.
+const GIT_DIR_SCRIPT: &str = "\
+p=$(git rev-parse \"$1\") || exit
+if [ \"$p\" = \"$1\" ]; then echo 'the Git there is too old' >&2; exit 1; fi
+CDPATH= cd -P -- \"$p\" && pwd -P";
+
+/// The folder git names for `flag` in `dir`, links resolved.
 fn host_canonical_git_dir(
     runner: &dyn HostRunner,
     dir: &str,
     flag: &str,
 ) -> Result<String, String> {
-    let out = runner.run(
-        &[
-            "/bin/sh",
-            "-c",
-            "p=$(git rev-parse --path-format=absolute \"$1\" 2>/dev/null) || p=$(git rev-parse \"$1\") && cd -P -- \"$p\" && pwd -P",
-            "_",
-            flag,
-        ],
-        Some(dir),
-        QUICK,
-    )?;
+    let out = runner.run(&["/bin/sh", "-c", GIT_DIR_SCRIPT, "_", flag], Some(dir), QUICK)?;
     if !out.succeeded() {
         return Err(format!("Could not resolve git {flag} in {dir}: {}", out.reason()));
     }
@@ -2248,7 +2349,9 @@ pub fn verify_host_worktree_for_fallback(
     let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
         format!("Could not verify host worktrees for {host_repo} before hand-off fallback: {e}")
     })?;
-    if !listed.iter().any(|w| w.path == host_worktree_path) {
+    // Whose it is by now is looked at below, whether or not the host told in time.
+    let mut registered = listed.worktrees.iter().chain(&listed.unsure);
+    if !registered.any(|w| w.path == host_worktree_path) {
         return Err(format!(
             "Host worktree {host_worktree_path} is no longer a registered checkout of {host_repo}; refusing to start hand-off fallback."
         ));
@@ -2321,8 +2424,9 @@ pub fn abandon_host_worktree(
     runner: &dyn HostRunner,
     created: &CreatedHostWorktree,
 ) -> Result<(), String> {
-    let listed = host_worktrees::list_worktrees(runner, &created.host_repo)?;
-    let Some(entry) = listed.iter().find(|w| w.path == created.path) else {
+    let mut listed = host_worktrees::list_worktrees(runner, &created.host_repo)?;
+    host_worktrees::ask_whose(runner, &created.host_repo, &mut listed, &created.path)?;
+    let Some(entry) = listed.worktrees.iter().find(|w| w.path == created.path) else {
         return Err(format!(
             "{} is no longer a registered worktree of {}; refusing to delete it.",
             created.path, created.host_repo
@@ -2367,8 +2471,14 @@ pub fn abandon_host_worktree(
         ));
     }
     // Non-force removal only!
-    host_worktrees::remove_worktree(runner, &created.host_repo, &created.path, false, None)
-        .map(|_| ())
+    host_worktrees::remove_worktree(
+        runner,
+        &created.host_repo,
+        &created.path,
+        HostRemoval::Unforced,
+        None,
+    )
+    .map(|_| ())
 }
 
 // --- Transcript discovery, rewriting, and secure 0600 stdin upload (Claude and Pi) ---
@@ -3806,49 +3916,132 @@ mod tests {
         runner: Scratch,
     }
 
+    struct FixtureTemplate {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        root_str: String,
+        rewrite: Vec<PathBuf>,
+    }
+
+    fn find_paths_with_root(base: &Path, dir: &Path, needle: &[u8], out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                find_paths_with_root(base, &path, needle, out);
+            } else if kind.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && bytes.windows(needle.len()).any(|w| w == needle)
+            {
+                out.push(path.strip_prefix(base).unwrap().to_path_buf());
+            }
+        }
+    }
+
+    fn base_fixture_template() -> &'static FixtureTemplate {
+        static TEMPLATE: std::sync::OnceLock<FixtureTemplate> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let bare = root.join("remote.git");
+            let local_repo = root.join("local-repo");
+            let host_home = root.join("host-home");
+            fs::create_dir_all(&local_repo).unwrap();
+            fs::create_dir_all(&host_home).unwrap();
+            fs::create_dir_all(root.join("worktrees")).unwrap();
+
+            let shared_url = format!("ssh://git@example.test{}", bare.display());
+            run_sh(
+                &local_repo,
+                "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false \
+                 && git config core.fsmonitor false && printf '.env\\n' > .gitignore \
+                 && echo base > README.md && git add .gitignore README.md && git commit -q -m initial",
+                None,
+            );
+            run_sh(
+                &root,
+                &format!("git clone -q --bare {} {}", local_repo.display(), bare.display()),
+                None,
+            );
+            run_local_git_ok(&bare, &["config", "gc.auto", "0"]).unwrap();
+            run_local_git_ok(&bare, &["config", "maintenance.auto", "false"]).unwrap();
+            let fake_ssh = write_fake_ssh(&root);
+            run_local_git_ok(&local_repo, &["config", "core.sshCommand", &fake_ssh]).unwrap();
+            run_sh(
+                &local_repo,
+                &format!(
+                    "git remote add origin {shared_url} \
+                     && git fetch -q origin \
+                     && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main"
+                ),
+                None,
+            );
+            fs::write(host_home.join(".gitconfig"), format!("[core]\n\tsshCommand = {fake_ssh}\n"))
+                .unwrap();
+            let host_repo = host_home.join("tempest/repos/app");
+            fs::create_dir_all(host_repo.parent().unwrap()).unwrap();
+            run_sh(
+                &host_home,
+                &format!("git clone -q {shared_url} {}", host_repo.display()),
+                Some(&host_home),
+            );
+            run_local_git_ok(&host_repo, &["config", "gc.auto", "0"]).unwrap();
+            run_local_git_ok(&host_repo, &["config", "maintenance.auto", "false"]).unwrap();
+            run_local_git_ok(&host_repo, &["config", "core.fsmonitor", "false"]).unwrap();
+
+            let root_str = root.to_str().unwrap().to_owned();
+            let mut rewrite = Vec::new();
+            find_paths_with_root(&root, &root, root_str.as_bytes(), &mut rewrite);
+            FixtureTemplate { _dir: dir, root, root_str, rewrite }
+        })
+    }
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     fn make_fixture(branch: &str) -> Fixture {
+        let tpl = base_fixture_template();
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
+        copy_dir_all(&tpl.root, &root);
+        let root_str = root.to_str().unwrap();
+        for rel in &tpl.rewrite {
+            let path = root.join(rel);
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, text.replace(&tpl.root_str, root_str)).unwrap();
+        }
+
         let bare = root.join("remote.git");
         let local_repo = root.join("local-repo");
         let local_wt = root.join("worktrees").join(branch);
         let host_home = root.join("host-home");
-        fs::create_dir_all(&local_repo).unwrap();
-        fs::create_dir_all(&host_home).unwrap();
-        fs::create_dir_all(root.join("worktrees")).unwrap();
-
-        let shared_url = format!("ssh://git@example.test{}", bare.display());
-        run_sh(
-            &local_repo,
-            "git init -q -b main && printf '.env\\n' > .gitignore && echo base > README.md \
-             && git add .gitignore README.md && git commit -q -m initial",
-            None,
-        );
-        run_sh(
-            &root,
-            &format!("git clone -q --bare {} {}", local_repo.display(), bare.display()),
-            None,
-        );
-        let fake_ssh = write_fake_ssh(&root);
-        run_local_git_ok(&local_repo, &["config", "core.sshCommand", &fake_ssh]).unwrap();
-        run_sh(
-            &local_repo,
-            &format!(
-                "git remote add origin {shared_url} \
-                 && git fetch -q origin \
-                 && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main"
-            ),
-            None,
-        );
-        fs::write(host_home.join(".gitconfig"), format!("[core]\n\tsshCommand = {fake_ssh}\n"))
-            .unwrap();
         let host_repo = host_home.join("tempest/repos/app");
-        fs::create_dir_all(host_repo.parent().unwrap()).unwrap();
-        run_sh(
-            &host_home,
-            &format!("git clone -q {shared_url} {}", host_repo.display()),
-            Some(&host_home),
-        );
+        let shared_url = format!("ssh://git@example.test{}", bare.display());
 
         let actual_wt = if branch == "main" {
             local_repo.clone()
@@ -3877,6 +4070,65 @@ mod tests {
             host_repo,
             runner,
         }
+    }
+
+    #[test]
+    fn a_worktree_moves_to_a_clone_whose_path_goes_through_a_link() {
+        let mut fx = make_fixture("feat-linked");
+        // The clone was moved after it was saved, and a link left in its place.
+        let moved = fx.host_home.join("moved");
+        fs::rename(&fx.host_repo, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &fx.host_repo).unwrap();
+        let (local, host, _) = inspect_shared(&fx, "feat-linked");
+        assert_eq!(host.existing_worktree, None);
+        assert!(host.dest_path.ends_with("/repos-app/feat-linked"), "{}", host.dest_path);
+
+        // A link to one of its worktrees is not a clone to move to.
+        let task = fx.host_home.join("task");
+        run_sh(&moved, &format!("git worktree add -q -b task {}", task.display()), None);
+        fx.host_repo = fx.host_home.join("link");
+        std::os::unix::fs::symlink(&task, &fx.host_repo).unwrap();
+        let linked = fx.host_repo.to_str().unwrap();
+        let error =
+            inspect_host(&fx.runner, linked, &fx.local_wt, "feat-linked", &local).unwrap_err();
+        assert!(error.contains("not a Git repository's main checkout"), "{error}");
+    }
+
+    /// Another repository's worktree there is not listed for this one.
+    #[test]
+    fn a_worktree_moves_beside_what_is_already_in_its_folder_s_place() {
+        let fx = make_fixture("feat-taken");
+        let (_, host, _) = inspect_shared(&fx, "feat-taken");
+        assert_eq!(host.worktree_name, "feat-taken");
+        let there = &host.dest_path;
+        run_sh(
+            &fx.host_repo,
+            &format!("git worktree add -q -b old {there} && rm -rf {there}"),
+            None,
+        );
+        let other = fx.host_home.join("other");
+        run_sh(
+            &fx.host_home,
+            &format!(
+                "git clone -q {} other && git -C {} worktree add -q -b theirs {there}",
+                fx.bare.display(),
+                other.display()
+            ),
+            None,
+        );
+        let (_, host, _) = inspect_shared(&fx, "feat-taken");
+        assert_eq!((host.worktree_name.as_str(), host.existing_worktree), ("feat-taken-2", None));
+
+        // Names on the host that are not text do not matter to it.
+        run_sh(
+            &fx.host_repo,
+            "git pack-refs --all && f=.git/packed-refs && sed 1d $f > $f.new \
+             && printf '%s refs/heads/caf\\351\\n' $(git rev-parse HEAD) >> $f.new && mv $f.new $f",
+            None,
+        );
+        let host_repo = fx.host_repo.to_str().unwrap();
+        assert!(host_worktrees::taken_names(&fx.runner, host_repo).is_err());
+        assert_eq!(inspect_shared(&fx, "feat-taken").1.worktree_name, "feat-taken-2");
     }
 
     fn inspect_shared(
@@ -3917,6 +4169,30 @@ mod tests {
             normalize_remote_endpoint("ssh://git@git.corp:2222/team/app.git"),
             Some("git.corp:2222/team/app".to_owned())
         );
+        assert!(same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/app"));
+        assert!(!same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/App"));
+        assert!(!same_endpoint("/tmp/repo.git", "/tmp/repo.git"));
+        // A path that starts in someone's home is another one in another's.
+        for (a, b, same) in [
+            ("alice@git.corp:app.git", "bob@git.corp:app.git", false),
+            ("alice@git.corp:app.git", "git@git.corp:app.git", false),
+            ("alice@git.corp:app.git", "git.corp:app.git", false),
+            ("alice@git.corp:app.git", "https://git.corp/app", false),
+            ("ssh://alice@git.corp/~/app", "ssh://bob@git.corp/~/app", false),
+            ("ssh://alice@git.corp/%7E/app", "ssh://bob@git.corp/%7e/app", false),
+            ("ssh://alice@git.corp/%7E/app", "ssh://bob@git.corp/%7E/app", false),
+            ("ssh://alice:pw@git.corp/~/app", "ssh://alice@git.corp/~/app", true),
+            // One that is named is the same whoever asks.
+            ("ssh://alice@git.corp/~team/app", "ssh://bob@git.corp/~team/app", true),
+            ("alice@git.corp:~team/app", "ssh://bob@git.corp/~team/app", true),
+            ("alice@git.corp:app.git", "alice@GIT.corp:app", true),
+            ("alice@git.corp:/srv/app.git", "bob@git.corp:/srv/app.git", true),
+            ("ssh://alice@git.corp/srv/app", "ssh://bob@git.corp/srv/app", true),
+            ("git@git.corp:app.git", "ssh://git@git.corp/app.git", true),
+        ] {
+            assert_eq!(same_endpoint(a, b), same, "{a} {b}");
+            assert_eq!(same_endpoint(b, a), same, "{b} {a}");
+        }
         assert_eq!(normalize_remote_endpoint("/tmp/repo.git"), None);
         assert_eq!(normalize_remote_endpoint("file:///tmp/repo.git"), None);
     }
@@ -4571,6 +4847,39 @@ mod tests {
         let trunc_err =
             host_worktrees::list_worktrees(&fx.runner, fx.host_repo.to_str().unwrap()).unwrap_err();
         assert!(trunc_err.contains("truncated"), "{trunc_err}");
+    }
+
+    #[test]
+    fn a_hand_off_is_checked_by_a_git_that_gives_no_full_paths() {
+        let fx = make_fixture("feat-old-git");
+        let old = host_worktrees::OldGit::new(&fx.runner, &fx.runner.home);
+        let repo = fx.host_repo.to_string_lossy().into_owned();
+        let worktree = fx.host_home.join("side").to_string_lossy().into_owned();
+        run_local_git_ok(&fx.host_repo, &["worktree", "add", "-q", "-b", "side", &worktree])
+            .unwrap();
+        let commit = run_local_git_ok(&fx.host_repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let id = host_git_common_dir_identity(&old, &repo).unwrap();
+        assert_eq!(host_git_common_dir_identity(&fx.runner, &repo), Ok(id.clone()));
+        for (folder, branch) in [(&repo, "main"), (&worktree, "side")] {
+            for flag in ["--show-toplevel", "--git-common-dir", "--git-dir"] {
+                let named = host_canonical_git_dir(&old, folder, flag);
+                assert_eq!(named, host_canonical_git_dir(&fx.runner, folder, flag));
+            }
+            let check = |id: &str| {
+                verify_host_worktree_for_fallback(&old, &repo, folder, id, branch, commit.trim())
+            };
+            assert_eq!(check(&id), Ok(()), "{folder}");
+            let error = check("1:1").unwrap_err();
+            assert!(error.contains("was replaced"), "{error}");
+        }
+
+        // One that does not know what it is asked for names no folder, though
+        // there is one that is called so.
+        fs::create_dir(fx.host_repo.join("--git-common-dir")).unwrap();
+        let older = host_worktrees::OldGit::without_worktrees(&fx.runner, &fx.runner.home);
+        let error = host_git_common_dir_identity(&older, &repo).unwrap_err();
+        assert!(error.contains("too old"), "{error}");
     }
 
     #[test]
@@ -5509,7 +5818,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            spoof_err.contains("different Git repository"),
+            spoof_err.contains("no longer a registered checkout"),
             "separate clone at former worktree path must be refused, got: {spoof_err}"
         );
 
@@ -5557,6 +5866,45 @@ mod tests {
         assert!(
             primary_spoof.contains("was replaced"),
             "replaced primary checkout on same path/branch/SHA must be refused, got: {primary_spoof}"
+        );
+    }
+
+    #[test]
+    fn evaluate_omlx_blocker_requires_explicit_opt_in_when_host_lacks_omlx() {
+        let mut host_info = HostMoveInspect {
+            shared_remote: None,
+            push_summary: None,
+            existing_worktree: None,
+            worktree_name: "feat".into(),
+            dest_path: "/home/dev/tempest/workspaces/app/feat".into(),
+            remote_home: "/home/dev".into(),
+            repo_origin: None,
+            python3_unavailable_reason: None,
+            omlx_cli_path: None,
+        };
+        // Non-oMLX agent -> no blocker.
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), false, Some("Claude"), false),
+            None
+        );
+        // oMLX agent, host lacks oMLX, user hasn't opted in -> blocked.
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), true, Some("Claude"), false),
+            Some(MoveBlocker::OmlxUnavailableOnHost {
+                machine: "devbox".into(),
+                agent_name: "Claude".into(),
+            })
+        );
+        // oMLX agent, host lacks oMLX, user opted in -> allowed.
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), true, Some("Claude"), true),
+            None
+        );
+        // oMLX agent, host has oMLX -> allowed without opting out.
+        host_info.omlx_cli_path = Some("/usr/local/bin/omlx-cli".into());
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), true, Some("Claude"), false),
+            None
         );
     }
 }

@@ -3,30 +3,43 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures::channel::oneshot;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding, MouseButton,
-    Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding,
+    MouseButton, Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img,
+    prelude::*, px,
 };
-use tempest_core::config::{LinearRepoConfig, LinearTicketScope, RepoSettings};
+use tempest_core::config::{
+    AutomaticHosts, IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
+};
 use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
 };
+use tempest_core::issue::LinkedIssue;
+use tempest_core::repo_sources::{self, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
-use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
-use tempest_core::worktree::{SourceRepo, Worktree, holds};
+use tempest_core::types::{
+    AgentKind, SUBMODULE_COMMITS, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType,
+};
+use tempest_core::vcs::{
+    BranchAt, BranchOption, DIRTY_WORKTREE_ERROR, SUBMODULE_COMMITS_ERROR, SubmoduleWork, VcsError,
+};
+use tempest_core::worktree::{
+    ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
+};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
 use super::core::AppCore;
 use super::fan_out::{KeepContext, KeepDeleteCandidate};
+use super::host_repos::HeldRoom;
 use crate::palette::ScriptChoice;
 use crate::theme;
 
@@ -75,9 +88,9 @@ pub(super) enum ArchiveBranchState {
     /// Waiting for the VCS to report whether this worktree has a deletable
     /// branch or bookmark.
     Pending,
-    /// VCS answered: `Some(name)` if deletable, `None` if there is none or it
-    /// is protected.
-    Ready(Option<String>),
+    /// VCS answered: `Some` if deletable, `None` if there is none or it is
+    /// protected. It is only deleted if it is still where it was found here.
+    Ready(Option<BranchAt>),
 }
 
 /// One parameter row in the in-place custom script editor.
@@ -138,14 +151,16 @@ pub(super) struct FanOutContestantRow {
 pub(super) enum NewWorktreeMode {
     Blank,
     Issue,
-    /// From a Linear issue (`TEM-9`).
-    Linear,
+    /// From an issue in Linear or ptrack (`TEM-9`).
+    Tracker(IssueTracker),
     Pr,
     /// A Claude Code Cloud session.
     Cloud,
 }
 
+#[derive(Default)]
 pub(super) enum IssuePickerState {
+    #[default]
     Idle,
     Loading,
     Ready(Vec<tempest_core::issue::IssueSummary>),
@@ -157,8 +172,8 @@ pub(super) struct NewWorktreeFrom {
     pub source_ref: Entity<InputState>,
     /// Open GitHub issues, for From Issue.
     pub issues: IssuePickerState,
-    /// Open Linear issues, for From Linear.
-    pub linear_issues: IssuePickerState,
+    /// Open issues in each tracker, for From Linear and From ptrack.
+    pub tracker_issues: Box<PerTracker<IssuePickerState>>,
     pub start_agent: bool,
     pub agent_kind: tempest_core::types::PaneTabKind,
     /// Where a blank worktree is made, when there is a host it could go to.
@@ -173,21 +188,48 @@ impl NewWorktreeFrom {
     pub(super) fn picker_mut(&mut self, mode: NewWorktreeMode) -> Option<&mut IssuePickerState> {
         match mode {
             NewWorktreeMode::Issue => Some(&mut self.issues),
-            NewWorktreeMode::Linear => Some(&mut self.linear_issues),
+            NewWorktreeMode::Tracker(tracker) => Some(&mut self.tracker_issues[tracker]),
             NewWorktreeMode::Blank | NewWorktreeMode::Pr | NewWorktreeMode::Cloud => None,
         }
     }
 }
 
+/// What the user is told of a worktree that is kept after all, where no
+/// dialog is there to ask.
+fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
+    match reason {
+        NotArchived::WouldLoseWork { why, .. } => format!(
+            "{} was not archived after all: {why}.{} Look through it, then archive it from the sidebar.",
+            worktree.label(),
+            reason.script_hint(),
+        ),
+        NotArchived::HoldsOthers(why) => why.clone(),
+        NotArchived::Failed(error) => error.0.clone(),
+    }
+}
+
+/// Why a worktree with unsaved edits in the built-in editor is not removed.
+fn unsaved_editors_error(deleting: bool) -> String {
+    let remove = if deleting { "delete" } else { "archive" };
+    format!(
+        "Cannot {remove} this worktree while it has unsaved editor changes. Save or close them first."
+    )
+}
+
+/// How archiving a worktree ended. Nothing comes of it (`Canceled`) if it was
+/// not begun.
+pub(super) type ArchiveEnd = oneshot::Receiver<Result<(), NotArchived>>;
+
 struct ArchiveOutcome {
     repo_id: String,
     worktrees: Vec<Worktree>,
     archived: tempest_core::worktree::ArchivedWorktree,
-    linear_warning: Option<String>,
-    cleared_linear_id: Option<String>,
+    ticket_warning: Option<String>,
+    /// A ticket moved to Done.
+    done_ticket: Option<LinkedIssue>,
 }
 
-/// Inputs for the Linear section of Repository Settings.
+/// Inputs for one tracker's settings in Repository Settings.
 pub(super) struct LinearRepoInputs {
     pub team_key: Entity<InputState>,
     pub label: Entity<InputState>,
@@ -195,6 +237,56 @@ pub(super) struct LinearRepoInputs {
     pub in_progress_status: Entity<InputState>,
     pub done_status: Entity<InputState>,
     pub extra_prompt: Entity<TextareaState>,
+}
+
+impl LinearRepoInputs {
+    /// `config` with what is typed here.
+    fn read(&self, config: Option<LinearRepoConfig>, cx: &App) -> LinearRepoConfig {
+        let typed = |input: &Entity<InputState>| Some(input.read(cx).value().to_string());
+        LinearRepoConfig {
+            team_key: typed(&self.team_key),
+            label: typed(&self.label),
+            available_status: typed(&self.available_status),
+            in_progress_status: typed(&self.in_progress_status),
+            done_status: typed(&self.done_status),
+            extra_prompt: Some(self.extra_prompt.read(cx).value().to_string()),
+            ..config.unwrap_or_default()
+        }
+    }
+}
+
+/// Where a clone is put, and with which tool.
+pub(super) struct CloneTo {
+    /// Empty means `~/tempest/repos/<its name>`.
+    pub path: Entity<InputState>,
+    pub with_jj: bool,
+    /// With jj: keep a `.git` beside `.jj`, for tools that want one.
+    pub colocate: bool,
+}
+
+/// The user's repositories on GitHub, to pick from in Clone Repository.
+#[derive(Default)]
+pub(super) struct GithubRepoPicker {
+    /// `None` while GitHub is asked, `Err` with the reason when it could not be.
+    listed: Option<Result<Vec<GithubRepo>, String>>,
+    /// The one ↑ and ↓ are at, by its `owner/repo`.
+    at: Option<String>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+impl GithubRepoPicker {
+    /// The most shown at once; typing narrows them.
+    const SHOWN: usize = 50;
+
+    /// Those that match what is typed, as shown.
+    fn shown(&self, typed: &str) -> Vec<&GithubRepo> {
+        let Some(Ok(repos)) = &self.listed else {
+            return Vec::new();
+        };
+        let mut shown = repo_sources::filter_github_repos(repos, typed);
+        shown.truncate(Self::SHOWN);
+        shown
+    }
 }
 
 pub(super) enum Dialog {
@@ -220,6 +312,14 @@ pub(super) enum Dialog {
         branch: ArchiveBranchState,
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
+        /// Whether it has uncommitted changes, found together with `branch`.
+        /// `None` when that could not be told. "Keep this one" looks before it
+        /// asks. The dialog says what was found, so archiving from it agrees to
+        /// lose that, and nothing that turns up later.
+        uncommitted: Option<bool>,
+        /// As `uncommitted`, whether a submodule or other repository in it has
+        /// commits or stashes that are on no remote branch.
+        submodules: Option<bool>,
         /// Asked from the Worktree Manager or Compare Agent Runs, which calls it deleting.
         deleting: bool,
         /// True when opened by "Keep this one" from Compare Agent Runs, so
@@ -232,11 +332,15 @@ pub(super) enum Dialog {
         /// Run, winner identity, and operation generation for "Keep this one"
         /// so stale queues never cross run switches or outlive a missing winner.
         keep_context: Option<KeepContext>,
-        /// Shown when "Keep this one" offers to delete a worktree with uncommitted
-        /// changes (or whose clean state could not be checked). Requires explicit confirmation.
+        /// Shown when "Keep this one" offers to delete a worktree with something
+        /// that would be lost (or where that could not be checked), and when that
+        /// turned up after archiving began. Requires explicit confirmation.
         dirty_warning: Option<String>,
         /// Must be checked before deleting when `dirty_warning` is `Some`.
         dirty_confirmed: bool,
+        /// `Skip` once the archive was stopped after its script had run:
+        /// confirming goes on from there.
+        script: ArchiveScript,
         /// Remaining sibling worktrees queued by "Keep this one" after this dialog.
         keep_queue: Vec<KeepDeleteCandidate>,
     },
@@ -250,7 +354,10 @@ pub(super) enum Dialog {
         draft: Box<RepoSettings>,
         prepare: Entity<TextareaState>,
         archive: Entity<TextareaState>,
-        linear: Box<LinearRepoInputs>,
+        /// The tracker whose settings are shown, and which the repository
+        /// uses once this is saved. The other's are kept.
+        tracker: IssueTracker,
+        tracker_inputs: Box<PerTracker<LinearRepoInputs>>,
         /// In-place editor for adding or editing a custom script, when open.
         script_editor: Option<Box<ScriptEditorState>>,
         /// Scroll state for the dialog body so opening the script editor brings it into view.
@@ -259,14 +366,19 @@ pub(super) enum Dialog {
         /// they are from: found once the dialog is open.
         declared: Vec<(&'static str, String)>,
     },
-    /// A repository to clone: where from, where to, and with which tool.
+    /// A repository to clone: where from, and where to.
     Clone {
+        /// `owner/repo` on GitHub, or an address.
         url: Entity<InputState>,
-        /// Empty means `~/tempest/repos/<its name>`.
-        path: Entity<InputState>,
-        with_jj: bool,
-        /// With jj: keep a `.git` beside `.jj`, for tools that want one.
-        colocate: bool,
+        repos: GithubRepoPicker,
+        to: CloneTo,
+    },
+    /// A repository to make on GitHub, and clone.
+    CreateRepo {
+        /// `name`, or `organization/name`.
+        name: Entity<InputState>,
+        private: bool,
+        to: CloneTo,
     },
     /// Another machine to add: how ssh reaches it.
     AddHost {
@@ -299,6 +411,9 @@ pub(super) enum Dialog {
     },
     /// Move a local Git worktree's work to a linked repository on an SSH host.
     MoveToHost(Box<super::move_to_host::MoveToHostDialogState>),
+    /// Ask whether to continue a moved agent session on an SSH host without oMLX
+    /// after attempting to launch it through oMLX on that host failed.
+    ConfirmContinueWithoutOmlx(Box<super::move_to_host::FailedOmlxMoveFallback>),
     /// The address of an existing pull request, to make it the worktree's.
     LinkPr { worktree: String, url: Entity<InputState> },
     /// The number of a pull request of this repository (or one named in
@@ -341,7 +456,7 @@ pub(super) enum Dialog {
         contestants: Vec<FanOutContestantRow>,
         scroll: gpui_kit::ScrollHandle,
     },
-    /// Shown when clicking a repository's Linear auto-pickup toggle before
+    /// Shown when clicking a repository's auto-pickup toggle before
     /// automatic pickup has been configured for that repository.
     LinearAutoNotConfigured { repo: SourceRepo },
 }
@@ -361,6 +476,15 @@ pub(super) struct DialogState {
 pub(super) struct ContextMenu {
     pub position: Point<Pixels>,
     pub worktree: Worktree,
+}
+
+/// What New Worktree says of an issue that is not from the tab it was typed in.
+pub(super) fn in_another_tab(tracker: Option<IssueTracker>) -> String {
+    let (source, tab) = match tracker {
+        Some(tracker) => (tracker.name(), tracker.name()),
+        None => ("GitHub", "Issue"),
+    };
+    format!("That looks like a {source} issue — switch to From {tab}.")
 }
 
 /// The characters a worktree name may not contain, as in tempest2.
@@ -394,11 +518,25 @@ impl AppView {
                 self.submit_on_enter(branch, window, cx);
                 Some(name.clone())
             }
-            Dialog::MoveToHost(_) => None,
+            Dialog::MoveToHost(_) | Dialog::ConfirmContinueWithoutOmlx(_) => None,
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
-            Dialog::Clone { url, path, .. } => {
-                self.submit_on_enter(path, window, cx);
-                Some(url.clone())
+            Dialog::Clone { url, to, .. } => {
+                self.submit_on_enter(&to.path, window, cx);
+                // Not submitted by the field itself: Return there may be for
+                // the repository ↑ and ↓ are at (`github_repo_key`).
+                cx.subscribe(url, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.leave_github_repos(cx);
+                    }
+                })
+                .detach();
+                url.update(cx, |input, cx| input.focus(window, cx));
+                focused_child = true;
+                None
+            }
+            Dialog::CreateRepo { name, to, .. } => {
+                self.submit_on_enter(&to.path, window, cx);
+                Some(name.clone())
             }
             Dialog::RepoSettings { .. } => None,
             Dialog::LinearAutoNotConfigured { .. } => None,
@@ -429,6 +567,7 @@ impl AppView {
             None => {}
         }
         self.context_menu = None;
+        self.keep_worktree_of_dialog(cx);
         self.dialog = Some(DialogState {
             id: NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed),
             focus,
@@ -454,6 +593,17 @@ impl AppView {
         .detach();
     }
 
+    /// The dialog goes away. If it had begun to archive a worktree and was
+    /// stopped, the worktree stays, and gets its tabs back.
+    fn keep_worktree_of_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(DialogState { busy: false, dialog: Dialog::Archive { worktree, .. }, .. }) =
+            &self.dialog
+        {
+            let path = worktree.path.clone();
+            self.core.update(cx, |core, cx| core.put_worktree_back(&path, cx));
+        }
+    }
+
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep destructive teardown modal while busy so the user cannot dismiss
         // it and edit the sibling worktree while its archive/removal is running.
@@ -463,7 +613,9 @@ impl AppView {
         ) {
             return;
         }
-        if self.dialog.take().is_some() {
+        if self.dialog.is_some() {
+            self.keep_worktree_of_dialog(cx);
+            self.dialog = None;
             if self.settings_open {
                 self.focus.focus(window, cx);
             } else {
@@ -483,6 +635,9 @@ impl AppView {
     ) -> bool {
         let modifiers = event.keystroke.modifiers;
         let plain = !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
+        if plain && self.github_repo_key(event.keystroke.key.as_str(), window, cx) {
+            return true;
+        }
         match event.keystroke.key.as_str() {
             "tab" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
                 // In Add a Folder's path field, Tab completes a folder's name.
@@ -593,6 +748,22 @@ impl AppView {
                     }
                     return false;
                 }
+                if let Some(DialogState {
+                    focus,
+                    dialog:
+                        Dialog::Clone { url: first, to, .. }
+                        | Dialog::CreateRepo { name: first, to, .. },
+                    ..
+                }) = &self.dialog
+                {
+                    // Return on Browse…, Public or a checkbox is for that.
+                    let typing = [first, &to.path]
+                        .iter()
+                        .any(|input| input.read(cx).focus_handle(cx).is_focused(window));
+                    if !typing && !focus.is_focused(window) {
+                        return false;
+                    }
+                }
                 self.submit_dialog(window, cx);
                 true
             }
@@ -605,10 +776,21 @@ impl AppView {
             return false;
         };
         match &state.dialog {
-            Dialog::RepoSettings { prepare, archive, linear, script_editor, .. } => {
+            Dialog::RepoSettings {
+                prepare,
+                archive,
+                tracker,
+                tracker_inputs,
+                script_editor,
+                ..
+            } => {
                 prepare.read(cx).focus_handle(cx).is_focused(window)
                     || archive.read(cx).focus_handle(cx).is_focused(window)
-                    || linear.extra_prompt.read(cx).focus_handle(cx).is_focused(window)
+                    || tracker_inputs[*tracker]
+                        .extra_prompt
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
                     || script_editor.as_ref().is_some_and(|editor| {
                         editor.command.read(cx).focus_handle(cx).is_focused(window)
                     })
@@ -693,7 +875,7 @@ impl AppView {
             mode: NewWorktreeMode::Blank,
             source_ref,
             issues: IssuePickerState::Idle,
-            linear_issues: IssuePickerState::Idle,
+            tracker_issues: Default::default(),
             start_agent,
             agent_kind,
             place: self.initial_place(&repo, cx),
@@ -762,7 +944,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, false, false, None, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(
+            worktree,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            window,
+            cx,
+        );
     }
 
     /// Archive under the name the Worktree Manager gives it: the same
@@ -773,17 +967,33 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, true, false, None, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(
+            worktree,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            window,
+            cx,
+        );
     }
 
     /// Offer to delete a sibling contestant worktree from "Keep this one",
-    /// carrying any uncommitted-changes warning, recorded worktree identity,
-    /// keep context, and the remaining confirmation queue.
+    /// carrying the warning about what is lost with it, whether that tells of
+    /// uncommitted changes and of commits in a submodule (`None` if it says that
+    /// it could not be told), the recorded worktree identity, keep context, and the
+    /// remaining confirmation queue.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_delete_worktree_for_keep(
         &mut self,
         worktree: Worktree,
         dirty_warning: Option<String>,
+        uncommitted: Option<bool>,
+        submodules: Option<bool>,
         expected_identity: WorktreeIdentity,
         keep_context: KeepContext,
         keep_queue: Vec<KeepDeleteCandidate>,
@@ -797,6 +1007,8 @@ impl AppView {
             Some(expected_identity),
             Some(keep_context),
             dirty_warning,
+            uncommitted,
+            submodules,
             keep_queue,
             window,
             cx,
@@ -812,6 +1024,8 @@ impl AppView {
         expected_identity: Option<WorktreeIdentity>,
         keep_context: Option<KeepContext>,
         dirty_warning: Option<String>,
+        uncommitted: Option<bool>,
+        submodules: Option<bool>,
         keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -837,7 +1051,7 @@ impl AppView {
         };
         if !nested.is_empty() {
             let verb = if deleting { "delete" } else { "archive" };
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Cannot {verb} {} while it holds other worktrees ({}). Delete those first.",
                 worktree.name,
                 nested.join(", ")
@@ -853,12 +1067,15 @@ impl AppView {
                     vcs,
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
+                    uncommitted,
+                    submodules,
                     deleting,
                     from_keep,
                     expected_identity,
                     keep_context,
                     dirty_warning,
                     dirty_confirmed: false,
+                    script: ArchiveScript::Run,
                     keep_queue,
                 },
                 window,
@@ -872,12 +1089,15 @@ impl AppView {
                 vcs,
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
+                uncommitted,
+                submodules,
                 deleting,
                 from_keep,
                 expected_identity,
                 keep_context,
                 dirty_warning,
                 dirty_confirmed: false,
+                script: ArchiveScript::Run,
                 keep_queue,
             },
             window,
@@ -886,16 +1106,33 @@ impl AppView {
         let dialog_id = self.dialog.as_ref().expect("archive dialog was just opened").id;
 
         cx.spawn(async move |this, cx| {
-            let deletable = cx
+            let (deletable, changed, commits) = cx
                 .background_executor()
-                .spawn(async move { manager.lock().deletable_branch(&worktree_path) })
+                .spawn(async move {
+                    let (deletable, target) = {
+                        let manager = manager.lock();
+                        let target = manager.sidebar_target(&worktree_path).filter(|_| !from_keep);
+                        (manager.deletable_branch(&worktree_path), target)
+                    };
+                    let outer = target.as_ref().and_then(|it| it.has_uncommitted_changes().ok());
+                    let work = target.and_then(|it| it.submodule_work().ok());
+                    let changed = SubmoduleWork::uncommitted_with(work, outer);
+                    let commits = work.map(|it| it.commits);
+                    (deletable, changed, commits)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(DialogState { id, dialog: Dialog::Archive { branch, .. }, .. }) =
-                    &mut this.dialog
+                if let Some(DialogState {
+                    id,
+                    dialog: Dialog::Archive { branch, uncommitted, submodules, .. },
+                    ..
+                }) = &mut this.dialog
                     && *id == dialog_id
                 {
                     *branch = ArchiveBranchState::Ready(deletable);
+                    if !from_keep {
+                        (*uncommitted, *submodules) = (changed, commits);
+                    }
                     cx.notify();
                 }
             });
@@ -931,13 +1168,14 @@ impl AppView {
         let repo_path = repo.path.clone();
         let focus_target = match mode {
             NewWorktreeMode::Blank | NewWorktreeMode::Cloud => name.clone(),
-            NewWorktreeMode::Issue | NewWorktreeMode::Linear | NewWorktreeMode::Pr => {
+            NewWorktreeMode::Issue | NewWorktreeMode::Tracker(_) | NewWorktreeMode::Pr => {
                 from.source_ref.clone()
             }
         };
         let placeholder = match mode {
             NewWorktreeMode::Issue => "Issue #42, owner/repo#42, or GitHub URL",
-            NewWorktreeMode::Linear => "Linear issue TEM-9, or its URL",
+            NewWorktreeMode::Tracker(IssueTracker::Linear) => "Linear issue TEM-9, or its URL",
+            NewWorktreeMode::Tracker(IssueTracker::Ptrack) => "ptrack issue TEM-9, or its URL",
             NewWorktreeMode::Pr => "PR #142, owner/repo#142, or GitHub URL",
             NewWorktreeMode::Blank | NewWorktreeMode::Cloud => "",
         };
@@ -981,9 +1219,16 @@ impl AppView {
     }
 
     pub(super) fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
-        self.forget_dialog_placement(cx);
         if let Some(state) = &mut self.dialog {
             state.error = Some(error.into());
+        }
+        self.stop_dialog_work(cx);
+    }
+
+    /// Give the open dialog back to the user, to be submitted again.
+    pub(super) fn stop_dialog_work(&mut self, cx: &mut Context<Self>) {
+        self.forget_dialog_placement(cx);
+        if let Some(state) = &mut self.dialog {
             state.busy = false;
         }
         cx.notify();
@@ -1010,6 +1255,12 @@ impl AppView {
         ) {
             return self.submit_move_to_host(window, cx);
         }
+        if matches!(
+            &self.dialog,
+            Some(DialogState { busy: false, dialog: Dialog::ConfirmContinueWithoutOmlx(_), .. })
+        ) {
+            return self.confirm_continue_without_omlx(window, cx);
+        }
         match &self.dialog {
             Some(DialogState { busy: false, dialog: Dialog::New { from, .. }, .. })
                 if from.mode == NewWorktreeMode::Cloud =>
@@ -1029,7 +1280,7 @@ impl AppView {
                 ..
             }) => {
                 let repo = repo.clone();
-                self.open_repo_settings_linear(repo, window, cx);
+                self.open_repo_settings_tracker(repo, window, cx);
                 return;
             }
             _ => {}
@@ -1062,6 +1313,9 @@ impl AppView {
                             let repo_id = repo_id.clone();
                             cx.background_executor()
                                 .spawn(async move {
+                                    // Let go if it fails: the dialog, which lets go
+                                    // of it too, can be closed by then.
+                                    let room = HeldRoom::new(&paths, reservation);
                                     let mut manager = manager.lock();
                                     let branch = (!branch.is_empty()).then_some(branch.as_str());
                                     let created = manager.create_worktree(
@@ -1070,13 +1324,7 @@ impl AppView {
                                         branch,
                                         use_existing,
                                     )?;
-                                    if let Some(reservation) = &reservation {
-                                        tempest_core::placement::attach(
-                                            &paths,
-                                            reservation,
-                                            &created.worktree.path,
-                                        );
-                                    }
+                                    room.attach(&created.worktree.path);
                                     Ok::<_, VcsError>((created, manager.worktrees(&repo_id)))
                                 })
                                 .await
@@ -1091,7 +1339,7 @@ impl AppView {
                                 this.dialog = None;
                                 this.select_worktree(&created.worktree.path, window, cx);
                                 // The worktree exists even if its prepare script failed.
-                                this.notice = created.notice();
+                                this.notice.set_opt(created.notice());
                             }
                             Err(error) => this.fail_dialog(error.0, cx),
                         });
@@ -1120,7 +1368,7 @@ impl AppView {
                     self.close_dialog(window, cx);
                     self.check_out_pr(repo_id, slug, number, window, cx);
                 }
-                mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Linear) => {
+                mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Tracker(_)) => {
                     let typed = from.source_ref.read(cx).value().trim().to_owned();
                     if tempest_core::issue::detect_github_url_kind(&typed)
                         == Some(tempest_core::issue::DetectedUrlKind::PullRequest)
@@ -1130,34 +1378,70 @@ impl AppView {
                             cx,
                         );
                     }
-                    let linear_ref = tempest_core::issue::linear::parse_linear_target(&typed);
-                    let parsed = if mode == NewWorktreeMode::Linear {
-                        if tempest_core::issue::parse_issue_target(&typed).is_some() {
-                            return self.fail_dialog(
-                                "That looks like a GitHub issue — switch to From Issue.",
-                                cx,
-                            );
-                        }
-                        linear_ref.ok_or("Enter a Linear issue ID such as TEM-9, or its URL")
-                    } else {
-                        if linear_ref.is_some() {
-                            return self.fail_dialog(
-                                "That looks like a Linear issue — switch to From Linear.",
-                                cx,
-                            );
-                        }
-                        tempest_core::issue::parse_issue_target(&typed)
-                            .ok_or("Enter an issue number, owner/repo#n, or GitHub issue URL")
+                    let wanted = match mode {
+                        NewWorktreeMode::Tracker(tracker) => Some(tracker),
+                        _ => None,
                     };
-                    let issue_ref = match parsed {
-                        Ok(issue_ref) => issue_ref,
-                        Err(error) => return self.fail_dialog(error, cx),
+                    // An ID alone is in the tracker of the tab it is typed in.
+                    // This one has none, and which it is can take the Keychain.
+                    if wanted.is_none()
+                        && tempest_core::issue::linear::parse_identifier(&typed).is_some()
+                    {
+                        state.busy = true;
+                        state.error = None;
+                        let dialog_id = state.id;
+                        let core = self.core.read(cx);
+                        let trackers = core.trackers.clone();
+                        let settings =
+                            core.repo_settings.get(&repo.path).cloned().unwrap_or_default();
+                        cx.spawn(async move |this, cx| {
+                            let tracker = cx
+                                .background_executor()
+                                .spawn(
+                                    async move { tempest_linear::tracker_of(&trackers, &settings) },
+                                )
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.dialog.as_ref().is_none_or(|open| open.id != dialog_id) {
+                                    return;
+                                }
+                                this.fail_dialog(in_another_tab(Some(tracker)), cx);
+                                // Not what is there now, if that was changed.
+                                if let Some(DialogState {
+                                    dialog: Dialog::New { from, .. },
+                                    error,
+                                    ..
+                                }) = &mut this.dialog
+                                    && from.source_ref.read(cx).value().trim() != typed
+                                {
+                                    *error = None;
+                                }
+                            });
+                        })
+                        .detach();
+                        return cx.notify();
+                    }
+                    let bare = || wanted.unwrap_or_default();
+                    let Some(issue_ref) = tempest_core::issue::parse_any_issue_target(&typed, bare)
+                    else {
+                        let error = match wanted {
+                            Some(tracker) => {
+                                format!("Enter a {tracker} issue ID such as TEM-9, or its URL")
+                            }
+                            None => "Enter an issue number, owner/repo#n, or GitHub issue URL"
+                                .to_owned(),
+                        };
+                        return self.fail_dialog(error, cx);
                     };
+                    let found = issue_ref.source.tracker();
+                    if found != wanted {
+                        return self.fail_dialog(in_another_tab(found), cx);
+                    }
                     let Some(provider) = self.core.read(cx).issue_provider(mode) else {
                         return;
                     };
-                    let linear_client = (mode == NewWorktreeMode::Linear)
-                        .then(|| self.core.read(cx).linear.client().clone());
+                    let ticket_client =
+                        wanted.map(|tracker| self.core.read(cx).trackers[tracker].client().clone());
                     let repo_id = repo.id.clone();
                     let repo_path = repo.path.clone();
                     let start_agent = from.start_agent;
@@ -1174,37 +1458,54 @@ impl AppView {
                                         std::path::Path::new(&repo_path),
                                         &issue_ref,
                                     )?;
-                                    let (mut created, linear_cfg) = {
+                                    let images = ticket_client
+                                        .as_ref()
+                                        .filter(|_| start_agent)
+                                        .map(|client| client.download_images(&detail))
+                                        .unwrap_or_default();
+                                    let (mut created, settings) = {
                                         let mut manager = manager.lock();
                                         let created = manager
                                             .create_worktree_from_issue(
                                                 &repo_id, None, None, &detail,
                                             )
                                             .map_err(|error| error.0)?;
-                                        let linear_cfg = manager
-                                            .repo_settings(&repo_path)
-                                            .linear
-                                            .unwrap_or_default();
-                                        (created, linear_cfg)
+                                        (created, manager.repo_settings(&repo_path))
                                     };
-                                    if let Some(client) = linear_client
-                                        && detail.source
-                                            == tempest_core::issue::IssueSource::Linear
-                                        && linear_cfg.should_move_to_in_progress()
+                                    if let Some(client) = ticket_client
                                         && let Some(identifier) = detail.identifier.as_deref()
                                     {
-                                        let target = linear_cfg.effective_in_progress_status();
-                                        if let Err(error) =
-                                            client.update_issue_state_by_name(identifier, target)
+                                        let tracker = client.tracker();
+                                        let config = settings
+                                            .tracker_config(tracker)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let target = config.effective_in_progress_status();
+                                        if config.should_move_to_in_progress()
+                                            && let Err(error) = client
+                                                .on_server_of(&detail.url)
+                                                .update_issue_state_by_name(identifier, target)
                                         {
                                             created.warnings.push(format!(
-                                                "Could not move Linear issue {identifier} to \"{target}\": {error}"
+                                                "Could not move {tracker} issue {identifier} to \"{target}\": {error}"
                                             ));
                                         }
                                     }
                                     let worktrees = manager.lock().worktrees(&repo_id);
-                                    let initial_prompt = start_agent
-                                        .then(|| tempest_core::issue::issue_agent_prompt(&detail));
+                                    let images = images.save(
+                                        std::path::Path::new(&created.worktree.path),
+                                        AgentKind::ALL
+                                            .into_iter()
+                                            .find(|kind| kind.to_pane_tab_kind() == agent_kind)
+                                            .and_then(AgentKind::sees_attached_images_only),
+                                    );
+                                    created.warnings.extend(images.warning(
+                                        detail.source.display_name(),
+                                        &detail.label(),
+                                    ));
+                                    let initial_prompt = start_agent.then(|| {
+                                        tempest_core::issue::issue_agent_prompt(&detail, &images)
+                                    });
                                     Ok::<_, String>((created, worktrees, detail, initial_prompt))
                                 })
                                 .await
@@ -1214,8 +1515,13 @@ impl AppView {
                                 this.core.update(cx, |core, cx| {
                                     core.worktrees.insert(repo_id, worktrees);
                                     core.refresh_sidebar_info(cx);
-                                    core.issue_links
-                                        .insert(created.worktree.path.clone(), detail.to_linked());
+                                    if let Some(at) = created.linked_at {
+                                        core.issue_links.insert_as_of(
+                                            created.worktree.path.clone(),
+                                            detail.to_linked(),
+                                            at,
+                                        );
+                                    }
                                     if start_agent {
                                         let tab = tempest_core::pane::default_worktree_tab(Some(
                                             agent_kind,
@@ -1265,14 +1571,14 @@ impl AppView {
                                     this.dialog = None;
                                     this.select_worktree(&created.worktree.path, window, cx);
                                 }
-                                this.notice = created.notice();
+                                this.notice.set_opt(created.notice());
                                 cx.notify();
                             }
                             Err(error) => {
                                 if this.dialog.as_ref().is_some_and(|s| s.id == dialog_id) {
                                     this.fail_dialog(error, cx);
                                 } else {
-                                    this.notice = Some(error);
+                                    this.notice.set(error);
                                     cx.notify();
                                 }
                             }
@@ -1344,7 +1650,12 @@ impl AppView {
                         Ok((renamed, worktrees)) => {
                             this.core.update(cx, |core, cx| {
                                 core.worktrees.insert(renamed.repo_id.clone(), worktrees);
-                                core.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
+                                let (old, new) = (&renamed.old_path, &renamed.new_path);
+                                core.worktree_moved(old, new, cx);
+                                if let Some(at) = renamed.link_moved_at {
+                                    let issue = renamed.moved_issue_link;
+                                    core.issue_links.move_as_of(old, new, issue, at);
+                                }
                             });
                             let mut notices = Vec::new();
                             if let Some(warning) = renamed.title_error {
@@ -1354,7 +1665,7 @@ impl AppView {
                                 notices.push(warning);
                             }
                             if !notices.is_empty() {
-                                this.notice = Some(notices.join("\n"));
+                                this.notice.set(notices.join("\n"));
                             }
                             this.close_dialog(window, cx);
                         }
@@ -1369,7 +1680,8 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
-                linear,
+                tracker,
+                tracker_inputs,
                 script_editor,
                 ..
             } => {
@@ -1381,20 +1693,24 @@ impl AppView {
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
                 if !*scripts {
-                    let mut linear_cfg = settings.linear.take().unwrap_or_default();
-                    linear_cfg.team_key = Some(linear.team_key.read(cx).value().to_string());
-                    linear_cfg.label = Some(linear.label.read(cx).value().to_string());
-                    linear_cfg.available_status =
-                        Some(linear.available_status.read(cx).value().to_string());
-                    linear_cfg.in_progress_status =
-                        Some(linear.in_progress_status.read(cx).value().to_string());
-                    linear_cfg.done_status = Some(linear.done_status.read(cx).value().to_string());
-                    linear_cfg.extra_prompt =
-                        Some(linear.extra_prompt.read(cx).value().to_string());
-                    if let Err(error) = linear_cfg.validate() {
+                    settings.automatic_hosts =
+                        settings.automatic_hosts.and_then(AutomaticHosts::normalized);
+                    let chosen = *tracker;
+                    for each in IssueTracker::ALL {
+                        let config = settings.tracker_config_mut(each);
+                        *config = tracker_inputs[each].read(config.take(), cx).normalized();
+                    }
+                    // One neither picked nor set up here is not chosen.
+                    if draft.issue_tracker.is_some() || settings.tracker_config(chosen).is_some() {
+                        settings.choose_tracker(chosen);
+                    }
+                    // Pickup is off in the other one now, so nothing hidden
+                    // can be wrong.
+                    if let Some(Err(error)) =
+                        settings.tracker_config(chosen).map(LinearRepoConfig::validate)
+                    {
                         return self.fail_dialog(error, cx);
                     }
-                    settings.linear = linear_cfg.normalized();
                 }
                 // Commit an open in-place script form unless it is a completely
                 // blank new-script form.
@@ -1468,7 +1784,7 @@ impl AppView {
                             if this.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
                                 this.fail_dialog(error.to_string(), cx);
                             } else {
-                                this.notice = Some(error.to_string());
+                                this.notice.set(error.to_string());
                                 cx.notify();
                             }
                         }
@@ -1476,66 +1792,7 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::Clone { url, path, with_jj, colocate } => {
-                let url = url.read(cx).value().trim().to_owned();
-                if url.is_empty() {
-                    return self.fail_dialog("Give the repository's address", cx);
-                }
-                let typed = path.read(cx).value().trim().to_owned();
-                let local = if typed.is_empty() {
-                    format!("~/tempest/repos/{}", tempest_core::url_utils::repo_name_from_url(&url))
-                } else {
-                    typed
-                };
-                let vcs = if *with_jj { VcsType::Jj } else { VcsType::Git };
-                let colocate = *colocate;
-                state.busy = true;
-                state.error = None;
-                cx.spawn_in(window, async move |this, cx| {
-                    let cloned = cx
-                        .background_executor()
-                        .spawn(async move {
-                            // A folder that is already there (one chosen with
-                            // Browse, say) is where the clone goes into,
-                            // under the repository's own name.
-                            let name = tempest_core::url_utils::repo_name_from_url(&url);
-                            let expanded = match local.strip_prefix("~/") {
-                                Some(rest) => tempest_core::config::home_dir().join(rest),
-                                None => std::path::PathBuf::from(&local),
-                            };
-                            let local = if expanded.is_dir() {
-                                format!("{}/{name}", local.trim_end_matches('/'))
-                            } else {
-                                local
-                            };
-                            let mut manager = manager.lock();
-                            let repo = manager.clone_repo(vcs, &url, &local, colocate)?;
-                            let worktrees = manager.worktrees(&repo.id);
-                            Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees))
-                        })
-                        .await;
-                    let _ = this.update_in(cx, |this, window, cx| match cloned {
-                        Ok((repo, worktrees)) => {
-                            let first = worktrees.first().map(|worktree| worktree.path.clone());
-                            this.core.update(cx, |core, cx| {
-                                if !core.repos.iter().any(|existing| existing.id == repo.id) {
-                                    core.repos.push(repo.clone());
-                                }
-                                core.worktrees.insert(repo.id, worktrees);
-                                core.refresh_sidebar_info(cx);
-                                cx.notify();
-                            });
-                            this.close_dialog(window, cx);
-                            if let Some(path) = first {
-                                this.select_worktree(&path, window, cx);
-                            }
-                            cx.notify();
-                        }
-                        Err(error) => this.fail_dialog(error.0, cx),
-                    });
-                })
-                .detach();
-            }
+            Dialog::Clone { .. } | Dialog::CreateRepo { .. } => self.submit_clone(window, cx),
             Dialog::AddHost { target, install, .. } => {
                 let (target, install) = (target.read(cx).value().trim().to_owned(), *install);
                 self.submit_add_host(target, install, window, cx);
@@ -1585,7 +1842,7 @@ impl AppView {
                                 reused,
                             );
                             app.core.update(cx, |core, cx| {
-                                core.notice = Some(note);
+                                core.notice.set(note);
                                 cx.notify();
                             });
                             if open_in_browser {
@@ -1603,7 +1860,9 @@ impl AppView {
                 .detach();
             }
             // Taken above: it is always made on its host.
-            Dialog::NewHostWorktree { .. } | Dialog::MoveToHost(_) => {}
+            Dialog::NewHostWorktree { .. }
+            | Dialog::MoveToHost(_)
+            | Dialog::ConfirmContinueWithoutOmlx(_) => {}
             Dialog::LinkPr { worktree, url } => {
                 let url = url.read(cx).value().trim().to_owned();
                 // An address, or `owner/repo#12`; kept as the address.
@@ -1769,11 +2028,15 @@ impl AppView {
                 worktree,
                 branch,
                 delete_branch,
+                uncommitted,
+                submodules,
+                deleting,
                 from_keep,
                 expected_identity,
                 keep_context,
                 dirty_warning,
                 dirty_confirmed,
+                script,
                 ..
             } => {
                 let ArchiveBranchState::Ready(branch) = branch else {
@@ -1782,13 +2045,18 @@ impl AppView {
                     return;
                 };
                 if dirty_warning.is_some() && !*dirty_confirmed {
+                    let doing = if *deleting { "deleting" } else { "archiving" };
                     return self.fail_dialog(
-                        "Confirm discarding uncommitted changes before deleting this worktree.",
+                        format!("Confirm discarding these changes before {doing} this worktree."),
                         cx,
                     );
                 }
-                let from_keep = *from_keep;
-                let allow_dirty = !from_keep || (dirty_warning.is_some() && *dirty_confirmed);
+                let (from_keep, script, deleting) = (*from_keep, *script, *deleting);
+                // Confirmed, or said by the dialog before it was submitted.
+                let work = UnsavedWork::Discard {
+                    changes: *uncommitted != Some(false),
+                    submodules: *submodules != Some(false),
+                };
                 let expected_identity = expected_identity.clone();
                 let keep_context = keep_context.clone();
                 let worktree = worktree.clone();
@@ -1817,7 +2085,7 @@ impl AppView {
                                 cx,
                             );
                         }
-                        if !core.worktrees.values().flatten().any(|wt| wt.path == ctx.winner_path) {
+                        if !ctx.winner_is_listed(core) {
                             return self.fail_dialog(
                                 format!(
                                     "Stopped cleanup: kept worktree {} is missing or was replaced.",
@@ -1833,11 +2101,9 @@ impl AppView {
                             cx,
                         );
                     }
-                    if from_keep && core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
-                        return self.fail_dialog(
-                            "Cannot delete this worktree while it has unsaved editor changes. Save or close them first.",
-                            cx,
-                        );
+                    // Its editors go with its tabs, and cannot be given back.
+                    if core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                        return self.fail_dialog(unsaved_editors_error(deleting), cx);
                     }
                 }
                 if let Some(state) = &mut self.dialog {
@@ -1849,7 +2115,8 @@ impl AppView {
                     expected_branch,
                     Some(dialog_id),
                     from_keep,
-                    allow_dirty,
+                    work,
+                    script,
                     expected_identity,
                     keep_context,
                     window,
@@ -1870,10 +2137,11 @@ impl AppView {
     fn archive_worktree_now_checked(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
+        expected_branch: Option<BranchAt>,
         dialog_id: Option<u64>,
         from_keep: bool,
-        allow_dirty: bool,
+        work: UnsavedWork,
+        script: ArchiveScript,
         expected_identity: Option<WorktreeIdentity>,
         keep_context: Option<KeepContext>,
         _window: &mut Window,
@@ -1886,7 +2154,8 @@ impl AppView {
                 expected_branch,
                 dialog,
                 from_keep,
-                allow_dirty,
+                work,
+                script,
                 expected_identity,
                 keep_context,
                 cx,
@@ -2068,6 +2337,7 @@ impl AppView {
                 };
                 let mode_bar = div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(mode_tab("new-worktree-mode-blank", "Blank", NewWorktreeMode::Blank, cx))
@@ -2080,7 +2350,13 @@ impl AppView {
                     .child(mode_tab(
                         "new-worktree-mode-linear",
                         "From Linear",
-                        NewWorktreeMode::Linear,
+                        NewWorktreeMode::Tracker(IssueTracker::Linear),
+                        cx,
+                    ))
+                    .child(mode_tab(
+                        "new-worktree-mode-ptrack",
+                        "From ptrack",
+                        NewWorktreeMode::Tracker(IssueTracker::Ptrack),
                         cx,
                     ))
                     .child(mode_tab("new-worktree-mode-pr", "From PR", NewWorktreeMode::Pr, cx))
@@ -2151,10 +2427,14 @@ impl AppView {
                             "Create",
                         )
                     }
-                    mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Linear) => {
-                        let linear = mode == NewWorktreeMode::Linear;
+                    NewWorktreeMode::Issue | NewWorktreeMode::Tracker(_) => {
+                        let tracker = match from.mode {
+                            NewWorktreeMode::Tracker(tracker) => Some(tracker),
+                            _ => None,
+                        };
                         let query = from.source_ref.read(cx).value().to_string();
-                        let picker_state = if linear { &from.linear_issues } else { &from.issues };
+                        let picker_state =
+                            tracker.map_or(&from.issues, |tracker| &from.tracker_issues[tracker]);
                         let picker: AnyElement = match picker_state {
                             IssuePickerState::Idle | IssuePickerState::Loading => div()
                                 .text_size(px(11.))
@@ -2172,25 +2452,25 @@ impl AppView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child(if linear {
-                                            "No open Linear issues assigned to or created by you."
-                                        } else {
-                                            "No open issues assigned to or created by you."
+                                        .child(match tracker {
+                                            Some(tracker) => format!(
+                                                "No open {tracker} issues assigned to or created by you."
+                                            ),
+                                            None => "No open issues assigned to or created by you."
+                                                .to_owned(),
                                         })
                                         .into_any_element()
                                 } else if matches.is_empty() {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child(if linear {
+                                        .child(if tracker.is_some() {
                                             "No matching open issues (you can still enter any ID or URL)."
                                         } else {
                                             "No matching open issues (you can still enter any number or URL)."
                                         })
                                         .into_any_element()
                                 } else {
-                                    let selected = tempest_core::issue::parse_any_issue_target(&query)
-                                        .map(|r| r.label());
                                     let mut list = div()
                                         .id("new-worktree-issue-picker")
                                         .debug_selector(|| "new-worktree-issue-picker".to_owned())
@@ -2211,9 +2491,10 @@ impl AppView {
                                             "issue-picker-row-{}",
                                             issue.identifier.clone().unwrap_or_else(|| issue.number.to_string())
                                         );
-                                        let is_selected = selected.as_deref() == Some(label.as_str());
+                                        let value = issue.target();
+                                        let is_selected =
+                                            issue.is_target(&query, tracker.unwrap_or_default());
                                         let source_ref = from.source_ref.clone();
-                                        let value = label.clone();
                                         list = list.child(
                                             div()
                                                 .id(SharedString::from(row_id.clone()))
@@ -2258,6 +2539,7 @@ impl AppView {
                             (tempest_core::types::PaneTabKind::Codex, "Codex"),
                             (tempest_core::types::PaneTabKind::Pi, "Pi"),
                             (tempest_core::types::PaneTabKind::Antigravity, "Antigravity"),
+                            (tempest_core::types::PaneTabKind::Vibe, "Mistral Vibe"),
                         ];
                         let agent_row = from.start_agent.then(|| {
                             let mut row = div().flex().items_center().gap_1p5();
@@ -2294,10 +2576,14 @@ impl AppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(label(if linear {
-                                    "Linear issue (ID such as TEM-9, or URL)"
-                                } else {
-                                    "GitHub issue (number, owner/repo#n, or URL)"
+                                .child(label(match tracker {
+                                    Some(IssueTracker::Linear) => {
+                                        "Linear issue (ID such as TEM-9, or URL)"
+                                    }
+                                    Some(IssueTracker::Ptrack) => {
+                                        "ptrack issue (ID such as TEM-9, or URL)"
+                                    }
+                                    None => "GitHub issue (number, owner/repo#n, or URL)",
                                 }))
                                 .child(
                                     div()
@@ -2443,11 +2729,45 @@ impl AppView {
                 vcs,
                 branch,
                 delete_branch,
+                uncommitted,
+                submodules,
                 deleting,
+                from_keep,
                 dirty_warning,
                 dirty_confirmed,
                 ..
             } => {
+                let (verb, confirm, action) = match *deleting {
+                    true => ("Delete", "Delete", "delete"),
+                    false => ("Archive", "Archive", "archive"),
+                };
+                // What was found when it opened. What turned up since has to
+                // be confirmed (`dirty_warning`).
+                let looked = matches!(branch, ArchiveBranchState::Ready(_)) && !*from_keep;
+                let looked = looked && dirty_warning.is_none();
+                let commits = match submodules {
+                    _ if !looked => None,
+                    Some(false) => None,
+                    Some(true) => Some(
+                        "A submodule or other repository in it has commits or stashes that are on no remote branch, which will be deleted.",
+                    ),
+                    None => Some(
+                        "Whether a submodule or other repository in it has commits or stashes that are on no remote branch could not be told. Any will be deleted.",
+                    ),
+                };
+                let changes = match uncommitted {
+                    _ if !looked => None,
+                    Some(false) => None,
+                    Some(true) => Some("It has uncommitted changes, which will be deleted."),
+                    None => Some(
+                        "Whether it has uncommitted changes could not be told. Any will be deleted.",
+                    ),
+                };
+                let lost = [("archive-uncommitted", changes), ("archive-submodules", commits)];
+                let lost = lost.into_iter().filter_map(|(name, lost)| {
+                    let line = div().debug_selector(|| name.to_owned()).text_size(px(12.));
+                    Some(line.text_color(theme::yellow()).child(lost?))
+                });
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
                         div()
@@ -2458,8 +2778,8 @@ impl AppView {
                     ),
                     ArchiveBranchState::Ready(Some(branch)) => {
                         let text = match vcs {
-                            VcsType::Git => format!("Also delete the branch {branch}"),
-                            VcsType::Jj => format!("Also forget the bookmark {branch}"),
+                            VcsType::Git => format!("Also delete the branch {}", branch.name),
+                            VcsType::Jj => format!("Also forget the bookmark {}", branch.name),
                         };
                         Some(
                             Checkbox::new("archive-delete-branch")
@@ -2505,7 +2825,7 @@ impl AppView {
                                 .small()
                                 .checked(*dirty_confirmed)
                                 .disabled(state.busy)
-                                .label("Discard uncommitted changes and delete this worktree")
+                                .label(format!("Discard these changes and {action} this worktree"))
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         dialog: Dialog::Archive { dirty_confirmed, .. },
@@ -2528,14 +2848,13 @@ impl AppView {
                     .flex_col()
                     .gap_3()
                     .child(div().text_size(px(13.)).text_color(theme::subtext()).child(format!(
-                        "This removes the worktree and its directory, including uncommitted changes:\n{}",
+                        "This removes the worktree and its directory:\n{}",
                         worktree.path
                     )))
+                    .children(lost)
                     .children(dirty_block)
                     .children(branch_row)
                     .into_any_element();
-                let (verb, confirm) =
-                    if *deleting { ("Delete", "Delete") } else { ("Archive", "Archive") };
                 (format!("{verb} {}?", worktree.label()).into(), body, confirm)
             }
             Dialog::RepoSettings {
@@ -2544,7 +2863,8 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
-                linear,
+                tracker,
+                tracker_inputs,
                 script_editor,
                 scroll,
                 declared,
@@ -3175,16 +3495,17 @@ impl AppView {
                 }
                 let global_include_off =
                     self.core.read(cx).config.worktree_include_disabled == Some(true);
-                let linear_section = (!*scripts).then(|| {
-                    let linear_cfg = draft.linear.clone().unwrap_or_default();
-                    let (teams_result, teams_loading, has_global_linear_instructions) = {
+                let tracker = *tracker;
+                let tracker_section = (!*scripts).then(|| {
+                    let config = draft.tracker_config(tracker).cloned().unwrap_or_default();
+                    let inputs = &tracker_inputs[tracker];
+                    let (teams_result, teams_loading, has_global_instructions) = {
                         let core = self.core.read(cx);
                         (
-                            core.linear_auto.teams.clone(),
-                            core.linear_auto.teams_loading,
+                            core.linear_auto.teams[tracker].clone(),
+                            core.linear_auto.teams_loading[tracker],
                             core.config
-                                .linear_auto_pickup_instructions
-                                .as_deref()
+                                .auto_pickup_instructions(tracker)
                                 .and_then(tempest_core::issue::sanitize_instructions)
                                 .is_some(),
                         )
@@ -3195,7 +3516,7 @@ impl AppView {
                             Some(Err(err)) => (Vec::new(), Some(err.clone())),
                             None => (Vec::new(), None),
                         };
-                    let selected_team = linear.team_key.read(cx).value().trim().to_ascii_uppercase();
+                    let selected_team = inputs.team_key.read(cx).value().trim().to_ascii_uppercase();
                     let state_names: Vec<String> = if let Some(team) =
                         teams.iter().find(|t| t.key.eq_ignore_ascii_case(&selected_team))
                     {
@@ -3247,7 +3568,7 @@ impl AppView {
 
                     let mut team_chips = div().flex().flex_wrap().gap_1();
                     if !teams.is_empty() {
-                        let target = linear.team_key.clone();
+                        let target = inputs.team_key.clone();
                         team_chips = team_chips.child(
                             Button::new("repo-linear-team-any")
                                 .outline()
@@ -3264,7 +3585,7 @@ impl AppView {
                         );
                         for team in &teams {
                             let active = selected_team.eq_ignore_ascii_case(&team.key);
-                            let target = linear.team_key.clone();
+                            let target = inputs.team_key.clone();
                             let key = team.key.clone();
                             team_chips = team_chips.child(
                                 Button::new(SharedString::from(format!(
@@ -3286,16 +3607,34 @@ impl AppView {
                         }
                     }
 
-                    let move_in_progress = linear_cfg.should_move_to_in_progress();
-                    let move_done = linear_cfg.should_move_to_done();
-                    let auto_pickup = linear_cfg.is_auto_pickup_enabled();
-                    let request_pr = linear_cfg.should_request_pr();
-                    let max_concurrent = linear_cfg.effective_max_concurrent();
-                    let scope = linear_cfg.effective_scope();
-                    let selected_agent = linear_cfg.agent;
-                    let avail_val = linear.available_status.read(cx).value().to_string();
-                    let in_prog_val = linear.in_progress_status.read(cx).value().to_string();
-                    let done_val = linear.done_status.read(cx).value().to_string();
+                    let move_in_progress = config.should_move_to_in_progress();
+                    let move_done = config.should_move_to_done();
+                    let auto_pickup = config.is_auto_pickup_enabled();
+                    let request_pr = config.should_request_pr();
+                    let max_concurrent = config.effective_max_concurrent();
+                    let scope = config.effective_scope();
+                    let selected_agent = config.agent;
+                    let avail_val = inputs.available_status.read(cx).value().to_string();
+                    let in_prog_val = inputs.in_progress_status.read(cx).value().to_string();
+                    let done_val = inputs.done_status.read(cx).value().to_string();
+
+                    let mut tracker_row = div().flex().gap_1();
+                    for choice in IssueTracker::ALL {
+                        let id = format!("repo-tracker-{}", choice.key());
+                        let selector = id.clone();
+                        tracker_row = tracker_row.child(
+                            Button::new(SharedString::from(id))
+                                .debug_selector(move || selector.clone())
+                                .outline()
+                                .xsmall()
+                                .when(choice == tracker, |btn| btn.primary())
+                                .disabled(busy)
+                                .label(choice.name())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_repo_tracker(choice, cx);
+                                })),
+                        );
+                    }
 
                     let mut section = div()
                         .mt_2()
@@ -3310,17 +3649,25 @@ impl AppView {
                                 .text_size(px(12.))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
-                                .child("Linear"),
+                                .child("Issue tracker"),
+                        )
+                        .child(tracker_row)
+                        .child(
+                            div().text_size(px(11.)).text_color(theme::overlay()).child(
+                                "Automatic pickup takes this repository's tickets from here only, and an ID alone, such as TEM-9, means one here. Each tracker keeps its own settings below.",
+                            ),
                         )
                         .child(label("Team key (optional, e.g. TEM)"))
-                        .child(field(&linear.team_key))
+                        .child(field(&inputs.team_key))
                         .when(!teams.is_empty(), |s| s.child(team_chips))
                         .when(teams_loading && teams.is_empty(), |s| {
                             s.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme::overlay())
-                                    .child("Loading teams and workflow statuses from Linear…"),
+                                    .child(format!(
+                                        "Loading teams and workflow statuses from {tracker}…"
+                                    )),
                             )
                         })
                         .children(teams_error.map(|err| {
@@ -3338,7 +3685,7 @@ impl AppView {
                                         .child(if not_connected {
                                             err
                                         } else {
-                                            format!("Could not load Linear teams: {err}")
+                                            format!("Could not load {tracker} teams: {err}")
                                         }),
                                 )
                                 .when(!not_connected, |row| {
@@ -3348,9 +3695,9 @@ impl AppView {
                                             .xsmall()
                                             .disabled(busy || teams_loading)
                                             .label("Retry")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.core.update(cx, |core, cx| {
-                                                    core.load_linear_teams(cx);
+                                                    core.load_tracker_teams(tracker, cx);
                                                 });
                                             })),
                                     )
@@ -3363,7 +3710,7 @@ impl AppView {
                                 .checked(move_in_progress)
                                 .disabled(busy)
                                 .label("Move ticket to In Progress status when a worktree is created")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         busy: false,
                                         dialog: Dialog::RepoSettings { draft, .. },
@@ -3371,8 +3718,7 @@ impl AppView {
                                     }) = &mut this.dialog
                                     {
                                         draft
-                                            .linear
-                                            .get_or_insert_with(Default::default)
+                                            .edit_tracker_config(tracker)
                                             .move_to_in_progress = Some(*checked);
                                         cx.notify();
                                     }
@@ -3381,7 +3727,7 @@ impl AppView {
                         .when(move_in_progress, |s| {
                             let chips = state_chips(
                                 "repo-linear-in-progress-chip",
-                                linear.in_progress_status.clone(),
+                                inputs.in_progress_status.clone(),
                                 in_prog_val,
                                 &state_names,
                                 cx,
@@ -3393,7 +3739,7 @@ impl AppView {
                                     .flex_col()
                                     .gap_1()
                                     .child(label("In Progress status"))
-                                    .child(field(&linear.in_progress_status))
+                                    .child(field(&inputs.in_progress_status))
                                     .children(chips),
                             )
                         })
@@ -3404,7 +3750,7 @@ impl AppView {
                                 .checked(move_done)
                                 .disabled(busy)
                                 .label("Move ticket to Done status when a worktree is archived")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         busy: false,
                                         dialog: Dialog::RepoSettings { draft, .. },
@@ -3412,8 +3758,7 @@ impl AppView {
                                     }) = &mut this.dialog
                                     {
                                         draft
-                                            .linear
-                                            .get_or_insert_with(Default::default)
+                                            .edit_tracker_config(tracker)
                                             .move_to_done = Some(*checked);
                                         cx.notify();
                                     }
@@ -3422,7 +3767,7 @@ impl AppView {
                         .when(move_done, |s| {
                             let chips = state_chips(
                                 "repo-linear-done-chip",
-                                linear.done_status.clone(),
+                                inputs.done_status.clone(),
                                 done_val,
                                 &state_names,
                                 cx,
@@ -3434,7 +3779,7 @@ impl AppView {
                                     .flex_col()
                                     .gap_1()
                                     .child(label("Done status"))
-                                    .child(field(&linear.done_status))
+                                    .child(field(&inputs.done_status))
                                     .children(chips),
                             )
                         })
@@ -3444,8 +3789,8 @@ impl AppView {
                                 .small()
                                 .checked(auto_pickup)
                                 .disabled(busy)
-                                .label("Automatically pick up available Linear tickets")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                .label(format!("Automatically pick up available {tracker} tickets"))
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     let previously_configured = match &this.dialog {
                                         Some(DialogState {
                                             busy: false,
@@ -3456,7 +3801,7 @@ impl AppView {
                                             .read(cx)
                                             .repo_settings
                                             .get(&repo.path)
-                                            .and_then(|s| s.linear.as_ref())
+                                            .and_then(|s| s.tracker_config(tracker))
                                             .is_some_and(LinearRepoConfig::is_auto_pickup_configured),
                                         _ => return,
                                     };
@@ -3466,13 +3811,12 @@ impl AppView {
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        let linear =
-                                            draft.linear.get_or_insert_with(Default::default);
+                                        let config = draft.edit_tracker_config(tracker);
                                         if *checked {
-                                            linear.auto_pickup = Some(true);
+                                            config.auto_pickup = Some(true);
                                             scroll.scroll_to_bottom();
                                         } else {
-                                            linear.auto_pickup =
+                                            config.auto_pickup =
                                                 if previously_configured { Some(false) } else { None };
                                         }
                                         cx.notify();
@@ -3483,7 +3827,7 @@ impl AppView {
                     if auto_pickup {
                         let avail_chips = state_chips(
                             "repo-linear-available-chip",
-                            linear.available_status.clone(),
+                            inputs.available_status.clone(),
                             avail_val,
                             &state_names,
                             cx,
@@ -3508,20 +3852,20 @@ impl AppView {
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        draft.linear.get_or_insert_with(Default::default).scope =
-                                            Some(option);
+                                        draft.edit_tracker_config(tracker).scope = Some(option);
                                         cx.notify();
                                     }
                                 })),
                             );
                         }
 
-                        let agent_choices: [(Option<AgentKind>, &'static str); 5] = [
+                        let agent_choices: [(Option<AgentKind>, &'static str); 6] = [
                             (None, "Default"),
                             (Some(AgentKind::Claude), "Claude"),
                             (Some(AgentKind::Codex), "Codex"),
                             (Some(AgentKind::Pi), "Pi"),
                             (Some(AgentKind::Antigravity), "Antigravity"),
+                            (Some(AgentKind::Vibe), "Mistral Vibe"),
                         ];
                         let mut agent_row = div().flex().flex_wrap().gap_1();
                         for (choice, text) in agent_choices {
@@ -3542,8 +3886,7 @@ impl AppView {
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        draft.linear.get_or_insert_with(Default::default).agent =
-                                            choice;
+                                        draft.edit_tracker_config(tracker).agent = choice;
                                         cx.notify();
                                     }
                                 })),
@@ -3557,7 +3900,7 @@ impl AppView {
                                 .flex_col()
                                 .gap_2()
                                 .child(label("Available status (only tickets in this status are picked up)"))
-                                .child(field(&linear.available_status))
+                                .child(field(&inputs.available_status))
                                 .children(avail_chips)
                                 .child(
                                     div()
@@ -3580,7 +3923,7 @@ impl AppView {
                                                         .xsmall()
                                                         .disabled(busy || max_concurrent <= 1)
                                                         .label("-")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             if let Some(DialogState {
                                                                 busy: false,
                                                                 dialog:
@@ -3590,11 +3933,8 @@ impl AppView {
                                                                 ..
                                                             }) = &mut this.dialog
                                                             {
-                                                                let cfg = draft
-                                                                    .linear
-                                                                    .get_or_insert_with(
-                                                                        Default::default,
-                                                                    );
+                                                                let cfg =
+                                                                    draft.edit_tracker_config(tracker);
                                                                 let cur =
                                                                     cfg.effective_max_concurrent();
                                                                 cfg.max_concurrent =
@@ -3623,7 +3963,7 @@ impl AppView {
                                                                     >= LinearRepoConfig::MAX_CONCURRENT_CAP,
                                                         )
                                                         .label("+")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             if let Some(DialogState {
                                                                 busy: false,
                                                                 dialog:
@@ -3633,11 +3973,8 @@ impl AppView {
                                                                 ..
                                                             }) = &mut this.dialog
                                                             {
-                                                                let cfg = draft
-                                                                    .linear
-                                                                    .get_or_insert_with(
-                                                                        Default::default,
-                                                                    );
+                                                                let cfg =
+                                                                    draft.edit_tracker_config(tracker);
                                                                 let cur =
                                                                     cfg.effective_max_concurrent();
                                                                 cfg.max_concurrent = Some(
@@ -3654,7 +3991,7 @@ impl AppView {
                                 .child(label("Which tickets to pick up"))
                                 .child(scope_row)
                                 .child(label("Required label (optional)"))
-                                .child(field(&linear.label))
+                                .child(field(&inputs.label))
                                 .child(label("Agent"))
                                 .child(agent_row)
                                 .child(
@@ -3664,7 +4001,7 @@ impl AppView {
                                         .checked(request_pr)
                                         .disabled(busy)
                                         .label("Ask the agent to open a pull request when done")
-                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                             if let Some(DialogState {
                                                 busy: false,
                                                 dialog: Dialog::RepoSettings { draft, .. },
@@ -3672,8 +4009,7 @@ impl AppView {
                                             }) = &mut this.dialog
                                             {
                                                 draft
-                                                    .linear
-                                                    .get_or_insert_with(Default::default)
+                                                    .edit_tracker_config(tracker)
                                                     .request_pr = Some(*checked);
                                                 cx.notify();
                                             }
@@ -3684,21 +4020,25 @@ impl AppView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child(if has_global_linear_instructions {
-                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository, after your global instructions from Settings → Linear."
+                                        .child(if has_global_instructions {
+                                            format!(
+                                                "Appended to the initial agent prompt for tickets picked up automatically in this repository, after your global instructions from Settings → {tracker}."
+                                            )
                                         } else {
-                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository."
+                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository.".to_owned()
                                         }),
                                 )
                                 .child(
-                                    area(&linear.extra_prompt, 96.)
+                                    area(&inputs.extra_prompt, 96.)
                                         .debug_selector(|| "repo-linear-extra-prompt".to_owned()),
                                 )
                                 .when(!move_in_progress, |s| {
                                     let warning = if !move_done {
-                                        "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again."
+                                        "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again.".to_owned()
                                     } else {
-                                        "Moving to In Progress is disabled: Linear will not prevent another machine from picking up the same ticket."
+                                        format!(
+                                            "Moving to In Progress is disabled: {tracker} will not prevent another machine from picking up the same ticket."
+                                        )
                                     };
                                     s.child(
                                         div()
@@ -3711,6 +4051,9 @@ impl AppView {
                     }
                     section
                 });
+                let automatic_hosts = (!*scripts)
+                    .then(|| self.render_automatic_hosts(repo, draft, busy, cx))
+                    .flatten();
                 let body = body
                     .when(!*scripts, |body| {
                         body.child(label("Worktree setup"))
@@ -3740,6 +4083,7 @@ impl AppView {
                                     ),
                                 )
                             })
+                            .children(automatic_hosts)
                             .child(label("Language servers"))
                             .child(toggle(
                                 "repo-lsp",
@@ -3748,7 +4092,7 @@ impl AppView {
                                 cx,
                                 |settings, on| settings.disable_lsp = Some(!on),
                             ))
-                            .children(linear_section)
+                            .children(tracker_section)
                     })
                     .into_any_element();
                 let scrollable = div()
@@ -3768,70 +4112,13 @@ impl AppView {
                 };
                 (title.into(), scrollable, "Save")
             }
-            Dialog::Clone { url, path, with_jj, colocate } => {
-                let toggle = |id: &'static str,
-                              text: &'static str,
-                              on: bool,
-                              cx: &mut Context<Self>,
-                              flip: fn(&mut Dialog)| {
-                    div()
-                        .id(id)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(state) = &mut this.dialog {
-                                flip(&mut state.dialog);
-                                cx.notify();
-                            }
-                        }))
-                        .child(crate::vcs_view::check_box(on))
-                        .child(text)
-                };
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label("Address"))
-                    .child(field(url))
-                    .child(label("Where to put it (empty: ~/tempest/repos/<its name>)"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child(field(path)))
-                            .child(crate::vcs_view::button("clone-browse", "Browse…").on_click(
-                                cx.listener({
-                                    let path = path.clone();
-                                    move |this, _, window, cx| {
-                                        this.browse_for_folder(path.clone(), window, cx)
-                                    }
-                                }),
-                            )),
-                    )
-                    .child(toggle("clone-with-jj", "Clone with Jujutsu", *with_jj, cx, |dialog| {
-                        if let Dialog::Clone { with_jj, .. } = dialog {
-                            *with_jj = !*with_jj;
-                        }
-                    }))
-                    .when(*with_jj, |body| {
-                        body.child(toggle(
-                            "clone-colocate",
-                            "Keep a .git beside it (colocate)",
-                            *colocate,
-                            cx,
-                            |dialog| {
-                                if let Dialog::Clone { colocate, .. } = dialog {
-                                    *colocate = !*colocate;
-                                }
-                            },
-                        ))
-                    })
-                    .into_any_element();
-                ("Add Remote Repository".into(), body, "Clone")
+            Dialog::Clone { url, repos, to } => {
+                let body = self.render_clone_repo(url, repos, to, state.busy, cx);
+                ("Clone Repository".into(), body, "Clone")
+            }
+            Dialog::CreateRepo { name, private, to } => {
+                let body = self.render_create_repo(name, *private, to, state.busy, cx);
+                ("New GitHub Repository".into(), body, "Create and Clone")
             }
             Dialog::AddHost { target, aliases, install } => {
                 let mut chips = div().flex().flex_wrap().gap_1();
@@ -3935,6 +4222,9 @@ impl AppView {
             }
             Dialog::MoveToHost(move_state) => {
                 self.render_move_to_host_dialog(move_state, state.busy, cx)
+            }
+            Dialog::ConfirmContinueWithoutOmlx(fallback) => {
+                self.render_confirm_continue_without_omlx_dialog(fallback)
             }
             Dialog::LinkPr { url, .. } => {
                 let body = div()
@@ -4357,7 +4647,7 @@ impl AppView {
                             .text_size(px(12.))
                             .text_color(theme::text())
                             .child(format!(
-                                "Automatic pickup of Linear tickets is not configured for {} yet.",
+                                "Automatic pickup of tickets is not configured for {} yet.",
                                 repo.name
                             )),
                     )
@@ -4366,11 +4656,11 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(
-                                "Enable it in Repository Settings to choose your Linear team, workflow statuses, concurrency limit, and agent.",
+                                "Enable it in Repository Settings to choose the tracker they are in (Linear or ptrack), your team, workflow statuses, concurrency limit, and agent.",
                             ),
                     )
                     .into_any_element();
-                ("Automatic Linear Ticket Pickup".into(), body, "Open Repository Settings")
+                ("Automatic Ticket Pickup".into(), body, "Open Repository Settings")
             }
         };
 
@@ -4378,10 +4668,18 @@ impl AppView {
             state.dialog,
             Dialog::RepoSettings { .. } | Dialog::FanOut { .. } | Dialog::MoveToHost(_)
         );
+        // These scroll in a window too short for them.
+        let shrinks = matches!(state.dialog, Dialog::Clone { .. } | Dialog::CreateRepo { .. });
         let card = div()
             .track_focus(&state.focus)
-            .w(if is_tall { px(580.) } else { px(440.) })
+            .w(match &state.dialog {
+                _ if is_tall => px(580.),
+                // Room for its row of tabs, or for a repository's description.
+                Dialog::New { .. } | Dialog::Clone { .. } => px(490.),
+                _ => px(440.),
+            })
             .when(is_tall, |card| card.max_h_full())
+            .when(shrinks, |card| card.min_h_0())
             .p_4()
             .flex()
             .flex_col()
@@ -4477,8 +4775,16 @@ impl AppView {
                 .flex()
                 .items_start()
                 .justify_center()
-                .when(is_tall, |backdrop| backdrop.py_6())
-                .when(!is_tall, |backdrop| backdrop.pt(px(120.)))
+                .when(is_tall || shrinks, |backdrop| backdrop.py_6())
+                .when(!is_tall && !shrinks, |backdrop| backdrop.pt(px(120.)))
+                .when(shrinks, |backdrop| {
+                    // As far down as the others, while there is the room.
+                    backdrop
+                        .flex_col()
+                        .items_center()
+                        .justify_start()
+                        .child(div().h(px(96.)).flex_shrink(1000.))
+                })
                 .bg(gpui_kit::black().opacity(0.4))
                 .occlude()
                 .on_mouse_down(
@@ -4506,14 +4812,13 @@ impl AppView {
         };
         let (new_in, refresh, remove) = (repo.id.clone(), repo.id.clone(), repo.clone());
         let managed = repo.clone();
-        let (linear_auto_on, linear_paused) = {
+        // The tracker automatic pickup is on for, and whether it is paused.
+        let pickup = {
             let core = self.core.read(cx);
-            let on = core
-                .repo_settings
+            core.repo_settings
                 .get(&repo.path)
-                .and_then(|s| s.linear.as_ref())
-                .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
-            (on, core.linear_auto.paused)
+                .and_then(RepoSettings::auto_pickup)
+                .map(|(tracker, _)| (tracker, core.auto_pickup_paused(tracker)))
         };
         let list = div()
             .min_w(px(180.))
@@ -4534,28 +4839,30 @@ impl AppView {
                     this.open_new_worktree(&new_in, window, cx);
                 },
             )))
-            .when(linear_auto_on && !linear_paused, |menu| {
-                let repo_path = repo.path.clone();
-                menu.child(item("repo-check-linear", "Check for Linear Tickets", false).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.repo_menu = None;
-                        this.core.update(cx, |core, cx| {
-                            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
-                        });
-                    }),
-                ))
-            })
-            .when(linear_auto_on && linear_paused, |menu| {
-                menu.child(
-                    div()
-                        .id("repo-check-linear-paused")
+            .children(pickup.map(|(tracker, paused)| {
+                if paused {
+                    return div()
+                        .id("repo-check-tickets-paused")
                         .px_3()
                         .py_1p5()
                         .text_size(px(12.))
                         .text_color(theme::overlay())
-                        .child("Check for Linear Tickets (paused)"),
-                )
-            })
+                        .child(format!("Check for {tracker} Tickets (paused)"));
+                }
+                let repo_path = repo.path.clone();
+                let label = match tracker {
+                    IssueTracker::Linear => "Check for Linear Tickets",
+                    IssueTracker::Ptrack => "Check for ptrack Tickets",
+                };
+                item("repo-check-tickets", label, false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.repo_menu = None;
+                        this.core.update(cx, |core, cx| {
+                            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                        });
+                    },
+                ))
+            }))
             .child(item("repo-settings", "Repository Settings…", false).on_click(cx.listener({
                 let repo = repo.clone();
                 move |this, _, window, cx| {
@@ -4610,14 +4917,71 @@ impl AppView {
         self.open_repo_dialog(repo, false, false, window, cx);
     }
 
-    /// Open a repository's settings scrolled directly to its Linear section.
-    pub(super) fn open_repo_settings_linear(
+    /// Open a repository's settings scrolled directly to its issue tracker.
+    pub(super) fn open_repo_settings_tracker(
         &mut self,
         repo: SourceRepo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.open_repo_dialog(repo, false, true, window, cx);
+    }
+
+    /// Show another tracker's settings in Repository Settings, and use it from
+    /// when they are saved.
+    fn choose_repo_tracker(&mut self, choice: IssueTracker, cx: &mut Context<Self>) {
+        if let Some(DialogState {
+            busy: false,
+            error,
+            dialog: Dialog::RepoSettings { draft, tracker, .. },
+            ..
+        }) = &mut self.dialog
+        {
+            *tracker = choice;
+            draft.issue_tracker = Some(choice);
+            *error = None;
+            self.core.update(cx, |core, cx| core.load_tracker_teams(choice, cx));
+            cx.notify();
+        }
+    }
+
+    /// Show the settings of the only tracker connected, in a repository that
+    /// has not chosen one, unless one is picked or filled in first. The
+    /// sign-ins are in the Keychain, so they are not read on this thread.
+    fn suggest_repo_tracker(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog_id) = self.dialog.as_ref().map(|state| state.id) else {
+            return;
+        };
+        let trackers = self.core.read(cx).trackers.clone();
+        cx.spawn(async move |this, cx| {
+            let suggested = cx
+                .background_executor()
+                .spawn(
+                    async move { tempest_linear::tracker_of(&trackers, &RepoSettings::default()) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState {
+                    id,
+                    busy: false,
+                    dialog: Dialog::RepoSettings { draft, tracker, tracker_inputs, .. },
+                    ..
+                }) = &mut this.dialog
+                    && *id == dialog_id
+                    && *tracker != suggested
+                    && draft.issue_tracker.is_none()
+                    && tracker_inputs[*tracker]
+                        .read(draft.tracker_config(*tracker).cloned(), cx)
+                        .normalized()
+                        .is_none()
+                {
+                    *tracker = suggested;
+                    this.core.update(cx, |core, cx| core.load_tracker_teams(suggested, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Run → Manage Scripts…: which scripts Run Script offers, and the
@@ -4635,7 +4999,7 @@ impl AppView {
         &mut self,
         repo: SourceRepo,
         scripts: bool,
-        scroll_to_linear: bool,
+        scroll_to_tracker: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4665,47 +5029,52 @@ impl AppView {
                 state
             })
         };
-        let linear_cfg = draft.linear.as_ref();
-        let linear = Box::new(LinearRepoInputs {
+        let mut inputs = |config: Option<&LinearRepoConfig>| LinearRepoInputs {
             team_key: input(
-                linear_cfg.and_then(|l| l.team_key.as_deref()),
+                config.and_then(|l| l.team_key.as_deref()),
                 "e.g. TEM (any team)",
                 window,
                 cx,
             ),
             label: input(
-                linear_cfg.and_then(|l| l.label.as_deref()),
+                config.and_then(|l| l.label.as_deref()),
                 "e.g. agent (optional)",
                 window,
                 cx,
             ),
             available_status: input(
-                linear_cfg.and_then(|l| l.available_status.as_deref()),
+                config.and_then(|l| l.available_status.as_deref()),
                 LinearRepoConfig::DEFAULT_AVAILABLE_STATUS,
                 window,
                 cx,
             ),
             in_progress_status: input(
-                linear_cfg.and_then(|l| l.in_progress_status.as_deref()),
+                config.and_then(|l| l.in_progress_status.as_deref()),
                 LinearRepoConfig::DEFAULT_IN_PROGRESS_STATUS,
                 window,
                 cx,
             ),
             done_status: input(
-                linear_cfg.and_then(|l| l.done_status.as_deref()),
+                config.and_then(|l| l.done_status.as_deref()),
                 LinearRepoConfig::DEFAULT_DONE_STATUS,
                 window,
                 cx,
             ),
             extra_prompt: area(
-                linear_cfg.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
+                config.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
                 "e.g. Run cargo test before committing, or follow repository guidelines.",
                 window,
                 cx,
             ),
+        };
+        let chosen = draft.chosen_tracker().is_some();
+        let tracker = draft.tracker();
+        let tracker_inputs = Box::new(PerTracker {
+            linear: inputs(draft.linear.as_ref()),
+            ptrack: inputs(draft.ptrack.as_ref()),
         });
         let scroll = gpui_kit::ScrollHandle::new();
-        if scroll_to_linear && !scripts {
+        if scroll_to_tracker && !scripts {
             scroll.scroll_to_bottom();
         }
         self.open_dialog(
@@ -4715,7 +5084,8 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
-                linear,
+                tracker,
+                tracker_inputs,
                 script_editor: None,
                 scroll,
                 declared: Vec::new(),
@@ -4724,7 +5094,10 @@ impl AppView {
             cx,
         );
         if !scripts {
-            self.core.update(cx, |core, cx| core.load_linear_teams(cx));
+            self.core.update(cx, |core, cx| core.load_tracker_teams(tracker, cx));
+            if !chosen {
+                self.suggest_repo_tracker(cx);
+            }
             return;
         }
         // What the build files declare, so that single scripts can be
@@ -5547,7 +5920,7 @@ impl AppView {
             (std::path::PathBuf::from(&kept), worktree)
         } else {
             let Some(worktree) = worktree else {
-                self.notice = Some("No worktree available for this repository".to_owned());
+                self.notice.set("No worktree available for this repository".to_owned());
                 cx.notify();
                 return;
             };
@@ -5577,7 +5950,7 @@ impl AppView {
                     this.open_file(&file.to_string_lossy(), None, None, window, cx);
                 }
                 Err(error) => {
-                    this.notice = Some(format!("Could not make {}: {error}", file.display()));
+                    this.notice.set(format!("Could not make {}: {error}", file.display()));
                     cx.notify();
                 }
             });
@@ -5585,17 +5958,8 @@ impl AppView {
         .detach();
     }
 
-    /// Ask for a repository to clone.
-    pub(super) fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://github.com/owner/repository.git")
-        });
-        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
-        self.open_dialog(Dialog::Clone { url, path, with_jj: false, colocate: false }, window, cx);
-    }
-
     /// Ask version control again which worktrees a repository has.
-    fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
+    pub(super) fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -5620,7 +5984,12 @@ impl AppView {
 
     /// Take a repository out of Tempest, once the user has agreed. Its
     /// files, and its worktrees on disk, are left as they are.
-    fn remove_repository(&mut self, repo: SourceRepo, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_repository(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -5640,19 +6009,33 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let mut manager = manager.lock();
-                    manager.remove_repo(&id).map(|()| manager.repos())
+                    let manager_worktree_paths = manager.all_repo_worktree_paths(&id);
+                    manager.remove_repo(&id).map(|()| (manager.repos(), manager_worktree_paths))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match removed {
-                    Ok(repos) => {
+                    Ok((repos, manager_worktree_paths)) => {
                         let gone_paths: Vec<String> = this.core.update(cx, |core, cx| {
                             let gone = core.worktrees.remove(&repo.id).unwrap_or_default();
                             let mut paths: Vec<String> =
                                 gone.iter().map(|w| w.path.clone()).collect();
-                            paths.extend(core.forget_repo_cloud_worktrees(&repo.path, cx));
+                            for path in manager_worktree_paths {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
+                            for path in core.forget_repo_cloud_worktrees(&repo.path, cx) {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
                             for path in &paths {
                                 core.forget_run_pane(path, cx);
+                                if !core.is_listed_worktree(path) {
+                                    core.forget_pr_worktree_state(path);
+                                    core.unbind_pr_watches_for_worktree(path, cx);
+                                }
                             }
                             core.repos = repos;
                             if let Some(session) = &mut core.session {
@@ -5707,7 +6090,7 @@ impl AppView {
                         }
                     }
                     Err(error) => {
-                        this.notice = Some(format!("Could not remove {}: {}", repo.name, error.0))
+                        this.notice.set(format!("Could not remove {}: {}", repo.name, error.0))
                     }
                 }
                 cx.notify();
@@ -6089,7 +6472,25 @@ fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &st
 }
 
 impl AppCore {
-    /// Where the issues for From Issue (GitHub) or From Linear come from;
+    /// List a repository that was added, in every window. `settings` are those
+    /// saved for it: it may have been here before.
+    pub(super) fn show_added_repo(
+        &mut self,
+        repo: SourceRepo,
+        worktrees: Vec<Worktree>,
+        settings: RepoSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.repos.iter().any(|existing| existing.id == repo.id) {
+            self.repos.push(repo.clone());
+        }
+        self.repo_settings.insert(repo.path, settings);
+        self.worktrees.insert(repo.id, worktrees);
+        self.refresh_sidebar_info(cx);
+        cx.notify();
+    }
+
+    /// Where the issues for From Issue (GitHub) or a tracker come from;
     /// `None` for the other modes.
     pub(super) fn issue_provider(
         &self,
@@ -6099,12 +6500,13 @@ impl AppCore {
             NewWorktreeMode::Issue => {
                 Some(Box::new(tempest_core::issue::GithubIssueProvider::new(self.pr_tools())))
             }
-            NewWorktreeMode::Linear => Some(Box::new(self.linear.clone())),
+            NewWorktreeMode::Tracker(tracker) => Some(Box::new(self.trackers[tracker].clone())),
             NewWorktreeMode::Blank | NewWorktreeMode::Pr | NewWorktreeMode::Cloud => None,
         }
     }
 
-    /// Carry a renamed worktree's layout, selection and saved state to its new path.
+    /// Carry a renamed worktree's layout, selection and saved state to its new
+    /// path. Its issue is not among them: what was moved on disk counts.
     pub(super) fn worktree_moved(
         &mut self,
         old_path: &str,
@@ -6120,9 +6522,6 @@ impl AppCore {
         }
         if let Some(info) = self.sidebar_info.remove(old_path) {
             self.sidebar_info.insert(new_path.to_owned(), info);
-        }
-        if let Some(issue) = self.issue_links.remove(old_path) {
-            self.issue_links.insert(new_path.to_owned(), issue);
         }
         self.rename_pr_watch_worktree(old_path, new_path, cx);
         if self.moved_worktrees.rename_local(old_path, new_path) {
@@ -6157,46 +6556,40 @@ impl AppCore {
         cx.notify();
     }
 
-    /// Archive a worktree: stop its terminals, remove it, and delete
-    /// `expected_branch` if given. A dialog that asked for it (by view + id) is
-    /// closed, or shows what went wrong.
+    /// Archive a worktree without asking: stop its terminals, remove it, and
+    /// delete `expected_branch` if given. `work` says what of the worktree may
+    /// be lost; a notice tells of one that is kept for it.
     pub(super) fn archive_worktree_now(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
-        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        expected_branch: Option<BranchAt>,
+        work: UnsavedWork,
         cx: &mut Context<Self>,
     ) {
-        self.archive_worktree_now_checked(
-            worktree,
-            expected_branch,
-            dialog,
-            false,
-            true,
-            None,
-            None,
-            cx,
-        );
+        drop(self.try_archive_worktree(worktree, expected_branch, work, ArchiveScript::Run, cx));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn archive_worktree_now_checked(
+    /// As [`Self::archive_worktree_now`], for a caller that goes by how it ends.
+    pub(super) fn try_archive_worktree(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
-        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
-        from_keep: bool,
-        allow_dirty: bool,
-        expected_identity: Option<WorktreeIdentity>,
-        keep_context: Option<KeepContext>,
+        expected_branch: Option<BranchAt>,
+        work: UnsavedWork,
+        script: ArchiveScript,
         cx: &mut Context<Self>,
-    ) {
-        let Some(manager) = self.manager.clone() else {
-            return;
-        };
-        // Asked first by the dialogs; checked again here for every other way
-        // in (the pull request watch archives on its own). Removing the
-        // directory would remove the worktrees inside it with their work.
+    ) -> ArchiveEnd {
+        if let Some(error) = self.kept_for_nested(&worktree) {
+            self.show_notice(error, cx);
+            return oneshot::channel().1;
+        }
+        self.remove_worktree_now(worktree, expected_branch, work, script, None, cx)
+    }
+
+    /// Why a worktree is kept if it holds others. Asked first by the dialogs;
+    /// checked again for every other way in (the pull request watch archives
+    /// on its own). Removing the directory would remove the worktrees inside
+    /// it with their work.
+    fn kept_for_nested(&self, worktree: &Worktree) -> Option<String> {
         let nested: Vec<String> = self
             .worktrees
             .values()
@@ -6204,12 +6597,30 @@ impl AppCore {
             .filter(|other| holds(&worktree.path, &other.path))
             .map(|other| other.name.clone())
             .collect();
-        if !nested.is_empty() {
-            let error = format!(
-                "Kept {}: it holds other worktrees ({}).",
-                worktree.name,
-                nested.join(", ")
-            );
+        (!nested.is_empty()).then(|| {
+            format!("Kept {}: it holds other worktrees ({}).", worktree.name, nested.join(", "))
+        })
+    }
+
+    /// As [`Self::archive_worktree_now`]. A dialog that asked for it (by view +
+    /// id) is closed, or shows what went wrong.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn archive_worktree_now_checked(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<BranchAt>,
+        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        from_keep: bool,
+        work: UnsavedWork,
+        script: ArchiveScript,
+        expected_identity: Option<WorktreeIdentity>,
+        keep_context: Option<KeepContext>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        if let Some(error) = self.kept_for_nested(&worktree) {
             if let Some((view, _)) = dialog {
                 cx.defer(move |cx| {
                     let _ = view.update(cx, |app, cx| app.fail_dialog(error, cx));
@@ -6240,6 +6651,7 @@ impl AppCore {
                 }
                 return;
             };
+            let (may_lose_changes, may_lose_commits) = work.agreed();
             let host = self.host.clone();
             let paths = self.paths.clone();
             let live_mode = self.live;
@@ -6260,27 +6672,17 @@ impl AppCore {
                     let paths = paths.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            if !keep_context
-                                .winner_identity
-                                .matches(std::path::Path::new(&keep_context.winner_path))
-                            {
-                                return Err(VcsError::new(format!(
-                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
-                                    keep_context.winner_name
-                                )));
-                            }
-                            manager
-                                .lock()
-                                .prepare_archive_worktree_checked(&worktree.id, &expected_identity)?;
-                            if !keep_context
-                                .winner_identity
-                                .matches(std::path::Path::new(&keep_context.winner_path))
-                            {
-                                return Err(VcsError::new(format!(
-                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
-                                    keep_context.winner_name
-                                )));
-                            }
+                            let client = host.as_ref().map(|host| host.client().clone());
+                            keep_context.check_winner(client.as_ref()).map_err(VcsError::new)?;
+                            let script_ran = {
+                                let manager = manager.lock();
+                                manager.prepare_archive_worktree_checked(
+                                    &worktree.id,
+                                    &expected_identity,
+                                    script,
+                                )?
+                            };
+                            keep_context.check_winner(client.as_ref()).map_err(VcsError::new)?;
                             let hc_busy = if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
                                     agent_id: None,
@@ -6302,11 +6704,12 @@ impl AppCore {
                             } else if live_mode {
                                 return Err(VcsError::new(
                                     "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
-                                ));
+                                )
+                                .into());
                             } else {
                                 false
                             };
-                            Ok::<bool, VcsError>(hc_busy)
+                            Ok::<_, NotArchived>((hc_busy, script_ran))
                         })
                         .await
                 };
@@ -6318,7 +6721,7 @@ impl AppCore {
                             if app.dialog.as_ref().is_some_and(|s| s.id == *dialog_id) {
                                 app.fail_dialog(error, cx);
                             } else {
-                                app.notice = Some(error);
+                                app.notice.set(error);
                                 cx.notify();
                             }
                         });
@@ -6327,10 +6730,18 @@ impl AppCore {
                     }
                 };
 
-                let hc_busy = match phase1 {
-                    Ok(busy) => busy,
-                    Err(error) => {
-                        fail_gate(error.0, cx);
+                let (hc_busy, script_ran) = match phase1 {
+                    Ok(looked) => looked,
+                    Err(kept @ NotArchived::HoldsOthers(_)) => {
+                        let epochs = std::collections::HashMap::new();
+                        let kept = Err(kept);
+                        Self::finish_archive_worktree(
+                            this, worktree, kept, dialog, true, epochs, cx,
+                        );
+                        return;
+                    }
+                    Err(kept) => {
+                        fail_gate(kept_notice(&worktree, &kept), cx);
                         return;
                     }
                 };
@@ -6365,12 +6776,7 @@ impl AppCore {
                                     .to_owned(),
                             );
                         }
-                        if !core
-                            .worktrees
-                            .values()
-                            .flatten()
-                            .any(|wt| wt.path == keep_context.winner_path)
-                        {
+                        if !keep_context.winner_is_listed(core) {
                             return Err(format!(
                                 "Stopped cleanup: kept worktree {} is missing or was replaced.",
                                 keep_context.winner_name
@@ -6561,10 +6967,18 @@ impl AppCore {
                                     "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
                                 ));
                             }
-                            if !allow_dirty
+                            if !may_lose_changes
                                 && manager.worktree_has_uncommitted_changes(&worktree.id)?
                             {
                                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                            }
+                            // Without anything to lose it is not forced, and
+                            // this is looked for right before the removal.
+                            if may_lose_changes
+                                && !may_lose_commits
+                                && manager.worktree_has_commits_only_in_submodules(&worktree.id)?
+                            {
+                                return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
                             }
                             if editors_changed() {
                                 return Err(VcsError::new(
@@ -6573,19 +6987,25 @@ impl AppCore {
                             }
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
-                                expected_branch.as_deref(),
-                                allow_dirty,
+                                expected_branch.as_ref(),
+                                may_lose_changes,
+                                may_lose_commits,
                                 &expected_identity,
-                            )?;
+                                script_ran,
+                            );
+                            let archived = match archived {
+                                Ok(archived) => archived,
+                                Err(kept) => return Ok(Err(kept)),
+                            };
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
                             let worktrees = manager.worktrees(&repo_id);
-                            Ok::<_, VcsError>(ArchiveOutcome {
+                            Ok::<_, VcsError>(Ok(ArchiveOutcome {
                                 repo_id,
                                 worktrees,
                                 archived,
-                                linear_warning: None,
-                                cleared_linear_id: None,
-                            })
+                                ticket_warning: None,
+                                done_ticket: None,
+                            }))
                         })
                         .await
                 };
@@ -6593,7 +7013,7 @@ impl AppCore {
                 Self::finish_archive_worktree(
                     this,
                     worktree,
-                    archived,
+                    archived.map_err(|error| NotArchived::new(error, script_ran)).flatten(),
                     dialog,
                     true,
                     baseline_editor_epochs,
@@ -6605,70 +7025,107 @@ impl AppCore {
             return;
         }
 
-        // Capture the linked issue and Linear client BEFORE `forget_worktree`
+        // Changes made since the dialog looked are found here while the
+        // worktree still has its tabs. Without a dialog, the caller has just
+        // looked, and nothing may come between that and the tabs being ended.
+        let (changes, submodules) = work.agreed();
+        if dialog.is_none() || (changes && submodules) {
+            drop(self.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let path = worktree.path.clone();
+            let in_the_way = cx
+                .background_executor()
+                .spawn(async move {
+                    let target = manager.lock().sidebar_target(&path);
+                    target.map_or(Ok(None), |it| it.work_not_agreed_to(changes, submodules))
+                })
+                .await;
+            if let Some(error) = in_the_way.unwrap_or_else(Some) {
+                let kept = Err(NotArchived::new(error, false));
+                let epochs = std::collections::HashMap::new();
+                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+                return;
+            }
+            // Typed in while it was looked for changes.
+            let unsaved = this.update(cx, |this, cx| {
+                if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                    return Some((worktree, dialog));
+                }
+                drop(this.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
+                None
+            });
+            if let Ok(Some((worktree, dialog))) = unsaved {
+                let kept = Err(NotArchived::Failed(VcsError::new(unsaved_editors_error(false))));
+                let epochs = std::collections::HashMap::new();
+                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// The end of [`Self::archive_worktree_now_checked`], except for "Keep this
+    /// one". Tells how it ended, once that has been dealt with.
+    fn remove_worktree_now(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<BranchAt>,
+        work: UnsavedWork,
+        script: ArchiveScript,
+        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        cx: &mut Context<Self>,
+    ) -> ArchiveEnd {
+        let (tell_end, end) = oneshot::channel();
+        let Some(manager) = self.manager.clone() else {
+            return end;
+        };
+        // Capture the linked issue BEFORE `forget_worktree`
         // clears `self.issue_links` in memory.
-        let linear_client = self.linear.client().clone();
+        let trackers = self.trackers.clone();
         let fallback_linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         // Its terminals go first, so nothing is running inside the
-        // directory while it is removed.
-        self.forget_worktree(&worktree.path, cx);
+        // directory while its script runs and it is removed.
+        self.set_worktree_aside(&worktree.path, cx);
         cx.spawn(async move |this, cx| {
             let archived = {
                 let worktree = worktree.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let (repo_id, archived, linear_cfg) = {
+                        let (repo_id, archived, settings) = {
                             let mut manager = manager.lock();
                             let archived = manager.archive_worktree_deleting_branch(
                                 &worktree.id,
-                                expected_branch.as_deref(),
+                                expected_branch.as_ref(),
+                                &work,
+                                script,
                             )?;
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
-                            let linear_cfg =
-                                manager.repo_settings(&worktree.repo_path).linear.unwrap_or_default();
-                            (repo_id, archived, linear_cfg)
+                            (repo_id, archived, manager.repo_settings(&worktree.repo_path))
                         };
                         let linked = archived.removed_issue_link.clone().or(fallback_linked_issue);
-                        let (linear_warning, cleared_linear_id) = if let Some(linked) = linked
-                            && linked.source == tempest_core::issue::IssueSource::Linear
-                            && linear_cfg.should_move_to_done()
-                            && let Some(identifier) = linked.identifier.as_deref()
-                        {
-                            let target = linear_cfg.effective_done_status();
-                            let expected_workspace =
-                                tempest_core::issue::linear::linear_url_workspace(&linked.url);
-                            match linear_client.update_issue_state_to_done(
-                                identifier,
-                                expected_workspace.as_deref(),
-                                target,
-                            ) {
-                                Ok(done) => (done.cleanup_warning, Some(identifier.to_owned())),
-                                Err(error) => (
-                                    Some(format!(
-                                        "Archived {}, but could not move Linear issue {identifier} to \"{target}\": {error}",
-                                        worktree.name
-                                    )),
-                                    None,
-                                ),
-                            }
-                        } else {
-                            (None, None)
-                        };
-                        // Re-read the worktree list after the Linear network call so
+                        let (ticket_warning, done_ticket) = tempest_linear::finish_issue(
+                            &trackers,
+                            &settings,
+                            linked,
+                            &worktree.name,
+                        );
+                        // Re-read the worktree list after the network call so
                         // worktrees added in the meantime are never overwritten by a
                         // pre-request snapshot.
                         let worktrees = manager.lock().worktrees(&repo_id);
-                        Ok::<_, VcsError>(ArchiveOutcome {
+                        Ok::<_, NotArchived>(ArchiveOutcome {
                             repo_id,
                             worktrees,
                             archived,
-                            linear_warning,
-                            cleared_linear_id,
+                            ticket_warning,
+                            done_ticket,
                         })
                     })
                     .await
             };
+            let ended = archived.as_ref().map(|_| ()).map_err(Clone::clone);
             Self::finish_archive_worktree(
                 this,
                 worktree,
@@ -6678,15 +7135,17 @@ impl AppCore {
                 std::collections::HashMap::new(),
                 cx,
             );
+            let _ = tell_end.send(ended);
         })
         .detach();
         cx.notify();
+        end
     }
 
     fn finish_archive_worktree(
         this: gpui_kit::WeakEntity<Self>,
         worktree: Worktree,
-        archived: Result<ArchiveOutcome, VcsError>,
+        archived: Result<ArchiveOutcome, NotArchived>,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
         forget_on_ok: bool,
         baseline_editor_epochs: std::collections::HashMap<String, u64>,
@@ -6703,7 +7162,7 @@ impl AppCore {
             },
             Err {
                 dialog_owner: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
-                error: String,
+                reason: NotArchived,
             },
         }
         let follow_up = this
@@ -6714,9 +7173,13 @@ impl AppCore {
                         repo_id,
                         worktrees,
                         archived,
-                        linear_warning,
-                        cleared_linear_id,
+                        ticket_warning,
+                        done_ticket,
                     }) => {
+                        this.set_aside.remove(&worktree.path);
+                        if let Some(at) = archived.unlinked_at {
+                            this.issue_links.remove_as_of(&worktree.path, at);
+                        }
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
                             this.forget_worktree_preserving_dirty(
                                 &worktree.path,
@@ -6724,8 +7187,11 @@ impl AppCore {
                                 cx,
                             )
                         } else {
+                            // The rest went before its script ran (`release_worktree`).
+                            this.forget_for_good(&worktree.path, cx);
                             (std::collections::HashSet::new(), false)
                         };
+                        this.unbind_pr_watches_for_worktree(&worktree.path, cx);
                         this.worktrees.insert(repo_id, worktrees);
                         if this
                             .session
@@ -6734,16 +7200,17 @@ impl AppCore {
                         {
                             this.schedule_save(cx);
                         }
-                        if let Some(id) = cleared_linear_id {
-                            this.clear_local_linear_claim(&id);
+                        if let Some(ticket) = done_ticket {
+                            this.clear_local_claim(&ticket);
                         }
-                        // A freed slot may let automatic Linear pickup claim the
+                        // A freed slot may let automatic pickup claim the
                         // next available ticket right away.
                         this.trigger_linear_pickup_for_repo(&worktree.repo_path, false, cx);
                         let mut warnings: Vec<String> = [
                             archived.branch_delete_error,
                             archived.issue_link_error,
-                            linear_warning,
+                            archived.leftover,
+                            ticket_warning,
                         ]
                         .into_iter()
                         .flatten()
@@ -6798,11 +7265,12 @@ impl AppCore {
                             warning,
                         }
                     }
-                    Err(error) => {
+                    Err(reason) => {
                         if dialog.is_none() {
-                            this.show_notice(error.0.clone(), cx);
+                            this.put_worktree_back(&worktree.path, cx);
+                            this.show_notice(kept_notice(&worktree, &reason), cx);
                         }
-                        ArchiveFollowUp::Err { dialog_owner: dialog, error: error.0 }
+                        ArchiveFollowUp::Err { dialog_owner: dialog, reason }
                     }
                 }
             })
@@ -6876,7 +7344,7 @@ impl AppCore {
                                             app.sync_window_record(cx);
                                         }
                                         if let Some(warn) = warn {
-                                            app.notice = Some(warn);
+                                            app.notice.set(warn);
                                         }
                                         if let Some(ctx) = next_keep_context
                                             && !next_keep_queue.is_empty()
@@ -6913,7 +7381,7 @@ impl AppCore {
                                 (None, Vec::new())
                             };
                             if let Some(warn) = warn {
-                                app.notice = Some(warn);
+                                app.notice.set(warn);
                             }
                             if let Some(ctx) = next_keep_context
                                 && !next_keep_queue.is_empty()
@@ -6927,37 +7395,132 @@ impl AppCore {
                     });
                 }
             }
-            Some(ArchiveFollowUp::Err { dialog_owner: Some((view, dialog_id)), error }) => {
-                let _ = view.update(cx, |app, cx| {
-                    if let Some(state) = &mut app.dialog
-                        && state.id == dialog_id
-                    {
-                        if error == DIRTY_WORKTREE_ERROR
-                            && let Dialog::Archive { dirty_warning, dirty_confirmed, .. } =
-                                &mut state.dialog
-                        {
-                            *dirty_warning = Some(
-                                "Uncommitted changes appeared in this worktree before it was deleted. Confirm below to discard them."
-                                    .to_owned(),
-                            );
-                            *dirty_confirmed = false;
-                            state.busy = false;
-                            state.error = Some(
-                                "Worktree now has uncommitted changes; confirm below to delete."
-                                    .to_owned(),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        app.fail_dialog(error, cx);
-                    } else {
-                        app.notice = Some(error);
+            Some(ArchiveFollowUp::Err { dialog_owner: Some((view, dialog_id)), reason }) => {
+                let told = view.update(cx, |app, cx| {
+                    let Some(state) = app.dialog.as_mut().filter(|state| state.id == dialog_id)
+                    else {
+                        app.notice.set(kept_notice(&worktree, &reason));
                         cx.notify();
+                        return None;
+                    };
+                    if let NotArchived::WouldLoseWork { why, script_ran } = &reason
+                        && let Dialog::Archive {
+                            dirty_warning, dirty_confirmed, script, deleting, uncommitted, submodules, ..
+                        } = &mut state.dialog
+                    {
+                        if *script_ran {
+                            *script = ArchiveScript::Skip;
+                        }
+                        let (removed, remove) = match *deleting {
+                            true => ("deleted", "delete"),
+                            false => ("archived", "archive"),
+                        };
+                        let (found, now) = match *why {
+                            UNCOMMITTED_CHANGES => (
+                                format!("Uncommitted changes appeared in this worktree before it was {removed}."),
+                                "Worktree now has uncommitted changes".to_owned(),
+                            ),
+                            why => (
+                                format!("This worktree was not {removed}: {why}."),
+                                format!("Worktree was not {removed}"),
+                            ),
+                        };
+                        // Confirming it counts for this, and for what was said before.
+                        match *why {
+                            SUBMODULE_COMMITS => *submodules = Some(true),
+                            _ => *uncommitted = Some(true),
+                        }
+                        *dirty_warning = Some(format!(
+                            "{found}{} Confirm below to discard them.",
+                            reason.script_hint(),
+                        ));
+                        *dirty_confirmed = false;
+                        state.busy = false;
+                        state.error = Some(format!("{now}; confirm below to {remove}."));
+                        cx.notify();
+                        return Some(app.window_id.clone());
+                    }
+                    if let NotArchived::HoldsOthers(_) = &reason
+                        && let Dialog::Archive { script, .. } = &mut state.dialog
+                    {
+                        // Run again, it could make them again.
+                        *script = ArchiveScript::Skip;
+                    }
+                    app.fail_dialog(kept_notice(&worktree, &reason), cx);
+                    Some(app.window_id.clone())
+                });
+                // While the dialog asks, the worktree may yet be removed, so its
+                // tabs wait for the answer (`keep_worktree_of_dialog`), or for
+                // the window to be closed without one (`unregister_window`).
+                let asked_in = told.ok().flatten();
+                let _ = this.update(cx, |core, cx| {
+                    match asked_in.filter(|id| core.windows.iter().any(|window| window.id == *id)) {
+                        Some(window) => {
+                            if let Some(aside) = core.set_aside.get_mut(&worktree.path) {
+                                aside.asked_in = Some(window);
+                            }
+                        }
+                        None => core.put_worktree_back(&worktree.path, cx),
                     }
                 });
             }
             Some(ArchiveFollowUp::Err { dialog_owner: None, .. }) | None => {}
         }
+    }
+
+    /// Drop everything held for a worktree that is about to be removed. What
+    /// it would miss if it is kept after all is held on to.
+    pub(super) fn set_worktree_aside(&mut self, path: &str, cx: &mut Context<Self>) {
+        let pr_monitor = self.pr_monitor.store.paused_monitor(path);
+        let detached: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|window| window.detached && window.worktree.as_deref() == Some(path))
+            .filter_map(|window| {
+                Some((window.id.clone(), window.detached_tree.as_ref()?.to_state()))
+            })
+            .collect();
+        self.release_worktree(path, cx);
+        // Archived again after it was stopped, it has nothing left to drop.
+        let aside = self.set_aside.entry(path.to_owned()).or_default();
+        aside.asked_in = None;
+        aside.pr_monitor = pr_monitor.or(aside.pr_monitor.take());
+        aside.detached.extend(detached);
+    }
+
+    /// A worktree that was being archived is kept: the windows that show it
+    /// get its tabs back, started afresh as after a restart of the app.
+    pub(super) fn put_worktree_back(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(aside) = self.set_aside.remove(path) else {
+            return;
+        };
+        if let Some(paused) = aside.pr_monitor {
+            self.resume_pr_monitor(paused, cx);
+        }
+        for (window_id, tabs) in aside.detached {
+            let is_empty = |window: &&mut super::core::WindowRecord| {
+                window.detached
+                    && window.detached_tree.is_none()
+                    && window.worktree.as_deref() == Some(path)
+            };
+            if self.window_by_id_mut(&window_id).filter(is_empty).is_some() {
+                let tree = self.hydrate_saved_tree(&tabs, path, false);
+                if let Some(window) = self.window_by_id_mut(&window_id) {
+                    window.detached_tree = Some(tree);
+                }
+            }
+        }
+        self.drop_closed_terminals(cx);
+        self.sync_session_windows(cx);
+        if self.primary_window_for(path).is_some() {
+            self.ensure_worktree_tree(path, cx);
+        }
+        // What is not kept is read again: its ticket, its branch, and its pull
+        // requests with the agents they belong to.
+        self.refresh_worktrees(cx);
+        self.refresh_sidebar_info(cx);
+        self.nudge_branch_pr_discovery();
+        cx.notify();
     }
 
     /// Drop everything held for a worktree while preserving any built-in editor
@@ -7048,7 +7611,6 @@ impl AppCore {
         self.stop_pr_monitor(path, cx);
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
-        self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
             self.save_moved_worktrees(cx);
         }
@@ -7070,13 +7632,40 @@ impl AppCore {
             }
         });
         // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+        self.delete_agent_logins(path);
         self.drop_closed_terminals(cx);
         (preserved_detached, preserved_any)
     }
 
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.release_worktree(path, cx);
+        self.forget_for_good(path, cx);
+    }
+
+    /// The rest of [`Self::forget_worktree`] after `release_worktree`, once the
+    /// worktree is gone: what it could not be given back, or not after the app
+    /// had been quit while a dialog asked about it.
+    fn forget_for_good(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.moved_worktrees.remove(path) {
+            self.save_moved_worktrees(cx);
+        }
+        self.stop_pr_monitor(path, cx);
+        // Views for this worktree have been dropped, so identifier removal is safe.
+        self.delete_agent_logins(path);
+    }
+
+    /// Delete the website data of a worktree's agent browser. Only once nothing
+    /// shows a page of it, and the worktree is gone: it cannot be given back.
+    fn delete_agent_logins(&mut self, path: &str) {
+        #[cfg(test)]
+        self.logins_deleted.push(path.to_owned());
+        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+    }
+
+    /// [`Self::forget_worktree`] for one that may yet be kept: what it could
+    /// not get back is left alone (`forget_for_good`).
+    fn release_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
@@ -7099,13 +7688,10 @@ impl AppCore {
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
-        self.stop_pr_monitor(path, cx);
+        self.pause_pr_monitor(path, cx);
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
-        if self.moved_worktrees.remove(path) {
-            self.save_moved_worktrees(cx);
-        }
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
@@ -7123,8 +7709,6 @@ impl AppCore {
                 });
             }
         });
-        // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
         self.drop_closed_terminals(cx);
     }
 }
@@ -7154,6 +7738,7 @@ impl AppView {
                         ("claude", found("claude", &config.claude_path), false),
                         ("codex", found("codex", &config.codex_path), true),
                         ("agy", found("agy", &config.antigravity_path), true),
+                        ("vibe", found("vibe", &config.vibe_path), true),
                         ("gh", found("gh", &config.gh_path), true),
                     ])
                 })
@@ -7171,11 +7756,495 @@ impl AppView {
     }
 }
 
+// --- Clone Repository and New GitHub Repository ---
+
+fn clone_label(text: &'static str) -> Div {
+    div().text_size(px(11.)).text_color(theme::subtext()).child(text)
+}
+
+fn clone_note(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(11.)).text_color(theme::overlay()).child(text.into())
+}
+
+fn clone_field(input: &Entity<InputState>, disabled: bool) -> Div {
+    div()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::surface1())
+        .child(Input::new(input).appearance(false).disabled(disabled))
+}
+
+impl AppView {
+    /// Ask for a repository to clone.
+    pub(super) fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
+        let to = CloneTo { path, with_jj: false, colocate: false };
+        self.open_clone_dialog(String::new(), to, window, cx);
+    }
+
+    fn open_clone_dialog(
+        &mut self,
+        address: String,
+        to: CloneTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("owner/repository, or any Git address")
+                .default_value(address)
+        });
+        let repos = GithubRepoPicker::default();
+        self.open_dialog(Dialog::Clone { url, repos, to }, window, cx);
+        let Some(dialog_id) = self.dialog.as_ref().map(|state| state.id) else {
+            return;
+        };
+        let tools = self.core.read(cx).pr_tools();
+        cx.spawn(async move |this, cx| {
+            let listed = cx
+                .background_executor()
+                .spawn(async move { repo_sources::list_github_repos(&tools) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState { id, dialog: Dialog::Clone { repos, .. }, .. }) =
+                    &mut this.dialog
+                    && *id == dialog_id
+                {
+                    repos.listed = Some(listed);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask for a repository to make on GitHub.
+    pub(super) fn open_create_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("my-project, or organization/my-project")
+        });
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
+        let to = CloneTo { path, with_jj: false, colocate: false };
+        // Private until the user says otherwise: that can be undone.
+        self.open_dialog(Dialog::CreateRepo { name, private: true, to }, window, cx);
+    }
+
+    /// Clone what the open dialog asks for, made on GitHub first if it is
+    /// new, and go to it.
+    fn submit_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.read(cx);
+        let (Some(manager), tools) = (core.manager.clone(), core.pr_tools()) else {
+            return;
+        };
+        let Some(state) = self.dialog.as_mut().filter(|state| !state.busy) else {
+            return;
+        };
+        let typed = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let (source, to) = match &state.dialog {
+            Dialog::Clone { url, to, .. } => (repo_sources::Source::Existing(typed(url)), to),
+            Dialog::CreateRepo { name, private, to } => {
+                (repo_sources::Source::New { name: typed(name), private: *private }, to)
+            }
+            _ => return,
+        };
+        let request = CloneRequest {
+            source,
+            path: typed(&to.path),
+            vcs: if to.with_jj { VcsType::Jj } else { VcsType::Git },
+            colocate: to.colocate,
+        };
+        if let Err(error) = request.folder() {
+            return self.fail_dialog(error, cx);
+        }
+        let dialog_id = state.id;
+        state.busy = true;
+        state.error = None;
+        cx.notify();
+        let core = self.core.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let (request, added) = cx
+                .background_executor()
+                .spawn(async move {
+                    // The app's tests do not wait for GitHub to catch up.
+                    let pauses: &[_] =
+                        if cfg!(test) { &[] } else { &repo_sources::NEW_REPO_PAUSES };
+                    let added = request.run(&tools, pauses).map(|clone| {
+                        let mut manager = manager.lock();
+                        let repo = manager
+                            .add_repo(&clone.path.to_string_lossy())
+                            .map_err(|error| clone.not_added(&error.0))?;
+                        let worktrees = manager.worktrees(&repo.id);
+                        let settings = manager.repo_settings(&repo.path);
+                        Ok::<_, String>((repo, worktrees, settings))
+                    });
+                    (request, added)
+                })
+                .await;
+            // Listed first, and in every window: the one that asked may have
+            // been closed.
+            let added = added.map(|added| {
+                added.map(|(repo, worktrees, settings)| {
+                    let first = worktrees.first().map(|worktree| worktree.path.clone());
+                    let name = repo.name.clone();
+                    let _ = core.update(cx, |core, cx| {
+                        core.show_added_repo(repo, worktrees, settings, cx);
+                    });
+                    (name, first)
+                })
+            });
+            let told = this
+                .update_in(cx, |this, window, cx| {
+                    // Put away meanwhile, the dialog no longer says how it
+                    // went, and what is in front is left there.
+                    if this.dialog.as_ref().is_none_or(|state| state.id != dialog_id) {
+                        return false;
+                    }
+                    match &added {
+                        Ok(added) => {
+                            this.close_dialog(window, cx);
+                            if let Ok((_, Some(path))) = added {
+                                this.select_worktree(path, window, cx);
+                            }
+                            // A clone that is there but not listed is told of
+                            // in a notice: trying again would make another.
+                            added.is_ok()
+                        }
+                        Err(error) => {
+                            // It must not be made twice: what is left to do
+                            // is to clone it.
+                            if let Some(created) = &error.created {
+                                let to = this.clone_to(&request, window, cx);
+                                // A name alone is no address: git would look
+                                // for a folder called that on this Mac.
+                                let address =
+                                    if created.contains('/') { created.as_str() } else { "" };
+                                this.open_clone_dialog(address.to_owned(), to, window, cx);
+                            }
+                            this.fail_dialog(error.to_string(), cx);
+                            true
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if !told {
+                let _ = core.update(cx, |core, cx| {
+                    core.notice.set(match added {
+                        Ok(Ok((name, _))) => format!("Added {name}"),
+                        Ok(Err(message)) => message,
+                        Err(error) => error.to_string(),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The fields for where a clone goes, as `request` has them.
+    fn clone_to(
+        &self,
+        request: &CloneRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CloneTo {
+        let path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("~/tempest/repos/…")
+                .default_value(request.path.clone())
+        });
+        CloneTo { path, with_jj: request.vcs == VcsType::Jj, colocate: request.colocate }
+    }
+
+    /// Have ↑ and ↓ be at none of the repositories: another was typed or
+    /// clicked, and Return is for that one.
+    fn leave_github_repos(&mut self, cx: &mut Context<Self>) {
+        if let Some(DialogState { dialog: Dialog::Clone { repos, .. }, .. }) = &mut self.dialog {
+            repos.at = None;
+        }
+        cx.notify();
+    }
+
+    /// ↑ and ↓ in Clone Repository's first field go along the repositories
+    /// under it, and Return there takes the one they are at. `false` when the
+    /// key is not for them.
+    fn github_repo_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(DialogState { busy: false, dialog: Dialog::Clone { url, repos, .. }, .. }) =
+            &mut self.dialog
+        else {
+            return false;
+        };
+        if !url.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let typed = url.read(cx).value().trim().to_owned();
+        let shown: Vec<String> =
+            repos.shown(&typed).into_iter().map(|repo| repo.slug.clone()).collect();
+        let at = shown.iter().position(|slug| Some(slug) == repos.at.as_ref());
+        let next = match (key, at) {
+            ("down", None) => Some(0),
+            ("down", Some(at)) => Some((at + 1).min(shown.len() - 1)),
+            ("up", at) => at.and_then(|at| at.checked_sub(1)),
+            // Taken already, Return clones it.
+            ("enter", Some(at)) if shown[at] != typed => {
+                let slug = shown[at].clone();
+                url.update(cx, |input, cx| input.set_value(slug, window, cx));
+                repos.at = None;
+                cx.notify();
+                return true;
+            }
+            _ => return false,
+        };
+        repos.at = next.and_then(|at| shown.get(at).cloned());
+        if let Some(at) = next {
+            repos.scroll.scroll_to_item(at);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The body of Clone Repository.
+    fn render_clone_repo(
+        &self,
+        url: &Entity<InputState>,
+        repos: &GithubRepoPicker,
+        to: &CloneTo,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("clone-repo-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(clone_label("Repository"))
+            .child(clone_field(url, busy))
+            .child(clone_label("Yours on GitHub"))
+            .child(self.render_github_repos(url, repos, busy, cx))
+            .child(self.render_clone_to(to, busy, cx))
+            .into_any_element()
+    }
+
+    fn render_github_repos(
+        &self,
+        url: &Entity<InputState>,
+        repos: &GithubRepoPicker,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let listed = match &repos.listed {
+            None => return clone_note("Loading…").into_any_element(),
+            Some(Err(error)) => return clone_note(error.clone()).into_any_element(),
+            Some(Ok(listed)) => listed,
+        };
+        let typed = url.read(cx).value().trim().to_owned();
+        let shown = repos.shown(&typed);
+        if shown.is_empty() {
+            return clone_note(if listed.is_empty() {
+                "You have none there yet."
+            } else {
+                "None of those pushed to lately match. Any other can still be cloned by its name or address."
+            })
+            .into_any_element();
+        }
+        let mut list = div()
+            .id("clone-github-repos")
+            .debug_selector(|| "clone-github-repos".to_owned())
+            .max_h(px(180.))
+            .flex_none()
+            .overflow_y_scroll()
+            .track_scroll(&repos.scroll)
+            .rounded_md()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::mantle())
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+        for repo in shown {
+            let id = format!("clone-github-repo-{}", repo.slug);
+            let (url, slug) = (url.clone(), repo.slug.clone());
+            list = list.child(
+                div()
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .when(repo.slug == typed || repos.at.as_ref() == Some(&repo.slug), |row| {
+                        row.bg(theme::surface1())
+                    })
+                    .when(!busy, |row| {
+                        row.cursor_pointer().hover(|style| style.bg(theme::surface0())).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                url.update(cx, |input, cx| {
+                                    input.set_value(slug.clone(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                                this.leave_github_repos(cx);
+                            }),
+                        )
+                    })
+                    .child(div().flex_none().text_color(theme::blue()).child(repo.slug.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::subtext())
+                            .child(repo.description.clone()),
+                    )
+                    .when(repo.private, |row| row.child(clone_note("Private").flex_none())),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// The body of New GitHub Repository.
+    fn render_create_repo(
+        &self,
+        name: &Entity<InputState>,
+        private: bool,
+        to: &CloneTo,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choice = |id: &'static str, text: &'static str, is: bool, cx: &mut Context<Self>| {
+            let button = Button::new(id)
+                .debug_selector(move || id.to_owned())
+                .xsmall()
+                .disabled(busy)
+                .label(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::CreateRepo { private, .. },
+                        ..
+                    }) = &mut this.dialog
+                    {
+                        *private = is;
+                        cx.notify();
+                    }
+                }));
+            if private == is { button.primary() } else { button.outline() }
+        };
+        div()
+            .id("create-repo-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(clone_label("Name"))
+            .child(clone_field(name, busy))
+            .child(clone_label("Who can see it"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(choice("create-repo-private", "Private", true, cx))
+                    .child(choice("create-repo-public", "Public", false, cx))
+                    .child(clone_note(if private {
+                        "Only you, and those given access on GitHub"
+                    } else {
+                        "Anyone on the internet"
+                    })),
+            )
+            .child(self.render_clone_to(to, busy, cx))
+            .child(clone_note(
+                "It starts with a README, so that worktrees have a commit to start from.",
+            ))
+            .into_any_element()
+    }
+
+    /// Where the clone goes and with which tool, in both dialogs.
+    fn render_clone_to(&self, to: &CloneTo, busy: bool, cx: &mut Context<Self>) -> Div {
+        let toggle = |id: &'static str,
+                      text: &'static str,
+                      on: bool,
+                      cx: &mut Context<Self>,
+                      set: fn(&mut CloneTo, bool)| {
+            Checkbox::new(id)
+                .debug_selector(move || id.to_owned())
+                .small()
+                .checked(on)
+                .disabled(busy)
+                .label(text)
+                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                    if let Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Clone { to, .. } | Dialog::CreateRepo { to, .. },
+                        ..
+                    }) = &mut this.dialog
+                    {
+                        set(to, *checked);
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(clone_label("Where to put it (empty: ~/tempest/repos/<its name>)"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(clone_field(&to.path, busy)))
+                    .child(
+                        Button::new("clone-browse")
+                            .outline()
+                            .small()
+                            .disabled(busy)
+                            .label("Browse…")
+                            .on_click(cx.listener({
+                                let path = to.path.clone();
+                                move |this, _, window, cx| {
+                                    this.browse_for_folder(path.clone(), window, cx)
+                                }
+                            })),
+                    ),
+            )
+            .child(toggle("clone-with-jj", "Clone with Jujutsu", to.with_jj, cx, |to, on| {
+                to.with_jj = on
+            }))
+            .when(to.with_jj, |body| {
+                body.child(toggle(
+                    "clone-colocate",
+                    "Keep a .git beside it (colocate)",
+                    to.colocate,
+                    cx,
+                    |to, on| to.colocate = on,
+                ))
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{app_on_repo, app_on_repo_in_root, eventually, git};
+    use super::super::test_support::{
+        Scratch, add_second_worktree, app_on_repo, app_on_repo_in_root, edit_unsaved, eventually,
+        git, set_archive_script,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
     use super::*;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{
+        KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+    };
     use tempest_core::types::PaneTabKind;
 
     #[test]
@@ -7332,36 +8401,6 @@ mod tests {
             assert!(app.palette.is_none());
             let tab = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
             assert_eq!(tab.kind, PaneTabKind::KeymapHelp);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn a_repository_is_cloned_and_gone_to(cx: &mut TestAppContext) {
-        let (scratch, view, cx) = app_on_repo(cx);
-        let target = scratch.repo.parent().unwrap().join("clones/copy");
-        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
-        // Without an address nothing is tried.
-        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
-        view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
-        view.update_in(cx, |app, window, cx| {
-            let Some(DialogState { dialog: Dialog::Clone { url, path, .. }, .. }) = &app.dialog
-            else {
-                panic!("the dialog is not open");
-            };
-            let (from, to) = (scratch.repo.to_string_lossy(), target.to_string_lossy());
-            url.clone().update(cx, |input, cx| input.set_value(from.into_owned(), window, cx));
-            path.clone().update(cx, |input, cx| input.set_value(to.into_owned(), window, cx));
-            app.submit_dialog(window, cx);
-        });
-        eventually(cx, "the clone is among the repositories", |cx| {
-            view.read_with(cx, |app, cx| app.dialog.is_none() && app.core.read(cx).repos.len() == 2)
-        });
-        assert!(target.join(".git").exists());
-        // Its own worktree is the one in front.
-        let real = target.canonicalize().unwrap();
-        view.read_with(cx, |app, _| {
-            let selected = std::path::PathBuf::from(app.selected.clone().unwrap());
-            assert_eq!(selected.canonicalize().unwrap(), real);
         });
     }
 
@@ -8459,7 +9498,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "delete-me"
+                    }) if b.name == "delete-me"
                 )
             })
         });
@@ -8473,7 +9512,10 @@ mod tests {
         assert!(!delete_dir.exists());
         assert!(!branch_exists("delete-me"));
         view.read_with(cx, |app, cx| {
-            assert_eq!(app.notice.clone().or_else(|| app.core.read(cx).notice.clone()), None)
+            assert_eq!(
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text()),
+                None
+            )
         });
 
         // 2. Unchecking the checkbox via click keeps the branch.
@@ -8490,7 +9532,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "keep-me"
+                    }) if b.name == "keep-me"
                 )
             })
         });
@@ -8522,7 +9564,10 @@ mod tests {
         assert!(!keep_dir.exists());
         assert!(branch_exists("keep-me"));
         view.read_with(cx, |app, cx| {
-            assert_eq!(app.notice.clone().or_else(|| app.core.read(cx).notice.clone()), None)
+            assert_eq!(
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text()),
+                None
+            )
         });
 
         // 3. Detached HEAD completes lookup with Ready(None) and hides the checkbox.
@@ -8558,7 +9603,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "switched-a"
+                    }) if b.name == "switched-a"
                 )
             })
         });
@@ -8573,14 +9618,14 @@ mod tests {
         view.read_with(cx, |app, cx| {
             let notice = app
                 .notice
-                .clone()
-                .or_else(|| app.core.read(cx).notice.clone())
+                .clone_text()
+                .or_else(|| app.core.read(cx).notice.clone_text())
                 .expect("stale branch mismatch is shown");
             assert!(notice.contains("switched-a"), "{notice}");
         });
         view.update(cx, |app, cx| {
-            app.notice = None;
-            app.core.update(cx, |core, _| core.notice = None);
+            app.notice.clear();
+            app.core.update(cx, |core, _| core.notice.clear());
         });
 
         // 5. If deleting the branch fails, the archive still finishes and shows a notice.
@@ -8597,7 +9642,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "shared"
+                    }) if b.name == "shared"
                 )
             })
         });
@@ -8611,12 +9656,372 @@ mod tests {
             let core = app.core.read(cx);
             let notice = app
                 .notice
-                .clone()
-                .or_else(|| core.notice.clone())
+                .clone_text()
+                .or_else(|| core.notice.clone_text())
                 .expect("branch delete error is shown");
             assert!(notice.contains("shared"), "{notice}");
             assert!(!core.worktrees[&repo.id].iter().any(|ws| ws.name == "shared-a"));
         });
+    }
+
+    /// Open the archive dialog of the worktree at `path` and wait until it has
+    /// looked: whether it has found uncommitted changes.
+    fn ask_to_archive(
+        view: &Entity<AppView>,
+        path: &str,
+        cx: &mut VisualTestContext,
+    ) -> Option<bool> {
+        view.update_in(cx, |app, window, cx| {
+            let all = app.core.read(cx).worktrees.values().flatten();
+            let worktree = all.clone().find(|worktree| worktree.path == path).unwrap().clone();
+            app.open_archive_worktree(worktree, window, cx);
+        });
+        let mut found = None;
+        eventually(cx, "the dialog has looked", |cx| {
+            view.read_with(cx, |app, _| match &app.dialog.as_ref().unwrap().dialog {
+                Dialog::Archive { branch: ArchiveBranchState::Ready(_), uncommitted, .. } => {
+                    found = *uncommitted;
+                    true
+                }
+                _ => false,
+            })
+        });
+        found
+    }
+
+    /// Wait until the dialog says that changes turned up, and return how.
+    fn changes_turned_up(view: &Entity<AppView>, cx: &mut VisualTestContext) -> String {
+        let mut said = None;
+        eventually(cx, "the dialog asks again", |cx| {
+            said = view.read_with(cx, |app, _| match app.dialog.as_ref() {
+                Some(DialogState {
+                    busy: false,
+                    dialog: Dialog::Archive { dirty_warning, dirty_confirmed: false, .. },
+                    ..
+                }) => dirty_warning.clone(),
+                _ => None,
+            });
+            said.is_some()
+        });
+        said.unwrap()
+    }
+
+    fn confirm_discarding(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+        view.update_in(cx, |app, window, cx| {
+            // Not without the box being ticked.
+            app.submit_dialog(window, cx);
+            let state = app.dialog.as_mut().unwrap();
+            assert!(!state.busy && state.error.as_deref().unwrap().contains("before archiving"));
+            let Dialog::Archive { dirty_confirmed, .. } = &mut state.dialog else {
+                panic!("the archive dialog is open");
+            };
+            *dirty_confirmed = true;
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn changes_the_archive_script_makes_are_asked_about(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        let runs = scratch.config.join("script-runs");
+        let script = format!("echo hello > handoff.txt; echo ran >> '{}'", runs.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        let runs = || std::fs::read_to_string(&runs).unwrap_or_default().lines().count();
+        view.update_in(cx, |app, window, cx| app.select_worktree(&path, window, cx));
+        cx.run_until_parked();
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let has_tabs = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| app.current_pane(cx).is_some_and(|it| !it.tabs.is_empty()))
+        };
+        assert!(has_tabs(cx));
+        // One of its tabs in a window of its own.
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::Shell, false, false, window, cx);
+            let pane = app.current_pane(cx).unwrap();
+            let (pane, tab) = (pane.id.clone(), pane.tabs[0].id.clone());
+            app.move_tab_to_new_window(&pane, &tab, None, cx);
+        });
+        let detached_tabs = |cx: &mut VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                let window = core.windows.iter().find(|window| window.detached)?;
+                let tree = window.detached_tree.as_ref()?;
+                Some(tree.all_panes().iter().map(|pane| pane.tabs.len()).sum::<usize>())
+            })
+        };
+        eventually(cx, "the tab has its own window", |cx| detached_tabs(cx) == Some(1));
+        core.update(cx, |core, _| {
+            core.moved_worktrees.set(tempest_core::move_to_host::MovedWorktreeRecord {
+                local_path: path.clone(),
+                machine: "box".to_owned(),
+                host_path: "/home/me/app".to_owned(),
+                branch: "done".to_owned(),
+                commit: "0".repeat(40),
+                remote: "origin".to_owned(),
+                moved_at: String::new(),
+                agent_carry: None,
+            });
+        });
+
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let said = changes_turned_up(&view, cx);
+        assert!(said.contains("archive script may have written them"), "{said}");
+        let handoff = Path::new(&path).join("handoff.txt");
+        assert!(handoff.exists());
+        // Its tabs were ended for the script, and wait for the answer. Were the
+        // app quit now, it would still be known where the worktree was moved to.
+        assert!(!has_tabs(cx) && detached_tabs(cx).is_none());
+        // So would what its other window had open.
+        core.read_with(cx, |core, _| {
+            let saved = core.snapshot_windows_for_persistence().unwrap();
+            let other = saved.iter().find(|window| window.detached).unwrap();
+            assert!(other.pane_tree.is_some());
+        });
+        core.read_with(cx, |core, _| assert!(core.moved_worktrees.get(&path).is_some()));
+
+        // Kept: the windows get its tabs back, and it is what it was.
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        cx.run_until_parked();
+        assert!(has_tabs(cx) && handoff.exists());
+        assert_eq!(detached_tabs(cx), Some(1));
+        core.read_with(cx, |core, _| {
+            assert!(core.moved_worktrees.get(&path).is_some() && core.set_aside.is_empty());
+            assert!(core.logins_deleted.is_empty(), "its browser is still signed in");
+        });
+
+        // Archived after all, now that the file is known of. That is another
+        // archive, so the script runs again, but not once more to go on with it.
+        assert_eq!(runs(), 1);
+        std::fs::remove_file(&handoff).unwrap();
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        changes_turned_up(&view, cx);
+        assert_eq!(runs(), 2);
+        confirm_discarding(&view, cx);
+        assert!(!Path::new(&path).exists() && runs() == 2);
+        core.read_with(cx, |core, _| {
+            assert!(core.moved_worktrees.get(&path).is_none() && core.set_aside.is_empty());
+            assert_eq!(core.logins_deleted, [path.as_str()]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_the_archive_script_makes_inside_keeps_the_outer_one(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let asked = add_second_worktree(&scratch, "asked", &view, cx);
+        let unasked = add_second_worktree(&scratch, "unasked", &view, cx);
+        std::fs::write(scratch.repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+        let runs = scratch.config.join("script-runs");
+        let script = format!(
+            "echo ran >> '{}'; git worktree add -q --detach .claude/worktrees/child \
+             && echo work > .claude/worktrees/child/work.txt",
+            runs.display()
+        );
+        set_archive_script(&scratch, &script, &view, cx);
+        let runs = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        let work = |path: &str| Path::new(path).join(".claude/worktrees/child/work.txt");
+        let has_tabs = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| app.current_pane(cx).is_some_and(|it| !it.tabs.is_empty()))
+        };
+
+        // From the dialog, which says why, and has nothing to be confirmed.
+        assert_eq!(ask_to_archive(&view, &asked, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let mut said = None;
+        eventually(cx, "the dialog says why it is kept", |cx| {
+            said = view.read_with(cx, |app, _| {
+                let state = app.dialog.as_ref().unwrap();
+                let Dialog::Archive { dirty_warning: None, .. } = &state.dialog else {
+                    panic!("it is not taken for uncommitted changes");
+                };
+                state.error.clone()
+            });
+            said.is_some()
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Kept wt-asked: it holds other worktrees (\".claude/worktrees/child\")."
+        );
+        assert!(work(&asked).exists());
+        // Once that is dealt with, trying again goes on from there. Run again,
+        // the script would make another.
+        let child = Path::new(&asked).join(".claude/worktrees/child");
+        git(&scratch.repo, &["worktree", "remove", "--force", &child.to_string_lossy()]);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!Path::new(&asked).exists() && runs() == 1);
+
+        // Without one, as when an agent asked or a pull request is done. That it
+        // was agreed to lose changes does not go for a worktree.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| app.select_worktree(&unasked, window, cx));
+        cx.run_until_parked();
+        assert!(has_tabs(cx));
+        core.update(cx, |core, cx| {
+            let worktree = core.worktrees.values().flatten().find(|it| it.path == unasked);
+            let worktree = worktree.unwrap().clone();
+            core.archive_worktree_now(
+                worktree,
+                None,
+                UnsavedWork::Discard { changes: true, submodules: true },
+                cx,
+            );
+        });
+        eventually(cx, "the user is told", |cx| {
+            core.read_with(cx, |core, _| {
+                core.notice.clone_text().is_some_and(|notice| {
+                    notice.contains("Kept wt-unasked: it holds other worktrees")
+                })
+            })
+        });
+        assert!(work(&unasked).exists());
+        assert!(has_tabs(cx), "it has its tabs back");
+        core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn commits_in_a_submodule_are_told_of_before_anything_is_ended(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let runs = scratch.config.join("script-runs");
+        let script = format!("echo ran >> '{}'", runs.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        // A repository committed in the worktree, with a commit of its own.
+        let with_commit = |name: &str, cx: &mut VisualTestContext| {
+            let path = add_second_worktree(&scratch, name, &view, cx);
+            let library = Path::new(&path).join("library");
+            std::fs::create_dir(&library).unwrap();
+            let who = ["-c", "user.name=T", "-c", "user.email=t@e.test"];
+            let commit = ["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "own"];
+            git(&library, &["init", "-q"]);
+            git(&library, &[&who[..], &commit].concat());
+            path
+        };
+        let commit = |path: &str| {
+            let who = ["-c", "user.name=T", "-c", "user.email=t@e.test"];
+            git(Path::new(path), &["-c", "advice.addEmbeddedRepo=false", "add", "library"]);
+            let commit = ["commit", "-q", "--no-gpg-sign", "-m", "library"];
+            git(Path::new(path), &[&who[..], &commit].concat());
+        };
+
+        let path = with_commit("told", cx);
+        commit(&path);
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("archive-submodules").is_some());
+        assert!(cx.debug_bounds("archive-uncommitted").is_none());
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        // Turned up since the dialog looked: asked about, and the script not run.
+        let path = with_commit("later", cx);
+        let library = Path::new(&path).join("library");
+        let away = scratch.config.join("library");
+        std::fs::rename(&library, &away).unwrap();
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        std::fs::rename(&away, &library).unwrap();
+        commit(&path);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let said = changes_turned_up(&view, cx);
+        assert!(said.contains("a submodule or other repository in it has commits"), "{said}");
+        assert!(!runs.exists() && library.exists());
+        confirm_discarding(&view, cx);
+        assert!(runs.exists() && !Path::new(&path).exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_with_unsaved_edits_in_an_editor_is_not_archived(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        let editor = edit_unsaved(&view, &path, cx);
+
+        ask_to_archive(&view, &path, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            let state = app.dialog.as_ref().unwrap();
+            let error = state.error.as_deref().unwrap();
+            assert!(!state.busy && error.contains("unsaved editor changes"), "{error}");
+        });
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
+        assert!(!Path::new(&path).join("handoff.txt").exists(), "nothing was begun");
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_of_a_dialog_that_asks_keeps_the_worktree(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&path, window, cx);
+            app.open_tab_of_kind(PaneTabKind::Shell, false, false, window, cx);
+            let pane = app.current_pane(cx).unwrap();
+            let (pane, tab) = (pane.id.clone(), pane.tabs[0].id.clone());
+            app.move_tab_to_new_window(&pane, &tab, None, cx);
+        });
+        let other_has_tabs = |cx: &mut VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                core.windows.iter().any(|window| window.detached && window.detached_tree.is_some())
+            })
+        };
+        eventually(cx, "the tab has its own window", |cx| other_has_tabs(cx));
+
+        ask_to_archive(&view, &path, cx);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        changes_turned_up(&view, cx);
+        assert!(!other_has_tabs(cx));
+        view.update_in(cx, |app, window, cx| {
+            assert!(app.handle_window_should_close(window, cx));
+            window.remove_window();
+        });
+        eventually(cx, "the other window has its tab back", |cx| other_has_tabs(cx));
+        core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
+        assert!(Path::new(&path).join("handoff.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_archive_dialog_says_what_is_lost_and_asks_about_what_came_later(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let known = add_second_worktree(&scratch, "known", &view, cx);
+        let later = add_second_worktree(&scratch, "later", &view, cx);
+        let ran = scratch.config.join("script-ran");
+        set_archive_script(&scratch, &format!("touch '{}'", ran.display()), &view, cx);
+
+        // Said when it opens: archiving from it is agreeing.
+        std::fs::write(Path::new(&known).join("notes.txt"), "changed\n").unwrap();
+        assert_eq!(ask_to_archive(&view, &known, cx), Some(true));
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("archive-uncommitted").is_some());
+        }
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!Path::new(&known).exists());
+
+        // Made while it is open: nothing has been ended yet when it asks.
+        std::fs::remove_file(&ran).unwrap();
+        view.update_in(cx, |app, window, cx| app.select_worktree(&later, window, cx));
+        assert_eq!(ask_to_archive(&view, &later, cx), Some(false));
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("archive-uncommitted").is_none());
+        }
+        std::fs::write(Path::new(&later).join("notes.txt"), "changed\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let said = changes_turned_up(&view, cx);
+        assert!(!said.contains("script"), "it has not run: {said}");
+        assert!(!ran.exists());
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).trees.contains_key(&later)));
+        confirm_discarding(&view, cx);
+        assert!(!Path::new(&later).exists() && ran.exists());
     }
 
     /// Right-click the worktree's row in the sidebar.
@@ -9078,7 +10483,10 @@ mod tests {
         });
         let created_path = view.read_with(cx, |app, cx| {
             assert_eq!(
-                app.notice.clone().or_else(|| app.core.read(cx).notice.clone()).as_deref(),
+                app.notice
+                    .clone_text()
+                    .or_else(|| app.core.read(cx).notice.clone_text())
+                    .as_deref(),
                 Some("Copied 1 file from .worktreeinclude")
             );
             app.selected.clone().unwrap()
@@ -9216,7 +10624,7 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  echo '{{"title":"Add health check","headRefName":"pr-7-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false}}'
+  echo '{{"title":"Add health check","headRefName":"pr-7-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false,"state":"OPEN","isDraft":false}}'
   exit 0
 fi
 exit 1
@@ -9300,7 +10708,7 @@ exit 1
             assert_eq!(linked.number, 42);
             assert_eq!(linked.title, "Fix login timeout");
             assert_eq!(
-                app.notice.clone().or_else(|| core.notice.clone()).as_deref(),
+                app.notice.clone_text().or_else(|| core.notice.clone_text()).as_deref(),
                 Some("Copied 1 file from .worktreeinclude")
             );
             path
@@ -9338,11 +10746,11 @@ exit 1
                 app.selected.as_deref().is_some_and(|p| p.ends_with("pr-7-add-health-check"))
             })
         });
-        let pr_wt = view.read_with(cx, |app, cx| {
+        let (pr_wt, pr_wt_id) = view.read_with(cx, |app, cx| {
             let path = app.selected.clone().unwrap();
             let core = app.core.read(cx);
             assert_eq!(
-                app.notice.clone().or_else(|| core.notice.clone()).as_deref(),
+                app.notice.clone_text().or_else(|| core.notice.clone_text()).as_deref(),
                 Some("Copied 1 file from .worktreeinclude")
             );
             assert_eq!(
@@ -9350,8 +10758,28 @@ exit 1
                 None,
                 "review PR checkout must not be stored as a pushable OpenPrState"
             );
-            path
+            let sidebar_prs = core.sidebar_open_prs(&path);
+            assert_eq!(sidebar_prs.len(), 1, "PR checkout must show sidebar PR indicator");
+            assert_eq!(sidebar_prs[0].number, 7);
+            assert_eq!(sidebar_prs[0].title, "Add health check");
+            assert_eq!(sidebar_prs[0].url, "https://github.com/owner/repo/pull/7");
+            assert!(!sidebar_prs[0].is_draft);
+            let id = core
+                .worktrees
+                .values()
+                .flatten()
+                .find(|w| w.path == path)
+                .expect("PR worktree listed")
+                .id
+                .clone();
+            (path, id)
         });
+        cx.run_until_parked();
+        let pr_badge_sel: &'static str = format!("worktree-pr-{pr_wt_id}").leak();
+        assert!(
+            cx.debug_bounds(pr_badge_sel).is_some(),
+            "PR checkout worktree must render the #7 PR badge in the left sidebar"
+        );
         assert!(std::path::Path::new(&pr_wt).join("pr-only.txt").exists());
         assert_eq!(
             std::fs::read_to_string(std::path::Path::new(&pr_wt).join(".env")).unwrap(),
@@ -9430,9 +10858,13 @@ exit 1
         linear.add_issue(tempest_linear::fake::issue_json(
             "TEM-9",
             "New session from Linear Ticket",
-            "Add a new option.",
+            &format!("Add a new option.\n\n![shot]({}/a/b)", linear.endpoints.files),
             "matt/tem-9-new-session",
         ));
+        // Shown as TEM-9 too.
+        let twin = "TEM-\x1b[31m9";
+        linear.add_issue(tempest_linear::fake::issue_json(twin, "Another", "Not this", "matt/x"));
+        linear.add_file("/files/a/b", b"\x89PNG\r\n\x1a\n");
         let store =
             tempest_linear::credentials::MemoryStore::with(tempest_linear::credentials::Saved {
                 credentials: tempest_linear::Credentials::ApiKey { key: "lin_api_test".into() },
@@ -9454,7 +10886,7 @@ exit 1
 
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.linear = tempest_linear::LinearIssueProvider::new(
+                core.trackers.linear = tempest_linear::LinearIssueProvider::new(
                     tempest_linear::LinearClient::new(auth),
                 );
             });
@@ -9473,23 +10905,34 @@ exit 1
 
         view.update_in(cx, |app, window, cx| {
             app.open_new_worktree(&repo.id, window, cx);
-            app.set_new_worktree_mode(NewWorktreeMode::Linear, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Tracker(IssueTracker::Linear), window, cx);
         });
         eventually(cx, "open Linear issues loaded in picker", |cx| {
             view.read_with(cx, |app, _| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    return false;
+                };
                 matches!(
-                    &app.dialog,
-                    Some(DialogState {
-                        dialog: Dialog::New {
-                            from: NewWorktreeFrom { linear_issues: IssuePickerState::Ready(list), .. },
-                            ..
-                        },
-                        ..
-                    }) if list.len() == 1 && list[0].label() == "TEM-9"
+                    &from.tracker_issues.linear,
+                    IssuePickerState::Ready(list)
+                        if list.len() == 2 && list.iter().all(|issue| issue.label() == "TEM-9")
                 )
             })
         });
         if cfg!(debug_assertions) {
+            let other: &'static str = format!("issue-picker-row-{twin}").leak();
+            let row = cx.debug_bounds(other).expect("the other row is drawn").center();
+            cx.simulate_click(row, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            view.read_with(cx, |app, cx| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    panic!();
+                };
+                assert_ne!(from.source_ref.read(cx).value().as_ref(), "TEM-9");
+                from.source_ref.clone()
+            })
+            .update_in(cx, |input, window, cx| input.set_value("", window, cx));
+            cx.run_until_parked();
             let row = cx
                 .debug_bounds("issue-picker-row-TEM-9")
                 .expect("Linear picker row TEM-9 is drawn")
@@ -9550,6 +10993,12 @@ exit 1
         let args_text = std::fs::read_to_string(&captured).unwrap();
         assert!(args_text.contains("Linear issue TEM-9"), "{args_text}");
         assert!(args_text.contains("> Add a new option."), "{args_text}");
+        assert!(
+            args_text.contains(
+                "tem-9-new-session-from-linear-ticket/.tempest/issue-images/image-1.png (shot, "
+            ),
+            "{args_text}"
+        );
         assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
     }
 
@@ -9687,5 +11136,498 @@ exit 1
                 "dismissed dialog must not steal selection when background creation finishes"
             );
         });
+    }
+
+    /// Stand-ins for `gh`, which writes down what it is asked and creates
+    /// `me/new`, and for `git`, which clones `me/app` and `me/new` from the
+    /// scratch repository while there is no file `offline`. No test here may
+    /// reach GitHub.
+    struct FakeGithub {
+        root: PathBuf,
+    }
+
+    impl FakeGithub {
+        fn install(scratch: &Scratch, view: &Entity<AppView>, cx: &mut VisualTestContext) -> Self {
+            let root = scratch.repo.parent().unwrap().to_owned();
+            let real = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+            let gh = script(
+                &root.join("gh"),
+                &format!(
+                    r#"echo "$*" >> '{root}/gh.log'
+case "$1 $2" in
+"api --hostname"*) echo '[{{"full_name":"me/app","description":"An app","private":true}},{{"full_name":"org/lib","description":null,"private":false}}]' ;;
+"repo create") [ -e '{root}/quiet' ] || echo https://github.com/me/new ;;
+*) exit 1 ;;
+esac"#,
+                    root = root.display()
+                ),
+            );
+            let git = script(
+                &root.join("git"),
+                &format!(
+                    r#"if [ "$1" = clone ] && [ -e '{root}/offline' ]; then echo 'no network' >&2; exit 128; fi
+if [ "$1" = clone ] && [ -e '{root}/hollow' ]; then exec mkdir "$4"; fi
+exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{repo}.insteadOf=https://github.com/me/app.git?token=s3cret' -c 'url.{repo}.insteadOf=https://github.com/me/new.git' "$@""#,
+                    root = root.display(),
+                    real = real.display(),
+                    repo = scratch.repo.display(),
+                ),
+            );
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.gh_path = Some(gh);
+                    core.config.git_path = Some(git);
+                });
+            });
+            FakeGithub { root }
+        }
+
+        /// The repositories `gh` was asked to create, as it was asked.
+        fn created(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(self.root.join("gh.log")).unwrap_or_default();
+            log.lines().filter(|line| line.starts_with("repo create")).map(str::to_owned).collect()
+        }
+    }
+
+    fn script(path: &Path, body: &str) -> String {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Return, let go too: that is when a button is pressed.
+    fn press_return(cx: &mut VisualTestContext) {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    /// The first field of the open dialog, and where the clone goes.
+    fn fields(app: &AppView) -> (Entity<InputState>, Entity<InputState>) {
+        match app.dialog.as_ref().map(|state| &state.dialog) {
+            Some(
+                Dialog::Clone { url: first, to, .. } | Dialog::CreateRepo { name: first, to, .. },
+            ) => (first.clone(), to.path.clone()),
+            _ => panic!("the dialog is not open"),
+        }
+    }
+
+    fn fill(view: &Entity<AppView>, cx: &mut VisualTestContext, first: &str, path: &Path) {
+        let (first, path) = (first.to_owned(), path.to_string_lossy().into_owned());
+        view.update_in(cx, |app, window, cx| {
+            let (input, to) = fields(app);
+            input.update(cx, |input, cx| input.set_value(first, window, cx));
+            to.update(cx, |input, cx| input.set_value(path, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    /// Wait until the clone at `target` is listed, and in front.
+    fn is_gone_to(view: &Entity<AppView>, cx: &mut VisualTestContext, target: &Path) {
+        eventually(cx, "the clone is among the repositories", |cx| {
+            view.read_with(cx, |app, cx| app.dialog.is_none() && app.core.read(cx).repos.len() == 2)
+        });
+        assert!(target.join(".git").exists());
+        let selected = view.read_with(cx, |app, _| PathBuf::from(app.selected.clone().unwrap()));
+        assert_eq!(selected.canonicalize().unwrap(), target.canonicalize().unwrap());
+    }
+
+    #[gpui_kit::test]
+    fn add_repository_offers_to_clone_or_create_one(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let _fake = FakeGithub::install(&scratch, &view, cx);
+        // The first is the folder picker, which is the system's own.
+        for (downs, title) in [(2, "clone"), (3, "create")] {
+            click(cx, "sidebar-add-repo");
+            for _ in 0..downs {
+                cx.simulate_keystrokes("down");
+            }
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            view.update_in(cx, |app, window, cx| {
+                let opened = match app.dialog.as_ref().map(|state| &state.dialog) {
+                    Some(Dialog::Clone { .. }) => "clone",
+                    Some(Dialog::CreateRepo { .. }) => "create",
+                    _ => "neither",
+                };
+                assert_eq!(opened, title);
+                app.close_dialog(window, cx);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_is_cloned_by_its_address_and_gone_to(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/copy");
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        // Without an address nothing is tried.
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
+        // One that was here before, whose settings outlived its removal.
+        let path = fake.root.canonicalize().unwrap().join("clones/copy");
+        let path = path.to_string_lossy().into_owned();
+        view.read_with(cx, |app, cx| {
+            let mode = tempest_core::config::AutomaticHostsMode::ThisMac;
+            let settings = RepoSettings {
+                automatic_hosts: Some(AutomaticHosts { mode, hosts: Vec::new() }),
+                ..Default::default()
+            };
+            let manager = app.core.read(cx).manager.clone().unwrap();
+            manager.lock().save_repo_settings(&path, &settings).unwrap();
+        });
+        fill(&view, cx, &scratch.repo.to_string_lossy(), &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &target);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.repos.iter().any(|repo| repo.path == path));
+            assert!(!core.automatic_hosts(&path).allows("box"), "its settings apply at once");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn one_of_the_users_repositories_on_github_is_picked_and_cloned(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let clones = fake.root.join("clones");
+        std::fs::create_dir(&clones).unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        click(cx, "clone-github-repo-me/app");
+        assert!(cx.debug_bounds("clone-github-repo-org/lib").is_none(), "the list is narrowed");
+        let picked = view.read_with(cx, |app, cx| fields(app).0.read(cx).value().to_string());
+        assert_eq!(picked, "me/app");
+        // Into a folder that is there, under its own name.
+        fill(&view, cx, &picked, &clones);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &clones.join("app"));
+        assert!(fake.created().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_is_created_on_github_and_cloned(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        let is_private = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, _| match app.dialog.as_ref().map(|state| &state.dialog) {
+                Some(Dialog::CreateRepo { private, .. }) => *private,
+                _ => panic!("the dialog is not open"),
+            })
+        };
+        assert!(is_private(cx), "private until the user says otherwise");
+
+        // Neither a name GitHub would change nor a place that is taken gets
+        // as far as GitHub.
+        for (name, path) in [("my app", &target), ("new", &scratch.repo.join("notes.txt"))] {
+            fill(&view, cx, name, path);
+            view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+            eventually(cx, "it is refused", |cx| {
+                view.read_with(cx, |app, _| {
+                    app.dialog.as_ref().is_some_and(|state| !state.busy && state.error.is_some())
+                })
+            });
+        }
+        assert!(fake.created().is_empty());
+
+        // Return on a button is the button's.
+        fill(&view, cx, "new", &target);
+        view.update_in(cx, |app, window, cx| {
+            fields(app).0.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.simulate_keystrokes("tab tab");
+        press_return(cx);
+        cx.run_until_parked();
+        assert!(fake.created().is_empty());
+        assert!(!is_private(cx), "Return on Public chooses it");
+
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &target);
+        assert_eq!(fake.created(), ["repo create new --public --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_that_was_created_but_not_cloned_is_not_created_again(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        std::fs::write(fake.root.join("offline"), "").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "new", &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it asks to clone it instead", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState { dialog: Dialog::Clone { .. }, error: Some(_), .. })
+                )
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            let error = app.dialog.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.starts_with("me/new is on GitHub now"), "{error}");
+            assert!(error.contains("no network"), "{error}");
+            let (address, path) = fields(app);
+            assert_eq!(address.read(cx).value(), "me/new");
+            assert_eq!(path.read(cx).value(), target.to_string_lossy().as_ref());
+        });
+        std::fs::remove_file(fake.root.join("offline")).unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &target);
+        assert_eq!(fake.created(), ["repo create new --private --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_created_no_one_says_where_is_not_created_again(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        std::fs::write(fake.root.join("quiet"), "").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "app", &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it asks to choose it instead", |cx| {
+            cx.debug_bounds("clone-github-repo-me/app").is_some()
+        });
+        view.read_with(cx, |app, cx| {
+            let error = app.dialog.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.starts_with("app is on GitHub now"), "{error}");
+            let (address, path) = fields(app);
+            assert_eq!(address.read(cx).value(), "");
+            assert_eq!(path.read(cx).value(), target.to_string_lossy().as_ref());
+        });
+        click(cx, "clone-github-repo-me/app");
+        press_return(cx);
+        is_gone_to(&view, cx, &target);
+        assert_eq!(fake.created(), ["repo create app --private --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_token_in_an_address_is_not_in_what_is_said_of_its_clone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let clones = fake.root.join("clones");
+        std::fs::create_dir(&clones).unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        fill(&view, cx, "https://github.com/me/app.git?token=s3cret", &clones);
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            app.close_dialog(window, cx);
+        });
+        eventually(cx, "a notice says how it went", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).notice.is_some())
+        });
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).notice.clone_text().as_deref(), Some("Added app"));
+        });
+        assert!(clones.join("app/.git").exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_that_was_created_but_not_added_is_said_to_be_there(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        // What is cloned is no repository, so it cannot be added.
+        std::fs::write(fake.root.join("hollow"), "").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "new", &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        // Nothing is left to press: that would make another.
+        eventually(cx, "the dialog is put away", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        view.read_with(cx, |app, cx| {
+            let said = app.core.read(cx).notice.clone_text().unwrap();
+            assert!(said.starts_with("me/new is on GitHub now"), "{said}");
+            assert!(said.contains(&format!("cloned to {}", target.display())), "{said}");
+            assert_eq!(app.core.read(cx).repos.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_dialog_put_away_while_it_works_leaves_what_is_in_front_alone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let start = |cx: &mut VisualTestContext, folder: &str| {
+            view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+            fill(&view, cx, "new", &fake.root.join(folder));
+            view.update_in(cx, |app, window, cx| {
+                app.submit_dialog(window, cx);
+                app.close_dialog(window, cx);
+                app.run_command("create-repo", window, cx);
+            });
+        };
+        let said = |cx: &mut VisualTestContext, text: &str| {
+            eventually(cx, text, |cx| {
+                view.read_with(cx, |app, cx| {
+                    app.core.read(cx).notice.clone_text().is_some_and(|said| said.contains(text))
+                })
+            });
+            view.read_with(cx, |app, _| {
+                let state = app.dialog.as_ref().expect("the other dialog is still open");
+                assert!(state.error.is_none());
+                assert_eq!(app.selected.as_deref(), Some(scratch.worktree.as_str()));
+            });
+        };
+        start(cx, "first");
+        said(cx, "Added first");
+        std::fs::write(fake.root.join("offline"), "").unwrap();
+        start(cx, "second");
+        said(cx, "me/new is on GitHub now, but was not added.");
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_on_github_is_picked_with_the_keyboard(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/app");
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        let typed = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| fields(app).0.read(cx).value().to_string())
+        };
+        // Found by its description, which is no address.
+        cx.simulate_input("an app");
+        cx.simulate_keystrokes("down down up down");
+        press_return(cx);
+        assert_eq!(typed(cx), "me/app");
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().unwrap();
+            assert!(!state.busy && state.error.is_none(), "Return only picked it");
+        });
+
+        // Return on what Tab goes to is for that, and clones nothing.
+        fill(&view, cx, "me/app", &target);
+        cx.simulate_keystrokes("tab tab tab");
+        press_return(cx);
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().expect("the dialog is still open");
+            assert!(!state.busy && !target.exists());
+            let Dialog::Clone { to, .. } = &state.dialog else { panic!("another dialog") };
+            assert!(to.with_jj, "Return ticked the checkbox");
+        });
+        // Off again: the stand-in is for git.
+        press_return(cx);
+
+        view.update_in(cx, |app, window, cx| {
+            fields(app).0.update(cx, |input, cx| input.focus(window, cx));
+        });
+        press_return(cx);
+        is_gone_to(&view, cx, &target);
+    }
+
+    #[gpui_kit::test]
+    fn return_is_for_the_repository_chosen_last(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let at = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, _| match &app.dialog.as_ref().unwrap().dialog {
+                Dialog::Clone { repos, .. } => repos.at.clone(),
+                _ => panic!("another dialog"),
+            })
+        };
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        fill(&view, cx, "", &fake.root.join("clones/app"));
+        // Typed after ↓: both still match what is typed.
+        cx.simulate_keystrokes("down down");
+        assert_eq!(at(cx).as_deref(), Some("org/lib"));
+        cx.simulate_input("/");
+        assert_eq!(at(cx), None);
+        // Clicked after ↓.
+        cx.simulate_keystrokes("down down");
+        assert_eq!(at(cx).as_deref(), Some("org/lib"));
+        click(cx, "clone-github-repo-me/app");
+        assert_eq!(at(cx), None);
+        press_return(cx);
+        is_gone_to(&view, cx, &fake.root.join("clones/app"));
+    }
+
+    #[gpui_kit::test]
+    fn what_is_being_cloned_cannot_be_changed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        fill(&view, cx, "", &fake.root.join("clones/app"));
+        view.update(cx, |app, cx| {
+            app.dialog.as_mut().unwrap().busy = true;
+            cx.notify();
+        });
+        click(cx, "clone-github-repo-org/lib");
+        cx.simulate_input("other");
+        cx.simulate_keystrokes("down");
+        press_return(cx);
+        view.read_with(cx, |app, cx| assert_eq!(fields(app).0.read(cx).value(), ""));
+    }
+
+    #[gpui_kit::test]
+    fn a_clone_is_listed_when_the_window_that_asked_is_gone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "new", &fake.root.join("clones/new"));
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            window.remove_window();
+        });
+        drop(view);
+        eventually(cx, "the clone is among the repositories", |cx| {
+            core.read_with(cx, |core, _| core.repos.len() == 2)
+        });
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.notice.clone_text().as_deref(), Some("Added new"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_repository_dialogs_fit_a_short_window(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let _fake = FakeGithub::install(&scratch, &view, cx);
+        let size = gpui_kit::size(px(900.), px(280.));
+        cx.simulate_resize(size);
+        for command in ["clone-repo", "create-repo"] {
+            view.update_in(cx, |app, window, cx| app.run_command(command, window, cx));
+            if command == "clone-repo" {
+                eventually(cx, "the repositories are listed", |cx| {
+                    cx.debug_bounds("clone-github-repo-org/lib").is_some()
+                });
+            }
+            cx.run_until_parked();
+            let confirm = cx.debug_bounds("dialog-confirm").expect("the dialog is drawn");
+            assert!(confirm.bottom() <= size.height, "{command}: {confirm:?}");
+            // With room to spare it is lower down, as other dialogs are.
+            cx.simulate_resize(gpui_kit::size(px(900.), px(900.)));
+            cx.run_until_parked();
+            let lower = cx.debug_bounds("dialog-confirm").unwrap();
+            assert!(lower.bottom() > confirm.bottom() + px(96.), "{command}: {lower:?}");
+            cx.simulate_resize(size);
+            view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        }
     }
 }

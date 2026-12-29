@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 use tempest_core::attention::elapsed;
 use tempest_core::change_review::page::{
-    asked_about, found_by, reviewers_line, serious_if_left, written_at,
+    asked_about, found_by, reviewers_line, serious_if_left, stages_text, written_at,
 };
 use tempest_core::change_review::progress::{
     ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState, list_active_reviews, list_reports,
@@ -1626,9 +1626,13 @@ impl ChangeReviewView {
 
         let mut reviewers_text =
             format!("Reviewers: {}", reviewers_line(report, &reviewers_summary));
-        if let Some(checker) = &report.checker {
+        if let Some(stages) = stages_text(report) {
+            reviewers_text.push_str(&format!(" · {stages}"));
+        } else if let Some(checker) = &report.checker {
             reviewers_text.push_str(&format!(" · Checked by {checker}"));
         }
+        // A re-review says what the round did; a whole review, why it was one.
+        let round_text = tempest_core::change_review::page::round_text(report);
 
         // Filter bar
         let filter_pill = |id: &'static str,
@@ -1739,7 +1743,14 @@ impl ChangeReviewView {
                         .child(header_actions),
                 )
                 .child(meta_pills)
-                .child(div().text_size(px(11.)).text_color(theme::overlay()).child(reviewers_text)),
+                .child(div().text_size(px(11.)).text_color(theme::overlay()).child(reviewers_text))
+                .children(round_text.map(|text| {
+                    div()
+                        .debug_selector(|| "change-review-round".to_owned())
+                        .text_size(px(11.))
+                        .text_color(theme::subtext())
+                        .child(text)
+                })),
         );
 
         // Request prompt passed to reviewers (especially helpful for MCP-triggered reviews)

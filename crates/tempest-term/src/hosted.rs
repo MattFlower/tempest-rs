@@ -1278,7 +1278,7 @@ impl SessionHost {
 
     /// End a terminal's program and forget its record. The record cannot go
     /// until the program has, which takes a moment after the kill.
-    fn end(&self, terminal: &HcTerminal) -> Result<(), HcError> {
+    pub fn end(&self, terminal: &HcTerminal) -> Result<(), HcError> {
         if terminal.is_live() {
             self.client.kill(&terminal.address)?;
         }
@@ -1653,6 +1653,29 @@ mod tests {
         assert_eq!(host.purge_finished(&|id| id == ID).unwrap(), 0);
         assert_eq!(host.purge_finished(&|_| false).unwrap(), 1);
         assert!(host.client().list_all(&BTreeMap::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_program_is_not_started_again_when_the_terminals_cannot_be_told() {
+        use tempest_hc::{HcClient, Spoilt};
+
+        let Some(scratch) = Scratch::start("untold") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (terminal, _events) =
+            scratch.host.open(spec(ID, "echo started; sleep 30"), TermSize::new(100, 30));
+        wait_for(&terminal, "started");
+
+        let socket = scratch
+            ._core
+            .spoiling_answers(|method| (method == "terminal.list").then_some(Spoilt::Unreadable));
+        let host = SessionHost::from_client(HcClient::connect_socket(&socket).unwrap());
+        let (again, _events) =
+            host.open(spec(ID, "echo STARTED-TWICE; sleep 30"), TermSize::new(100, 30));
+        // It says why: herdr-core did not say which terminals there are.
+        wait_for(&again, "terminals");
+        assert_eq!(scratch.host.client().list_all(&BTreeMap::new()).unwrap().len(), 1);
     }
 
     #[test]

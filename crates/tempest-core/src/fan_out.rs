@@ -651,6 +651,11 @@ pub(crate) fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::R
     acquire_private_lock_mode(paths, lock_name, false, Duration::from_secs(2))
 }
 
+/// [`acquire_private_lock`] without waiting: `WouldBlock` when it is held.
+pub(crate) fn try_acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+    acquire_private_lock_mode(paths, lock_name, false, Duration::ZERO)
+}
+
 fn worktree_archive_lock_name(worktree_path: &str) -> String {
     let canonical = std::fs::canonicalize(worktree_path)
         .map(|p| p.to_string_lossy().into_owned())
@@ -1099,6 +1104,9 @@ pub struct FanOutContestant {
     /// path reuse cannot target a replacement worktree for deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_identity: Option<WorktreeIdentity>,
+    /// On an SSH host, the clone there that the worktree was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2084,6 +2092,7 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             kept_worktree_path: None,
             contestants: vec![FanOutContestant {
+                host_repo: None,
                 id: "c1".into(),
                 agent: AgentKind::Claude,
                 model: Some("opus".into()),
@@ -2128,6 +2137,7 @@ mod tests {
         let mut second_stage = run.clone();
         second_stage.kept_worktree_path = None;
         second_stage.contestants.push(FanOutContestant {
+            host_repo: None,
             id: "c2".into(),
             agent: AgentKind::Codex,
             model: None,
@@ -2652,7 +2662,7 @@ mod tests {
         let dirty_err = manager
             .archive_worktree_checked(
                 &wt1.worktree.id,
-                Some("try-claude"),
+                manager.deletable_branch(&wt1.worktree.path).as_ref(),
                 false,
                 Some(&wt1_identity),
             )
@@ -2664,7 +2674,7 @@ mod tests {
         let mismatch_err = manager
             .archive_worktree_checked(
                 &wt2.worktree.id,
-                Some("try-codex"),
+                manager.deletable_branch(&wt2.worktree.path).as_ref(),
                 false,
                 Some(&wt1_identity),
             )
@@ -2676,7 +2686,7 @@ mod tests {
         manager
             .archive_worktree_checked(
                 &wt2.worktree.id,
-                Some("try-codex"),
+                manager.deletable_branch(&wt2.worktree.path).as_ref(),
                 false,
                 Some(&wt2_identity),
             )
@@ -2731,6 +2741,7 @@ mod tests {
             kept_worktree_path: None,
             contestants: vec![
                 FanOutContestant {
+                    host_repo: None,
                     id: "c1".into(),
                     agent: AgentKind::Claude,
                     model: None,
@@ -2751,6 +2762,7 @@ mod tests {
                     }),
                 },
                 FanOutContestant {
+                    host_repo: None,
                     id: "c2".into(),
                     agent: AgentKind::Codex,
                     model: None,

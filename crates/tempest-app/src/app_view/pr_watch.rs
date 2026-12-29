@@ -29,12 +29,13 @@ use tempest_core::pr::{self, host as pr_host};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::{iso8601, now_ms};
 use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
+use tempest_core::worktree::{ArchiveScript, NotArchived, UnsavedWork, WouldLose};
 use tempest_history::insights::service::{
     AgentKind as InsightsAgentKind, Request as InsightsRequest,
 };
 
 use super::AppView;
-use super::core::AppCore;
+use super::core::{AppCore, NoticeActionKind};
 use super::host_repos::HcRunner;
 use super::pr::gh_cwd_here;
 use crate::session_panel::{PRS_SHOWN, WatchOption};
@@ -77,8 +78,27 @@ pub(super) enum PreloadWatchOp {
         worktree: Option<String>,
         now_iso: String,
     },
+    StopWatching,
     Dismiss,
     RecordManualCheckRuns(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PendingWatchOp {
+    Pr { url: String, op: PreloadWatchOp },
+    ForgetWorktree(String),
+}
+
+fn unbind_watch_from_worktree(watch: &mut Watch, path: &str) -> bool {
+    if watch.worktree_path.as_deref() != Some(path) {
+        return false;
+    }
+    watch.auto_fix = false;
+    watch.auto_archive = false;
+    watch.agent_id = None;
+    watch.worktree_path = None;
+    watch.defaults_opted_out = true;
+    true
 }
 
 fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
@@ -103,7 +123,15 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
             }
             if *on {
                 watch.finished = false;
+            } else {
+                watch.defaults_opted_out = true;
             }
+        }
+        PreloadWatchOp::StopWatching => {
+            watch.auto_fix = false;
+            watch.merge_when_ready = false;
+            watch.auto_archive = false;
+            watch.defaults_opted_out = true;
         }
         PreloadWatchOp::Dismiss => {
             watch.dismissed = true;
@@ -117,25 +145,50 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
     }
 }
 
+/// Identifies an in-flight Auto-fix send against both the Auto-fix activation
+/// that started it and the pull request's open lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TellToken {
+    fix: u64,
+    close: u64,
+}
+
+/// Whether an in-flight Auto-fix send still matches the current watch state
+/// when its background delivery completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TellStanding {
+    /// Still on the same Auto-fix activation that initiated the send.
+    same_activation: bool,
+    /// Still on the same Auto-fix activation and not superseded by a PR
+    /// close, merge, or finish.
+    still_open: bool,
+}
+
 /// What is under way for pull requests, by address, so that a poll that
 /// comes round again meanwhile does not start it twice.
 #[derive(Default)]
 pub(super) struct PrWork {
     /// Current auto-fix activation id per pull request, bumped whenever
-    /// auto-fix is turned on/off or dismissed so an in-flight delivery from
-    /// an earlier activation cannot block or record on the current one.
+    /// auto-fix is turned on/off, dismissed, stopped, or unbound so an
+    /// in-flight delivery from an earlier activation cannot block or record
+    /// on the current one.
     fix_generation: HashMap<String, u64>,
     next_fix_generation: u64,
+    /// Incremented whenever a pull request closes, merges, or finishes so an
+    /// in-flight send started beforehand cannot post trouble notices after
+    /// closure, while still preserving delivered check receipts for the same
+    /// Auto-fix activation.
+    close_generation: HashMap<String, u64>,
+    next_close_generation: u64,
     /// Pull requests with a tell currently in flight, mapped to the
-    /// auto-fix activation id that initiated it.
-    telling: HashMap<String, u64>,
+    /// activation and close generations that initiated it.
+    telling: HashMap<String, TellToken>,
     archiving: HashSet<String>,
     /// The head a merge failed at, and how many times.
     merge_failures: HashMap<String, (String, u32)>,
-    /// Why an archive was last put off, so that it is said once.
-    archive_put_off: HashMap<String, String>,
+    archive_put_off: HashMap<String, PutOff>,
     /// What auto-fix last said it could not do, so that it is said once.
-    fix_trouble: HashMap<String, String>,
+    pub(super) fix_trouble: HashMap<String, String>,
     /// `gh` could not read these at the last ask.
     unreadable: HashSet<String>,
     /// Pull requests with a poll currently in flight, mapped to the latest
@@ -148,10 +201,10 @@ pub(super) struct PrWork {
     pub(super) loaded: bool,
     saving: bool,
     save_again: bool,
-    /// Per-option mutations and manual check-send receipts queued before
-    /// `pr-watch.json` finishes its initial load; replayed in order onto the
-    /// loaded store so untouched saved flags are preserved.
-    pub(super) pending_ops: Vec<(String, PreloadWatchOp)>,
+    /// Per-option mutations, worktree removals, and manual check-send receipts
+    /// queued before `pr-watch.json` finishes its initial load; replayed in
+    /// order onto the loaded store so untouched saved flags are preserved.
+    pub(super) pending_ops: Vec<PendingWatchOp>,
     /// Active PR URLs whose watch option was turned on before `pr-watch.json`
     /// finished loading; polled only after disk receipts have been loaded and
     /// queued options replayed.
@@ -160,6 +213,9 @@ pub(super) struct PrWork {
     /// revealed a pull request, so defaults target that exact agent even in a
     /// background or multi-agent worktree.
     pub(super) pr_origin_agent: HashMap<String, (String, String)>,
+    /// Pull requests a session shown in the Session panel mentioned, without it
+    /// being known to have opened them.
+    only_mentioned: HashSet<String>,
     /// PR URLs whose `watch.agent_id` was inferred automatically (without a
     /// known transcript origin yet) and may be refined once transcript
     /// discovery identifies the exact agent in the same worktree.
@@ -189,6 +245,17 @@ pub(super) struct PrWork {
     nudge_discovery: bool,
 }
 
+/// An archive that was put off, to be tried at a later poll.
+#[derive(Clone, Default)]
+struct PutOff {
+    /// Why it last was, so that it is said once.
+    why: String,
+    /// Whether it was begun and then stopped, which is tried again once.
+    stopped: bool,
+    /// `Skip` if the archive script had run by then.
+    script: ArchiveScript,
+}
+
 impl PrWork {
     pub(super) fn forget_worktree(&mut self, path: &str) {
         self.pr_origin_agent.retain(|_, (wt, _)| wt != path);
@@ -201,11 +268,17 @@ impl PrWork {
                 *wt = new_path.to_owned();
             }
         }
-        for (_, op) in &mut self.pending_ops {
-            if let PreloadWatchOp::SetOption { worktree, .. } = op
-                && worktree.as_deref() == Some(old_path)
-            {
-                *worktree = Some(new_path.to_owned());
+        for pending in &mut self.pending_ops {
+            match pending {
+                PendingWatchOp::Pr { op: PreloadWatchOp::SetOption { worktree, .. }, .. }
+                    if worktree.as_deref() == Some(old_path) =>
+                {
+                    *worktree = Some(new_path.to_owned());
+                }
+                PendingWatchOp::ForgetWorktree(path) if path == old_path => {
+                    *path = new_path.to_owned();
+                }
+                _ => {}
             }
         }
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != old_path);
@@ -236,6 +309,10 @@ impl PrWork {
         self.fix_generation.get(url).copied().unwrap_or(0)
     }
 
+    fn current_close_generation(&self, url: &str) -> u64 {
+        self.close_generation.get(url).copied().unwrap_or(0)
+    }
+
     fn bump_fix_generation(&mut self, url: &str) -> u64 {
         self.next_fix_generation += 1;
         let generation = self.next_fix_generation;
@@ -246,25 +323,39 @@ impl PrWork {
         generation
     }
 
-    /// Claim the in-flight tell slot for `url` under its current auto-fix
-    /// activation. Returns `None` if a tell for the same activation is
-    /// already in flight.
-    fn start_tell(&mut self, url: &str) -> Option<u64> {
-        let generation = self.current_fix_generation(url);
-        if self.telling.get(url) == Some(&generation) {
-            return None;
-        }
-        self.telling.insert(url.to_owned(), generation);
-        Some(generation)
+    fn bump_close_generation(&mut self, url: &str) -> u64 {
+        self.next_close_generation += 1;
+        let generation = self.next_close_generation;
+        self.close_generation.insert(url.to_owned(), generation);
+        self.telling.remove(url);
+        generation
     }
 
-    /// Complete an in-flight tell for `url`. Returns `true` only if `url` is
-    /// still on the same auto-fix activation that initiated the send.
-    fn finish_tell(&mut self, url: &str, generation: u64) -> bool {
-        if self.telling.get(url) == Some(&generation) {
+    /// Claim the in-flight tell slot for `url` under its current auto-fix
+    /// activation and open lifecycle. Returns `None` if a tell for the same
+    /// token is already in flight.
+    fn start_tell(&mut self, url: &str) -> Option<TellToken> {
+        let token = TellToken {
+            fix: self.current_fix_generation(url),
+            close: self.current_close_generation(url),
+        };
+        if self.telling.get(url) == Some(&token) {
+            return None;
+        }
+        self.telling.insert(url.to_owned(), token);
+        Some(token)
+    }
+
+    /// Complete an in-flight tell for `url`, reporting whether it still
+    /// belongs to the same Auto-fix activation and whether the pull request
+    /// has not been closed, merged, or finished since it started.
+    fn finish_tell(&mut self, url: &str, token: TellToken) -> TellStanding {
+        if self.telling.get(url) == Some(&token) {
             self.telling.remove(url);
         }
-        self.current_fix_generation(url) == generation
+        let same_activation = self.current_fix_generation(url) == token.fix;
+        let still_open = same_activation && self.current_close_generation(url) == token.close;
+        TellStanding { same_activation, still_open }
     }
 }
 
@@ -275,6 +366,9 @@ pub(super) struct DiscoveredBranchPrs {
     pub head: Option<String>,
     pub scanned_at: Instant,
     pub prs: Vec<BranchPr>,
+    /// True when the PR was matched from a Tempest PR checkout (`tempest/pr-…`
+    /// branch or jj review workspace) rather than a branch the user pushes to.
+    pub is_review_checkout: bool,
 }
 
 /// An open pull request shown in the left sidebar for a worktree.
@@ -293,11 +387,71 @@ struct DiscoveredBranchWorktree {
     /// HEAD or a jj change without a bookmark.
     head: Option<String>,
     prs: Vec<BranchPr>,
+    is_review_checkout: bool,
+    /// For Jujutsu PR checkout workspaces (which sit on bookmarkless `@`
+    /// above the PR head commit, even if `@-` carries an untracked remote
+    /// bookmark), the commit OID that `@` must still contain on re-verification.
+    jj_review_head_oid: Option<String>,
+}
+
+/// Resolve an open PR by number for a PR checkout worktree, reusing `open`'s
+/// `by_number` map when `slug` matches `open.owner_repo` and falling back to
+/// `gh pr view` for non-origin remotes or truncated open-PR pages.
+///
+/// Returns `None` on transient `gh` errors so callers leave existing sidebar
+/// state intact instead of clearing an active badge.
+fn lookup_review_checkout_pr(
+    tools: &pr::Tools,
+    open: Option<&OpenBranchPrs>,
+    slug: &str,
+    number: u64,
+    cwd: &std::path::Path,
+) -> Option<Vec<BranchPr>> {
+    if let Some(open) = open
+        && open.owner_repo.eq_ignore_ascii_case(slug)
+    {
+        if let Some(pr) = open.by_number.get(&number) {
+            return Some(vec![pr.clone()]);
+        }
+        if !open.truncated {
+            return Some(Vec::new());
+        }
+    }
+    match detail::open_branch_pr_by_number(tools, slug, number, cwd) {
+        Ok(pr) => Some(pr.into_iter().collect()),
+        Err(_) => None,
+    }
 }
 
 /// The address a pull request is kept under, however it was written.
 pub(super) fn pr_key(url: &str) -> String {
     review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
+}
+
+/// Format a pull request key safely for display in notices and Settings.
+/// Uses `owner/repo#number` when parseable; for other URLs with a scheme,
+/// strips embedded URL credentials (`userinfo@`), query strings, and fragments
+/// so secrets in a malformed watch key are never shown verbatim while
+/// preserving scheme-less references such as `#42`.
+pub(super) fn pr_ref_label(url: &str) -> String {
+    if let Some((owner, repo, number)) = review::parse_pr_reference(url) {
+        return format!("{owner}/{repo}#{number}");
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+        let (authority, path) = match without_query.find('/') {
+            Some(ix) => (&without_query[..ix], &without_query[ix..]),
+            None => (without_query, ""),
+        };
+        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        return format!("{scheme}://{host}{path}");
+    }
+    url.to_owned()
+}
+
+/// Whether `url` parses as a GitHub pull request reference for **View PR**.
+pub(super) fn has_pr_reference(url: &str) -> bool {
+    review::parse_pr_reference(url).is_some()
 }
 
 /// Shared process-wide claim key in `AppCore::pr_checks_sending` for both
@@ -316,6 +470,12 @@ fn background_transcript_agent_kind(kind: &str) -> Option<InsightsAgentKind> {
         "codex" => Some(InsightsAgentKind::Codex),
         _ => None,
     }
+}
+
+/// Whether an agent's session lists only pull requests it opened, as
+/// [`background_transcript_agent_kind`] has it, and none it just mentioned.
+pub(super) fn lists_only_opened_prs(kind: InsightsAgentKind) -> bool {
+    matches!(kind, InsightsAgentKind::Claude | InsightsAgentKind::Codex)
 }
 
 fn tab_background_transcript_agent_kind(kind: PaneTabKind) -> Option<InsightsAgentKind> {
@@ -374,6 +534,51 @@ impl AppCore {
         self.poll_prs(cx);
     }
 
+    /// Nudge background PR discovery when a new worktree appears (for example
+    /// from the CLI or MCP `create_worktree --from-pr`).
+    pub(super) fn nudge_branch_pr_discovery(&mut self) {
+        self.pr_work.nudge_discovery = true;
+    }
+
+    /// Seed an open/draft PR immediately after checking out a PR into a new
+    /// worktree so the left sidebar shows its indicator right away without
+    /// storing a pushable `OpenPrState`.
+    pub(super) fn record_review_checkout_pr(
+        &mut self,
+        worktree_path: &str,
+        head: Option<String>,
+        pr: BranchPr,
+        cx: &mut Context<Self>,
+    ) {
+        let key = pr_key(&pr.url);
+        if key.is_empty() {
+            return;
+        }
+        self.discovered_branch_heads.insert(worktree_path.to_owned(), head.clone());
+        self.discovered_branch_prs.insert(
+            worktree_path.to_owned(),
+            DiscoveredBranchPrs {
+                head,
+                scanned_at: Instant::now(),
+                prs: vec![pr],
+                is_review_checkout: true,
+            },
+        );
+        if !self.pr_watch.get(&key).dismissed
+            && (!self.pr_statuses.contains_key(&key) || self.pr_is_done(&key))
+            && !self.pr_work.is_polling(&key)
+        {
+            self.poll_pr_or_queue(key, cx);
+        }
+    }
+
+    fn has_review_checkout_pr(&self, url: &str) -> bool {
+        let key = pr_key(url);
+        self.discovered_branch_prs.values().any(|discovered| {
+            discovered.is_review_checkout && discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
+        })
+    }
+
     /// Nudge background PR discovery when an agent finishes a turn in a worktree
     /// that does not yet have a known open pull request.
     pub(super) fn nudge_pr_discovery_for_worktree(&mut self, worktree: &str) {
@@ -392,8 +597,15 @@ impl AppCore {
     pub(super) fn merge_loaded_pr_watch(&mut self, mut store: WatchStore, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.pr_work.pending_ops);
         let had_pending = !pending.is_empty();
-        for (url, op) in pending {
-            apply_preload_watch_op(store.entry(&url), &op);
+        for event in pending {
+            match event {
+                PendingWatchOp::Pr { url, op } => apply_preload_watch_op(store.entry(&url), &op),
+                PendingWatchOp::ForgetWorktree(path) => {
+                    for watch in store.prs.values_mut() {
+                        unbind_watch_from_worktree(watch, &path);
+                    }
+                }
+            }
         }
         self.pr_watch = store;
         self.pr_work.loaded = true;
@@ -427,15 +639,98 @@ impl AppCore {
         }
     }
 
-    /// Clear all per-worktree PR discovery state when a local worktree or SSH
-    /// host folder is forgotten or removed.
+    /// Clear ephemeral per-worktree PR discovery state (safe to call before an
+    /// archive finishes). Persisted watch bindings are only unbound once removal
+    /// succeeds via [`Self::unbind_pr_watches_for_worktree`].
     pub(super) fn forget_pr_worktree_state(&mut self, path: &str) {
         self.panel_prs.remove(path);
         self.discovered_pr_states.remove(path);
         self.discovered_branch_prs.remove(path);
         self.discovered_branch_heads.remove(path);
+        self.pr_checkouts.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
+    }
+
+    /// Unbind persisted worktree-scoped watches (`auto_fix`, `auto_archive`)
+    /// after a local worktree or SSH host folder has actually been removed.
+    /// `merge_when_ready` is preserved because merging on GitHub does not
+    /// depend on the local worktree.
+    pub(super) fn unbind_pr_watches_for_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push(PendingWatchOp::ForgetWorktree(path.to_owned()));
+        }
+        let affected: Vec<String> = self
+            .pr_watch
+            .prs
+            .iter_mut()
+            .filter_map(|(url, watch)| unbind_watch_from_worktree(watch, path).then(|| url.clone()))
+            .collect();
+        if !affected.is_empty() {
+            for url in &affected {
+                self.pr_work.bump_fix_generation(url);
+                self.pr_work.auto_assigned_agent.remove(url);
+                self.pr_work.fix_trouble.remove(url);
+                self.pr_work.archive_put_off.remove(url);
+                self.clear_pr_auto_fix_notice(url);
+            }
+            self.save_pr_watch(cx);
+            cx.notify();
+        }
+    }
+
+    /// Turn off Auto-fix for `url` (using the exact `WatchStore` key so
+    /// non-canonical stored keys never mutate a sibling entry), persisting the
+    /// change and dismissing any Auto-fix trouble notice for it.
+    pub(super) fn disable_pr_auto_fix(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = WatchStore::store_key(url);
+        self.pr_work.bump_fix_generation(&url);
+        self.pr_work.auto_assigned_agent.remove(&url);
+        self.pr_work.fix_trouble.remove(&url);
+        let op = PreloadWatchOp::SetOption {
+            option: WatchOption::AutoFix,
+            on: false,
+            agent: None,
+            worktree: None,
+            now_iso: iso8601(now_ms()),
+        };
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
+        }
+        apply_preload_watch_op(self.pr_watch.entry(&url), &op);
+        self.clear_pr_auto_fix_notice(&url);
+        self.save_pr_watch(cx);
+        cx.notify();
+    }
+
+    /// Turn off all watch options (`auto_fix`, `merge_when_ready`,
+    /// `auto_archive`) for `url` (using the exact `WatchStore` key) without
+    /// hiding the pull request from the Session panel.
+    pub(super) fn stop_watching_pr(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = WatchStore::store_key(url);
+        self.pr_work.bump_fix_generation(&url);
+        self.pr_work.auto_assigned_agent.remove(&url);
+        self.pr_work.fix_trouble.remove(&url);
+        self.pr_work.archive_put_off.remove(&url);
+        self.pr_work.merge_failures.remove(&url);
+        let op = PreloadWatchOp::StopWatching;
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
+        }
+        apply_preload_watch_op(self.pr_watch.entry(&url), &op);
+        self.clear_pr_auto_fix_notice(&url);
+        self.save_pr_watch(cx);
+        cx.notify();
+    }
+
+    /// Human-readable pull request label for notices and Settings rows
+    /// (`owner/repo#123` plus the worktree display name when known).
+    pub(super) fn pr_display_label(&self, url: &str, worktree_path: Option<&str>) -> String {
+        let pr_ref = pr_ref_label(url);
+        match worktree_path.and_then(|path| self.worktree_display_name(path)) {
+            Some(name) => format!("{pr_ref} ({name})"),
+            None => pr_ref,
+        }
     }
 
     /// Migrate all per-worktree PR discovery state and persisted watch
@@ -455,6 +750,9 @@ impl AppCore {
         if let Some(head) = self.discovered_branch_heads.remove(old_path) {
             self.discovered_branch_heads.insert(new_path.to_owned(), head);
         }
+        if let Some(link) = self.pr_checkouts.remove(old_path) {
+            self.pr_checkouts.insert(new_path.to_owned(), link);
+        }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);
         }
@@ -471,6 +769,12 @@ impl AppCore {
         }
         if watch_changed {
             self.save_pr_watch(cx);
+        }
+        if let Some(NoticeActionKind::PrAutoFix { worktree_path, .. }) = self.notice.action_mut()
+            && worktree_path.as_deref() == Some(old_path)
+        {
+            *worktree_path = Some(new_path.to_owned());
+            cx.notify();
         }
     }
 
@@ -547,7 +851,20 @@ impl AppCore {
         if refined_watch {
             self.save_pr_watch(cx);
         }
-        for url in newly_discovered {
+        self.poll_new_prs(&newly_discovered, cx);
+        changed
+    }
+
+    /// Pull requests a session mentions, for the Session panel to show. They
+    /// say nothing of which agent or worktree they are of.
+    pub(super) fn note_mentioned_prs(&mut self, urls: &[String], cx: &mut Context<Self>) {
+        self.pr_work.only_mentioned.extend(urls.iter().map(|url| pr_key(url)));
+        self.poll_new_prs(urls, cx);
+    }
+
+    /// Ask GitHub about those of `urls` nothing is known of yet.
+    fn poll_new_prs(&mut self, urls: &[String], cx: &mut Context<Self>) {
+        for url in urls.iter().map(|url| pr_key(url)).filter(|url| !url.is_empty()) {
             if !self.pr_watch.get(&url).dismissed
                 && !self.pr_statuses.contains_key(&url)
                 && !self.pr_work.is_polling(&url)
@@ -555,7 +872,6 @@ impl AppCore {
                 self.poll_pr_or_queue(url, cx);
             }
         }
-        changed
     }
 
     fn maybe_discover_session_prs(&mut self, cx: &mut Context<Self>) {
@@ -788,7 +1104,19 @@ impl AppCore {
         }
         self.pr_work.last_branch_scan = Some(Instant::now());
 
-        let mut local_batches: Vec<(PathBuf, VcsType, Vec<String>)> = Vec::new();
+        struct CheckoutMeta {
+            repo_slug: String,
+            number: u64,
+            branch: Option<String>,
+            head_oid: String,
+        }
+        struct LocalBranchScanBatch {
+            repo_path: PathBuf,
+            vcs: VcsType,
+            worktrees: Vec<String>,
+            pr_checkouts: HashMap<String, CheckoutMeta>,
+        }
+        let mut local_batches: Vec<LocalBranchScanBatch> = Vec::new();
         for repo in &self.repos {
             let candidates: Vec<String> = self
                 .worktrees
@@ -798,7 +1126,29 @@ impl AppCore {
                 .map(|wt| wt.path.clone())
                 .collect();
             if !candidates.is_empty() {
-                local_batches.push((PathBuf::from(&repo.path), repo.vcs_type, candidates));
+                let mut pr_checkouts: HashMap<String, CheckoutMeta> = HashMap::new();
+                for wt in &candidates {
+                    if let Some(link) = self.pr_checkouts.get(wt)
+                        && pr::is_valid_repo_slug(&link.repo_slug)
+                        && link.number > 0
+                    {
+                        pr_checkouts.insert(
+                            wt.clone(),
+                            CheckoutMeta {
+                                repo_slug: link.repo_slug.clone(),
+                                number: link.number,
+                                branch: link.branch.clone(),
+                                head_oid: link.head_oid.clone(),
+                            },
+                        );
+                    }
+                }
+                local_batches.push(LocalBranchScanBatch {
+                    repo_path: PathBuf::from(&repo.path),
+                    vcs: repo.vcs_type,
+                    worktrees: candidates,
+                    pr_checkouts,
+                });
             }
         }
 
@@ -826,7 +1176,7 @@ impl AppCore {
 
         let tools = self.pr_tools();
 
-        for (repo_path, vcs, worktrees) in local_batches {
+        for LocalBranchScanBatch { repo_path, vcs, worktrees, pr_checkouts } in local_batches {
             self.pr_work.scanning_branches += 1;
             let tools = tools.clone();
             cx.spawn(async move |this, cx| {
@@ -835,13 +1185,58 @@ impl AppCore {
                     .spawn(async move {
                         let mut heads: Vec<(String, String)> = Vec::new();
                         let mut detached: Vec<String> = Vec::new();
+                        let mut jj_review_targets: Vec<(String, String, u64, String)> = Vec::new();
                         for wt in worktrees {
+                            if vcs == VcsType::Jj
+                                && let Some(link) = pr_checkouts.get(&wt)
+                            {
+                                let wt_path = PathBuf::from(&wt);
+                                match review::jj_working_copy_has_bookmarks(&tools, &wt_path) {
+                                    Some(false) => {
+                                        match review::worktree_contains_commit(
+                                            &tools,
+                                            &wt_path,
+                                            VcsType::Jj,
+                                            &link.head_oid,
+                                        ) {
+                                            Some(true) => {
+                                                jj_review_targets.push((
+                                                    wt,
+                                                    link.repo_slug.clone(),
+                                                    link.number,
+                                                    link.head_oid.clone(),
+                                                ));
+                                                continue;
+                                            }
+                                            Some(false) => {}
+                                            // Transient jj error: leave existing state intact.
+                                            None => continue,
+                                        }
+                                    }
+                                    Some(true) => {}
+                                    // Transient jj error: leave existing state intact.
+                                    None => continue,
+                                }
+                            }
                             match pr::current_head_checked(&tools, &PathBuf::from(&wt), vcs) {
                                 Ok(Some(head)) => heads.push((wt, head)),
                                 Ok(None) => detached.push(wt),
                                 Err(_) => {}
                             }
                         }
+                        let needs_open = !heads.is_empty() || !jj_review_targets.is_empty();
+                        let open = if needs_open {
+                            detail::open_branch_prs(&tools, &repo_path).ok()
+                        } else {
+                            None
+                        };
+                        let repo_snapshot = open.as_ref().and_then(|open| {
+                            (!open.truncated).then(|| {
+                                let numbers: HashSet<u64> =
+                                    open.prs.values().flatten().map(|pr| pr.number).collect();
+                                (open.owner_repo.clone(), numbers)
+                            })
+                        });
                         let mut scanned: Vec<DiscoveredBranchWorktree> = detached
                             .into_iter()
                             .map(|wt| DiscoveredBranchWorktree {
@@ -849,39 +1244,146 @@ impl AppCore {
                                 vcs,
                                 head: None,
                                 prs: Vec::new(),
+                                is_review_checkout: false,
+                                jj_review_head_oid: None,
                             })
                             .collect();
-                        let mut repo_snapshot = None;
-                        if !heads.is_empty()
-                            && let Ok(open) = detail::open_branch_prs(&tools, &repo_path)
-                        {
-                            repo_snapshot = (!open.truncated).then(|| {
-                                let numbers: HashSet<u64> =
-                                    open.prs.values().flatten().map(|pr| pr.number).collect();
-                                (open.owner_repo.clone(), numbers)
-                            });
-                            for (wt, head_before) in heads {
-                                let branch_prs = if open.truncated {
+                        for (wt, slug, number, head_oid) in jj_review_targets {
+                            if let Some(prs) = lookup_review_checkout_pr(
+                                &tools,
+                                open.as_ref(),
+                                &slug,
+                                number,
+                                &repo_path,
+                            ) {
+                                scanned.push(DiscoveredBranchWorktree {
+                                    worktree_path: wt,
+                                    vcs,
+                                    head: None,
+                                    prs,
+                                    is_review_checkout: true,
+                                    jj_review_head_oid: Some(head_oid),
+                                });
+                            }
+                        }
+                        let mut cached_remotes: Option<Vec<(String, String)>> = None;
+                        // A branch that goes to a fork is not the one of that
+                        // name in the repository asked about.
+                        let goes_elsewhere = |wt: &str, head: &str, owner_repo: &str| {
+                            review::is_pushed_elsewhere(
+                                &tools,
+                                std::path::Path::new(wt),
+                                head,
+                                owner_repo,
+                            )
+                        };
+                        for (wt, head_before) in heads {
+                            // 1. Persisted Git PR checkout link matching the current branch.
+                            if let Some(link) = pr_checkouts.get(&wt)
+                                && link.branch.as_deref() == Some(head_before.as_str())
+                            {
+                                if let Some(prs) = lookup_review_checkout_pr(
+                                    &tools,
+                                    open.as_ref(),
+                                    &link.repo_slug,
+                                    link.number,
+                                    &repo_path,
+                                ) {
+                                    scanned.push(DiscoveredBranchWorktree {
+                                        worktree_path: wt,
+                                        vcs,
+                                        head: Some(head_before),
+                                        prs,
+                                        is_review_checkout: true,
+                                        jj_review_head_oid: None,
+                                    });
+                                }
+                                continue;
+                            }
+                            // 2. Ordinary same-repo PR(s) whose headRefName matches this branch.
+                            //    When the page is truncated, always run the per-head `--head`
+                            //    query so additional open PRs (and PRs on branches that look like
+                            //    `tempest/pr-…`) are never hidden by the 500-PR page cap.
+                            let ordinary_branch_prs = if let Some(open) = open.as_ref() {
+                                if goes_elsewhere(&wt, &head_before, &open.owner_repo) {
+                                    Some(Vec::new())
+                                } else if open.truncated {
                                     match detail::open_branch_prs_for_head(
                                         &tools,
                                         &open.owner_repo,
                                         &head_before,
                                         &repo_path,
                                     ) {
-                                        Ok(prs) => prs,
-                                        Err(_) => match open.prs.get(&head_before).cloned() {
-                                            Some(prs) => prs,
-                                            None => continue,
-                                        },
+                                        Ok(prs) => Some(prs),
+                                        Err(_) => open.prs.get(&head_before).cloned(),
                                     }
                                 } else {
-                                    open.prs.get(&head_before).cloned().unwrap_or_default()
+                                    Some(open.prs.get(&head_before).cloned().unwrap_or_default())
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(prs) =
+                                ordinary_branch_prs.as_ref().filter(|prs| !prs.is_empty())
+                            {
+                                scanned.push(DiscoveredBranchWorktree {
+                                    worktree_path: wt,
+                                    vcs,
+                                    head: Some(head_before),
+                                    prs: prs.clone(),
+                                    is_review_checkout: false,
+                                    jj_review_head_oid: None,
+                                });
+                                continue;
+                            }
+                            // 3. Unlinked Git PR checkout branch (`tempest/pr-<n>` or
+                            //    `tempest/pr-<remote>-<n>`, e.g. created before
+                            //    `pr-checkouts.json` existed). If the branch does not resolve
+                            //    to a repository remote, fall through to ordinary lookup.
+                            if vcs == VcsType::Git
+                                && let Some((remote_hint, number)) =
+                                    review::parse_review_branch(&head_before)
+                            {
+                                let target = match remote_hint {
+                                    None => {
+                                        open.as_ref().map(|open| (open.owner_repo.clone(), number))
+                                    }
+                                    Some(_) => {
+                                        let remotes = cached_remotes.get_or_insert_with(|| {
+                                            pr::list_repo_remotes(&tools, &repo_path)
+                                                .unwrap_or_default()
+                                        });
+                                        review::resolve_review_branch_target(remotes, &head_before)
+                                    }
                                 };
+                                if let Some((slug, number)) = target {
+                                    if let Some(prs) = lookup_review_checkout_pr(
+                                        &tools,
+                                        open.as_ref(),
+                                        &slug,
+                                        number,
+                                        &repo_path,
+                                    ) {
+                                        scanned.push(DiscoveredBranchWorktree {
+                                            worktree_path: wt,
+                                            vcs,
+                                            head: Some(head_before),
+                                            prs,
+                                            is_review_checkout: true,
+                                            jj_review_head_oid: None,
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            if let Some(branch_prs) = ordinary_branch_prs {
                                 scanned.push(DiscoveredBranchWorktree {
                                     worktree_path: wt,
                                     vcs,
                                     head: Some(head_before),
                                     prs: branch_prs,
+                                    is_review_checkout: false,
+                                    jj_review_head_oid: None,
                                 });
                             }
                         }
@@ -891,13 +1393,27 @@ impl AppCore {
                         let verified = scanned
                             .into_iter()
                             .filter(|item| {
-                                pr::current_head_checked(
-                                    &tools,
-                                    &PathBuf::from(&item.worktree_path),
-                                    item.vcs,
-                                )
-                                .ok()
-                                    == Some(item.head.clone())
+                                if item.vcs == VcsType::Jj
+                                    && let Some(expected_oid) = item.jj_review_head_oid.as_deref()
+                                {
+                                    let wt_path = PathBuf::from(&item.worktree_path);
+                                    review::jj_working_copy_has_bookmarks(&tools, &wt_path)
+                                        == Some(false)
+                                        && review::worktree_contains_commit(
+                                            &tools,
+                                            &wt_path,
+                                            VcsType::Jj,
+                                            expected_oid,
+                                        ) == Some(true)
+                                } else {
+                                    pr::current_head_checked(
+                                        &tools,
+                                        &PathBuf::from(&item.worktree_path),
+                                        item.vcs,
+                                    )
+                                    .ok()
+                                        == Some(item.head.clone())
+                                }
                             })
                             .collect();
                         (verified, repo_snapshot)
@@ -928,6 +1444,7 @@ impl AppCore {
                             folder: String,
                             head: Option<String>,
                             prs: Vec<BranchPr>,
+                            is_review_checkout: bool,
                         }
                         let mut scanned: Vec<ScannedHostWorktree> = Vec::new();
                         for (wt_path, runner, folder) in candidates {
@@ -943,6 +1460,7 @@ impl AppCore {
                                     folder,
                                     head: None,
                                     prs: Vec::new(),
+                                    is_review_checkout: false,
                                 });
                                 continue;
                             };
@@ -971,12 +1489,36 @@ impl AppCore {
                             } else {
                                 open.prs.get(&head_before).cloned().unwrap_or_default()
                             };
+                            if branch_prs.is_empty()
+                                && let Some((None, number)) =
+                                    review::parse_review_branch(&head_before)
+                            {
+                                let Some(prs) = lookup_review_checkout_pr(
+                                    &tools,
+                                    Some(open),
+                                    &open.owner_repo,
+                                    number,
+                                    &gh_cwd_here(),
+                                ) else {
+                                    continue;
+                                };
+                                scanned.push(ScannedHostWorktree {
+                                    wt_path,
+                                    runner,
+                                    folder,
+                                    head: Some(head_before),
+                                    prs,
+                                    is_review_checkout: true,
+                                });
+                                continue;
+                            }
                             scanned.push(ScannedHostWorktree {
                                 wt_path,
                                 runner,
                                 folder,
                                 head: Some(head_before),
                                 prs: branch_prs,
+                                is_review_checkout: false,
                             });
                         }
                         let snapshots: Vec<(String, HashSet<u64>)> = host_open_cache
@@ -1000,6 +1542,8 @@ impl AppCore {
                                 vcs: VcsType::Git,
                                 head: item.head,
                                 prs: item.prs,
+                                is_review_checkout: item.is_review_checkout,
+                                jj_review_head_oid: None,
                             })
                             .collect();
                         (verified, snapshots)
@@ -1070,30 +1614,44 @@ impl AppCore {
                 continue;
             }
             let prev = self.discovered_branch_prs.get(&item.worktree_path);
-            let content_changed =
-                prev.is_none_or(|existing| existing.head != item.head || existing.prs != item.prs);
+            let content_changed = prev.is_none_or(|existing| {
+                existing.head != item.head
+                    || existing.prs != item.prs
+                    || existing.is_review_checkout != item.is_review_checkout
+            });
             self.discovered_branch_prs.insert(
                 item.worktree_path.clone(),
-                DiscoveredBranchPrs { head: item.head.clone(), scanned_at, prs: item.prs.clone() },
+                DiscoveredBranchPrs {
+                    head: item.head.clone(),
+                    scanned_at,
+                    prs: item.prs.clone(),
+                    is_review_checkout: item.is_review_checkout,
+                },
             );
             if content_changed {
                 changed = true;
             }
-            let primary = &item.prs[0];
-            let primary_key = pr_key(&primary.url);
-            let known = self.worktree_pr_state(&item.worktree_path).map(|k| pr_key(&k.pr_url));
-            // This open PR belongs to the worktree's current branch; update
-            // whenever no PR is remembered yet or the remembered PR differs
-            // (for example after an earlier PR merged or after switching branches).
-            if known.as_deref() != Some(primary_key.as_str()) {
-                let bookmark_name = (item.vcs == VcsType::Jj).then(|| item.head.clone()).flatten();
-                self.pr_details.remove(&item.worktree_path);
-                self.remember_pr(
-                    &item.worktree_path,
-                    OpenPrState { bookmark_name, pr_url: primary.url.clone() },
-                    cx,
-                );
-                changed = true;
+            // Do NOT store a review PR checkout (`tempest/pr-…` or jj review
+            // workspace) as a pushable `OpenPrState`: offering Push PR on a
+            // synthetic review checkout would push to the wrong remote/branch.
+            if !item.is_review_checkout {
+                let primary = &item.prs[0];
+                let primary_key = pr_key(&primary.url);
+                let known = self.worktree_pr_state(&item.worktree_path).map(|k| pr_key(&k.pr_url));
+                // This open PR belongs to the worktree's current branch; update
+                // whenever no PR is remembered yet or the remembered PR differs
+                // (for example after an earlier PR merged or after switching branches).
+                if known.as_deref() != Some(primary_key.as_str()) {
+                    let bookmark_name =
+                        (item.vcs == VcsType::Jj).then(|| item.head.clone()).flatten();
+                    self.pr_details.remove(&item.worktree_path);
+                    self.remember_pr(
+                        &item.worktree_path,
+                        OpenPrState { bookmark_name, pr_url: primary.url.clone() },
+                        cx,
+                    );
+                    changed = true;
+                }
             }
             for pr in &item.prs {
                 let key = pr_key(&pr.url);
@@ -1284,6 +1842,7 @@ impl AppCore {
         if let Some(discovered) = self.discovered_branch_prs.get(worktree_path) {
             let branch_matches = match (&discovered.head, has_branch_info) {
                 (Some(scanned_head), true) => current_branch == Some(scanned_head.as_str()),
+                (None, true) if discovered.is_review_checkout => current_branch.is_none(),
                 _ => true,
             };
             if branch_matches {
@@ -1403,10 +1962,10 @@ impl AppCore {
             return;
         }
         if !self.pr_work.loaded {
-            self.pr_work.pending_ops.push((
-                pr_key.to_owned(),
-                PreloadWatchOp::RecordManualCheckRuns(run_keys.to_vec()),
-            ));
+            self.pr_work.pending_ops.push(PendingWatchOp::Pr {
+                url: pr_key.to_owned(),
+                op: PreloadWatchOp::RecordManualCheckRuns(run_keys.to_vec()),
+            });
             self.pr_work.save_again = true;
             return;
         }
@@ -1418,9 +1977,15 @@ impl AppCore {
     pub(super) fn effective_pr_watch(&self, pr_key: &str) -> Watch {
         let mut watch = self.pr_watch.get(pr_key);
         if !self.pr_work.loaded {
-            for (url, op) in &self.pr_work.pending_ops {
-                if url == pr_key {
-                    apply_preload_watch_op(&mut watch, op);
+            for event in &self.pr_work.pending_ops {
+                match event {
+                    PendingWatchOp::Pr { url, op } if url == pr_key => {
+                        apply_preload_watch_op(&mut watch, op);
+                    }
+                    PendingWatchOp::ForgetWorktree(path) => {
+                        unbind_watch_from_worktree(&mut watch, path);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1693,7 +2258,8 @@ impl AppCore {
             return;
         }
         let is_watched = self.pr_watch.prs.get(&url).is_some_and(Watch::is_active);
-        let is_known_worktree_pr = self.pr_worktree_path(&url).is_some();
+        let is_known_worktree_pr =
+            self.pr_worktree_path(&url).is_some() || self.has_review_checkout_pr(&url);
         if !is_watched && !is_known_worktree_pr {
             return;
         }
@@ -1839,6 +2405,11 @@ impl AppCore {
         }
         let worktree = self.pr_worktree_path_for_detail(url, Some(detail));
         let key = pr_key(url);
+        // One a session only mentioned is not watched for that, whatever branch
+        // is checked out: only once it is known to be a worktree's own.
+        if self.pr_work.only_mentioned.contains(&key) && self.pr_worktree_path(url).is_none() {
+            return false;
+        }
         let has_origin_for_worktree = worktree.as_deref().is_some_and(|wt| {
             self.pr_work.pr_origin_agent.get(&key).is_some_and(|(origin_wt, _)| origin_wt == wt)
         });
@@ -1865,7 +2436,7 @@ impl AppCore {
     /// focused, hydrated in `self.trees`, or in the background). Prefers the
     /// worktree whose own branch/remembered PR matches `url` ahead of any
     /// transcript mention in another worktree.
-    fn pr_worktree_path(&self, url: &str) -> Option<String> {
+    pub(super) fn pr_worktree_path(&self, url: &str) -> Option<String> {
         self.pr_worktree_path_for_detail(url, None)
     }
 
@@ -1897,25 +2468,32 @@ impl AppCore {
         if let Some(found) = find_worktree(&|path| {
             self.worktree_pr_state(path).is_some_and(|known| pr_key(&known.pr_url) == key)
                 || self.discovered_branch_prs.get(path).is_some_and(|discovered| {
-                    discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
+                    !discovered.is_review_checkout
+                        && discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
                 })
         }) {
             return Some(found);
         }
 
         // 2. If GitHub's detail gives a same-repository head branch and a
-        // single known worktree is checked out on that exact branch, prefer it
-        // ahead of any transcript mention from another worktree.
+        // single known worktree of that repository is checked out on that exact
+        // branch, prefer it ahead of any transcript mention from another
+        // worktree. Another repository can have a branch of the same name, also
+        // one this has as a remote: the original of a fork.
         if let Some(detail) = detail
             && !detail.is_cross_repository
             && !detail.head_ref_name.is_empty()
         {
+            let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
+            let is_of_repository =
+                |path: &str| self.branch_repos.get(path).is_some_and(|slugs| slugs.contains(&slug));
             let mut branch_matches: Vec<&str> = self
                 .sidebar_info
                 .iter()
                 .filter(|(path, info)| {
                     self.is_known_worktree(path)
                         && info.bookmark_name.as_deref() == Some(detail.head_ref_name.as_str())
+                        && is_of_repository(path)
                 })
                 .map(|(path, _)| path.as_str())
                 .collect();
@@ -2092,6 +2670,11 @@ impl AppCore {
         if watch != before {
             self.save_pr_watch(cx);
         }
+        if watch.finished || matches!(detail.state, DetailState::Merged | DetailState::Closed) {
+            self.pr_work.bump_close_generation(url);
+            self.pr_work.fix_trouble.remove(url);
+            self.clear_pr_auto_fix_notice(url);
+        }
         let mut tells = Vec::new();
         for action in actions {
             match action {
@@ -2118,7 +2701,7 @@ impl AppCore {
         // While a message for this auto-fix activation is on its way, the same
         // news is not sent again.
         if !tells.is_empty()
-            && let Some(generation) = self.pr_work.start_tell(url)
+            && let Some(token) = self.pr_work.start_tell(url)
         {
             let lock_keys: Vec<String> = tells
                 .iter()
@@ -2128,7 +2711,7 @@ impl AppCore {
             for k in &lock_keys {
                 self.pr_checks_sending.insert(k.clone());
             }
-            self.tell_agent(url, &watch, generation, tells, lock_keys, cx);
+            self.tell_agent(url, &watch, token, tells, lock_keys, cx);
         }
     }
 
@@ -2163,7 +2746,7 @@ impl AppCore {
         &mut self,
         url: &str,
         watch: &Watch,
-        generation: u64,
+        token: TellToken,
         tells: Vec<(String, Delivery)>,
         lock_keys: Vec<String>,
         cx: &mut Context<Self>,
@@ -2193,32 +2776,40 @@ impl AppCore {
             entry.agent_id = Some(found);
             self.save_pr_watch(cx);
         }
+        let pr_label = self.pr_display_label(&url, resolved_worktree.as_deref());
+        let has_listed_worktree =
+            resolved_worktree.as_deref().is_some_and(|wt| self.is_listed_worktree(wt));
         let trouble = match (&resolved_agent, &self.host, &test_post) {
-            (_, None, None) => {
-                Some("Auto-fix cannot reach agents: Tempest is running without herdr-core.")
-            }
-            (None, _, _) => Some(
-                "Auto-fix has news, but no agent tab was in front when it was turned on: turn it off and on with the agent's tab in front.",
-            ),
+            (_, None, None) => Some(format!(
+                "Auto-fix for {pr_label} cannot reach agents because Tempest is running without herdr-core."
+            )),
+            (None, _, _) if has_listed_worktree => Some(format!(
+                "Auto-fix for {pr_label} has news, but no agent is running in this worktree. Start an agent there, or turn off Auto-fix."
+            )),
+            (None, _, _) => Some(format!(
+                "Auto-fix for {pr_label} has news, but its worktree is no longer open in Tempest."
+            )),
             _ => None,
         };
         if let Some(trouble) = trouble {
             for k in &lock_keys {
                 self.pr_checks_sending.remove(k);
             }
-            self.pr_work.finish_tell(&url, generation);
-            self.fix_trouble(&url, trouble.to_owned());
+            self.pr_work.finish_tell(&url, token);
+            self.fix_trouble(&url, trouble, resolved_worktree, resolved_agent, cx);
             return;
         }
         let Some(agent) = resolved_agent else {
             for k in &lock_keys {
                 self.pr_checks_sending.remove(k);
             }
-            self.pr_work.finish_tell(&url, generation);
+            self.pr_work.finish_tell(&url, token);
             return;
         };
         let host_client = self.host.as_ref().map(|h| h.client().clone());
         let paths = self.paths.clone();
+        let target_worktree = resolved_worktree.clone();
+        let target_agent = agent.clone();
         cx.spawn(async move |this, cx| {
             let (delivered, error) = cx
                 .background_executor()
@@ -2228,7 +2819,7 @@ impl AppCore {
                         for (message, delivery) in tells {
                             match post.post(&agent, &agent, &message, true) {
                                 Ok(()) => delivered.push(delivery),
-                                Err(error) => return (delivered, Some(error)),
+                                Err(error) => return (delivered, Some((String::new(), error))),
                             }
                         }
                         return (delivered, None);
@@ -2236,7 +2827,10 @@ impl AppCore {
                     let Some(client) = host_client else {
                         return (
                             delivered,
-                            Some("Tempest is running without herdr-core.".to_owned()),
+                            Some((
+                                "no_host".to_owned(),
+                                "Tempest is running without herdr-core.".to_owned(),
+                            )),
                         );
                     };
                     let mut control = Control::new(client, paths, Caller::default());
@@ -2253,7 +2847,9 @@ impl AppCore {
                         });
                         match sent {
                             Ok(_) => delivered.push(delivery),
-                            Err(error) => return (delivered, Some(error.message)),
+                            Err(error) => {
+                                return (delivered, Some((error.code.to_owned(), error.message)));
+                            }
                         }
                     }
                     (delivered, None)
@@ -2262,30 +2858,68 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 // Record delivered receipts BEFORE releasing `pr_checks_sending`
                 // so a concurrent manual send cannot slip in between release and
-                // persistence.
-                let active =
-                    this.pr_work.finish_tell(&url, generation) && this.pr_watch.get(&url).auto_fix;
-                if active && !delivered.is_empty() {
+                // persistence. A delivery that already reached the agent during
+                // the same Auto-fix activation still records its check receipts
+                // even if the PR closed in the meantime (keeping PR Review's
+                // sent badge and duplicate-send warning accurate), while
+                // `handled` stays cleared on finished watches and trouble
+                // notices are suppressed once the PR is closed/finished.
+                let standing = this.pr_work.finish_tell(&url, token);
+                let watch = this.pr_watch.get(&url);
+                let same_activation = standing.same_activation && watch.auto_fix;
+                if same_activation && !delivered.is_empty() {
                     let watch = this.pr_watch.entry(&url);
                     for delivery in &delivered {
                         watch.delivered(delivery);
+                    }
+                    if watch.finished {
+                        watch.handled.clear();
                     }
                     this.save_pr_watch(cx);
                 }
                 for k in &lock_keys {
                     this.pr_checks_sending.remove(k);
                 }
+                let active = standing.still_open
+                    && watch.auto_fix
+                    && !watch.finished
+                    && !this.pr_is_done(&url);
                 if !active {
                     cx.notify();
                     return;
                 }
                 match error {
-                    Some(error) => this.fix_trouble(
-                        &url,
-                        format!("Auto-fix could not tell the agent (it will try again): {error}"),
-                    ),
+                    Some((code, error)) => {
+                        let worktree_path = target_worktree
+                            .clone()
+                            .or_else(|| this.pr_watch.get(&url).worktree_path)
+                            .or_else(|| this.pr_worktree_path(&url));
+                        let pr_label = this.pr_display_label(&url, worktree_path.as_deref());
+                        let has_listed_worktree = worktree_path
+                            .as_deref()
+                            .is_some_and(|wt| this.is_listed_worktree(wt));
+                        let said = match code.as_str() {
+                            "agent_not_found" | "agent_not_running" => {
+                                if has_listed_worktree {
+                                    format!(
+                                        "Auto-fix for {pr_label} could not reach its agent because that agent is no longer running."
+                                    )
+                                } else {
+                                    format!(
+                                        "Auto-fix for {pr_label} could not reach its agent because its worktree or agent is no longer running."
+                                    )
+                                }
+                            }
+                            "agent_needs_input" => format!(
+                                "Auto-fix for {pr_label} is waiting because its agent is paused at a prompt."
+                            ),
+                            _ => format!("Auto-fix for {pr_label} could not tell the agent: {error}"),
+                        };
+                        this.fix_trouble(&url, said, worktree_path, Some(target_agent), cx);
+                    }
                     None => {
                         this.pr_work.fix_trouble.remove(&url);
+                        this.clear_pr_auto_fix_notice(&url);
                     }
                 }
                 cx.notify();
@@ -2295,10 +2929,21 @@ impl AppCore {
     }
 
     /// Say what auto-fix could not do, once until it changes.
-    fn fix_trouble(&mut self, url: &str, said: String) {
+    fn fix_trouble(
+        &mut self,
+        url: &str,
+        said: String,
+        worktree_path: Option<String>,
+        agent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.pr_work.fix_trouble.get(url) != Some(&said) {
             self.pr_work.fix_trouble.insert(url.to_owned(), said.clone());
-            self.notice = Some(said);
+            self.set_notice_with_action(
+                said,
+                NoticeActionKind::PrAutoFix { url: url.to_owned(), worktree_path, agent_id },
+                cx,
+            );
         }
     }
 
@@ -2312,7 +2957,7 @@ impl AppCore {
         let tools = self.pr_tools();
         let (owner, repo, number) = (detail.owner.clone(), detail.repo.clone(), detail.number);
         let url = url.to_owned();
-        self.notice = Some(format!("Merging #{number}: its checks pass…"));
+        self.notice.set(format!("Merging #{number}: its checks pass…"));
         cx.spawn(async move |this, cx| {
             let merged = {
                 let (owner, repo, head_oid) = (owner.clone(), repo.clone(), head_oid.clone());
@@ -2327,7 +2972,7 @@ impl AppCore {
                 match merged {
                     Ok(()) => {
                         this.pr_work.merge_failures.remove(&url);
-                        this.notice = Some(format!("Merged #{number}."));
+                        this.notice.set(format!("Merged #{number}."));
                         this.on_pr_merge_requested(&owner, &repo, number, cx);
                         cx.notify();
                         return;
@@ -2349,7 +2994,7 @@ impl AppCore {
                             }
                             this.save_pr_watch(cx);
                         }
-                        this.notice = Some(if is_conflict {
+                        this.notice.set(if is_conflict {
                             format!("Could not merge #{number}: it has merge conflicts.")
                         } else if again {
                             format!("Could not merge #{number} (it will try again): {error}")
@@ -2375,14 +3020,18 @@ impl AppCore {
     /// Nothing more is to be done for a pull request.
     fn finish_pr(&mut self, url: &str, cx: &mut Context<Self>) {
         self.pr_watch.entry(url).finish();
+        self.pr_work.bump_close_generation(url);
         self.pr_work.archive_put_off.remove(url);
+        self.pr_work.fix_trouble.remove(url);
+        self.clear_pr_auto_fix_notice(url);
         self.save_pr_watch(cx);
     }
 
     /// Archive the worktree a merged or closed pull request came from,
     /// unless that would lose work or stop an agent in the middle of a
     /// turn. What may pass (a busy agent, unsaved work) is tried again at
-    /// later polls; what cannot ends the watch.
+    /// later polls; what cannot ends the watch. So does having archived it,
+    /// but not having begun to: work can still turn up then.
     fn auto_archive(
         &mut self,
         url: &str,
@@ -2423,14 +3072,27 @@ impl AppCore {
         let head_oid = detail.head_ref_oid.clone();
         let head_branch = detail.head_ref_name.clone();
         cx.spawn(async move |this, cx| {
-            let (blocker, current, deletable) = {
+            let (blocker, work, current, deletable) = {
                 let folder = PathBuf::from(&path);
                 cx.background_executor()
                     .spawn(async move {
-                        let blocker = watch::archive_blocker(&tools, &folder, vcs, &head_oid);
+                        let blocker: WouldLose = Box::new(move |folder| {
+                            watch::archive_blocker(&tools, folder, vcs, &head_oid)
+                        });
+                        // All that can stop it after the archive script, or what
+                        // did so would not be seen here before the next attempt.
+                        let target = manager.lock().sidebar_target(&path);
+                        let found = match target {
+                            Some(target) => {
+                                target.work_to_lose(&blocker).unwrap_or(Some(watch::UNSURE))
+                            }
+                            None => blocker(&folder),
+                        };
                         let manager = manager.lock();
                         let current = manager.worktree_vcs_info(&path).map(|(_, branch)| branch);
-                        (blocker, current, manager.deletable_branch(&path))
+                        // Looked at again after the archive script.
+                        let work = UnsavedWork::KeepIf(blocker);
+                        (found, work, current, manager.deletable_branch(&path))
                     })
                     .await
             };
@@ -2447,15 +3109,58 @@ impl AppCore {
                 if let Some(why) = blocker {
                     return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 }
+                // Its tabs are ended, and what is only in an editor with them.
+                if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                    let why = "a file in it has unsaved changes in the editor";
+                    return this.put_off_archive(&url, number, &worktree.name, why, cx);
+                }
                 // The pull request's branch, and no other.
-                let branch = deletable.filter(|branch| delete_branch && *branch == head_branch);
-                this.pr_work.archiving.remove(&url);
-                this.finish_pr(&url, cx);
-                this.notice = Some(format!("#{number} is done: archiving {}.", worktree.name));
-                this.archive_worktree_now(worktree, branch, None, cx);
+                let branch = deletable.filter(|branch| delete_branch && branch.name == head_branch);
+                let put_off = this.pr_work.archive_put_off.get(&url).cloned().unwrap_or_default();
+                let name = worktree.name.clone();
+                this.notice.set(format!("#{number} is done: archiving {name}."));
+                let end = this.try_archive_worktree(worktree, branch, work, put_off.script, cx);
+                cx.spawn(async move |this, cx| {
+                    let ended = end.await.ok();
+                    let _ = this.update(cx, |this, cx| {
+                        this.auto_archive_ended(&url, number, &name, put_off.stopped, ended, cx);
+                    });
+                })
+                .detach();
             });
         })
         .detach();
+    }
+
+    /// Archiving the worktree of a pull request has ended, or was not begun.
+    /// If work turned up that would be lost, it is tried again once that is
+    /// dealt with, without running its script again if it had run: that would
+    /// write the same files. A second time ends the watch, or its tabs could be
+    /// ended and brought back at every poll.
+    fn auto_archive_ended(
+        &mut self,
+        url: &str,
+        number: u64,
+        name: &str,
+        stopped_before: bool,
+        ended: Option<Result<(), NotArchived>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pr_work.archiving.remove(url);
+        match ended {
+            Some(Err(kept @ NotArchived::WouldLoseWork { why, script_ran }))
+                if !stopped_before && self.pr_watch.get(url).auto_archive =>
+            {
+                let script = if script_ran { ArchiveScript::Skip } else { ArchiveScript::Run };
+                let put_off = PutOff { why: why.to_owned(), stopped: true, script };
+                self.pr_work.archive_put_off.insert(url.to_owned(), put_off);
+                let hint = kept.script_hint();
+                let notice =
+                    format!("#{number} is done; {name} will be archived later: {why}.{hint}");
+                self.show_notice(notice, cx);
+            }
+            _ => self.finish_pr(url, cx),
+        }
     }
 
     /// Not archived, for a reason that will not pass: the watch ends.
@@ -2468,7 +3173,7 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.pr_work.archiving.remove(url);
-        self.notice = Some(format!("#{number} is done; {name} was not archived: {why}."));
+        self.notice.set(format!("#{number} is done; {name} was not archived: {why}."));
         self.finish_pr(url, cx);
     }
 
@@ -2482,9 +3187,10 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.pr_work.archiving.remove(url);
-        if self.pr_work.archive_put_off.get(url).map(String::as_str) != Some(why) {
-            self.pr_work.archive_put_off.insert(url.to_owned(), why.to_owned());
-            self.notice = Some(format!("#{number} is done; {name} will be archived later: {why}."));
+        let put_off = self.pr_work.archive_put_off.entry(url.to_owned()).or_default();
+        if put_off.why != why {
+            put_off.why = why.to_owned();
+            self.notice.set(format!("#{number} is done; {name} will be archived later: {why}."));
             cx.notify();
         }
     }
@@ -2530,9 +3236,8 @@ impl AppView {
             if option == WatchOption::AutoFix {
                 core.pr_work.bump_fix_generation(&url);
                 core.pr_work.auto_assigned_agent.remove(&url);
-                if on {
-                    core.pr_work.fix_trouble.remove(&url);
-                }
+                core.pr_work.fix_trouble.remove(&url);
+                core.clear_pr_auto_fix_notice(&url);
             }
             if on {
                 core.pr_work.archive_put_off.remove(&url);
@@ -2540,7 +3245,9 @@ impl AppView {
                 core.pr_work.unknown_mergeable_polls.remove(&url);
             }
             if !core.pr_work.loaded {
-                core.pr_work.pending_ops.push((url.clone(), op.clone()));
+                core.pr_work
+                    .pending_ops
+                    .push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
             }
             apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
@@ -2559,9 +3266,14 @@ impl AppView {
         let url = pr_key(url);
         self.core.update(cx, |core, cx| {
             core.pr_work.bump_fix_generation(&url);
+            core.pr_work.auto_assigned_agent.remove(&url);
+            core.pr_work.fix_trouble.remove(&url);
+            core.clear_pr_auto_fix_notice(&url);
             let op = PreloadWatchOp::Dismiss;
             if !core.pr_work.loaded {
-                core.pr_work.pending_ops.push((url.clone(), op.clone()));
+                core.pr_work
+                    .pending_ops
+                    .push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
             }
             apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
@@ -2595,7 +3307,7 @@ impl AppView {
                 })
                 .await;
             core.update(cx, |core, cx| {
-                core.notice = Some(match done {
+                core.notice.set(match done {
                     Ok(()) if draft => format!("#{number} is a draft."),
                     Ok(()) => format!("#{number} is ready for review."),
                     Err(error) => error,
@@ -2617,6 +3329,7 @@ impl AppView {
         let Some(pr) = review::parse_pr_reference(url) else {
             return;
         };
+        self.close_settings(cx);
         self.pending_review = Some(pr);
         self.set_pr_review_open(true, window, cx);
     }
@@ -2625,7 +3338,9 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::PrWork;
-    use crate::app_view::test_support::{app_on_repo, eventually};
+    use crate::app_view::test_support::{
+        add_second_worktree, app_on_repo, edit_unsaved, eventually, git, set_archive_script,
+    };
     use gpui_kit::TestAppContext;
     use tempest_core::config::PrDefaultsConfig;
     use tempest_core::pr::review;
@@ -2636,6 +3351,177 @@ mod tests {
             "createdAt": created_at, "url": format!("https://github.com/o/r/pull/{number}"),
         });
         review::parse_detail(&json.to_string(), "o", "r").unwrap()
+    }
+
+    /// The commit a worktree is on.
+    fn head(folder: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(folder)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A merged pull request of the branch and worktree `name`, which is to be
+    /// archived for it.
+    fn merged(
+        number: u64,
+        name: &str,
+        folder: &str,
+        core: &gpui_kit::Entity<super::AppCore>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> review::Detail {
+        let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
+        detail.state = review::DetailState::Merged;
+        detail.head_ref_name = name.to_owned();
+        detail.head_ref_oid = head(folder);
+        core.update(cx, |core, _| {
+            let watch = core.pr_watch.entry(&detail.url);
+            watch.auto_archive = true;
+            watch.worktree_path = Some(folder.to_owned());
+        });
+        detail
+    }
+
+    /// One poll that finds the pull request as it is, and what comes of it.
+    fn poll(
+        detail: &review::Detail,
+        core: &gpui_kit::Entity<super::AppCore>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        core.update(cx, |core, cx| core.act_on_pr(&detail.url, detail, None, cx));
+        eventually(cx, "the poll has been acted on", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.archiving.is_empty())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_keeps_what_turns_up_after_it_looked(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let commit = "git -c user.name=T -c user.email=t@e.test commit -q --no-gpg-sign";
+        let scripts = [
+            ("clean", "true".to_owned(), None),
+            ("wrote", "echo hello > handoff.txt".to_owned(), Some("may have written them")),
+            // Deleting the branch would lose it.
+            (
+                "committed",
+                format!("{commit} --allow-empty -m late"),
+                Some("commits that are not in the pull request"),
+            ),
+        ];
+        for (number, (branch, script, told)) in (1..).zip(scripts) {
+            let folder = add_second_worktree(&scratch, branch, &view, cx);
+            set_archive_script(&scratch, &script, &view, cx);
+            let detail = merged(number, branch, &folder, &core, cx);
+            poll(&detail, &core, cx);
+            let (finished, notice) = core.read_with(cx, |core, _| {
+                let notice = core.notice.clone_text().unwrap_or_default();
+                (core.pr_watch.get(&detail.url).finished, notice)
+            });
+            let Some(told) = told else {
+                assert!(finished && !std::path::Path::new(&folder).exists());
+                continue;
+            };
+            assert!(notice.contains(&format!("{branch} will be archived later")), "{notice}");
+            assert!(notice.contains(told), "{notice}");
+            assert!(!finished && std::path::Path::new(&folder).join("notes.txt").exists());
+            let branch_ref = format!("refs/heads/{branch}");
+            git(&scratch.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_waits_for_unsaved_edits_in_an_editor(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let folder = add_second_worktree(&scratch, "typed", &view, cx);
+        let detail = merged(1, "typed", &folder, &core, cx);
+        let editor = edit_unsaved(&view, &folder, cx);
+        poll(&detail, &core, cx);
+        core.read_with(cx, |core, _| {
+            let notice = core.notice.clone_text().unwrap_or_default();
+            assert!(notice.contains("unsaved changes in the editor"), "{notice}");
+            assert!(!core.pr_watch.get(&detail.url).finished);
+        });
+        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
+
+        // Closed without saving, there is nothing to wait for.
+        core.update(cx, |core, cx| {
+            core.editors.clear();
+            cx.notify();
+        });
+        poll(&detail, &core, cx);
+        assert!(!std::path::Path::new(&folder).exists());
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_that_was_stopped_goes_on_once_nothing_is_in_the_way(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let runs = scratch.config.join("script-runs");
+        let script = format!("echo hello > handoff.txt; echo ran >> '{}'", runs.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        let runs = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        let finished = |detail: &review::Detail, cx: &mut gpui_kit::VisualTestContext| {
+            core.read_with(cx, |core, _| core.pr_watch.get(&detail.url).finished)
+        };
+
+        let folder = add_second_worktree(&scratch, "wrote", &view, cx);
+        let file = std::path::Path::new(&folder).join("handoff.txt");
+        let detail = merged(1, "wrote", &folder, &core, cx);
+        poll(&detail, &core, cx);
+        assert!(file.exists() && !finished(&detail, cx));
+        // As long as the file is there nothing is begun, and nothing said again.
+        core.update(cx, |core, _| core.notice.set("something else".to_owned()));
+        poll(&detail, &core, cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.notice.clone_text().as_deref(), Some("something else"));
+        });
+        assert!(file.exists() && !finished(&detail, cx) && runs() == 1);
+        // Run again, the script would write it again.
+        std::fs::remove_file(&file).unwrap();
+        poll(&detail, &core, cx);
+        assert!(!std::path::Path::new(&folder).exists());
+        assert!(finished(&detail, cx) && runs() == 1);
+
+        // Stopped a second time, it is left to the user.
+        let folder = add_second_worktree(&scratch, "again", &view, cx);
+        let file = std::path::Path::new(&folder).join("handoff.txt");
+        let detail = merged(2, "again", &folder, &core, cx);
+        poll(&detail, &core, cx);
+        assert!(!finished(&detail, cx) && runs() == 2);
+        core.update(cx, |core, cx| {
+            let why = tempest_core::types::UNCOMMITTED_CHANGES;
+            let ended = Some(Err(super::NotArchived::WouldLoseWork { why, script_ran: true }));
+            core.auto_archive_ended(&detail.url, 2, "again", true, ended, cx);
+        });
+        assert!(finished(&detail, cx) && file.exists());
+        poll(&detail, &core, cx);
+        assert!(file.exists() && runs() == 2);
+
+        // There was no script yet when it was stopped, so the one there is now
+        // has not run, and does.
+        let folder = add_second_worktree(&scratch, "later", &view, cx);
+        let detail = merged(3, "later", &folder, &core, cx);
+        core.update(cx, |core, cx| {
+            let why = tempest_core::types::UNCOMMITTED_CHANGES;
+            let ended = Some(Err(super::NotArchived::WouldLoseWork { why, script_ran: false }));
+            core.auto_archive_ended(&detail.url, 3, "later", false, ended, cx);
+        });
+        assert!(!finished(&detail, cx));
+        poll(&detail, &core, cx);
+        assert_eq!(runs(), 3);
     }
 
     #[gpui_kit::test]
@@ -2727,11 +3613,23 @@ mod tests {
         assert_ne!(gen_a, gen_b);
 
         // A's late completion is ignored and does not clear B's in-flight slot.
-        assert!(!work.finish_tell(url, gen_a));
+        let standing_a = work.finish_tell(url, gen_a);
+        assert!(!standing_a.same_activation);
+        assert!(!standing_a.still_open);
         assert_eq!(work.start_tell(url), None);
 
         // B's completion is accepted and releases the slot.
-        assert!(work.finish_tell(url, gen_b));
+        let standing_b = work.finish_tell(url, gen_b);
+        assert!(standing_b.same_activation);
+        assert!(standing_b.still_open);
+
+        // Closing the PR invalidates open-lifecycle standing without invalidating
+        // the same Auto-fix activation so already-delivered check receipts persist.
+        let gen_c = work.start_tell(url).unwrap();
+        work.bump_close_generation(url);
+        let standing_c = work.finish_tell(url, gen_c);
+        assert!(standing_c.same_activation);
+        assert!(!standing_c.still_open);
         assert!(work.start_tell(url).is_some());
     }
 
@@ -3509,6 +4407,157 @@ esac
         });
     }
 
+    /// A branch of the same name in another repository does not make a worktree
+    /// the pull request's.
+    #[gpui_kit::test]
+    fn a_pull_request_is_matched_to_its_branch_only_in_its_own_repository(cx: &mut TestAppContext) {
+        use super::super::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let branch = "feature/login";
+        git(&scratch.repo, &["checkout", "-q", "-b", branch]);
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/mirror/mobile"]);
+        let pushed_to = "git@github.com:Acme/Mobile.git";
+        git(&scratch.repo, &["remote", "set-url", "--push", "origin", pushed_to]);
+        core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        eventually(cx, "the branch and remotes are read", |cx| {
+            core.read_with(cx, |core, _| {
+                let info = core.sidebar_info.get(&scratch.worktree);
+                info.is_some_and(|info| info.bookmark_name.as_deref() == Some(branch))
+                    && core.branch_repos.values().any(|slugs| !slugs.is_empty())
+            })
+        });
+        core.update(cx, |core, cx| {
+            let found = |core: &super::AppCore, owner: &str, repo: &str| {
+                let mut detail = pr(7, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = (owner.to_owned(), repo.to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/{owner}/{repo}/pull/7");
+                core.pr_worktree_path_for_detail(&url, Some(&detail))
+            };
+            assert_eq!(found(core, "acme", "server"), None);
+            assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
+            // Not known yet: no reason to take it for that one.
+            let repos = std::mem::take(&mut core.branch_repos);
+            assert_eq!(found(core, "acme", "mobile"), None);
+            core.branch_repos = repos;
+
+            // Nor does the branch make one just mentioned the session's own.
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: None,
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            for (number, is_watched) in [(8, false), (9, true)] {
+                let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = ("acme".to_owned(), "mobile".to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/acme/mobile/pull/{number}");
+                if !is_watched {
+                    core.note_mentioned_prs(std::slice::from_ref(&url), cx);
+                }
+                core.apply_pr_defaults(&url, &detail, cx);
+                let watch = core.pr_watch.get(&url);
+                assert_eq!((watch.auto_fix, watch.merge_when_ready), (is_watched, is_watched));
+            }
+        });
+        // A fork's branch is not the original's, though that is a remote too.
+        let original = "https://github.com/original/mobile";
+        git(&scratch.repo, &["remote", "add", "upstream", original]);
+        git(&scratch.repo, &["update-ref", &format!("refs/remotes/upstream/{branch}"), "HEAD"]);
+        git(&scratch.repo, &["config", &format!("branch.{branch}.remote"), "origin"]);
+        let merge = format!("refs/heads/{branch}");
+        git(&scratch.repo, &["config", &format!("branch.{branch}.merge"), &merge]);
+        let applied = core.update(cx, |core, cx| {
+            core.refresh_sidebar_info(cx);
+            core.sidebar_info_gen
+        });
+        eventually(cx, "the remotes are read again", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_info_applied_gen >= applied)
+        });
+        core.read_with(cx, |core, _| {
+            let found = |owner: &str| {
+                let mut detail = pr(10, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = (owner.to_owned(), "mobile".to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/{owner}/mobile/pull/10");
+                core.pr_worktree_path_for_detail(&url, Some(&detail))
+            };
+            assert_eq!((found("original"), found("acme")), (None, Some(scratch.worktree.clone())));
+        });
+        // One whose remotes can no longer be read is of no repository.
+        std::fs::rename(scratch.repo.join(".git"), scratch.repo.join("gone")).unwrap();
+        core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        eventually(cx, "the remotes are forgotten", |cx| {
+            core.read_with(cx, |core, _| core.branch_repos.values().all(Vec::is_empty))
+        });
+    }
+
+    /// A session that mentions a pull request is not the one that opened it:
+    /// its agent is not told of the feedback. One that opened it is.
+    #[gpui_kit::test]
+    fn a_pull_request_a_session_only_mentions_is_not_its_agents_to_fix(cx: &mut TestAppContext) {
+        use crate::session_panel::SessionPanelEvent;
+        use tempest_history::insights::service::AgentKind as InsightsAgentKind;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.session_panel_visible = false;
+            app.run_command("session-panel.toggle", window, cx);
+        });
+        cx.run_until_parked();
+        let (panel, local) = view.read_with(cx, |app, _| {
+            (app.session_panel.clone().unwrap(), app.selected.clone().unwrap())
+        });
+        core.update(cx, |core, _| {
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: None,
+                auto_archive: None,
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+        });
+        let host = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app").unwrap());
+        let mut number = 200;
+        for worktree in [&local, &host] {
+            for (agent, opened) in [
+                (InsightsAgentKind::Pi, false),
+                (InsightsAgentKind::Antigravity, false),
+                (InsightsAgentKind::Vibe, false),
+                (InsightsAgentKind::Claude, true),
+                (InsightsAgentKind::Codex, true),
+            ] {
+                number += 1;
+                let url = format!("https://github.com/else/where/pull/{number}");
+                panel.update(cx, |_, cx| {
+                    cx.emit(SessionPanelEvent::Listed {
+                        worktree_path: worktree.clone(),
+                        agent: Some(agent),
+                        urls: vec![url.clone()],
+                    });
+                });
+                cx.run_until_parked();
+                core.update(cx, |core, cx| {
+                    let detail = pr(number, "me", "2026-12-04T10:05:00Z");
+                    let found = core.pr_worktree_path_for_detail(&url, Some(&detail));
+                    assert_eq!(found.as_ref(), opened.then_some(worktree), "{agent:?}");
+                    core.apply_pr_defaults(&url, &detail, cx);
+                    let watch = core.pr_watch.get(&url);
+                    assert_eq!(watch.auto_fix, opened, "{agent:?}");
+                    assert_eq!(watch.worktree_path.as_ref(), opened.then_some(worktree));
+                });
+            }
+        }
+    }
+
     #[gpui_kit::test]
     fn ask_fixes_retry_failed_background_polls_inactive_transcripts_pi_mentions_and_visible_panel(
         cx: &mut TestAppContext,
@@ -3920,6 +4969,16 @@ esac
                 Some(bg_worktree.as_str())
             );
         });
+
+        // Pushed to a fork, the branch is not the one of that name in `origin`.
+        git(&scratch.repo, &["remote", "add", "fork", "https://github.com/me/demo.git"]);
+        for (remote, count) in [("fork", 0), ("origin", 2)] {
+            git(&scratch.repo, &["config", "branch.feat/multi.pushRemote", remote]);
+            core.update(cx, |core, cx| core.discover_branch_prs(cx));
+            eventually(cx, "the branch's pull requests are those of its repository", |cx| {
+                core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree).len() == count)
+            });
+        }
 
         // Once GitHub no longer returns open PRs for the branch, the next scan clears them.
         std::fs::write(&state_file, "[]").unwrap();
@@ -4457,6 +5516,1840 @@ esac
         eventually(cx, "same-head merge retried and succeeded after transient conflict", |cx| {
             merged_done.exists()
                 && core.read_with(cx, |core, _| core.pr_watch.get(pr_retry).finished)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn discover_branch_prs_tracks_pr_checkouts_including_forks_non_origin_and_branch_switches(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::test_support::git;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        git(
+            &scratch.repo,
+            &["remote", "add", "upstream", "https://github.com/org/upstream-repo.git"],
+        );
+
+        let root = scratch._dir.path().canonicalize().unwrap();
+        let fork_wt_dir = root.join("pr-42-fork-pr");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "tempest/pr-42", &fork_wt_dir.to_string_lossy()],
+        );
+        let fork_wt = fork_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let upstream_wt_dir = root.join("pr-88-upstream-draft");
+        git(
+            &scratch.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tempest/pr-upstream-88",
+                &upstream_wt_dir.to_string_lossy(),
+            ],
+        );
+        let upstream_wt = upstream_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let fork_url = "https://github.com/acme/demo/pull/42";
+        let upstream_url = "https://github.com/org/upstream-repo/pull/88";
+
+        let list_file = scratch.config.join("gh-list-pr-checkout.json");
+        std::fs::write(
+            &list_file,
+            format!(
+                r#"[{{"number": 42, "url": "{fork_url}", "title": "Fork PR checkout", "state": "OPEN", "isDraft": false, "headRefName": "main", "isCrossRepository": true}}]"#
+            ),
+        )
+        .unwrap();
+
+        let gh = scratch.config.join("fake-gh-pr-checkout");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list "*)
+    cat '{}'
+    ;;
+  "pr view 88 --repo org/upstream-repo --json number,url,title,state,isDraft")
+    printf '{{"number":88,"url":"{upstream_url}","title":"Upstream draft PR","state":"OPEN","isDraft":true}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                list_file.display()
+            ),
+        );
+
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            let list = core.worktrees.entry(repo_id).or_default();
+            list.push(Worktree {
+                id: "wt-pr-42".into(),
+                name: "pr-42-fork-pr".into(),
+                path: fork_wt.clone(),
+                repo_path: repo_path.clone(),
+                title: None,
+            });
+            list.push(Worktree {
+                id: "wt-pr-88".into(),
+                name: "pr-88-upstream-draft".into(),
+                path: upstream_wt.clone(),
+                repo_path,
+                title: None,
+            });
+            cx.notify();
+        });
+
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "both PR checkout worktrees discovered", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&fork_wt).len() == 1
+                    && core.sidebar_open_prs(&upstream_wt).len() == 1
+            })
+        });
+        cx.run_until_parked();
+
+        core.read_with(cx, |core, _| {
+            let fork_prs = core.sidebar_open_prs(&fork_wt);
+            assert_eq!(fork_prs[0].number, 42);
+            assert_eq!(fork_prs[0].url, fork_url);
+            assert_eq!(fork_prs[0].title, "Fork PR checkout");
+            assert!(!fork_prs[0].is_draft);
+
+            let upstream_prs = core.sidebar_open_prs(&upstream_wt);
+            assert_eq!(upstream_prs[0].number, 88);
+            assert_eq!(upstream_prs[0].url, upstream_url);
+            assert_eq!(upstream_prs[0].title, "Upstream draft PR");
+            assert!(upstream_prs[0].is_draft);
+
+            // Review PR checkouts must never be remembered as pushable OpenPrState
+            // or claimed as authoritative targets by pr_worktree_path.
+            assert!(core.worktree_pr_state(&fork_wt).is_none());
+            assert!(core.worktree_pr_state(&upstream_wt).is_none());
+            assert!(core.pr_worktree_path(fork_url).is_none());
+            assert!(core.pr_worktree_path(upstream_url).is_none());
+            // The default `main` worktree must not pick up the fork PR whose headRefName is `main`.
+            assert!(core.sidebar_open_prs(&scratch.worktree).is_empty());
+        });
+
+        // Sidebar actually renders both PR badges.
+        assert!(cx.debug_bounds("worktree-pr-wt-pr-42").is_some());
+        assert!(cx.debug_bounds("worktree-pr-wt-pr-88").is_some());
+
+        // Switching the PR checkout worktree to another branch immediately hides its badge.
+        core.update(cx, |core, cx| {
+            core.sidebar_info.entry(fork_wt.clone()).or_default().bookmark_name =
+                Some("my-other-branch".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.sidebar_open_prs(&fork_wt).is_empty()));
+        assert!(cx.debug_bounds("worktree-pr-wt-pr-42").is_none());
+
+        // Restore sidebar_info, then simulate PR #42 closing/merging so it disappears on scan.
+        core.update(cx, |core, _| {
+            core.sidebar_info.remove(&fork_wt);
+        });
+        std::fs::write(&list_file, "[]").unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "closed fork PR checkout badge cleared", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&fork_wt).is_empty())
+        });
+
+        // F8: An ordinary branch named `tempest/pr-fix-42` (no `fix` remote) must keep
+        // its own open same-repository PR #91 instead of being skipped or hijacked.
+        let ordinary_wt_dir = root.join("ordinary-pr-fix-42");
+        git(
+            &scratch.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tempest/pr-fix-42",
+                &ordinary_wt_dir.to_string_lossy(),
+            ],
+        );
+        let ordinary_wt = ordinary_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let pr91_url = "https://github.com/acme/demo/pull/91";
+        std::fs::write(
+            &list_file,
+            format!(
+                r#"[{{"number": 91, "url": "{pr91_url}", "title": "Real PR on tempest/pr-fix-42", "state": "OPEN", "isDraft": false, "headRefName": "tempest/pr-fix-42", "isCrossRepository": false}}]"#
+            ),
+        )
+        .unwrap();
+        core.update(cx, |core, cx| {
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-pr-91".into(),
+                name: "ordinary-pr-fix-42".into(),
+                path: ordinary_wt.clone(),
+                repo_path,
+                title: None,
+            });
+            core.discover_branch_prs(cx);
+        });
+        eventually(cx, "ordinary tempest/pr-fix-42 branch discovers its real PR #91", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&ordinary_wt)
+                    .first()
+                    .is_some_and(|p| p.number == 91 && p.url == pr91_url)
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn discover_branch_prs_tracks_jj_pr_checkouts_with_remote_bookmarks_upstream_and_custom_names(
+        cx: &mut TestAppContext,
+    ) {
+        use std::process::Command;
+
+        use tempest_core::worktree::{PrCheckoutLink, SourceRepo, Worktree};
+
+        let real_jj = match tempest_core::config::PathResolver::default().resolve("jj", None) {
+            Ok(path) => path,
+            Err(_) => {
+                eprintln!("skipped: jj is not installed");
+                return;
+            }
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let root = scratch._dir.path().canonicalize().unwrap();
+        let xdg_config = root.join("xdg-config");
+        std::fs::create_dir_all(&xdg_config).unwrap();
+        let jj_shim = scratch.config.join("jj-shim");
+        write_executable(
+            &jj_shim,
+            &format!(
+                "#!/bin/sh\nexec env HOME='{}' XDG_CONFIG_HOME='{}' JJ_USER=Test JJ_EMAIL=test@example.com '{}' \"$@\"\n",
+                root.display(),
+                xdg_config.display(),
+                real_jj.display()
+            ),
+        );
+        let bare = root.join("jj-origin.git");
+        let seed = root.join("jj-seed");
+        let jj_repo = root.join("jj-repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        let run = |cwd: &std::path::Path, cmd: &str, args: &[&str]| {
+            let bin =
+                if cmd == "jj" { jj_shim.to_string_lossy().into_owned() } else { cmd.to_owned() };
+            let out = Command::new(&bin).args(args).current_dir(cwd).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{cmd} {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&bare, "git", &["init", "--bare", "-q", "-b", "main"]);
+        run(&seed, "git", &["init", "-q", "-b", "main"]);
+        run(&seed, "git", &["config", "user.name", "Test"]);
+        run(&seed, "git", &["config", "user.email", "test@example.com"]);
+        std::fs::write(seed.join("base.txt"), "base\n").unwrap();
+        run(&seed, "git", &["add", "."]);
+        run(&seed, "git", &["commit", "-q", "-m", "base"]);
+        run(&seed, "git", &["remote", "add", "origin", &bare.to_string_lossy()]);
+        run(&seed, "git", &["push", "-q", "-u", "origin", "main"]);
+        // Create a remote branch `feature` (so `jj` imports `feature@origin` on the PR head commit).
+        run(&seed, "git", &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(seed.join("feat.txt"), "feat\n").unwrap();
+        run(&seed, "git", &["add", "."]);
+        run(&seed, "git", &["commit", "-q", "-m", "pr head"]);
+        let pr_oid = run(&seed, "git", &["rev-parse", "HEAD"]);
+        run(&seed, "git", &["push", "-q", "origin", "feature"]);
+
+        run(
+            &root,
+            "jj",
+            &["--quiet", "git", "clone", &bare.to_string_lossy(), &jj_repo.to_string_lossy()],
+        );
+        run(
+            &jj_repo,
+            "jj",
+            &["--quiet", "git", "remote", "set-url", "origin", "https://github.com/me/fork.git"],
+        );
+
+        // 1. Custom-named jj workspace checked out on `pr_oid` (whose @- has `feature@origin`)
+        //    for an upstream PR `org/upstream#88`.
+        let review_ws = root.join("review-login");
+        run(
+            &jj_repo,
+            "jj",
+            &[
+                "--quiet",
+                "workspace",
+                "add",
+                &review_ws.to_string_lossy(),
+                "--name",
+                "review-login",
+            ],
+        );
+        run(&review_ws, "jj", &["--quiet", "new", &pr_oid]);
+        let review_ws_str = review_ws.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        // 2. Ordinary bookmarkless jj workspace named `pr-12-cleanup` (NOT a PR checkout).
+        let ordinary_ws = root.join("pr-12-cleanup");
+        run(
+            &jj_repo,
+            "jj",
+            &[
+                "--quiet",
+                "workspace",
+                "add",
+                &ordinary_ws.to_string_lossy(),
+                "--name",
+                "pr-12-cleanup",
+            ],
+        );
+        let ordinary_ws_str = ordinary_ws.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let upstream_url = "https://github.com/org/upstream/pull/88";
+        let gh = scratch.config.join("fake-gh-jj-pr-checkout");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list --repo me/fork "*)
+    printf '[{{"number":12,"url":"https://github.com/me/fork/pull/12","title":"Unrelated origin 12","state":"OPEN","isDraft":false,"headRefName":"other","isCrossRepository":false}},{{"number":88,"url":"https://github.com/me/fork/pull/88","title":"Wrong origin 88","state":"OPEN","isDraft":false,"headRefName":"other88","isCrossRepository":false}}]\n'
+    ;;
+  "pr view 88 --repo org/upstream --json number,url,title,state,isDraft")
+    printf '{{"number":88,"url":"{upstream_url}","title":"Real upstream PR","state":"OPEN","isDraft":false}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#
+            ),
+        );
+
+        let jj_repo_str = jj_repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.config.jj_path = Some(jj_shim.to_string_lossy().into_owned());
+            core.repos = vec![SourceRepo {
+                id: "jj-repo".into(),
+                path: jj_repo_str.clone(),
+                name: "jj-repo".into(),
+                is_expanded: true,
+                vcs_type: tempest_core::types::VcsType::Jj,
+                is_colocated: false,
+            }];
+            core.worktrees.clear();
+            core.worktrees.insert(
+                "jj-repo".into(),
+                vec![
+                    Worktree {
+                        id: "jj-review".into(),
+                        name: "review-login".into(),
+                        path: review_ws_str.clone(),
+                        repo_path: jj_repo_str.clone(),
+                        title: None,
+                    },
+                    Worktree {
+                        id: "jj-ordinary".into(),
+                        name: "pr-12-cleanup".into(),
+                        path: ordinary_ws_str.clone(),
+                        repo_path: jj_repo_str.clone(),
+                        title: None,
+                    },
+                ],
+            );
+            core.pr_checkouts.insert(
+                review_ws_str.clone(),
+                PrCheckoutLink {
+                    repo_slug: "org/upstream".into(),
+                    number: 88,
+                    url: upstream_url.into(),
+                    branch: None,
+                    head_oid: pr_oid.clone(),
+                },
+            );
+            cx.notify();
+        });
+
+        // F1, F2, F3, F4, F7: `review-login` resolves to `org/upstream#88` (NOT `me/fork#88`)
+        // even though @- has `feature@origin` and its folder name is custom, while
+        // `pr-12-cleanup` gets NO fake PR #12 badge.
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "jj PR checkout discovered from persisted link", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&review_ws_str).len() == 1)
+        });
+        core.read_with(cx, |core, _| {
+            let prs = core.sidebar_open_prs(&review_ws_str);
+            assert_eq!(prs[0].number, 88);
+            assert_eq!(prs[0].url, upstream_url);
+            assert_eq!(prs[0].title, "Real upstream PR");
+            assert!(
+                core.sidebar_open_prs(&ordinary_ws_str).is_empty(),
+                "ordinary bookmarkless jj workspace named pr-12-cleanup must not get a PR badge"
+            );
+            assert!(core.worktree_pr_state(&review_ws_str).is_none());
+        });
+
+        // Moving `@` to an unrelated revision (`main@origin`) clears the PR checkout badge.
+        run(&review_ws, "jj", &["--quiet", "new", "main@origin"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "jj PR checkout badge cleared after moving off PR revision", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&review_ws_str).is_empty())
+        });
+    }
+
+    fn conflicting_pr(number: u64) -> review::Detail {
+        let json = serde_json::json!({
+            "number": number,
+            "title": format!("PR #{number}"),
+            "state": "OPEN",
+            "author": { "login": "me" },
+            "createdAt": "2026-12-07T10:05:00Z",
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "headRefOid": format!("{number:040x}"),
+            "baseRefName": "main",
+            "mergeable": "CONFLICTING",
+        });
+        review::parse_detail(&json.to_string(), "o", "r").unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn auto_fix_trouble_notice_names_pr_and_allows_turning_off_from_notice(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::sync::Arc;
+        use tempest_core::pr::watch::WatchStore;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let worktree = scratch.worktree.clone();
+        let listed_url = "https://github.com/o/r/pull/42";
+        let orphan_url = "https://github.com/o/r/pull/43";
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        // 1. PR on a listed worktree with no running agent -> notice names PR and
+        //    worktree, offers Go to Worktree + View PR + Turn off Auto-fix + Dismiss.
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let watch = core.pr_watch.entry(listed_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = None;
+            core.act_on_pr(listed_url, &conflicting_pr(42), None, cx);
+        });
+        cx.run_until_parked();
+
+        let notice = core.read_with(cx, |core, _| core.notice.clone_text().unwrap_or_default());
+        assert!(notice.contains("o/r#42"), "expected PR ref in notice: {notice}");
+        assert!(
+            notice.contains("no agent is running"),
+            "expected missing-agent explanation: {notice}"
+        );
+        assert!(cx.debug_bounds("notice-autofix-go-worktree").is_some());
+        assert!(cx.debug_bounds("notice-autofix-view-pr").is_some());
+        assert!(cx.debug_bounds("notice-autofix-turn-off").is_some());
+        assert!(cx.debug_bounds("notice-dismiss").is_some());
+
+        // Clicking Dismiss hides the notice without changing auto_fix.
+        let dismiss = cx.debug_bounds("notice-dismiss").unwrap().center();
+        cx.simulate_click(dismiss, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(core.notice.is_none());
+            assert!(core.pr_watch.get(listed_url).auto_fix);
+            assert!(core.pr_work.fix_trouble.contains_key(listed_url));
+        });
+
+        // 2. Orphaned PR whose worktree is no longer open in Tempest -> notice names PR,
+        //    omits Go to Worktree, offers View PR + Turn off Auto-fix.
+        let missing_wt = scratch._dir.path().join("deleted-wt").to_string_lossy().into_owned();
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(orphan_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(missing_wt.clone());
+            watch.agent_id = None;
+            core.act_on_pr(orphan_url, &conflicting_pr(43), None, cx);
+        });
+        cx.run_until_parked();
+
+        let notice = core.read_with(cx, |core, _| core.notice.clone_text().unwrap_or_default());
+        assert!(notice.contains("o/r#43"), "expected PR ref in orphan notice: {notice}");
+        assert!(
+            notice.contains("no longer open in Tempest"),
+            "expected missing-worktree explanation: {notice}"
+        );
+        assert!(cx.debug_bounds("notice-autofix-go-worktree").is_none());
+        assert!(cx.debug_bounds("notice-autofix-view-pr").is_some());
+        assert!(cx.debug_bounds("notice-autofix-turn-off").is_some());
+
+        // Clicking Turn off Auto-fix disables auto_fix, clears trouble & notice, and persists.
+        let turn_off = cx.debug_bounds("notice-autofix-turn-off").unwrap().center();
+        cx.simulate_click(turn_off, Modifiers::default());
+        eventually(cx, "auto-fix turned off and saved to pr-watch.json", |cx| {
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            !saved.get(orphan_url).auto_fix
+                && core.read_with(cx, |core, _| {
+                    !core.pr_watch.get(orphan_url).auto_fix
+                        && core.notice.is_none()
+                        && core.active_notice_action().is_none()
+                        && !core.pr_work.fix_trouble.contains_key(orphan_url)
+                })
+        });
+
+        // Subsequent polls do not re-trigger the notice.
+        core.update(cx, |core, cx| {
+            core.act_on_pr(orphan_url, &conflicting_pr(43), None, cx);
+        });
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| assert!(core.notice.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn auto_fix_notice_navigation_overwrite_and_resolution_clear_actions(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use std::sync::Arc;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let wt2_dir = scratch._dir.path().join("wt-two");
+        std::fs::create_dir_all(&wt2_dir).unwrap();
+        let wt2 = wt2_dir.to_string_lossy().into_owned();
+        let pr_url = "https://github.com/o/r/pull/44";
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-two".into(),
+                name: "wt-two".into(),
+                path: wt2.clone(),
+                repo_path,
+                title: Some("Feature Two".into()),
+            });
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(wt2.clone());
+            watch.agent_id = None;
+            core.act_on_pr(pr_url, &conflicting_pr(44), None, cx);
+        });
+        cx.run_until_parked();
+
+        let notice = core.read_with(cx, |core, _| core.notice.clone_text().unwrap_or_default());
+        assert!(notice.contains("o/r#44 (Feature Two)"), "unexpected notice: {notice}");
+
+        // Overwriting `core.notice` with a plain string must never attach stale Auto-fix buttons.
+        core.update(cx, |core, cx| {
+            core.notice.set("Unrelated notice".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.active_notice_action().is_none()));
+        assert!(cx.debug_bounds("notice-autofix-turn-off").is_none());
+
+        // Re-trigger trouble (clear fix_trouble first so it posts again) and click Go to Worktree.
+        core.update(cx, |core, cx| {
+            core.pr_work.fix_trouble.remove(pr_url);
+            core.act_on_pr(pr_url, &conflicting_pr(44), None, cx);
+        });
+        cx.run_until_parked();
+        let go_btn = cx.debug_bounds("notice-autofix-go-worktree").unwrap().center();
+        cx.simulate_click(go_btn, Modifiers::default());
+        eventually(cx, "Go to Worktree switched selection and dismissed notice", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.selected.as_deref() == Some(wt2.as_str()) && app.core.read(cx).notice.is_none()
+            })
+        });
+
+        // Once the PR merges, any remaining fix_trouble and notice are automatically cleared.
+        core.update(cx, |core, cx| {
+            core.pr_work.fix_trouble.remove(pr_url);
+            core.act_on_pr(pr_url, &conflicting_pr(44), None, cx);
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.notice.is_some()));
+
+        let merged = review::parse_detail(
+            &serde_json::json!({
+                "number": 44,
+                "state": "MERGED",
+                "author": { "login": "me" },
+                "createdAt": "2026-12-07T10:05:00Z",
+                "url": pr_url,
+            })
+            .to_string(),
+            "o",
+            "r",
+        )
+        .unwrap();
+        core.update(cx, |core, cx| core.act_on_pr(pr_url, &merged, None, cx));
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(core.notice.is_none(), "merged PR should clear Auto-fix notice");
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn forget_pr_worktree_state_disables_autofix_and_auto_archive_and_replays_preload(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::pr::watch::{Watch, WatchStore};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let wt = scratch._dir.path().join("ephemeral-wt").to_string_lossy().into_owned();
+        let pr_url = "https://github.com/o/r/pull/51";
+
+        // 1. Ephemeral forget (as before an archive runs) preserves persisted watches;
+        //    unbinding after removal succeeds disables auto_fix & auto_archive, marks
+        //    defaults_opted_out, clears worktree/agent bindings and trouble notice, while
+        //    preserving merge_when_ready and manual check-run receipts.
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(wt.clone());
+            watch.agent_id = Some("dead-agent-51".into());
+            watch.record_manual_check_runs(&["head51\0ci".into()]);
+            core.fix_trouble(
+                pr_url,
+                "Auto-fix for o/r#51 could not reach its agent".into(),
+                Some(wt.clone()),
+                Some("dead-agent-51".into()),
+                cx,
+            );
+            core.forget_pr_worktree_state(&wt);
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_url);
+            assert!(w.auto_fix, "failed archive must not lose persisted auto_fix");
+            assert!(w.auto_archive, "failed archive must not lose persisted auto_archive");
+            assert_eq!(w.worktree_path.as_deref(), Some(wt.as_str()));
+        });
+        core.update(cx, |core, cx| core.unbind_pr_watches_for_worktree(&wt, cx));
+        eventually(cx, "forgotten worktree watch changes saved", |_cx| {
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.defaults_opted_out
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_url);
+            assert!(!w.auto_fix);
+            assert!(!w.auto_archive);
+            assert!(w.merge_when_ready);
+            assert!(w.defaults_opted_out);
+            assert!(!w.is_receipt_only());
+            assert!(w.worktree_path.is_none());
+            assert!(w.agent_id.is_none());
+            assert!(w.manually_sent_check_runs.contains("head51\0ci"));
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+            assert!(core.notice.is_none());
+        });
+
+        // 2. Pre-load path: unbinding a worktree before pr-watch.json finishes loading
+        //    replays cleanly onto the loaded store.
+        let wt_pre = scratch._dir.path().join("preload-wt").to_string_lossy().into_owned();
+        let pr_pre = "https://github.com/o/r/pull/52";
+        core.update(cx, |core, cx| {
+            core.pr_work.loaded = false;
+            core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            core.unbind_pr_watches_for_worktree(&wt_pre, cx);
+            let mut from_disk = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            from_disk.prs.insert(
+                pr_pre.into(),
+                Watch {
+                    auto_fix: true,
+                    auto_archive: true,
+                    merge_when_ready: true,
+                    worktree_path: Some(wt_pre.clone()),
+                    agent_id: Some("agent-52".into()),
+                    ..Watch::default()
+                },
+            );
+            core.merge_loaded_pr_watch(from_disk, cx);
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_pre);
+            assert!(!w.auto_fix, "pre-load unbind must disable auto_fix on loaded watch");
+            assert!(!w.auto_archive, "pre-load unbind must disable auto_archive on loaded watch");
+            assert!(w.merge_when_ready, "pre-load unbind must preserve merge_when_ready");
+            assert!(w.defaults_opted_out);
+            assert!(w.worktree_path.is_none());
+            assert!(w.agent_id.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_watched_pull_requests_lists_active_watches_and_turns_off_autofix_or_stops_watching(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pr_trouble = "https://github.com/o/r/pull/71";
+        let pr_healthy = "https://github.com/o/r/pull/72";
+        let worktree = scratch.worktree.clone();
+        let missing_wt = scratch._dir.path().join("gone-wt").to_string_lossy().into_owned();
+
+        core.update(cx, |core, cx| {
+            let w1 = core.pr_watch.entry(pr_trouble);
+            w1.auto_fix = true;
+            w1.merge_when_ready = true;
+            w1.worktree_path = Some(missing_wt.clone());
+            core.pr_work
+                .fix_trouble
+                .insert(pr_trouble.into(), "Auto-fix for o/r#71 has no worktree.".into());
+
+            let w2 = core.pr_watch.entry(pr_healthy);
+            w2.auto_fix = true;
+            w2.worktree_path = Some(worktree.clone());
+            cx.notify();
+        });
+
+        view.update_in(cx, |app, window, cx| app.open_settings_on_page("agents", window, cx));
+        cx.run_until_parked();
+        let settings_state = view
+            .read_with(cx, |app, _| app.settings_state.clone())
+            .expect("settings state created");
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("watched", window, cx);
+        });
+        cx.run_until_parked();
+
+        // Troubled PR (#71) sorts first (index 0) and has View PR + Turn off Auto-fix + Stop all.
+        assert!(cx.debug_bounds("watched-pr-view-0").is_some());
+        assert!(cx.debug_bounds("watched-pr-autofix-off-0").is_some());
+        assert!(cx.debug_bounds("watched-pr-stop-0").is_some());
+        // Healthy PR (#72) on listed worktree is index 1 and has Go to Worktree + Turn off Auto-fix.
+        assert!(cx.debug_bounds("watched-pr-go-worktree-1").is_some());
+        assert!(cx.debug_bounds("watched-pr-autofix-off-1").is_some());
+        assert!(cx.debug_bounds("watched-pr-stop-1").is_none());
+
+        // Turn off Auto-fix on #71: keeps merge_when_ready active, clears trouble.
+        let btn = cx.debug_bounds("watched-pr-autofix-off-0").unwrap().center();
+        cx.simulate_click(btn, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            let w1 = core.pr_watch.get(pr_trouble);
+            assert!(!w1.auto_fix);
+            assert!(w1.merge_when_ready);
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_trouble));
+        });
+
+        // Now neither PR has trouble, so #71 stays at index 0 (by URL) with Stop watching.
+        assert!(cx.debug_bounds("watched-pr-autofix-off-0").is_none());
+        let stop_btn = cx.debug_bounds("watched-pr-stop-0").unwrap().center();
+        cx.simulate_click(stop_btn, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_watch.get(pr_trouble).is_active());
+        });
+
+        // #72 shifts to index 0; turning off Auto-fix leaves no active watched PRs.
+        let off_72 = cx.debug_bounds("watched-pr-autofix-off-0").unwrap().center();
+        cx.simulate_click(off_72, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_watch.get(pr_healthy).is_active());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_fix_edge_cases_rename_opt_out_worktree_scoped_focus_exact_keys_and_redaction(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::worktree::Worktree;
+
+        // F9 / F3: Embedded URL credentials and query strings are stripped while
+        // scheme-less PR references like `#42` stay intact.
+        assert_eq!(
+            super::pr_ref_label("https://user:ghp_example123@github.com/o/r/pull/42?token=abc#x"),
+            "https://github.com/o/r/pull/42"
+        );
+        assert_eq!(super::pr_ref_label("https://github.com/o/r/pull/42"), "o/r#42");
+        assert_eq!(super::pr_ref_label("#42"), "#42");
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let wt_a = scratch._dir.path().join("wt-a").to_string_lossy().into_owned();
+        let wt_b = scratch._dir.path().join("wt-b").to_string_lossy().into_owned();
+        let wt_a_renamed = scratch._dir.path().join("wt-a-renamed").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+        std::fs::create_dir_all(&wt_a_renamed).unwrap();
+
+        // F2: Renaming a worktree migrates the active Auto-fix notice's worktree path.
+        let pr_rename = "https://github.com/o/r/pull/81";
+        core.update(cx, |core, cx| {
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().extend([
+                Worktree {
+                    id: "wt-a".into(),
+                    name: "wt-a".into(),
+                    path: wt_a.clone(),
+                    repo_path: repo_path.clone(),
+                    title: None,
+                },
+                Worktree {
+                    id: "wt-b".into(),
+                    name: "wt-b".into(),
+                    path: wt_b.clone(),
+                    repo_path,
+                    title: None,
+                },
+            ]);
+            core.fix_trouble(
+                pr_rename,
+                "Auto-fix for o/r#81 has news.".into(),
+                Some(wt_a.clone()),
+                None,
+                cx,
+            );
+            // Simulate worktree list updating + rename migration.
+            for list in core.worktrees.values_mut() {
+                if let Some(wt) = list.iter_mut().find(|w| w.path == wt_a) {
+                    wt.path = wt_a_renamed.clone();
+                }
+            }
+            core.rename_pr_watch_worktree(&wt_a, &wt_a_renamed, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notice-autofix-go-worktree").is_some(),
+            "Go to Worktree must remain available after worktree rename"
+        );
+
+        // F6: Go to Worktree ignores an agent_id that belongs to a different worktree.
+        core.update(cx, |core, _| {
+            core.hosted.insert(
+                "agent-in-b".into(),
+                crate::app_view::agents::Hosted {
+                    address: "tb".into(),
+                    worktree: wt_b.clone(),
+                    kind: "claude".into(),
+                    pid: None,
+                    state: None,
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: None,
+                    created_ms: 100,
+                    notify_on_complete: true,
+                },
+            );
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.focus_pr_watch_target(&wt_a_renamed, Some("agent-in-b"), window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.selected.as_deref(),
+                Some(wt_a_renamed.as_str()),
+                "must open the watch's own worktree, not another worktree holding agent_id"
+            );
+        });
+
+        // F3/F4/F7: Unbinding an auto-archive-only watch or stopping an unbound merge-only
+        // watch prevents apply_pr_defaults from re-enabling defaults later.
+        let pr_archive_only = "https://github.com/o/r/pull/82";
+        let pr_merge_only = "https://github.com/o/r/pull/83";
+        core.update(cx, |core, cx| {
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: Some(true),
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            let w82 = core.pr_watch.entry(pr_archive_only);
+            w82.auto_archive = true;
+            w82.worktree_path = Some(wt_b.clone());
+            core.unbind_pr_watches_for_worktree(&wt_b, cx);
+
+            let w83 = core.pr_watch.entry(pr_merge_only);
+            w83.merge_when_ready = true;
+            core.stop_watching_pr(pr_merge_only, cx);
+
+            assert!(!core.apply_pr_defaults(
+                pr_archive_only,
+                &pr(82, "me", "2026-12-05T10:00:00Z"),
+                cx
+            ));
+            assert!(!core.apply_pr_defaults(
+                pr_merge_only,
+                &pr(83, "me", "2026-12-05T10:00:00Z"),
+                cx
+            ));
+        });
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_watch.get(pr_archive_only).is_active());
+            assert!(!core.pr_watch.get(pr_merge_only).is_active());
+            assert!(!core.pr_watch.get(pr_merge_only).dismissed);
+        });
+
+        // F8: Stopping or disabling a suffixed non-canonical stored key never touches
+        // the canonical sibling PR entry.
+        let canonical = "https://github.com/o/r/pull/84";
+        let suffixed = "https://github.com/o/r/pull/84/files";
+        core.update(cx, |core, cx| {
+            core.pr_watch.entry(canonical).auto_fix = true;
+            core.pr_watch.entry(canonical).merge_when_ready = true;
+            core.pr_watch.entry(suffixed).auto_fix = true;
+            core.pr_watch.entry(suffixed).merge_when_ready = true;
+
+            core.disable_pr_auto_fix(suffixed, cx);
+            assert!(core.pr_watch.get(canonical).auto_fix);
+            assert!(!core.pr_watch.get(suffixed).auto_fix);
+            assert!(core.pr_watch.get(suffixed).merge_when_ready);
+
+            core.stop_watching_pr(suffixed, cx);
+            assert!(core.pr_watch.get(canonical).auto_fix);
+            assert!(core.pr_watch.get(canonical).merge_when_ready);
+            assert!(!core.pr_watch.get(suffixed).is_active());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_cleans_up_pr_watches_and_state_for_its_worktrees(cx: &mut TestAppContext) {
+        use super::{OpenPrState, WatchStore};
+        use crate::app_view::test_support::git;
+        use tempest_core::cloud_worktrees::CloudWorktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let other = scratch.repo.parent().unwrap().join("other");
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "other", &other.to_string_lossy()]);
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "the second worktree is listed", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 2)
+        });
+        let local_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|w| w.name == "other")
+                .expect("other worktree")
+                .path
+                .clone()
+        });
+        let cloud_session = CloudWorktree {
+            session_id: "session_01REMOVE".into(),
+            repo_path: repo.path.clone(),
+            name: "Cloud PR".into(),
+            title: None,
+            branch: Some("cloud-fix".into()),
+            created_at_ms: None,
+            unseen: false,
+        };
+        let cloud_wt = cloud_session.worktree_path();
+        let unrelated_wt = scratch._dir.path().join("other-repo-wt").to_string_lossy().into_owned();
+
+        let pr_local = "https://github.com/o/r/pull/62";
+        let pr_cloud = "https://github.com/o/r/pull/63";
+        let pr_other = "https://github.com/o/other/pull/64";
+
+        core.update(cx, |core, cx| {
+            core.cloud_worktrees.sessions.push(cloud_session);
+
+            let local_watch = core.pr_watch.entry(pr_local);
+            local_watch.auto_fix = true;
+            local_watch.auto_archive = true;
+            local_watch.merge_when_ready = true;
+            local_watch.worktree_path = Some(local_wt.clone());
+            local_watch.agent_id = Some("agent-local-62".into());
+            local_watch.record_manual_check_runs(&["head62\0ci".into()]);
+
+            let cloud_watch = core.pr_watch.entry(pr_cloud);
+            cloud_watch.auto_fix = true;
+            cloud_watch.auto_archive = true;
+            cloud_watch.worktree_path = Some(cloud_wt.clone());
+            cloud_watch.agent_id = Some("agent-cloud-63".into());
+
+            let other_watch = core.pr_watch.entry(pr_other);
+            other_watch.auto_fix = true;
+            other_watch.auto_archive = true;
+            other_watch.worktree_path = Some(unrelated_wt.clone());
+            other_watch.agent_id = Some("agent-other-64".into());
+
+            // Seed ephemeral PR discovery state and an active Auto-fix trouble notice.
+            core.panel_prs.insert(local_wt.clone(), vec![pr_local.to_owned()]);
+            core.panel_prs.insert(cloud_wt.clone(), vec![pr_cloud.to_owned()]);
+            core.discovered_pr_states.insert(
+                local_wt.clone(),
+                OpenPrState { pr_url: pr_local.to_owned(), bookmark_name: Some("other".into()) },
+            );
+            core.discovered_branch_heads.insert(local_wt.clone(), Some("other".into()));
+            core.pr_work
+                .pr_origin_agent
+                .insert(pr_local.to_owned(), (local_wt.clone(), "agent-local-62".into()));
+            core.fix_trouble(
+                pr_local,
+                "Auto-fix for o/r#62 could not reach its agent".into(),
+                Some(local_wt.clone()),
+                Some("agent-local-62".into()),
+                cx,
+            );
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+
+        eventually(cx, "repository removed and watches persisted", |cx| {
+            let repo_gone = core.read_with(cx, |core, _| core.repos.is_empty());
+            if !repo_gone {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let local_saved = saved.get(pr_local);
+            let cloud_saved = saved.get(pr_cloud);
+            !local_saved.auto_fix
+                && !local_saved.auto_archive
+                && local_saved.merge_when_ready
+                && local_saved.worktree_path.is_none()
+                && local_saved.agent_id.is_none()
+                && local_saved.defaults_opted_out
+                && !cloud_saved.auto_fix
+                && !cloud_saved.auto_archive
+                && cloud_saved.worktree_path.is_none()
+                && cloud_saved.agent_id.is_none()
+                && cloud_saved.defaults_opted_out
+        });
+
+        core.read_with(cx, |core, _| {
+            let w_local = core.pr_watch.get(pr_local);
+            assert!(!w_local.auto_fix);
+            assert!(!w_local.auto_archive);
+            assert!(w_local.merge_when_ready);
+            assert!(w_local.worktree_path.is_none());
+            assert!(w_local.agent_id.is_none());
+            assert!(w_local.defaults_opted_out);
+            assert!(w_local.manually_sent_check_runs.contains("head62\0ci"));
+
+            let w_cloud = core.pr_watch.get(pr_cloud);
+            assert!(!w_cloud.auto_fix);
+            assert!(!w_cloud.auto_archive);
+            assert!(w_cloud.worktree_path.is_none());
+            assert!(w_cloud.agent_id.is_none());
+            assert!(w_cloud.defaults_opted_out);
+
+            let w_other = core.pr_watch.get(pr_other);
+            assert!(w_other.auto_fix);
+            assert!(w_other.auto_archive);
+            assert_eq!(w_other.worktree_path.as_deref(), Some(unrelated_wt.as_str()));
+            assert_eq!(w_other.agent_id.as_deref(), Some("agent-other-64"));
+
+            assert!(!core.panel_prs.contains_key(&local_wt));
+            assert!(!core.panel_prs.contains_key(&cloud_wt));
+            assert!(!core.discovered_pr_states.contains_key(&local_wt));
+            assert!(!core.discovered_branch_heads.contains_key(&local_wt));
+            assert!(!core.pr_work.pr_origin_agent.contains_key(pr_local));
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_local));
+            assert!(core.notice.is_none(), "active Auto-fix notice should be cleared");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_before_pr_watch_loads_replays_watch_unbind(cx: &mut TestAppContext) {
+        use super::{Watch, WatchStore};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let wt_path = core.read_with(cx, |core, _| core.worktrees[&repo.id][0].path.clone());
+        let pr_url = "https://github.com/o/r/pull/65";
+
+        core.update(cx, |core, _| {
+            core.pr_work.loaded = false;
+            core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "repository removed", |cx| {
+            core.read_with(cx, |core, _| core.repos.is_empty())
+        });
+
+        core.update(cx, |core, cx| {
+            let mut from_disk = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            from_disk.prs.insert(
+                pr_url.into(),
+                Watch {
+                    auto_fix: true,
+                    auto_archive: true,
+                    merge_when_ready: true,
+                    worktree_path: Some(wt_path.clone()),
+                    agent_id: Some("agent-65".into()),
+                    ..Watch::default()
+                },
+            );
+            core.merge_loaded_pr_watch(from_disk, cx);
+        });
+
+        eventually(cx, "replayed unbind persisted", |_cx| {
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_preserves_watches_for_worktrees_listed_under_surviving_repo(
+        cx: &mut TestAppContext,
+    ) {
+        use super::WatchStore;
+        use crate::app_view::test_support::git;
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let primary_repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let linked_dir = scratch.repo.parent().unwrap().join("linked-repo");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "linked", &linked_dir.to_string_lossy()],
+        );
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(primary_repo.id.clone(), cx));
+        eventually(cx, "primary repo lists linked worktree", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&primary_repo.id].len() == 2)
+        });
+
+        // Register the linked worktree itself as a second repository entry so
+        // both registrations list the shared worktree paths.
+        let (linked_repo, linked_wts) = core.read_with(cx, |core, _| {
+            let manager = core.manager.clone().expect("manager");
+            let mut manager = manager.lock();
+            let added = manager.add_repo(&linked_dir.to_string_lossy()).expect("add linked repo");
+            let wts = manager.worktrees(&added.id);
+            (added, wts)
+        });
+        core.update(cx, |core, cx| {
+            core.repos.push(linked_repo.clone());
+            core.worktrees.insert(linked_repo.id.clone(), linked_wts);
+            cx.notify();
+        });
+
+        let primary_wt =
+            core.read_with(cx, |core, _| core.worktrees[&primary_repo.id][0].path.clone());
+        let pr_url = "https://github.com/o/r/pull/66";
+        core.update(cx, |core, _| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.worktree_path = Some(primary_wt.clone());
+            watch.agent_id = Some("agent-shared-66".into());
+            core.panel_prs.insert(primary_wt.clone(), vec![pr_url.to_owned()]);
+        });
+
+        // Removing the linked-worktree repository entry must leave the watch
+        // intact because `primary_wt` is still listed under `primary_repo`.
+        view.update_in(cx, |app, window, cx| {
+            app.remove_repository(linked_repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "linked repository removed", |cx| {
+            core.read_with(cx, |core, _| {
+                core.repos.len() == 1 && core.repos[0].id == primary_repo.id
+            })
+        });
+
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_url);
+            assert!(w.auto_fix, "watch on worktree still listed under another repo must remain");
+            assert!(w.auto_archive);
+            assert_eq!(w.worktree_path.as_deref(), Some(primary_wt.as_str()));
+            assert_eq!(w.agent_id.as_deref(), Some("agent-shared-66"));
+            assert!(!w.defaults_opted_out);
+            assert!(core.panel_prs.contains_key(&primary_wt));
+        });
+
+        // Removing the last surviving repository entry now unbinds the watch.
+        view.update_in(cx, |app, window, cx| {
+            app.remove_repository(primary_repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "surviving repository removed and watch unbound", |cx| {
+            if !core.read_with(cx, |core, _| core.repos.is_empty()) {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_unbinds_watches_for_offline_linked_worktree(cx: &mut TestAppContext) {
+        use super::WatchStore;
+        use crate::app_view::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let offline_dir = scratch.repo.parent().unwrap().join("offline-linked");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "offline-linked", &offline_dir.to_string_lossy()],
+        );
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "linked worktree is listed while online", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 2)
+        });
+        let offline_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|w| w.name == "offline-linked")
+                .expect("offline-linked worktree")
+                .path
+                .clone()
+        });
+
+        let pr_url = "https://github.com/o/r/pull/67";
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(offline_wt.clone());
+            watch.agent_id = Some("agent-offline-67".into());
+            core.fix_trouble(
+                pr_url,
+                "Auto-fix for o/r#67 could not reach its agent".into(),
+                Some(offline_wt.clone()),
+                Some("agent-offline-67".into()),
+                cx,
+            );
+        });
+
+        // Simulate the linked worktree's volume going offline before the repo
+        // is removed, so neither `core.worktrees` nor `manager.worktrees` lists it.
+        std::fs::remove_dir_all(&offline_wt).unwrap();
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "offline worktree drops from active list", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 1)
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+
+        eventually(cx, "repository removed and offline watch unbound", |cx| {
+            if !core.read_with(cx, |core, _| core.repos.is_empty()) {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+            assert!(core.notice.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dismissing_local_notice_preserves_other_windows_auto_fix_and_core_notices(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::sync::Arc;
+
+        let (scratch, view1, cx1) = app_on_repo(cx);
+        let core = view1.read_with(cx1, |app, _| app.core.clone());
+        eventually(cx1, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let worktree = scratch.worktree.clone();
+        let pr_url = "https://github.com/o/r/pull/91";
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        // Open a second window sharing the same AppCore.
+        view1.update_in(cx1, |app, window, cx| app.run_command("window.new", window, cx));
+        eventually(cx1, "second window opens", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let (handle1, handle2) =
+            core.read_with(cx1, |core, _| (core.windows[0].handle, core.windows[1].handle));
+
+        // Window 1 has its own local notice when a process-wide Auto-fix error arrives.
+        view1.update(cx1, |app, cx| {
+            app.notice.set("Local warning in window 1".into());
+            cx.notify();
+        });
+        core.update(cx1, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = None;
+            core.act_on_pr(pr_url, &conflicting_pr(91), None, cx);
+        });
+        cx1.run_until_parked();
+
+        // Window 1 renders only its local notice (no Auto-fix controls).
+        assert!(cx1.debug_bounds("notice").is_some());
+        assert!(cx1.debug_bounds("notice-autofix-turn-off").is_none());
+        assert!(cx1.debug_bounds("notice-dismiss").is_none());
+
+        // Window 2 renders the process-wide Auto-fix notice with its controls.
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            cx2.run_until_parked();
+            assert!(cx2.debug_bounds("notice").is_none());
+            assert!(cx2.debug_bounds("notice-autofix-go-worktree").is_some());
+            assert!(cx2.debug_bounds("notice-autofix-view-pr").is_some());
+            assert!(cx2.debug_bounds("notice-autofix-turn-off").is_some());
+            assert!(cx2.debug_bounds("notice-dismiss").is_some());
+        }
+
+        // Clicking Window 1's local notice dismisses only Window 1's local notice;
+        // the process-wide Auto-fix notice stays intact and is now revealed in Window 1.
+        {
+            let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
+            cx1.run_until_parked();
+            let local_notice = cx1.debug_bounds("notice").expect("local notice in window 1");
+            cx1.simulate_click(local_notice.center(), Modifiers::default());
+            cx1.run_until_parked();
+
+            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone_text()), None);
+            core.read_with(&cx1, |core, _| {
+                assert!(
+                    core.notice.as_deref().is_some_and(|n| n.contains("o/r#91")),
+                    "expected Auto-fix notice to remain on core, got {:?}",
+                    core.notice
+                );
+                assert!(core.active_notice_action().is_some());
+                assert!(core.pr_work.fix_trouble.contains_key(pr_url));
+            });
+            assert!(cx1.debug_bounds("notice-autofix-go-worktree").is_some());
+            assert!(cx1.debug_bounds("notice-autofix-turn-off").is_some());
+            assert!(cx1.debug_bounds("notice-dismiss").is_some());
+        }
+
+        // Window 2 still shows the Auto-fix notice with its controls.
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            cx2.run_until_parked();
+            assert!(cx2.debug_bounds("notice-autofix-go-worktree").is_some());
+            assert!(cx2.debug_bounds("notice-autofix-turn-off").is_some());
+            assert!(cx2.debug_bounds("notice-dismiss").is_some());
+        }
+
+        // Conversely, dismissing the Auto-fix notice in Window 2 leaves Window 1's
+        // local notice intact.
+        {
+            let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
+            view1.update(&mut cx1, |app, cx| {
+                app.notice.set("Another local notice".into());
+                cx.notify();
+            });
+            cx1.run_until_parked();
+        }
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            cx2.run_until_parked();
+            let dismiss = cx2.debug_bounds("notice-dismiss").expect("dismiss in window 2");
+            cx2.simulate_click(dismiss.center(), Modifiers::default());
+            cx2.run_until_parked();
+            core.read_with(&cx2, |core, _| {
+                assert!(core.notice.is_none());
+                assert!(core.active_notice_action().is_none());
+            });
+            assert!(cx2.debug_bounds("notice-dismiss").is_none());
+        }
+        {
+            let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
+            cx1.run_until_parked();
+            assert_eq!(
+                view1.read_with(&cx1, |app, _| app.notice.clone_text()).as_deref(),
+                Some("Another local notice")
+            );
+            assert!(cx1.debug_bounds("notice").is_some());
+
+            // Plain process-wide notice behind a local notice: first click clears only
+            // the local notice and reveals the shared one; second click clears the shared one.
+            core.update(&mut cx1, |core, cx| {
+                core.show_notice("Shared plain notice".into(), cx);
+            });
+            cx1.run_until_parked();
+
+            let local_notice = cx1.debug_bounds("notice").expect("local notice");
+            cx1.simulate_click(local_notice.center(), Modifiers::default());
+            cx1.run_until_parked();
+            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone_text()), None);
+            assert_eq!(
+                core.read_with(&cx1, |core, _| core.notice.clone_text()).as_deref(),
+                Some("Shared plain notice")
+            );
+
+            let shared_notice = cx1.debug_bounds("notice").expect("revealed shared notice");
+            cx1.simulate_click(shared_notice.center(), Modifiers::default());
+            cx1.run_until_parked();
+            assert_eq!(core.read_with(&cx1, |core, _| core.notice.clone_text()), None);
+            assert!(cx1.debug_bounds("notice").is_none());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stale_click_does_not_clear_newly_issued_notice_with_identical_text(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton};
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // 1. Local notice (F1): two consecutive warnings with identical text.
+        //    Pressing on the first rendered banner, then issuing a new identical
+        //    warning before the click finishes (before repaint), must not clear
+        //    the newly issued warning.
+        let warning = "Select a local Git worktree first.";
+        view.update(cx, |app, cx| {
+            app.notice.set(warning.to_owned());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first_bounds = cx.debug_bounds("notice").expect("first local notice rendered");
+        cx.simulate_mouse_down(first_bounds.center(), MouseButton::Left, Modifiers::default());
+
+        // Re-issue the identical local notice before mouse-up / repaint.
+        view.update(cx, |app, _| {
+            app.notice.set(warning.to_owned());
+        });
+        cx.simulate_mouse_up(first_bounds.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |app, _| app.notice.clone_text()).as_deref(),
+            Some(warning),
+            "stale click from first local notice must not clear the newly issued warning"
+        );
+
+        // Once repainted, clicking the banner clears the second local notice.
+        let second_bounds = cx.debug_bounds("notice").expect("second local notice rendered");
+        cx.simulate_click(second_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.notice.is_none()));
+
+        // 2. Shared core notice (F2): two consecutive merge notices with identical
+        //    text (e.g. acme/api#42 followed by acme/web#42). A stale click from the
+        //    first rendered banner must not clear the second notice.
+        let merge_msg = "Merging #42: its checks pass…";
+        core.update(cx, |core, cx| {
+            core.notice.set(merge_msg.to_owned());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first_core_bounds = cx.debug_bounds("notice").expect("first core notice rendered");
+        cx.simulate_mouse_down(first_core_bounds.center(), MouseButton::Left, Modifiers::default());
+
+        // Re-issue the identical shared notice before mouse-up / repaint.
+        core.update(cx, |core, _| {
+            core.notice.set(merge_msg.to_owned());
+        });
+        cx.simulate_mouse_up(first_core_bounds.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            core.read_with(cx, |core, _| core.notice.clone_text()).as_deref(),
+            Some(merge_msg),
+            "stale click from first merge notice must not clear the second repository's notice"
+        );
+
+        // Once repainted, clicking the banner clears the second shared notice.
+        let second_core_bounds = cx.debug_bounds("notice").expect("second core notice rendered");
+        cx.simulate_click(second_core_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.notice.is_none()));
+    }
+
+    struct OutcomeAgentPost {
+        calls: std::sync::atomic::AtomicUsize,
+        result: Result<(), String>,
+    }
+
+    impl crate::app_view::browser::AgentPost for OutcomeAgentPost {
+        fn post(
+            &self,
+            _agent_id: &str,
+            _label: &str,
+            _message: &str,
+            _submit: bool,
+        ) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.result.clone()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn late_autofix_delivery_after_pr_closes_suppresses_notices_while_keeping_sent_receipts(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let failing_pr = |number: u64| {
+            let url = format!("https://github.com/o/r/pull/{number}");
+            review::parse_detail(
+                &serde_json::json!({
+                    "number": number,
+                    "title": format!("PR #{number}"),
+                    "state": "OPEN",
+                    "author": { "login": "me" },
+                    "createdAt": "2026-12-07T10:05:00Z",
+                    "url": url,
+                    "headRefOid": format!("{number:040x}"),
+                    "headRefName": format!("feat-{number}"),
+                    "baseRefName": "main",
+                    "mergeable": "MERGEABLE",
+                    "statusCheckRollup": [{
+                        "__typename": "CheckRun",
+                        "name": "build",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": format!("https://github.com/o/r/actions/runs/{number}/job/1")
+                    }]
+                })
+                .to_string(),
+                "o",
+                "r",
+            )
+            .unwrap()
+        };
+        let done_pr = |number: u64, state: &str| {
+            let url = format!("https://github.com/o/r/pull/{number}");
+            review::parse_detail(
+                &serde_json::json!({
+                    "number": number,
+                    "title": format!("PR #{number}"),
+                    "state": state,
+                    "author": { "login": "me" },
+                    "createdAt": "2026-12-07T10:05:00Z",
+                    "url": url,
+                    "headRefOid": format!("{number:040x}"),
+                    "headRefName": format!("feat-{number}"),
+                    "baseRefName": "main",
+                })
+                .to_string(),
+                "o",
+                "r",
+            )
+            .unwrap()
+        };
+
+        let worktree = scratch.worktree.clone();
+
+        // 1. Auto-archive off: PR closes while an Auto-fix send is in flight, then the
+        //    send fails. Even though `Watch::finish()` leaves `auto_fix == true`, the late
+        //    callback must not restore `fix_trouble` or an actionable Auto-fix notice.
+        let pr42 = "https://github.com/o/r/pull/42";
+        let fail_post = Arc::new(OutcomeAgentPost {
+            calls: AtomicUsize::new(0),
+            result: Err("agent is not running".into()),
+        });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(fail_post.clone());
+            core.pr_viewer = Some("me".into());
+            let watch = core.pr_watch.entry(pr42);
+            watch.auto_fix = true;
+            watch.auto_archive = false;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = Some("agent-42".into());
+            core.fix_trouble(
+                pr42,
+                "Auto-fix for o/r#42 is waiting because its agent is paused at a prompt.".into(),
+                Some(worktree.clone()),
+                Some("agent-42".into()),
+                cx,
+            );
+            core.act_on_pr(pr42, &failing_pr(42), None, cx);
+            assert!(core.pr_work.telling.contains_key(pr42));
+            assert!(!core.pr_checks_sending.is_empty());
+
+            // Poll observes PR #42 closed before the in-flight send finishes.
+            core.act_on_pr(pr42, &done_pr(42, "CLOSED"), None, cx);
+            assert!(core.pr_watch.get(pr42).finished);
+            assert!(core.pr_watch.get(pr42).auto_fix);
+            assert!(core.notice.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr42));
+        });
+        eventually(cx, "late failed send for closed PR #42 finished", |cx| {
+            fail_post.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.notice.is_none(),
+                "late send error must not restore a notice after PR #42 closed: {:?}",
+                core.notice
+            );
+            assert!(core.active_notice_action().is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr42));
+            assert!(!core.pr_work.telling.contains_key(pr42));
+        });
+
+        // 2. Auto-archive on with archiving deferred (so `watch.finished` is still false):
+        //    a late send failure must not overwrite the archive notice or record fix_trouble.
+        let wt2 =
+            crate::app_view::test_support::add_second_worktree(&scratch, "feat-45", &view, cx);
+        let pr45 = "https://github.com/o/r/pull/45";
+        let fail_post_45 = Arc::new(OutcomeAgentPost {
+            calls: AtomicUsize::new(0),
+            result: Err("agent is not running".into()),
+        });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(fail_post_45.clone());
+            core.hosted.insert(
+                "busy-agent-45".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t45".into(),
+                    worktree: wt2.clone(),
+                    kind: "claude".into(),
+                    pid: None,
+                    state: Some("working".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: None,
+                    created_ms: 1000,
+                    notify_on_complete: true,
+                },
+            );
+            let watch = core.pr_watch.entry(pr45);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.worktree_path = Some(wt2.clone());
+            watch.agent_id = Some("busy-agent-45".into());
+            core.act_on_pr(pr45, &failing_pr(45), None, cx);
+            assert!(!core.pr_checks_sending.is_empty());
+
+            // PR closes; auto-archive defers because the agent is busy, leaving `finished == false`.
+            core.act_on_pr(pr45, &done_pr(45, "CLOSED"), None, cx);
+            assert!(!core.pr_watch.get(pr45).finished);
+            assert!(
+                core.notice.as_deref().is_some_and(|n| n.contains("will be archived later")),
+                "expected deferred archive notice, got {:?}",
+                core.notice
+            );
+        });
+        eventually(cx, "late failed send for auto-archiving PR #45 finished", |cx| {
+            fail_post_45.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.notice.as_deref().is_some_and(|n| n.contains("will be archived later")),
+                "late send error must not overwrite archive notice: {:?}",
+                core.notice
+            );
+            assert!(core.active_notice_action().is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr45));
+        });
+
+        // 3. Auto-archive off, late Ok delivery after PR merges: the agent actually
+        //    received the failing check during this Auto-fix activation, so its check
+        //    receipt is preserved (keeping PR Review's sent badge and duplicate-send
+        //    warning accurate), while `handled` stays cleared on the finished watch,
+        //    no notice is touched, and check send locks are released.
+        let pr46 = "https://github.com/o/r/pull/46";
+        let detail46 = failing_pr(46);
+        let ok_post = Arc::new(OutcomeAgentPost { calls: AtomicUsize::new(0), result: Ok(()) });
+        let feedback46 = tempest_core::pr::watch::Feedback {
+            remarks: vec![tempest_core::pr::watch::Remark {
+                id: "c-46".into(),
+                author: "reviewer".into(),
+                author_is_bot: false,
+                trusted: true,
+                body: "Please fix this".into(),
+                created_at: "2026-12-07T10:10:00Z".into(),
+                kind: tempest_core::pr::watch::RemarkKind::Comment,
+            }],
+            ..Default::default()
+        };
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(ok_post.clone());
+            core.clear_notice();
+            let watch = core.pr_watch.entry(pr46);
+            watch.auto_fix = true;
+            watch.auto_archive = false;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = Some("agent-46".into());
+            core.act_on_pr(pr46, &detail46, Some(&feedback46), cx);
+            assert!(!core.pr_checks_sending.is_empty());
+
+            core.act_on_pr(pr46, &done_pr(46, "MERGED"), None, cx);
+            assert!(core.pr_watch.get(pr46).finished);
+        });
+        eventually(cx, "late succeeded send for merged PR #46 finished", |cx| {
+            ok_post.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            let watch = core.pr_watch.get(pr46);
+            assert!(watch.finished);
+            assert!(
+                watch.was_auto_fix_reported(&detail46.head_ref_oid, &detail46.checks[0]),
+                "delivered check receipt must be kept so PR Review retains sent badge & warning"
+            );
+            assert!(watch.handled.is_empty(), "finished watch must keep `handled` cleared");
+            assert!(core.notice.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr46));
+        });
+
+        // 4. Direct `finish_pr` or `watch.finish()` while a send is in flight also blocks
+        //    late error notices and still releases locks.
+        for (number, use_finish_pr) in [(47u64, true), (48u64, false)] {
+            let url = format!("https://github.com/o/r/pull/{number}");
+            let post = Arc::new(OutcomeAgentPost {
+                calls: AtomicUsize::new(0),
+                result: Err("agent is not running".into()),
+            });
+            core.update(cx, |core, cx| {
+                core.pick_post = Some(post.clone());
+                core.clear_notice();
+                let watch = core.pr_watch.entry(&url);
+                watch.auto_fix = true;
+                watch.worktree_path = Some(worktree.clone());
+                watch.agent_id = Some(format!("agent-{number}"));
+                core.act_on_pr(&url, &failing_pr(number), None, cx);
+                assert!(!core.pr_checks_sending.is_empty());
+
+                if use_finish_pr {
+                    core.finish_pr(&url, cx);
+                } else {
+                    core.pr_watch.entry(&url).finish();
+                }
+            });
+            eventually(cx, "late failed send for finished PR completed", |cx| {
+                post.calls.load(Ordering::SeqCst) == 1
+                    && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+            });
+            core.read_with(cx, |core, _| {
+                assert!(core.notice.is_none());
+                assert!(core.active_notice_action().is_none());
+                assert!(!core.pr_work.fix_trouble.contains_key(&url));
+            });
+        }
+
+        // 5. Turning Auto-fix off while a send is in flight still drops late delivery
+        //    receipts because the Auto-fix activation itself changed.
+        let pr49 = "https://github.com/o/r/pull/49";
+        let detail49 = failing_pr(49);
+        let ok_post_49 = Arc::new(OutcomeAgentPost { calls: AtomicUsize::new(0), result: Ok(()) });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(ok_post_49.clone());
+            let watch = core.pr_watch.entry(pr49);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = Some("agent-49".into());
+            core.act_on_pr(pr49, &detail49, None, cx);
+            assert!(!core.pr_checks_sending.is_empty());
+
+            core.disable_pr_auto_fix(pr49, cx);
+        });
+        eventually(cx, "late succeeded send after disabling Auto-fix completed", |cx| {
+            ok_post_49.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            let watch = core.pr_watch.get(pr49);
+            assert!(!watch.auto_fix);
+            assert!(!watch.was_auto_fix_reported(&detail49.head_ref_oid, &detail49.checks[0]));
         });
     }
 }

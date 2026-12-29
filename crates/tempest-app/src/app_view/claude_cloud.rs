@@ -37,8 +37,11 @@ pub(super) fn keeps_claude_cloud(command_id: &str) -> bool {
             | "open-settings"
             | "console-log"
             | "notifications.toggle-silence"
+            | "pr-auto-review.toggle"
+            | "ticket-pickup.toggle"
             | "add-repo"
             | "clone-repo"
+            | "create-repo"
             | "add-host"
             | "install-herdr-core"
             | "check-for-updates"
@@ -468,7 +471,7 @@ impl AppView {
 
             let _ = this.update_in(cx, |this, window, cx| match resolved {
                 Err(msg) => {
-                    this.notice = Some(msg);
+                    this.notice.set(msg);
                     cx.notify();
                 }
                 Ok((wt, ResolvedFile::Found(found))) => {
@@ -499,21 +502,21 @@ impl AppView {
                     }
                 }
                 Ok((_, ResolvedFile::Directory(dir))) => {
-                    this.notice = Some(format!("“{dir}” is a folder, not a file."));
+                    this.notice.set(format!("“{dir}” is a folder, not a file."));
                     cx.notify();
                 }
                 Ok((_, ResolvedFile::Ambiguous { name, count })) => {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
                     ));
                     cx.notify();
                 }
                 Ok((_, ResolvedFile::NotFound(raw))) => {
-                    this.notice = Some(format!("File not found: {raw}"));
+                    this.notice.set(format!("File not found: {raw}"));
                     cx.notify();
                 }
                 Ok((_, ResolvedFile::Error(msg))) => {
-                    this.notice = Some(msg);
+                    this.notice.set(msg);
                     cx.notify();
                 }
             });
@@ -612,7 +615,7 @@ impl AppView {
     ) {
         let Some(worktree) = target_worktree else {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(
+                core.notice.set(
                     "Open or add a local repository first before teleporting a cloud session."
                         .into(),
                 );
@@ -622,7 +625,7 @@ impl AppView {
         };
         if !tempest_core::cloud_worktrees::is_local_path(&worktree) {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(
+                core.notice.set(
                     "Teleport runs `claude --teleport` locally. Select a local repository first."
                         .into(),
                 );
@@ -712,15 +715,15 @@ impl AppView {
         self.close_claude_cloud(window, cx);
         let Some(worktree) = self.selected.clone() else {
             self.core.update(cx, |core, cx| {
-                core.notice =
-                    Some("Open a worktree first to connect a terminal to a Managed Agent.".into());
+                core.notice
+                    .set("Open a worktree first to connect a terminal to a Managed Agent.".into());
                 cx.notify();
             });
             return;
         };
         if !tempest_core::cloud_worktrees::is_local_path(&worktree) {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(
+                core.notice.set(
                     "Connect Terminal runs `ant` locally. Select a local worktree first.".into(),
                 );
                 cx.notify();

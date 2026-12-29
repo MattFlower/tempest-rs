@@ -159,7 +159,7 @@ impl AppCore {
             let failed = cx.background_executor().spawn(async { tidy_after_last_update() }).await;
             if let Some(why) = failed {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(format!("The last update was not installed: {why}"));
+                    this.notice.set(format!("The last update was not installed: {why}"));
                     cx.notify();
                 });
             }
@@ -210,7 +210,7 @@ impl AppCore {
         // "Check for Updates…" asked while this check ran: it answers.
         let asked = self.notice.as_deref() == Some(CHECKING);
         if asked {
-            self.notice = Some(match &checked {
+            self.notice.set(match &checked {
                 Checked::NotHere(source) => source.explanation().to_owned(),
                 Checked::Failed(error) => format!("Could not check for updates: {error}"),
                 Checked::UpToDate => {
@@ -234,7 +234,7 @@ impl AppCore {
         if homebrew {
             if asked || self.updates.told_homebrew.as_deref() != Some(version.as_str()) {
                 self.updates.told_homebrew = Some(version.clone());
-                self.notice = Some(format!(
+                self.notice.set(format!(
                     "Tempest {version} is available. Tempest was installed with Homebrew: run `{}` to update it.",
                     update::BREW_UPGRADE
                 ));
@@ -326,7 +326,7 @@ impl AppCore {
                 if std::mem::take(&mut self.updates.restart_when_ready) {
                     // Asked for while a background download ran, which has
                     // no window to quit from: the status bar does it.
-                    self.notice = Some(format!(
+                    self.notice.set(format!(
                         "Tempest {} is ready. Click “Restart to Update” in the status bar.",
                         staged.version
                     ));
@@ -337,7 +337,7 @@ impl AppCore {
             Err(error) => {
                 self.updates.agreed = false;
                 self.updates.restart_when_ready = false;
-                self.notice = Some(format!("The update was not installed: {error}"));
+                self.notice.set(format!("The update was not installed: {error}"));
                 false
             }
         };
@@ -351,7 +351,7 @@ impl AppView {
     pub(super) fn check_for_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !tempest_core::config::is_release() {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(InstallSource::Development.explanation().to_owned());
+                core.notice.set(InstallSource::Development.explanation().to_owned());
                 cx.notify();
             });
             return;
@@ -366,7 +366,7 @@ impl AppView {
         if let Some((found, downloading, ready)) = existing {
             if downloading {
                 self.core.update(cx, |core, cx| {
-                    core.notice = Some(format!(
+                    core.notice.set(format!(
                         "Tempest {} is being downloaded. The status bar says when it is ready.",
                         found.version
                     ));
@@ -380,7 +380,7 @@ impl AppView {
             }
         }
         let known = self.core.update(cx, |core, cx| {
-            core.notice = Some(CHECKING.to_owned());
+            core.notice.set(CHECKING.to_owned());
             cx.notify();
             if core.updates.checking {
                 // The background check under way answers.
@@ -402,7 +402,7 @@ impl AppView {
                     core.updates.source = Some(source);
                     let current = update::current_version();
                     let mut ask = None;
-                    core.notice = match checked {
+                    core.notice.set_opt(match checked {
                         Checked::NotHere(source) => Some(source.explanation().to_owned()),
                         Checked::Failed(error) => {
                             Some(format!("Could not check for updates: {error}"))
@@ -420,7 +420,7 @@ impl AppView {
                             ask = Some(release);
                             None
                         }
-                    };
+                    });
                     cx.notify();
                     ask
                 });
@@ -646,7 +646,7 @@ mod tests {
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.notice = Some("herdr-core did not start".to_owned());
+                core.notice.set("herdr-core did not start".to_owned());
                 core.checked_in_background(direct(), Checked::Newer(release("99.0.0")), cx);
                 assert!(core.updates.found.is_some(), "shown in the status bar");
                 assert!(!core.updates.downloading, "nothing is downloaded unasked");
@@ -679,19 +679,19 @@ mod tests {
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.notice = Some(CHECKING.to_owned());
+                core.notice.set(CHECKING.to_owned());
                 core.checked_in_background(direct(), Checked::UpToDate, cx);
                 assert!(core.notice.as_deref().unwrap().ends_with("is the latest version."));
-                core.notice = Some(CHECKING.to_owned());
+                core.notice.set(CHECKING.to_owned());
                 core.checked_in_background(direct(), Checked::Failed("GitHub said: no".into()), cx);
                 assert_eq!(
                     core.notice.as_deref(),
                     Some("Could not check for updates: GitHub said: no")
                 );
                 // Unasked, a failure says nothing.
-                core.notice = None;
+                core.notice.clear();
                 core.checked_in_background(direct(), Checked::Failed("offline".into()), cx);
-                assert_eq!(core.notice, None);
+                assert!(core.notice.is_none());
             });
         });
     }

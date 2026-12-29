@@ -55,10 +55,11 @@ impl Activity {
 }
 
 /// Whether an agent of this kind reports that it is waiting on the user: a
-/// permission prompt or a question. Claude and Codex do. Antigravity has no
-/// hook for it and stays "working" at a prompt, and Pi reports no turns.
+/// permission prompt or a question. Claude, Codex, and Mistral Vibe do.
+/// Antigravity has no hook for it and stays "working" at a prompt, and Pi
+/// reports no turns.
 pub fn reports_needing_input(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex")
+    matches!(kind, "claude" | "codex" | "vibe")
 }
 
 impl Activity {
@@ -121,6 +122,7 @@ impl Subject {
             "claude" => "Claude",
             "codex" => "Codex",
             "antigravity" => "Antigravity",
+            "vibe" => "Mistral Vibe",
             "pi" => "Pi",
             _ => "Agent",
         }
@@ -795,7 +797,7 @@ impl Attention {
     ) -> Vec<Effect> {
         let covered = match subject.kind.as_str() {
             "claude" => true,
-            "codex" | "antigravity" => hooks_active,
+            "codex" | "antigravity" | "vibe" => hooks_active,
             _ => false,
         };
         if covered
@@ -914,13 +916,6 @@ pub fn describe_busy(agents: usize, commands: usize) -> String {
         ));
     }
     parts.join(" and ")
-}
-
-/// Whether a terminal's foreground program is just its shell waiting at a
-/// prompt, going by the program's name.
-pub fn is_shell_name(name: &str) -> bool {
-    let name = name.rsplit('/').next().unwrap_or(name).trim_start_matches('-');
-    matches!(name, "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh")
 }
 
 /// How long ago, in the fewest words: `42s`, `5m`, `3h`, `2d`.
@@ -1602,12 +1597,6 @@ mod tests {
         assert_eq!(describe_busy(1, 0), "1 agent is working");
         assert_eq!(describe_busy(0, 2), "2 terminals are running a command");
         assert_eq!(describe_busy(3, 1), "3 agents are working and 1 terminal is running a command");
-        for shell in ["zsh", "-zsh", "/bin/bash", "fish"] {
-            assert!(is_shell_name(shell), "{shell}");
-        }
-        for program in ["vim", "cargo", "zshy", ""] {
-            assert!(!is_shell_name(program), "{program}");
-        }
     }
 
     #[test]

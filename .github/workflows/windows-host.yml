@@ -1,0 +1,117 @@
+# Tempest works on SSH hosts that run Windows, which no Mac can stand in for:
+# this runs `crates/tempest-control/tests/windows_host.rs` against the sshd of a
+# real one. The test is built for Linux and runs beside it, in WSL, from where
+# herdr-core reaches Windows over ssh as it does from a Mac.
+name: Windows host
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-host.yml
+      - crates/tempest-hc/**
+      - crates/tempest-control/src/host_*
+      - crates/tempest-control/src/placement.rs
+      - crates/tempest-control/src/*windows*
+      - crates/tempest-control/src/*.ps1
+      - crates/tempest-control/tests/windows_host.rs
+      - crates/tempest-core/src/host*
+      - crates/tempest-core/src/placement.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build the test
+        run: |
+          cargo test --no-run --target x86_64-unknown-linux-musl -p tempest-control \
+            --test windows_host --message-format json |
+            jq -r 'select(.executable != null and .target.name == "windows_host").executable' > built
+          cp "$(cat built)" windows-host-test
+          strip windows-host-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-host-test
+          path: windows-host-test
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [cmd, powershell]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-host-test
+          path: C:\test
+      - name: An account that logs in with ssh
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Not an administrator, and with a home folder that needs quoting.
+          $name = "Zo$([char]0xEB) Dev"
+          $password = ConvertTo-SecureString "Aa1!$([guid]::NewGuid())" -AsPlainText -Force
+          New-LocalUser -Name $name -Password $password | Out-Null
+          Add-LocalGroupMember -Group Users -Member $name
+          Add-LocalGroupMember -Group 'OpenSSH Users' -Member $name
+          ssh-keygen -q -t ed25519 -N '' -f C:\test\id
+          Start-Service sshd; Stop-Service sshd
+          $config = 'C:\ProgramData\ssh\sshd_config'
+          @('AuthorizedKeysFile __PROGRAMDATA__/ssh/test_keys', 'StrictModes no') + (Get-Content $config) |
+            Set-Content $config
+          Copy-Item C:\test\id.pub C:\ProgramData\ssh\test_keys
+          icacls C:\ProgramData\ssh\test_keys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+          if ('${{ matrix.shell }}' -eq 'powershell') {
+            New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Force `
+              -Value C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe | Out-Null
+          }
+          Start-Service sshd
+          New-Item -ItemType Directory C:\shared | Out-Null
+          icacls C:\shared /grant "${name}:(OI)(CI)M" | Out-Null
+          New-SmbShare -Name Tempest -Path C:\shared -ChangeAccess $name | Out-Null
+      - name: Linux beside it
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o C:\rootfs.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+          wsl --import near C:\near C:\rootfs.tar.gz --version 1
+          wsl -d near -- apk add -q --no-cache bash curl openssh-client
+      - name: Test
+        shell: pwsh
+        run: |
+          $script = @'
+          set -eu
+          export HOME=/root HC_SOCKET=/tmp/hc.sock PATH=/root/.local/bin:$PATH
+          mkdir -p ~/.ssh
+          cp /mnt/c/test/id ~/.ssh/id_ed25519
+          printf 'Host win\n HostName 127.0.0.1\n User "Zoë Dev"\n StrictHostKeyChecking accept-new\n BatchMode yes\n' > ~/.ssh/config
+          chmod -R go= ~/.ssh
+          # Windows takes up to half a minute to make the home of someone who
+          # logs in for the first time, longer than herdr-core waits.
+          timeout 120 ssh win exit
+          curl -fsSL https://releases.herdr.dev/core/install.sh | sh > /dev/null
+          hc server start > /dev/null
+          timeout 90 hc machine add win --install --name win --session tempest-test
+          cp /mnt/c/test/windows-host-test /tmp/test && chmod +x /tmp/test
+          TEMPEST_TEST_WINDOWS_HOST=win timeout 300 /tmp/test --nocapture
+          '@
+          [IO.File]::WriteAllText('C:\test\test.sh', $script.Replace("`r", ''))
+          wsl -d near -- bash /mnt/c/test/test.sh
+          exit $LASTEXITCODE

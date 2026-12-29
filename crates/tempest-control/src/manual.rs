@@ -7,14 +7,14 @@ Usage:
   tempest worktree list [--repo <id|name>] [--json]
   tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
       [--title <text>] [--from-pr <n|owner/repo#n|url>] [--from-issue <n|owner/repo#n|url|TEM-9>]
-      [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
-      [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
+      [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--prompt-file <path|->]
+      [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
 
-  tempest agent launch <claude|codex|pi|antigravity> [prompt]
+  tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt]
       [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>]
-      [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
+      [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest agent list [--worktree <id|name|path>] [--all] [--json]
   tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]
@@ -34,13 +34,16 @@ Usage:
   tempest arch move [--worktree <path>] <from> <to> [--dry-run]
 
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
-      [--agent <claude|codex|antigravity>]... [--all] [--json]
+      [--agent <claude|codex|antigravity|vibe>]... [--full] [--all] [--json]
   tempest review show <review-id> [--all] [--json]
   tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]
   tempest review stats [--unredacted] [--json]
   tempest review stats status [--json]
   tempest review stats export [path] [--unredacted] [--json]
   tempest review stats clear [--json]
+  tempest review second-opinion [--json]
+  tempest review second-opinion status [--json]
+  tempest review second-opinion clear [--json]
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
@@ -85,7 +88,7 @@ Usage:
   tempest cloud environments [--source <cloud|managed>] [--json]
 
   tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]
-  tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text>
+  tempest schedule add <name> --agent <claude|codex|pi|antigravity|vibe> --prompt <text>
       (--hourly <min> | --daily <HH:MM> | --weekdays <HH:MM> | --weekly <day@HH:MM> | --calendar <spec>)
       [--repo <id|name>] [--worktree <id|name|path> | --new-worktree <pattern> [--base-branch <branch>]]
       [--model <model>] [--effort <level>] [--permission-mode <default|plan|auto-edit|bypass>]
@@ -115,7 +118,7 @@ It talks to the local session daemon (herdr-core) that hosts Tempest's
 terminals, over that daemon's private Unix socket. Nothing is exposed to the
 network, and it works whether or not the Tempest window is open. Agent
 operations (`list`, `send`, `read`, `wait`) apply only to coding-agent tabs
-(`claude`, `codex`, `pi`, `antigravity`); targeting a plain shell tab is
+(`claude`, `codex`, `pi`, `antigravity`, `vibe`); targeting a plain shell tab is
 refused. An agent's ID is the ID of its terminal: it stays the same for as
 long as the agent runs, including across restarts of the Tempest app.
 
@@ -136,24 +139,30 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--no-notify] [--json]`
+- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--focus] [--no-notify] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
-  - `--from-issue` creates a branch named from a GitHub issue or a Linear issue (`TEM-9` or its URL; connect Linear first in the app's Settings → Linear, or set `LINEAR_API_KEY`), links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
-  - `--place` says which machine it is made on. `auto` (the default) is this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; `here` is always this Mac; a host's name is that host. A worktree on a host has an `ssh://host/path` path and its agent runs there; it starts from the remote's default branch, so unpushed commits are not in it.
+  - `--from-issue` creates a branch named from a GitHub issue, a Linear issue or an issue in ptrack, a self-hosted tracker (`TEM-9` or its URL), links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
+    - Connect Linear first in the app's Settings → Linear, or set `LINEAR_API_KEY`. Connect ptrack in Settings → ptrack, or set `PTRACK_URL` (its address, such as `http://localhost:7878`) and `PTRACK_API_KEY`.
+    - Both can have a `TEM-9`. Alone, it is in the tracker chosen in the repository's settings; with none chosen, in the one that is connected, or Linear when both are. `linear:TEM-9` and `ptrack:TEM-9` name one, and so does a URL.
+  - `--place` says which machine it is made on. `auto` (the default) is this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts), and that the repository's own settings allow (Repository Settings), has room and already keeps a clone of the repository; `here` is always this Mac; a host's name is that host. A worktree on a host has an `ssh://host/path` path and its agent runs there; it starts from the remote's default branch, so unpushed commits are not in it.
+  - If the worktree is made but its agent cannot be started, it exits `1` and still prints the worktree, with the error on standard error. With `--json` that is `worktree` beside `"ok": false`, `"code": "agent_launch_failed"` and `launchError`, the reason. Its name is taken now, so do not create it again: use `tempest agent launch` with `--worktree <path>`. `"agentMayBeRunning": true` means it is not known whether it started: look first for the agent ID that `launchError` names in `tempest agent list --all`.
   - `--plan-mode` is Claude-only.
+  - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac).
 - `tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]`
   - Gives a worktree (yours by default) a short descriptive title, shown in the sidebar in place of its name. Nothing else about it changes.
   - Give your worktree one once you know what the work is. From an agent's tab, a title the user chose themselves is kept.
 
 ### Agents
-- `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
+- `tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
   - Launches the agent in a new tab using Tempest's normal per-invocation hooks and keychain env vars.
   - Runs in a background tab without stealing UI focus unless `--focus` is set.
   - Pass `--no-notify` to suppress turn-completion notifications (and Dock/Attention badge counts on completion) — useful for delegated helper sessions such as code reviews whose results you handle yourself. Permission prompts that need user input still notify.
-  - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`).
+  - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`, Mistral Vibe `--model/--thinking`).
+  - An error can say that the agent may be running all the same (with `--json`, `"agentMayBeRunning": true`), as when the answer to its launch was lost. Look for the agent ID it names in `tempest agent list --all` before you launch another.
   - `--plan-mode` is Claude-only.
+  - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac); `--model` is forwarded to `omlx-cli`.
 - `tempest agent list [--worktree <id|name|path>] [--all] [--json]`
   - Lists agent tabs with live `running`, `activityState`, `activityCapabilities`, `parentAgentId`, and `lastSenderAgentId`.
 - `tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]`
@@ -183,29 +192,36 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest arch ratchet --freeze` records current exceptions. `--tighten` removes resolved exceptions. Check for unused allowances with `arch check --require-tight`.
 - `tempest arch move <from> <to> --dry-run` lists the files a source-file move would change. Omit `--dry-run` to move the file and rewrite imports. Paths are relative to the worktree.
 
-- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--all] [--json]`
+- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity|vibe>]... [--backend <paid|local-omlx>] [--full] [--all] [--json]`
   - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
   - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
   - After the reviewers, a checker reads the code for each finding: does it hold, did this change cause it, and does anything written (a comment, a test, the docs, the request) say the behaviour is meant. **Fix**: it holds, this change caused it and nothing says it is meant. Fix these, and only what each describes. **Ask first**: it holds and this change caused it, but something written says it is meant, or it is a defect only under one reading of the request, or the code that is wrong is older than the change, which only adds a new way to reach it, or the rules had withheld it as not the change's and the check says it is; the quotation is shown where there is one. Change nothing for these: tell the user and let them decide. Anything minor, pre-existing, not part of the change or not confirmed is counted and not shown: leave it alone unless the user asks.
   - "No findings" is a normal result. Do not re-run a review to look for more.
-  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity only when named). Refused on SSH host folders.
-  - Run a review when the user asks for one (including `/tempest:change-review` in Claude Code, Antigravity, and Pi, or `tempest:change-review` in Codex), or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` (and MCP prompt `change-review`) run the same review without blocking for all of it.
+  - **After fixing, the next review is a re-review.** When the worktree has an earlier review of the same change, the reviewers look for new findings only in what was edited since, and the checker says of each earlier finding under Fix or Ask first whether it is resolved or still present (one whose file was not edited is carried forward as it was, unasked). The report says what the round did: lines the fix added and removed, earlier findings resolved and still open, new findings. A resolved finding needs nothing further. The whole change is reviewed instead, and the report says why, when there is no earlier review, after a rebase or an amended commit, or with `--full`. Use `--full` only when the user asks: a whole review after fixing raises new small findings all over the change.
+  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity and Mistral Vibe only when named). On an SSH host the review runs there, with the agents installed and signed in on that host. There `--worktree` also takes `ssh://<this host>/path`. From the Mac, a folder on a host cannot be named.
+  - Run a review when the user asks for one (including `/tempest:change-review` in Claude Code, Antigravity, Pi, and Mistral Vibe, or `tempest:change-review` in Codex), or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` (and MCP prompt `change-review`) run the same review without blocking for all of it.
+- `tempest review backend [paid|local-omlx] [--endpoint <url> | --clear-endpoint] [--model <id> | --clear-model] [--json]`
+  - Inspects or switches the persisted Change Review backend between `paid` (default frontier pipeline across all stages) and `local-omlx` (runs `Stage::Check` and `Stage::Harm` sequentially against a local loopback oMLX server, keeping Discovery, `Stage::Pair`, `Stage::Reading`, and `second-opinion` on paid frontier models; falls back to paid with a report note if oMLX or the configured model is unavailable).
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
 - `tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]`
-  - **Follow-ups** are problems a review found that the change did not cause. The user decides what to do with each; ask, and never choose for them. With no action it shows one in full. `session` and `ticket` say what to start or where to file it (Linear when the repository has a team key in Repository Settings, else GitHub); run it again with the worktree's name or the ticket's address to record it. `here` is for a fix in this session, in a commit of its own; run it again with the commit's hash once it is made. `discard` drops it. What is chosen is remembered and later reviews do not raise it again; `undo` forgets it.
+  - **Follow-ups** are problems a review found that the change did not cause. The user decides what to do with each; ask, and never choose for them. With no action it shows one in full. `session` and `ticket` say what to start or where to file it (the repository's tracker, Linear or ptrack, when it has a team key there in Repository Settings, else GitHub); run it again with the worktree's name or the ticket's address to record it. `here` is for a fix in this session, in a commit of its own; run it again with the commit's hash once it is made. `discard` drops it. What is chosen is remembered and later reviews do not raise it again; `undo` forgets it.
 - `tempest review stats [--unredacted] [--json]`
   - Summarizes local opt-in PR Review and Change Review statistics (redacted by default; opt in under Settings → Diagnostics → Review statistics).
 - `tempest review stats export [path] [--unredacted] [--json]`
   - Writes a redacted JSON bundle and companion Markdown debrief you can share manually or inspect in a Tempest session to improve PR Review and Change Review.
 - `tempest review stats status [--json]` / `tempest review stats clear [--json]`
   - Reports opt-in status and event counts, or clears the local statistics log.
+- `tempest review second-opinion [status|clear] [--json]`
+  - Inspects or clears local metadata from the opt-in Change Review second-opinion shadow trial (`changeReviewSecondOpinion: true` in `config.json` or Settings → Agents → Change Review; off by default). Records only review/finding IDs, model/effort (`gpt-6.1-terra` medium), route classifications, proposed `would_ask` moves, timings, isolated failures, empty reviews, and subsequent owner decisions in `change-review-second-opinion.jsonl`, never altering visible reports or instructions.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]`
   - Creates one sibling worktree per contestant from the exact same resolved base commit (`trunk` by default, `head` for the current worktree's HEAD, or a branch/ref), runs the repository's prepare script in each, launches each agent with the identical prompt, and records the run in `fan-out-runs.json` for side-by-side comparison.
   - Requires 2 to 5 `--agent` specs (the same agent kind may appear more than once with different models/efforts) and respects the global concurrent-agent cap (`maxConcurrentAgents`, default 8).
-  - `--place` says which machines the contestants go to. `auto` (the default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository that has or can fetch the base commit; `here` keeps them all on this Mac; a host's name puts them all on that host. A contestant on a host has an `ssh://host/path` worktree path and its agent runs there.
+  - `--place` says which machines the contestants go to. `auto` (the default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), that the repository's own settings allow (Repository Settings), has room, and keeps a clone of the repository that has or can fetch the base commit; `here` keeps them all on this Mac; a host's name puts them all on that host. A contestant on a host has an `ssh://host/path` worktree path and its agent runs there.
+  - A contestant whose agent could not be started has a launch error (`launchError`). It says so if that agent may be running all the same, and names its ID.
+  - If a worktree cannot be made, the run ends there, and only the contestants before it are saved. The error also names each agent of theirs that may be running although its launch failed (with `--json`, `"agentMayBeRunning": true`).
   - Refused on SSH host folders.
 - `tempest run list [--repo <id|name>] [--json]`
   - Lists recorded fan-out runs, newest first.
@@ -218,10 +234,10 @@ targets your current worktree and attaches your agent ID automatically.
 ### Scheduled Work (macOS launchd, works with Tempest closed)
 - `tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]`
   - Lists configured schedules with next run time, last outcome, and LaunchAgent status.
-- `tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (<cadence>) [options] [--json]`
+- `tempest schedule add <name> --agent <claude|codex|pi|antigravity|vibe> --prompt <text> (<cadence>) [options] [--json]`
   - Cadence (one of): `--hourly <0-59>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <sun..sat>@<HH:MM>`, or repeatable `--calendar month=M,day=D,weekday=W,hour=H,minute=M`.
   - Target: `--worktree <id|name|path>` (existing local worktree) or `--new-worktree <pattern> [--base-branch <branch>]` (`{date}`, `{time}`, `{datetime}`, `{timestamp}`, `{name}`). SSH hosts are not supported.
-  - Permission mode: `--permission-mode default` (default; normal approval prompts), `plan` (Claude only), `auto-edit` (Claude/Codex), or `bypass` (Claude/Codex/Antigravity — unattended full access).
+  - Permission mode: `--permission-mode default` (default; normal approval prompts), `plan` (Claude only), `auto-edit` (Claude/Codex/Mistral Vibe), or `bypass` (Claude/Codex/Antigravity/Mistral Vibe — unattended full access).
   - Installs a per-user LaunchAgent plist in `~/Library/LaunchAgents` under this build's channel prefix (`com.tempest.app.schedule.<id>` or `com.tempest.app.dev.schedule.<id>`). Never stores Keychain values in plists.
 - `tempest schedule edit <id|name> [--name <name>] [--repo ...] [--worktree ... | --new-worktree ...] [--agent ...] [--model ... | --clear-model] [--effort ... | --clear-effort] [--permission-mode ...] [--prompt ... | --prompt-file ...] [<cadence>] [--enabled | --paused] [--json]`
 - `tempest schedule enable <id|name> [--json]` / `tempest schedule disable <id|name> [--json]`
@@ -268,6 +284,7 @@ targets your current worktree and attaches your agent ID automatically.
 | `claude` | Yes | Yes | Full hook coverage. Supports `--plan-mode`. |
 | `codex` | Yes* | Yes* | *Requires Codex hook trust probe; if the probe fails or `codexArgs` overrides hooks, `wait` exits `4` (`unsupported`). |
 | `antigravity` | Yes* | **No** | No permission-prompt hook: pending approvals appear as `working`, and `--for needs-input` exits `4`. *Skipped if temp dir sorts before worktree path. |
+| `vibe` | Yes | Yes | Full hooks (`session_start`, `pre_agent`, `post_agent`, `pre_tool`, `post_tool`, `notification`, `session_end`) and MCP tools via injected plugin. |
 | `pi` | **No** | **No** | Pi only reports `session_start` for resume. `agent wait` exits `4` (`unsupported`) except with `--for exit` or `--for message`; use `agent read` or ask Pi to call `tempest agent reply`. |
 
 ## Two-Way Conversation Patterns

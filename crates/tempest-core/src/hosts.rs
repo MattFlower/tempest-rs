@@ -7,17 +7,20 @@
 //! aliases of `~/.ssh/config` to offer, and the line that starts an agent
 //! there.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{
     antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
+    vibe_args_has_trust,
 };
 use crate::config::{Paths, write_atomic};
 use crate::file_tree::{self, DEFAULT_IGNORED_DIRS, DirEntry};
 use crate::host_helpers::validate_remote_session_id;
+use crate::host_worktrees::RemoteId;
 
 const PREFIX: &str = "ssh://";
 
@@ -40,11 +43,180 @@ pub fn is_host_path(path: &str) -> bool {
     path.starts_with(PREFIX)
 }
 
-/// `ssh://<machine>/<absolute path there>`; none for a name or a path
-/// that would not survive the round trip.
+/// Whether a path is `C:/…`, as git and herdr-core write those of a machine
+/// that runs Windows.
+pub(crate) fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Whether a path is a full one on another machine: from `/`, or from `C:/`
+/// where that runs Windows.
+pub fn is_full_path_there(path: &str) -> bool {
+    path.starts_with('/') || is_drive_path(path)
+}
+
+/// A folder's full path there as someone typed it: `c:\Users\me` is
+/// `C:/Users/me`, as git would say it.
+pub fn typed_path_there(typed: &str) -> String {
+    let mut forward = typed.replace('\\', "/");
+    if !is_drive_path(&forward) {
+        return typed.to_owned();
+    }
+    forward[..1].make_ascii_uppercase();
+    forward
+}
+
+/// A folder's full path without a `/` at its end, but for a root's (`/`,
+/// `C:/`).
+fn without_last_slash(folder: &str) -> &str {
+    let root = if is_drive_path(folder) { "C:/".len() } else { 1 };
+    let trimmed = folder.trim_end_matches('/').len();
+    &folder[..trimmed.max(root).min(folder.len())]
+}
+
+/// A path whose last `/` was taken off. The root of a drive gets it back: `D:`
+/// alone is not a full path.
+pub(crate) fn whole_drive(path: &str) -> String {
+    let root = format!("{path}/");
+    if root.len() == "D:/".len() && is_drive_path(&root) { root } else { path.to_owned() }
+}
+
+/// Whether a path is one that only the shell of Git for Windows understands
+/// (`/c/Users/me`, `/tmp`). What is started in it is started by Windows.
+pub fn is_git_shell_path(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//")
+}
+
+/// Whether a path is `//server/share/…`, as one on a network share is written
+/// where Windows runs. Elsewhere it is the same as with one `/`.
+fn is_share_path(path: &str) -> bool {
+    path.strip_prefix("//").is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+}
+
+/// Finds the folder `$1` (`C:/…`, `//server/share/…`) on a machine that runs
+/// Windows, and prints the path to keep it under. There a folder usually answers
+/// to its name in any capitals, but not in every folder, so each name is looked
+/// up in the folder that holds it: one that is there as given is right. Names
+/// that cannot be listed stay as given, and so do a server's and a share's:
+/// those are the same in any capitals, git writes them as they were first
+/// connected to, and to list them can take seconds. Without a locale the shell
+/// knows no capitals but those of ASCII, and none may be set there.
+///
+/// The other arguments are full paths too, and the first that leads to the same
+/// folder is printed instead. `-ef` alone does not tell: on a share that has no
+/// Windows permissions, such as WSL's (`//wsl$/…`), the shell does not trust the
+/// files' numbers and goes by the path in capitals, so `App` and `app` are one
+/// folder to it where there are both. A drive can be such a share too. So the
+/// names that are listed have to be the same (`names`, with `?`, which is in no
+/// name there, for one that is not listed). If the first is the very path that is
+/// looked for, nothing is listed: on a share that can take long.
+///
+/// Elsewhere there is no `C:/`, and `//` is `/`: such a path is printed as given.
+const FIND_ON_WINDOWS_SCRIPT: &str = "\
+case $(uname -s) in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *)
+    case $1 in //*) ;; *) exit 1 ;; esac
+    [ -d \"$1\" ] || exit 1
+    printf '\\n%s/' \"$1\"
+    exit 0
+    ;;
+esac
+[ -d \"$1\" ] || exit 1
+if [ \"$1\" = \"${2-}\" ]; then printf '\\n%s/' \"$1\"; exit 0; fi
+LC_ALL=C.UTF-8
+shopt -s nocasematch
+look_up() {
+  found=${1%%/*}
+  rest=${1#*/}/
+  names=
+  as_given=0
+  case $1 in //*) found=/; as_given=2 ;; esac
+  while [ -n \"$rest\" ]; do
+    name=${rest%%/*}
+    rest=${rest#*/}
+    case $name in ''|.) continue ;; esac
+    if [ $as_given -gt 0 ]; then
+      as_given=$((as_given - 1))
+      found=$found/$name
+      continue
+    fi
+    there=
+    for entry in \"$found\"/* \"$found\"/.*; do
+      entry=${entry##*/}
+      if [ \"$entry\" = \"$name\" ]; then there=$name; break; fi
+      case $entry in \"$name\") there=$entry ;; esac
+    done
+    found=$found/${there:-$name}
+    names=$names/${there:-?}
+  done
+}
+folder=$1
+shift
+look_up \"$folder\"
+folder_found=$found
+folder_names=$names
+for kept; do
+  [ \"$kept\" -ef \"$folder\" ] || continue
+  look_up \"$kept\"
+  if [ \"$names\" = \"$folder_names\" ]; then printf '\\n%s/' \"$kept\"; exit 0; fi
+done
+printf '\\n%s/' \"$folder_found\"";
+
+/// A shell line that succeeds if there is a folder at this full path. For `C:/…`
+/// and `//server/share/…` it also prints the path to keep the folder under
+/// ([`found_folder`]): on Windows the one of `alike` ([`HostFolders::alike`]) that
+/// is this folder, or else this path in the capitals the folders really have.
+/// `C:/…` is a full path on Windows only: elsewhere it would be looked for in the
+/// folder the line is run in.
+pub fn find_folder_line(path: &str, alike: &[String]) -> String {
+    if !is_drive_path(path) && !is_share_path(path) {
+        return format!("test -d {}", shell_quote(path));
+    }
+    let paths = [without_last_slash(path)].into_iter().chain(alike.iter().map(String::as_str));
+    let quoted: Vec<String> = paths.map(shell_quote).collect();
+    format!("set -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
+}
+
+/// The names in a path, in capitals. Not in small letters: `Σ` has another one
+/// at the end of a word.
+fn names_in_capitals(path: &str) -> Vec<String> {
+    let names = path.split('/').filter(|name| !matches!(*name, "" | "."));
+    names.map(str::to_uppercase).collect()
+}
+
+/// The path to keep the folder at `path` under, once [`find_folder_line`] has
+/// found it: the last line it printed, for one on a drive or a share. Not if
+/// that is another path, which something else has printed.
+pub fn found_folder(path: &str, printed: &str) -> String {
+    let last = printed.lines().next_back().unwrap_or_default();
+    let is_found = [is_drive_path, is_share_path].iter().any(|is| is(path) && is(last))
+        && names_in_capitals(path) == names_in_capitals(last);
+    without_last_slash(if is_found { last } else { path }).to_owned()
+}
+
+/// What a host, or herdr-core about one, gave as the reason something failed, to
+/// be shown: it can have an address in it, and so a password.
+pub fn shown_reason(said: &str) -> String {
+    crate::redact::without_secrets_in_output(said)
+}
+
+/// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
+/// machine that runs Windows (`ssh://box/C:/Users/me`); none for a name or a
+/// path that would not survive the round trip.
 pub fn host_path(machine: &str, absolute: &str) -> Option<String> {
-    (is_machine_name(machine) && absolute.starts_with('/'))
-        .then(|| format!("{PREFIX}{machine}{absolute}"))
+    if !is_machine_name(machine) || !fits_host_path(absolute) {
+        return None;
+    }
+    let before = if is_drive_path(absolute) { "/" } else { "" };
+    Some(format!("{PREFIX}{machine}{before}{absolute}"))
+}
+
+/// Whether [`host_path`] can have this path: a full one, but not in a folder
+/// `/C:`, which would read as a drive.
+pub(crate) fn fits_host_path(absolute: &str) -> bool {
+    let from_root = absolute.strip_prefix('/');
+    is_drive_path(absolute) || from_root.is_some_and(|path| !is_drive_path(path))
 }
 
 /// The machine and the path there; none for a local or malformed path.
@@ -52,6 +224,8 @@ pub fn parse_host_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(PREFIX)?;
     let slash = rest.find('/')?;
     let (machine, absolute) = rest.split_at(slash);
+    let absolute =
+        absolute.strip_prefix('/').filter(|path| is_drive_path(path)).unwrap_or(absolute);
     is_machine_name(machine).then_some((machine, absolute))
 }
 
@@ -100,17 +274,12 @@ pub fn host_relative_path<'a>(root: &str, full: &'a str) -> Option<&'a str> {
 }
 
 /// The parent directory of a host path (`ssh://box/a/b` -> `ssh://box/a`,
-/// `ssh://box/a` -> `ssh://box/`). `None` for the root `ssh://box/` or a
-/// local path.
+/// `ssh://box/a` -> `ssh://box/`). `None` for the root `ssh://box/`, a drive's
+/// (`ssh://box/C:/`), or a local path.
 pub fn host_parent_dir(path: &str) -> Option<String> {
     let (machine, remote) = parse_host_path(path)?;
-    let trimmed = remote.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let slash = trimmed.rfind('/')?;
-    let parent = if slash == 0 { "/" } else { &trimmed[..slash] };
-    host_path(machine, parent)
+    let slash = remote.trim_end_matches('/').rfind('/')?;
+    host_path(machine, without_last_slash(&remote[..=slash]))
 }
 
 /// The command that opens a file in a terminal editor on another machine
@@ -663,17 +832,15 @@ pub fn parse_folder_names(raw: &[u8]) -> (Vec<String>, bool) {
     (names, more)
 }
 
-/// What is typed in a folder field, split into the folder to list (`/` for
-/// the root, never ending in `/` otherwise) and the start of a name in it.
+/// What is typed in a folder field, split into the folder to list (never
+/// ending in `/` unless it is a root) and the start of a name in it.
 /// `None` for anything that is not an absolute path.
 pub fn folder_query(typed: &str) -> Option<(String, &str)> {
-    if !typed.starts_with('/') {
+    if !is_full_path_there(typed) {
         return None;
     }
     let slash = typed.rfind('/')?;
-    let dir = typed[..slash].trim_end_matches('/');
-    let dir = if dir.is_empty() { "/".to_owned() } else { dir.to_owned() };
-    Some((dir, &typed[slash + 1..]))
+    Some((without_last_slash(&typed[..=slash]).to_owned(), &typed[slash + 1..]))
 }
 
 /// The folders of `names` that begin with `fragment`, case aside, with
@@ -892,7 +1059,9 @@ impl HostFolder {
     }
 
     /// Whether this is the main checkout of its repository, which is
-    /// never removed from the machine by Tempest.
+    /// never removed from the machine by Tempest, by the path the repository
+    /// is kept under. [`HostFolders::is_main_checkout`] also knows it by the
+    /// path git gives it.
     pub fn is_main_checkout(&self) -> bool {
         self.repo.as_deref() == Some(self.path.as_str())
     }
@@ -914,11 +1083,15 @@ pub struct HostRepo {
     /// repository's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_repo: Option<String>,
-    /// Where it was cloned from, as the machine's git says (`origin`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
+    /// Where it was cloned from, as the machine's git says (`origin`), when it
+    /// was last known to be the same project as `local_repo`, if linked. Not
+    /// the address, which can hold that machine's token. Tempest saved that up
+    /// to 0.55, as `origin`: see [`HostFolders::load_to_keep`].
+    #[serde(default, rename = "remoteId", skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RemoteId>,
     /// Whether Tempest made the clone, rather than being shown one that
-    /// was there.
+    /// was there. As of when its remote was last looked at
+    /// ([`HostFolders::saw_remote`]): another can have been put there since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed: bool,
 }
@@ -930,6 +1103,153 @@ pub struct ListedHostWorktree {
     pub path: String,
     /// The branch it has out; none when detached.
     pub branch: Option<String>,
+}
+
+/// A machine's git's answer to which working copies a repository has. It
+/// is used some time after it was given, when others may have been made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostListing {
+    /// Just before git was asked.
+    pub asked: Instant,
+    /// Once it had answered.
+    pub answered: Instant,
+    pub worktrees: Vec<ListedHostWorktree>,
+    /// Those git lists of which the machine did not tell in time whether they are
+    /// another repository's by now. They are not to be taken for this one's, nor
+    /// for gone: what is kept of them stays as it is.
+    pub unsure: Vec<ListedHostWorktree>,
+    /// The main checkout, when git lists no worktree by the path it was asked
+    /// about: that path goes through a link, and git resolves links.
+    pub moved: Option<MovedMain>,
+    /// Where kept folders lead that the machine was asked about, as a folder above
+    /// a worktree can have been moved and a link left in its place
+    /// ([`crate::host_worktrees::note_links`]). Of the others,
+    /// [`HostFolders::linked`] tells what was last known.
+    pub linked: Vec<LinkedFolder>,
+}
+
+/// Where a kept folder leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedFolder {
+    /// The path the folder is kept under.
+    pub kept: String,
+    /// The same with links resolved, as git lists worktrees. None when it leads
+    /// nowhere, or may not be looked into.
+    pub path: Option<String>,
+}
+
+/// The main checkout of a repository that is kept under another path than the
+/// one git gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedMain {
+    /// The path the repository is kept under, which git was asked about.
+    pub kept: String,
+    /// The path git lists the main checkout by.
+    pub path: String,
+    /// Whether the first is known not to lead to the second, but to another of
+    /// the worktrees, or to a folder in one.
+    pub leads_elsewhere: bool,
+}
+
+impl HostListing {
+    /// In place of a listing that a machine could not give once a worktree was
+    /// made and prepared: that one alone, which is there since `made`. Its
+    /// branch is not known as of `prepared`, whatever was listed before: the
+    /// prepare script may have checked out another. For
+    /// [`HostFolders::add_listed`] only, as the others are not gone.
+    pub fn of_one_made(path: &str, made: Instant, prepared: Instant) -> HostListing {
+        let worktree = ListedHostWorktree { path: path.to_owned(), branch: None };
+        HostListing {
+            asked: prepared,
+            answered: made,
+            worktrees: vec![worktree],
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+        }
+    }
+
+    /// Whether git lists a worktree at `path`, also if the machine did not tell
+    /// whose it is by now.
+    fn has(&self, path: &str) -> bool {
+        self.worktrees.iter().chain(&self.unsure).any(|worktree| worktree.path == path)
+    }
+
+    /// Take the worktree at `path` for this repository's, as Tempest just made it.
+    pub fn is_known(&mut self, path: &str) {
+        if let Some(at) = self.unsure.iter().position(|worktree| worktree.path == path) {
+            self.worktrees.push(self.unsure.remove(at));
+        }
+    }
+
+    /// Where git lists the main checkout of the repository kept under
+    /// `repo_path`, if that is another path: the clone was moved, and a link
+    /// left in its place.
+    pub fn moved_main(&self, repo_path: &str) -> Option<&str> {
+        let moved = self.moved.as_ref().filter(|moved| moved.kept == repo_path)?;
+        Some(moved.path.as_str())
+    }
+
+    /// The path git has for the main checkout of the repository kept under
+    /// `repo_path`.
+    pub fn main_of<'a>(&'a self, repo_path: &'a str) -> &'a str {
+        self.moved_main(repo_path).unwrap_or(repo_path)
+    }
+
+    /// The path a listed worktree of the repository kept under `repo_path` is
+    /// kept by: the main checkout by the path the repository is kept under,
+    /// even when git lists it by where a link leads. Also when the machine
+    /// could not say where it leads, or there would be a second folder for the
+    /// main checkout. Not when it is known to lead elsewhere.
+    pub fn kept_path<'a>(&self, repo_path: &'a str, listed: &'a str) -> &'a str {
+        let moved = self.moved.as_ref().filter(|moved| moved.kept == repo_path);
+        match moved.filter(|moved| !moved.leads_elsewhere && moved.path == listed) {
+            Some(_) => repo_path,
+            None => listed,
+        }
+    }
+}
+
+/// Whether the folder kept under `path` leads to the worktree that `listing` has
+/// as `listed`, by that listing or, if the machine was not asked about it, by
+/// what was `known`. Not to the main checkout: see [`MovedMain`].
+fn leads_to(
+    known: &HashMap<String, String>,
+    machine: &str,
+    repo_path: &str,
+    listing: &HostListing,
+    path: &str,
+    listed: &str,
+) -> bool {
+    if path == listed || listed == listing.main_of(repo_path) {
+        return false;
+    }
+    match listing.linked.iter().find(|link| link.kept == path) {
+        Some(link) => link.path.as_deref() == Some(listed),
+        // It is a worktree of its own by now, not a link to that one.
+        None if listing.has(path) => false,
+        None => {
+            let there = host_path(machine, path).and_then(|path| known.get(&path));
+            there.is_some() && there == host_path(machine, listed).as_ref()
+        }
+    }
+}
+
+/// What [`HostFolders::sync_worktrees`] made of a listing, by worktree path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncedWorktrees {
+    /// No longer there, and forgotten.
+    pub gone: Vec<String>,
+    /// Not listed, but kept until git, asked again, does not list them
+    /// either.
+    pub in_doubt: Vec<String>,
+    /// Listed, but kept as worktrees of other repositories, which stay as they
+    /// are: each with the path of the repository it is kept for. Git goes on
+    /// listing a locked worktree whose folder is gone, so only what is at the
+    /// path tells whose it is ([`crate::host_worktrees::list_again`]).
+    pub contested: Vec<(String, String)>,
+    /// Whether anything kept is different now.
+    pub changed: bool,
 }
 
 /// Per-host preferences stored in `hosts.json` (never secrets or passwords).
@@ -995,6 +1315,33 @@ pub struct HostFolders {
     /// Per-machine choices, keyed by herdr-core's machine name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_settings: BTreeMap<String, HostSettings>,
+    /// When a machine's git last answered with each worktree, by worktree
+    /// path. Not saved: any answer is newer than what was read from disk.
+    #[serde(skip)]
+    pub seen: HashMap<String, Instant>,
+    /// When the answer that each worktree follows was asked for, by worktree
+    /// path, or when the user took it out of the sidebar. An answer asked for
+    /// no later does not change it. Those that are no longer kept stay in it, or
+    /// such an answer would list one that was taken out again. Not saved, as
+    /// `seen` is not.
+    #[serde(skip)]
+    pub as_of: HashMap<String, Instant>,
+    /// The same for the list of all worktrees of each repository, by the
+    /// worktree path of its main checkout. An older answer of that repository
+    /// does not list what was not in it.
+    #[serde(skip)]
+    pub synced: HashMap<String, Instant>,
+    /// Where git last said the main checkout of each repository is, when that
+    /// is not the path it is kept under, which goes through a link.
+    /// By the worktree path of the main checkout. Not saved: it is listed
+    /// again at every start.
+    #[serde(skip)]
+    pub moved_mains: HashMap<String, String>,
+    /// Where kept folders were last found to lead, when that is another path:
+    /// both as worktree paths. For what a listing does not tell
+    /// ([`HostListing::linked`]). Not saved, as `moved_mains` is not.
+    #[serde(skip)]
+    pub linked: HashMap<String, String>,
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -1004,10 +1351,39 @@ fn file(paths: &Paths) -> PathBuf {
 impl HostFolders {
     /// Read the file. Missing or unreadable, there are none.
     pub fn load(paths: &Paths) -> HostFolders {
-        let mut folders: HostFolders = std::fs::read(file(paths))
-            .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default();
+        Self::read(paths).map(|(folders, _)| folders).unwrap_or_default()
+    }
+
+    /// [`Self::load`] for the app as it starts, before anything else saves the
+    /// file: only the app writes it. The addresses of remotes that Tempest
+    /// saved up to 0.55 are taken out of the file, as they can hold a token.
+    pub fn load_to_keep(paths: &Paths) -> HostFolders {
+        let Some((folders, has_addresses)) = Self::read(paths) else {
+            return HostFolders::default();
+        };
+        if has_addresses && let Err(error) = folders.save(paths) {
+            eprintln!("tempest: could not take the remotes' addresses out of hosts.json: {error}");
+        }
+        folders
+    }
+
+    /// What the file holds, and whether addresses of remotes are in it.
+    fn read(paths: &Paths) -> Option<(HostFolders, bool)> {
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file(paths)).ok()?).ok()?;
+        let mut has_addresses = false;
+        let repos = saved.get_mut("repos").and_then(|repos| repos.as_array_mut());
+        for repo in repos.into_iter().flatten().filter_map(|repo| repo.as_object_mut()) {
+            if let Some(serde_json::Value::String(origin)) = repo.remove("origin") {
+                has_addresses = true;
+                repo.insert("remoteId".to_owned(), serde_json::json!(RemoteId::of_clone(&origin)));
+            } else if repo.get("remoteId").is_some_and(|id| id == "") {
+                // Builds between 0.55.1 and the next release saved this for any
+                // path on the machine, so it does not say which one it was.
+                repo.remove("remoteId");
+            }
+        }
+        let mut folders: HostFolders = serde_json::from_value(saved).ok()?;
         folders.folders.retain(|folder| host_path(&folder.machine, &folder.path).is_some());
         folders.repos.retain(|repo| host_path(&repo.machine, &repo.path).is_some());
         // A worktree whose repository is no longer kept is a plain folder.
@@ -1021,7 +1397,7 @@ impl HostFolders {
             }
         }
         folders.host_settings.retain(|machine, _| is_machine_name(machine));
-        folders
+        Some((folders, has_addresses))
     }
 
     /// Write the file. Blocks: keep it off the main thread.
@@ -1175,7 +1551,7 @@ impl HostFolders {
     /// path; none if the machine's name or the path cannot be used. One
     /// already there is not added twice.
     pub fn add(&mut self, machine: &str, path: &str) -> Option<String> {
-        let trimmed = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+        let trimmed = without_last_slash(path);
         let worktree = host_path(machine, trimmed)?;
         if !self.folders.iter().any(|folder| folder.worktree_path() == worktree) {
             let name = trimmed.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned();
@@ -1239,18 +1615,33 @@ impl HostFolders {
         local_repo: &str,
         origin: Option<&str>,
     ) -> Option<&HostRepo> {
-        let linked = self
-            .repos
-            .iter()
-            .find(|repo| repo.machine == machine && repo.local_repo.as_deref() == Some(local_repo));
-        linked.or_else(|| {
-            let origin = origin?;
-            self.repos.iter().filter(|repo| repo.machine == machine).find(|repo| {
-                repo.origin
-                    .as_deref()
-                    .is_some_and(|theirs| crate::host_worktrees::same_remote(theirs, origin))
+        self.repos_for(machine, local_repo, origin).first().copied()
+    }
+
+    /// Every repository kept on `machine` for the one at `local_repo` here,
+    /// in the order [`Self::repo_for`] prefers them: those linked to it, then
+    /// the others whose remote is `origin`, those for which that is certain
+    /// first ([`RemoteId::may_be`]; `host_worktrees::clone_to_use` asks the rest).
+    /// A host can keep more than one clone of a repository.
+    pub fn repos_for(
+        &self,
+        machine: &str,
+        local_repo: &str,
+        origin: Option<&str>,
+    ) -> Vec<&HostRepo> {
+        let is_linked = |repo: &HostRepo| repo.local_repo.as_deref() == Some(local_repo);
+        let origin = origin.and_then(RemoteId::of);
+        let on_machine = || self.repos.iter().filter(|repo| repo.machine == machine);
+        let linked = on_machine().filter(|repo| is_linked(repo));
+        let has_origin = |repo: &HostRepo, is_certain: bool| {
+            repo.origin.as_ref().zip(origin.as_ref()).is_some_and(|(on_record, origin)| {
+                on_record.may_be(origin) && (on_record == origin) == is_certain
             })
-        })
+        };
+        let by_origin = [true, false].into_iter().flat_map(|is_certain| {
+            on_machine().filter(move |repo| !is_linked(repo) && has_origin(repo, is_certain))
+        });
+        linked.chain(by_origin).collect()
     }
 
     /// Whether coding agents running in worktrees on `machine` may start TCP
@@ -1280,9 +1671,18 @@ impl HostFolders {
 
     /// Keep a repository on a machine, by its main checkout. One already
     /// kept is updated: it keeps its name, and its link to a repository
-    /// here unless a new one is given.
+    /// here unless a new one is given. Without one, a linked repository keeps
+    /// the remote on record too: another project can have been put at its path,
+    /// and tickets for the repository here must not go there.
+    ///
+    /// One that is not `managed` was only not made just now, and stays as it
+    /// is on record unless its `origin` is another. Where the remote was looked
+    /// at and `origin` does not say so, call [`Self::saw_remote`] first.
     pub fn add_repo(&mut self, repo: HostRepo) -> Option<&HostRepo> {
         host_path(&repo.machine, &repo.path)?;
+        if repo.origin.is_some() {
+            self.saw_remote(&repo.machine, &repo.path, repo.origin.as_ref());
+        }
         let at = self
             .repos
             .iter()
@@ -1290,7 +1690,9 @@ impl HostFolders {
         let at = match at {
             Some(at) => {
                 let kept = &mut self.repos[at];
-                kept.origin = repo.origin.or(kept.origin.take());
+                if repo.local_repo.is_some() || kept.local_repo.is_none() {
+                    kept.origin = repo.origin.or(kept.origin.take());
+                }
                 kept.local_repo = repo.local_repo.or(kept.local_repo.take());
                 kept.managed |= repo.managed;
                 at
@@ -1301,6 +1703,44 @@ impl HostFolders {
             }
         };
         self.repos.get(at)
+    }
+
+    /// Link a repository kept on a machine, that is linked to none, to the one
+    /// at `local_repo` here. It comes after those that are linked already
+    /// ([`Self::repos_for`]). Returns whether it was.
+    pub fn link_repo(&mut self, machine: &str, path: &str, local_repo: &str) -> bool {
+        let at = self.repos.iter().position(|kept| {
+            kept.machine == machine && kept.path == path && kept.local_repo.is_none()
+        });
+        let Some(at) = at else {
+            return false;
+        };
+        let kept = self.repos.remove(at);
+        self.repos.push(HostRepo { local_repo: Some(local_repo.to_owned()), ..kept });
+        true
+    }
+
+    /// Have a repository's clone at `path` come before the others on its machine
+    /// ([`Self::repos_for`]): it was made as none of them could be used.
+    pub fn prefer_repo(&mut self, machine: &str, path: &str) {
+        let at = self.repos.iter().position(|repo| repo.machine == machine && repo.path == path);
+        if let Some(at) = at {
+            self.repos[..=at].rotate_right(1);
+        }
+    }
+
+    /// Take note of the remote a clone was found to have, none if it has none
+    /// it can be known by. When that is not the one on record, the clone is not
+    /// the one Tempest made any more: the user has put another project at its
+    /// path, or made it one. The remote on record stays.
+    pub fn saw_remote(&mut self, machine: &str, path: &str, now: Option<&RemoteId>) {
+        let kept = self.repos.iter_mut().find(|kept| kept.machine == machine && kept.path == path);
+        if let Some(kept) = kept
+            && let Some(on_record) = &kept.origin
+            && !now.is_some_and(|now| on_record.may_be(now))
+        {
+            kept.managed = false;
+        }
     }
 
     /// The repository a folder is a working copy of.
@@ -1333,42 +1773,309 @@ impl HostFolders {
                 folder.machine == repo.machine && folder.repo.as_deref() == Some(&repo.path)
             })
             .collect();
-        found.sort_by_key(|folder| !folder.is_main_checkout());
+        found.sort_by_key(|folder| !self.is_main_checkout(folder));
         found
+    }
+
+    /// Whether a folder is the main checkout of its repository, by the path
+    /// the repository is kept under or by the one git gave it, when that is
+    /// another. One kept by git's path can be from before Tempest told the two
+    /// apart.
+    pub fn is_main_checkout(&self, folder: &HostFolder) -> bool {
+        if folder.is_main_checkout() {
+            return true;
+        }
+        let main = folder.repo.as_deref().and_then(|repo| host_path(&folder.machine, repo));
+        let moved = main.and_then(|main| self.moved_mains.get(&main));
+        moved.is_some_and(|moved| *moved == folder.path)
     }
 
     /// Make the folders kept for a repository those its machine's git
     /// lists: new ones are added, ones no longer there are forgotten, and
-    /// branches are brought up to date. Returns the worktree paths that
-    /// were forgotten, and whether anything changed.
+    /// branches are brought up to date.
+    ///
+    /// A listing is used some time after git gave it, and by then a worktree
+    /// can have been made where another was deleted. So one that is not listed
+    /// is forgotten only if it is in `said_gone`: it was known to be gone
+    /// before this listing was asked for, because an earlier one did not have
+    /// it, or git had just deleted it for Tempest. The others are in doubt: ask
+    /// again ([`crate::host_worktrees::list_again`]), with those as `said_gone`.
+    ///
+    /// This listing does not tell whether another repository has one at such a
+    /// path by now. If so, give it the worktree first ([`Self::hand_over`]),
+    /// which is then not this repository's to forget. Nor does it take over one
+    /// that is kept for another repository: that is `contested`.
+    ///
+    /// One that git has answered with since this listing was asked for is not
+    /// even in doubt. If it is gone after all, the next listing says so.
+    /// What an older listing does not change is said at [`Self::add_listed`].
     pub fn sync_worktrees(
         &mut self,
         machine: &str,
         repo_path: &str,
-        listed: &[ListedHostWorktree],
-    ) -> (Vec<String>, bool) {
-        if self.repo_at(machine, repo_path).is_none() {
-            return (Vec::new(), false);
-        }
-        let mut changed = false;
-        let mut gone = Vec::new();
+        listing: &HostListing,
+        said_gone: &[String],
+    ) -> SyncedWorktrees {
+        let mut synced = SyncedWorktrees::default();
+        let main = host_path(machine, repo_path);
+        let Some(main) = main.filter(|_| self.repo_at(machine, repo_path).is_some()) else {
+            return synced;
+        };
+        let (seen, linked) = (&mut self.seen, &self.linked);
+        let leads_to =
+            |path: &str, listed: &str| leads_to(linked, machine, repo_path, listing, path, listed);
+        // The main checkout of a clone that was moved is listed by where the
+        // link left in its place leads. It is there by both paths. By the path
+        // the repository is kept under it is there whatever git lists, as git
+        // answered there. A worktree is there as well by a path that leads to it.
+        let listed = |path: &str| {
+            path == repo_path
+                || listing.worktrees.iter().chain(&listing.unsure).any(|worktree| {
+                    worktree.path == path
+                        || listing.kept_path(repo_path, &worktree.path) == path
+                        || leads_to(path, &worktree.path)
+                })
+        };
         self.folders.retain(|folder| {
             let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
-            let kept = !ours || listed.iter().any(|worktree| worktree.path == folder.path);
-            if !kept {
-                gone.push(folder.worktree_path());
-                changed = true;
+            if !ours || listed(&folder.path) {
+                return true;
             }
-            kept
+            let path = folder.worktree_path();
+            if seen.get(&path).is_some_and(|seen| *seen >= listing.asked) {
+                return true;
+            }
+            if !said_gone.contains(&path) {
+                synced.in_doubt.push(path);
+                return true;
+            }
+            seen.remove(&path);
+            synced.gone.push(path);
+            false
         });
-        for worktree in listed {
-            if host_path(machine, &worktree.path).is_none() {
+        for path in &synced.gone {
+            self.linked.remove(path);
+        }
+        let contested = &mut synced.contested;
+        synced.changed = self.use_listed(machine, repo_path, listing, Some(contested));
+        synced.changed |= !synced.gone.is_empty();
+        // This alone says that those are gone, not `as_of`: another repository
+        // can have one at the same path by now, which this list does not tell.
+        let used = self.synced.entry(main).or_insert(listing.asked);
+        *used = listing.asked.max(*used);
+        synced
+    }
+
+    /// The path that the worktree of the repository kept under `repo_path`
+    /// which git lists as `listed` is kept by, or will be once `listing` is
+    /// used: [`HostListing::kept_path`], unless it already is by git's own. One
+    /// that is kept by neither goes by a folder that leads to it through a link.
+    pub fn kept_path_of<'a>(
+        &'a self,
+        machine: &str,
+        repo_path: &'a str,
+        listing: &'a HostListing,
+        listed: &'a str,
+    ) -> &'a str {
+        let kept =
+            |path: &str| self.folders.iter().find(|f| f.machine == machine && f.path == path);
+        let kept_path = listing.kept_path(repo_path, listed);
+        if kept(kept_path).is_some() {
+            return kept_path;
+        }
+        if kept(listed).is_some() {
+            return listed;
+        }
+        if kept_path != listed {
+            return kept_path;
+        }
+        let first = self.leading_to(machine, repo_path, listing, listed);
+        first.map_or(listed, |folder| folder.path.as_str())
+    }
+
+    /// The folder that a worktree git lists as `listed` is kept by when it is
+    /// not kept by that path: one that leads there through a link. This
+    /// repository's own first, then another's that it replaced, and a plain
+    /// folder last. Not the main checkout of another.
+    pub fn leading_to(
+        &self,
+        machine: &str,
+        repo_path: &str,
+        listing: &HostListing,
+        listed: &str,
+    ) -> Option<&HostFolder> {
+        let leading = self.of_machine(machine).filter(|folder| {
+            leads_to(&self.linked, machine, repo_path, listing, &folder.path, listed)
+                && self.repo_at(machine, &folder.path).is_none()
+        });
+        leading.min_by_key(|folder| match folder.repo.as_deref() {
+            Some(repo) if repo == repo_path => 0,
+            Some(_) => 1,
+            None => 2,
+        })
+    }
+
+    fn of_machine<'a>(&'a self, machine: &str) -> impl Iterator<Item = &'a HostFolder> {
+        self.folders.iter().filter(move |folder| folder.machine == machine)
+    }
+
+    /// Keep each worktree that a listing has, and to which a kept folder leads
+    /// through a link, by one of the two paths, before the listing is used. By
+    /// git's when `is_used` says that something goes by that worktree path
+    /// already, such as an agent. Otherwise by the folder, also when a listing
+    /// that did not tell of the link had it added by git's path.
+    pub fn settle_linked(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        listing: &HostListing,
+        is_used: impl Fn(&str) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for worktree in &listing.worktrees {
+            let Some(by_git) = host_path(machine, &worktree.path) else {
                 continue;
+            };
+            let Some(leading) = self.leading_to(machine, repo_path, listing, &worktree.path) else {
+                continue;
+            };
+            let is_worktree = leading.repo.is_some();
+            match (self.find(&by_git).is_some(), is_used(&by_git)) {
+                (true, false) if is_worktree => {
+                    self.folders.retain(|folder| folder.worktree_path() != by_git);
+                    changed = true;
+                }
+                (false, true) => {
+                    self.add(machine, &worktree.path);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// The half of [`Self::sync_worktrees`] that forgets nothing, for where
+    /// what is open in a worktree that is gone cannot be closed. It takes over
+    /// worktrees that are kept for other repositories. Returns whether anything
+    /// changed.
+    ///
+    /// Listings are not always used in the order they were asked for. Of two,
+    /// the one asked for later says what branch and repository a worktree has,
+    /// and whether one that is not kept is there. Not the one answered later:
+    /// a sync that git is still at must not hold back a worktree that was just
+    /// made, which is listed after that.
+    ///
+    /// A worktree is kept once. Another folder that leads to it through a link
+    /// becomes a plain one: what is open there stays, and it is not deleted as if
+    /// it were a second worktree.
+    pub fn add_listed(&mut self, machine: &str, repo_path: &str, listing: &HostListing) -> bool {
+        self.use_listed(machine, repo_path, listing, None)
+    }
+
+    /// [`Self::add_listed`], which with `contested` puts the worktrees that are
+    /// kept for other repositories there rather than take them over.
+    fn use_listed(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        listing: &HostListing,
+        mut contested: Option<&mut Vec<(String, String)>>,
+    ) -> bool {
+        if self.repo_at(machine, repo_path).is_none() {
+            return false;
+        }
+        let is_newer = |used: Option<&Instant>| used.is_some_and(|used| *used >= listing.asked);
+        let main = host_path(machine, repo_path);
+        let newer_synced = is_newer(main.as_ref().and_then(|main| self.synced.get(main)));
+        let mut changed = false;
+        // Only a listing that has the main checkout says where it is: not the
+        // one made of a single new worktree, nor one older than that used last.
+        if !newer_synced && let Some(main) = &main {
+            // A change too: how a folder is shown and removed goes by it.
+            if let Some(moved) = listing.moved_main(repo_path) {
+                let before = self.moved_mains.insert(main.clone(), moved.to_owned());
+                changed |= before.as_deref() != Some(moved);
+            } else if listing.worktrees.iter().any(|worktree| worktree.path == repo_path) {
+                changed |= self.moved_mains.remove(main).is_some();
+            }
+        }
+        if !newer_synced {
+            for link in &listing.linked {
+                let there = link.path.as_ref().filter(|path| **path != link.kept);
+                let there = there.and_then(|path| host_path(machine, path));
+                match (host_path(machine, &link.kept), there) {
+                    (Some(kept), Some(there)) => drop(self.linked.insert(kept, there)),
+                    (Some(kept), None) => drop(self.linked.remove(&kept)),
+                    (None, _) => {}
+                }
+            }
+        }
+        for worktree in &listing.worktrees {
+            // Git can have an old record of a worktree by the path it had before,
+            // which leads to where it lists it as well.
+            let is_old_record = listing.linked.iter().any(|link| {
+                link.kept == worktree.path
+                    && link
+                        .path
+                        .as_ref()
+                        .is_some_and(|there| *there != worktree.path && listing.has(there))
+            });
+            if is_old_record {
+                continue;
+            }
+            // The main checkout of a clone that was moved is kept by the path
+            // the repository is, not by where the link left there leads.
+            // Nor is another worktree that is kept by a path leading to it.
+            let kept_path = self.kept_path_of(machine, repo_path, listing, &worktree.path);
+            let kept_path = kept_path.to_owned();
+            let Some(path) = host_path(machine, &kept_path) else {
+                continue;
+            };
+            // Only what this listing tells: what was known before can be outdated.
+            for link in &listing.linked {
+                if newer_synced
+                    || link.kept == kept_path
+                    || link.path.as_ref() != Some(&worktree.path)
+                    || listing.main_of(repo_path) == worktree.path
+                {
+                    continue;
+                }
+                let second = host_path(machine, &link.kept).and_then(|path| self.find(&path));
+                let second = second.filter(|folder| !folder.is_main_checkout());
+                if let Some(owner) = second.and_then(|folder| folder.repo.clone()) {
+                    // Another's is asked about first, as below.
+                    if let Some(contested) = &mut contested
+                        && owner != repo_path
+                    {
+                        contested.extend(host_path(machine, &link.kept).map(|path| (path, owner)));
+                    } else {
+                        let asked = listing.asked;
+                        changed |= self.hand_over(machine, &owner, &link.kept, None, asked);
+                    }
+                }
             }
             let at = self
                 .folders
                 .iter()
-                .position(|folder| folder.machine == machine && folder.path == worktree.path);
+                .position(|folder| folder.machine == machine && folder.path == kept_path);
+            // One that is not kept as this repository's was not among its
+            // worktrees any more by the time of that newer list.
+            let owner = at.and_then(|at| self.folders[at].repo.clone());
+            let is_ours = owner.as_deref() == Some(repo_path);
+            let is_old = is_newer(self.as_of.get(&path)) || (!is_ours && newer_synced);
+            if at.is_some() || !is_old {
+                let seen = self.seen.entry(path.clone()).or_insert(listing.answered);
+                *seen = listing.answered.max(*seen);
+            }
+            if is_old {
+                continue;
+            }
+            if let (Some(contested), Some(owner), false) = (&mut contested, owner, is_ours) {
+                contested.push((path, owner));
+                continue;
+            }
+            self.as_of.insert(path, listing.asked);
             match at {
                 Some(at) => {
                     let folder = &mut self.folders[at];
@@ -1380,15 +2087,11 @@ impl HostFolders {
                     }
                 }
                 None => {
-                    let name = worktree
-                        .path
-                        .rsplit('/')
-                        .find(|part| !part.is_empty())
-                        .unwrap_or("/")
-                        .to_owned();
+                    let name = kept_path.rsplit('/').find(|part| !part.is_empty());
+                    let name = name.unwrap_or("/").to_owned();
                     self.folders.push(HostFolder {
                         machine: machine.to_owned(),
-                        path: worktree.path.clone(),
+                        path: kept_path.clone(),
                         name,
                         repo: Some(repo_path.to_owned()),
                         branch: worktree.branch.clone(),
@@ -1397,7 +2100,37 @@ impl HostFolders {
                 }
             }
         }
-        (gone, changed)
+        changed
+    }
+
+    /// Keep a worktree of the repository `from` for `to`, with the branch it has
+    /// out, or as a plain folder, as one that was added by hand: by an answer
+    /// that was asked for at `asked`, there is a working copy of that one at its
+    /// path, or of a repository that cannot be kept as one. Returns whether it
+    /// was `from`'s until now. As in [`Self::add_listed`], an older answer than
+    /// the one it follows changes nothing.
+    pub fn hand_over(
+        &mut self,
+        machine: &str,
+        from: &str,
+        path: &str,
+        to: Option<(&str, Option<&str>)>,
+        asked: Instant,
+    ) -> bool {
+        let folder = self.folders.iter_mut().find(|folder| {
+            folder.machine == machine && folder.path == path && folder.repo.as_deref() == Some(from)
+        });
+        let Some(folder) = folder else {
+            return false;
+        };
+        let path = folder.worktree_path();
+        if self.as_of.get(&path).is_some_and(|used| *used >= asked) {
+            return false;
+        }
+        folder.repo = to.map(|(repo, _)| repo.to_owned());
+        folder.branch = to.and_then(|(_, branch)| branch).map(str::to_owned);
+        self.as_of.insert(path, asked);
+        true
     }
 
     /// Stop keeping a repository; its working copies leave with it.
@@ -1412,7 +2145,15 @@ impl HostFolders {
             }
             !ours
         });
+        self.forget_seen();
         gone
+    }
+
+    /// Forget when worktrees that are no longer kept were seen.
+    fn forget_seen(&mut self) {
+        let kept: HashSet<String> = self.folders.iter().map(HostFolder::worktree_path).collect();
+        self.seen.retain(|path, _| kept.contains(path));
+        self.linked.retain(|path, _| kept.contains(path));
     }
 
     /// Forget the link to a repository here, when that repository is
@@ -1428,8 +2169,41 @@ impl HostFolders {
         changed
     }
 
+    /// Forget one folder. An answer of its machine's git that was asked for
+    /// before this does not list it again.
     pub fn remove(&mut self, worktree_path: &str) {
+        let before = self.folders.len();
         self.folders.retain(|folder| folder.worktree_path() != worktree_path);
+        // One that a listing took out can have been made again since.
+        if self.folders.len() < before {
+            let now = Instant::now();
+            self.as_of.insert(worktree_path.to_owned(), now);
+            // Nor by git's path, when it was kept by one that leads there.
+            if let Some(there) = self.linked.remove(worktree_path)
+                && self.find(&there).is_none()
+            {
+                self.as_of.insert(there, now);
+            }
+        }
+        self.forget_seen();
+    }
+
+    /// Keep a worktree again that was taken out to be deleted ([`Self::remove`])
+    /// and is still there, by the path it was kept by and not git's, `by_git`:
+    /// its issue goes by that one.
+    pub fn put_back(&mut self, folder: HostFolder, by_git: &str) {
+        let repo = folder.repo.as_deref();
+        let is_kept = repo.is_some_and(|repo| self.repo_at(&folder.machine, repo).is_some());
+        let path = folder.worktree_path();
+        if !is_kept || self.find(&path).is_some() {
+            return;
+        }
+        if folder.path != by_git
+            && let Some(there) = host_path(&folder.machine, by_git)
+        {
+            self.linked.insert(path, there);
+        }
+        self.folders.push(folder);
     }
 
     /// Forget a machine's folders and per-host settings when the machine itself
@@ -1439,10 +2213,25 @@ impl HostFolders {
         self.folders.retain(|folder| folder.machine != machine);
         self.repos.retain(|repo| repo.machine != machine);
         self.host_settings.remove(machine);
+        self.forget_seen();
     }
 
     pub fn of<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a HostFolder> {
         self.folders.iter().filter(move |folder| folder.machine == machine)
+    }
+
+    /// The paths of the folders kept on `machine` that may be the one at `path`
+    /// written in other capitals, `path` itself first. Which of them are is for
+    /// the machine to say, so this rather takes one too many.
+    pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
+        let (given, wanted) = (without_last_slash(path), names_in_capitals(path));
+        let mut alike: Vec<String> = self
+            .of(machine)
+            .filter(|folder| names_in_capitals(&folder.path) == wanted)
+            .map(|folder| folder.path.clone())
+            .collect();
+        alike.sort_by_key(|kept| kept != given);
+        alike
     }
 
     pub fn find(&self, worktree_path: &str) -> Option<&HostFolder> {
@@ -1512,6 +2301,11 @@ pub struct HostAgentInjection {
     pub antigravity_settings: Option<String>,
     /// Pi: path to `pi-tempest-extension.ts` on the host.
     pub pi_extension: Option<String>,
+    /// Pi: path to the extension with `/tempest:change-review` on the host.
+    pub pi_review_extension: Option<String>,
+    /// Mistral Vibe: private `--add-dir` directory containing
+    /// `.vibe/plugins/tempest/` (hooks and MCP).
+    pub vibe_add_dir: Option<String>,
 }
 
 /// Everything needed to assemble a remote agent command line.
@@ -1529,18 +2323,102 @@ pub struct HostAgentSpec<'a> {
     pub effort: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub injection: Option<&'a HostAgentInjection>,
+    /// When `Some`, wrap the harness launch inside `<omlx_binary> launch <kind> ... -- <args>`.
+    pub omlx_binary: Option<&'a str>,
+    pub omlx_config: Option<&'a crate::config::OmlxConfig>,
+    pub omlx_args: &'a [String],
 }
 
-/// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host,
-/// with optional hook/MCP injection, session resume, and options.
-pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
-    let program = match spec.kind {
+const OMLX_PROBE_BEGIN: &str = "TEMPEST_OMLX_BEGIN\n";
+const OMLX_PROBE_END: &str = "\nTEMPEST_OMLX_END";
+
+/// Read-only POSIX `/bin/sh` probe that prints the path to `omlx-cli` (or `omlx`)
+/// on a remote host wrapped in sentinel markers, exiting non-zero when absent.
+/// Run via [`remote_omlx_probe_argv`] so the user's login-shell `PATH` is searched.
+pub const REMOTE_OMLX_PROBE_SCRIPT: &str = "\
+for cmd in omlx-cli omlx; do \
+  if found=$(command -v \"$cmd\" 2>/dev/null) && [ -n \"$found\" ] && [ -f \"$found\" ] && [ -x \"$found\" ]; then \
+    printf '\\nTEMPEST_OMLX_BEGIN\\n%s\\nTEMPEST_OMLX_END\\n' \"$found\"; exit 0; \
+  fi; \
+done; \
+for p in \
+  \"${HOME:-}/.omlx/bin/omlx\" \
+  \"/Applications/oMLX.app/Contents/MacOS/omlx-cli\" \
+  \"${HOME:-}/Applications/oMLX.app/Contents/MacOS/omlx-cli\" \
+  \"/opt/homebrew/bin/omlx-cli\" \
+  \"/opt/homebrew/bin/omlx\" \
+  \"/usr/local/bin/omlx-cli\" \
+  \"/usr/local/bin/omlx\" \
+  \"${HOME:-}/.local/bin/omlx-cli\" \
+  \"${HOME:-}/.local/bin/omlx\"; do \
+  if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then \
+    printf '\\nTEMPEST_OMLX_BEGIN\\n%s\\nTEMPEST_OMLX_END\\n' \"$p\"; exit 0; \
+  fi; \
+done; \
+exit 1";
+
+/// Argv that runs [`REMOTE_OMLX_PROBE_SCRIPT`] inside the remote user's login
+/// shell so custom `PATH` entries configured in their login profile match what
+/// [`host_agent_command`] sees at launch time.
+pub fn remote_omlx_probe_argv() -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        login_line("/bin/sh", &["-c".to_owned(), REMOTE_OMLX_PROBE_SCRIPT.to_owned()]),
+    ]
+}
+
+/// Extract the verified `omlx-cli` path emitted by [`REMOTE_OMLX_PROBE_SCRIPT`].
+/// Checks the full marker-delimited slice (not just its first line) so a path
+/// containing a literal newline or other control character is rejected rather
+/// than silently truncated.
+pub fn parse_remote_omlx_probe_output(stdout: &str) -> Option<String> {
+    let after_begin = stdout
+        .rsplit_once("\nTEMPEST_OMLX_BEGIN\n")
+        .map(|(_, rest)| rest)
+        .or_else(|| stdout.strip_prefix(OMLX_PROBE_BEGIN))?;
+    let path = after_begin
+        .split_once("\nTEMPEST_OMLX_END\n")
+        .or_else(|| after_begin.strip_suffix(OMLX_PROBE_END).map(|p| (p, "")))?
+        .0;
+    if path.starts_with('/') && !path.chars().any(char::is_control) {
+        Some(path.to_owned())
+    } else {
+        None
+    }
+}
+
+/// The program that is the agent of a kind on an SSH host.
+pub fn host_agent_program(kind: &str) -> Option<&'static str> {
+    Some(match kind {
         "claude" => "claude",
         "codex" => "codex",
         "pi" => "pi",
         "antigravity" => "agy",
+        "vibe" => "vibe",
         _ => return None,
-    };
+    })
+}
+
+/// What [`host_agent_probe_argv`] ends with when the agent is not there.
+pub const NO_HOST_AGENT: i32 = 3;
+
+/// Argv that asks an SSH host whether it has the agent of a kind, where
+/// [`host_agent_command`] would find it: on its login shell's `PATH`, and in
+/// `bin_dir` if a launch is given that one ([`HostAgentInjection::bin_dir`]).
+/// Ends with 0 if so and with [`NO_HOST_AGENT`] if not; anything else is no
+/// answer.
+pub fn host_agent_probe_argv(kind: &str, bin_dir: Option<&str>) -> Option<Vec<String>> {
+    let look = format!("command -v \"$1\" >/dev/null 2>&1 || exit {NO_HOST_AGENT}");
+    let arguments = ["-c".to_owned(), look, "_".to_owned(), host_agent_program(kind)?.to_owned()];
+    let line = login_line_with_path("/bin/sh", &arguments, bin_dir);
+    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), line])
+}
+
+/// What an agent running on an SSH host is started with, after its own name:
+/// optional hook/MCP injection, session resume, and options.
+pub fn host_agent_arguments(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
+    let use_omlx = spec.omlx_binary.is_some();
     let valid_session = spec.session_id.and_then(|id| validate_remote_session_id(spec.kind, id));
     let mut arguments: Vec<String> = Vec::new();
 
@@ -1563,7 +2441,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 arguments.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
             }
             arguments.extend(spec.configured.iter().cloned());
-            if let Some(model) = spec.model {
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1592,7 +2470,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 }
             }
             arguments.extend(spec.configured.iter().cloned());
-            if let Some(model) = spec.model {
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1637,18 +2515,22 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
             }
         }
         "pi" => {
-            if let Some(inj) = spec.injection
-                && let Some(ext) = &inj.pi_extension
-            {
-                arguments.extend(["-e".to_owned(), ext.clone()]);
+            if let Some(inj) = spec.injection {
+                for ext in [&inj.pi_extension, &inj.pi_review_extension].into_iter().flatten() {
+                    arguments.extend(["-e".to_owned(), ext.clone()]);
+                }
             }
             match (valid_session.as_deref(), spec.resume) {
                 (Some(file), _) => arguments.extend(["--session".to_owned(), file.to_owned()]),
                 (None, true) => arguments.push("--continue".to_owned()),
                 (None, false) => {}
             }
-            arguments.extend(spec.configured.iter().cloned());
-            if let Some(model) = spec.model {
+            if use_omlx {
+                arguments.extend(crate::agents::strip_pi_model_args(spec.configured));
+            } else {
+                arguments.extend(spec.configured.iter().cloned());
+            }
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1658,14 +2540,70 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 arguments.extend(["--".to_owned(), prompt.to_owned()]);
             }
         }
+        "vibe" => {
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(id), _) => arguments.extend(["--resume".to_owned(), id.to_owned()]),
+                (None, true) => arguments.push("--continue".to_owned()),
+                (None, false) => {}
+            }
+            if let Some(inj) = spec.injection
+                && let Some(dir) = &inj.vibe_add_dir
+            {
+                arguments.extend(["--add-dir".to_owned(), dir.clone()]);
+            }
+            if !vibe_args_has_trust(spec.configured) {
+                arguments.push("--trust".to_owned());
+            }
+            let (head, tail) = match spec.configured.iter().position(|a| a == "--") {
+                Some(pos) => (&spec.configured[..pos], &spec.configured[pos..]),
+                None => (spec.configured, &[][..]),
+            };
+            arguments.extend(head.iter().cloned());
+            if !use_omlx && let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend(["--thinking".to_owned(), effort.to_owned()]);
+            }
+            if !tail.is_empty() {
+                arguments.extend(tail.iter().cloned());
+                if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                    arguments.push(prompt.to_owned());
+                }
+            } else if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--".to_owned(), prompt.to_owned()]);
+            }
+        }
         _ => return None,
     }
+    Some(arguments)
+}
 
+/// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host.
+pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
+    if spec.omlx_binary.is_some() && !matches!(spec.kind, "claude" | "codex" | "pi" | "vibe") {
+        return None;
+    }
+    let program = host_agent_program(spec.kind)?;
+    let arguments = host_agent_arguments(spec)?;
     let prepend = spec.injection.and_then(|inj| inj.bin_dir.as_deref());
+    let (launch_program, launch_args) = if let Some(omlx_bin) = spec.omlx_binary {
+        let omlx_args = crate::agents::build_omlx_launch_args(
+            spec.kind,
+            &arguments,
+            spec.model,
+            spec.omlx_config,
+            spec.omlx_args,
+        )
+        .ok()?;
+        (omlx_bin, omlx_args)
+    } else {
+        (program, arguments)
+    };
     Some(vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        login_line_with_path(program, &arguments, prepend),
+        login_line_with_path(launch_program, &launch_args, prepend),
     ])
 }
 
@@ -1726,7 +2664,7 @@ mv -f -- \"$tmp\" \"$dir/$name\"";
 /// writes `.agents/hooks.json` and `.agents/mcp_config.json` (`0600`), and
 /// prints the canonical injection directory path to stdout.
 pub const REMOTE_AGY_INJECT_SCRIPT: &str = r#"set -eu
-raw_cwd=$1 canon_cwd=$2 hooks=$3 mcp=$4
+raw_cwd=$1 canon_cwd=$2 hooks=$3 mcp=$4 plugin=${5:-} skill=${6:-}
 chosen=''
 for root in /tmp /var/tmp; do
   [ -d "$root" ] || continue
@@ -1749,6 +2687,11 @@ if ! (
   printf '%s' "$hooks" > "$agents/hooks.json"
   printf '%s' "$mcp" > "$agents/mcp_config.json"
   chmod 600 "$agents/hooks.json" "$agents/mcp_config.json"
+  if [ -n "$plugin" ] && [ -n "$skill" ]; then
+    mkdir -p -- "$agents/plugins/tempest/skills/change-review"
+    printf '%s' "$plugin" > "$agents/plugins/tempest/plugin.json"
+    printf '%s' "$skill" > "$agents/plugins/tempest/skills/change-review/SKILL.md"
+  fi
 ); then
   rm -rf -- "$chosen" 2>/dev/null || true
   exit 1
@@ -1923,6 +2866,92 @@ id=$1
 case \"$id\" in ''|*/*|.*|*..*) exit 1;; esac
 base=\"${HOME}/.gemini/antigravity-cli\"
 [ -e \"$base/conversations/$id.db\" ] || [ -e \"$base/conversations/$id.pb\" ] || [ -e \"$base/brain/$id\" ]";
+
+/// POSIX `/bin/sh` script (`$1` = session_id) exiting 0 if the Mistral Vibe
+/// session exists under `$VIBE_HOME/logs/session` (or `~/.vibe/logs/session`).
+pub const REMOTE_VIBE_SESSION_EXISTS_SCRIPT: &str = "\
+id=$1
+case \"$id\" in ''|*/*|.*|-*|*..*) exit 1;; esac
+vibe_home=\"${VIBE_HOME:-${HOME}/.vibe}\"
+root=\"$vibe_home/logs/session\"
+[ -d \"$root/unified/$id\" ] && exit 0
+short=$(printf '%s' \"$id\" | cut -c1-8)
+for d in \"$root\"/session_*; do
+  [ -d \"$d\" ] || continue
+  if [ -f \"$d/meta.json\" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1]))
+ sid=d.get(\"session_id\") if isinstance(d,dict) else None
+except Exception:
+ sys.exit(2)
+if isinstance(sid,str) and sid:
+ sys.exit(0 if sid==sys.argv[2] else 1)
+sys.exit(2)' \"$d/meta.json\" \"$id\"; then
+        exit 0
+      elif [ \"$?\" -eq 1 ]; then
+        continue
+      fi
+    elif grep -Fq '\"session_id\"' \"$d/meta.json\"; then
+      flat=$(tr '\\n\\r' '  ' < \"$d/meta.json\")
+      if printf '%s\\n' \"$flat\" | grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"'\"$id\"'\"'; then
+        exit 0
+      elif printf '%s\\n' \"$flat\" | grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"[^\"]+'; then
+        continue
+      fi
+    fi
+  fi
+  case \"$d\" in *\"_$id\"|*\"_$short\") exit 0;; esac
+done
+exit 1";
+
+/// POSIX `/bin/sh` script (`$1` = runtime_dir, `$2` = plugin_dir_name,
+/// `$3` = plugin_json, `$4` = hooks_toml, `$5` = mcp_json, `$6` = mcp_wrapper)
+/// that writes a private (`0700`) Mistral Vibe plugin directory under
+/// `$1/vibe-plugins/$2` and prints its path to stdout.
+pub const REMOTE_VIBE_INJECT_SCRIPT: &str = r#"set -eu
+runtime=$1 name=$2 manifest=$3 hooks=$4 mcp=$5 wrapper=$6 skill=${7:-}
+case "$runtime" in /*) ;; *) exit 22;; esac
+case "$name" in ''|*/*|*..*) exit 22;; esac
+parent="$runtime/vibe-plugins"
+target="$parent/$name"
+umask 077
+mkdir -p -- "$parent"
+chmod 700 "$runtime" "$parent"
+if [ -f "$target/.vibe/plugins/tempest/plugin.json" ]; then
+  printf '%s\n' "$target"
+  exit 0
+fi
+staging="$parent/.staging-$name-$$"
+rm -rf -- "$staging"
+plugin="$staging/.vibe/plugins/tempest"
+mkdir -p -- "$plugin"
+chmod 700 "$staging" "$staging/.vibe" "$staging/.vibe/plugins" "$plugin"
+printf '%s' "$manifest" > "$plugin/plugin.json"
+chmod 600 "$plugin/plugin.json"
+if [ -n "$hooks" ]; then
+  mkdir -p -- "$plugin/ai.mistral.vibe"
+  chmod 700 "$plugin/ai.mistral.vibe"
+  printf '%s' "$hooks" > "$plugin/ai.mistral.vibe/hooks.toml"
+  chmod 600 "$plugin/ai.mistral.vibe/hooks.toml"
+fi
+if [ -n "$mcp" ] && [ -n "$wrapper" ]; then
+  printf '%s' "$mcp" > "$plugin/mcp.json"
+  chmod 600 "$plugin/mcp.json"
+  printf '%s' "$wrapper" > "$plugin/run-mcp.sh"
+  chmod 700 "$plugin/run-mcp.sh"
+fi
+if [ -n "$skill" ]; then
+  mkdir -p -- "$plugin/skills/change-review"
+  printf '%s' "$skill" > "$plugin/skills/change-review/SKILL.md"
+fi
+if ! mv -f -- "$staging" "$target" 2>/dev/null; then
+  rm -rf -- "$staging"
+  [ -f "$target/.vibe/plugins/tempest/plugin.json" ] || exit 1
+fi
+printf '%s\n' "$target"
+"#;
 
 /// POSIX `/bin/sh` script (`$1` = file_path) exiting 0 if `$1` is a regular file.
 pub const REMOTE_FILE_EXISTS_SCRIPT: &str = "[ -f \"$1\" ]";
@@ -2102,6 +3131,27 @@ pub fn ssh_config_hosts(config: &Path, home: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_linked_later_comes_after_those_already_linked() {
+        let mut kept = HostFolders::default();
+        for (path, local) in [("/srv/old", None), ("/srv/app", Some("/here"))] {
+            kept.add_repo(HostRepo {
+                machine: "box".into(),
+                path: path.into(),
+                name: "app".into(),
+                local_repo: local.map(str::to_owned),
+                origin: None,
+                managed: false,
+            });
+        }
+        assert!(kept.link_repo("box", "/srv/old", "/here"));
+        assert!(!kept.link_repo("box", "/srv/old", "/elsewhere"), "it is linked");
+        assert!(!kept.link_repo("box", "/srv/none", "/here"));
+        let linked: Vec<&str> =
+            kept.repos_linked_to("/here").map(|repo| repo.path.as_str()).collect();
+        assert_eq!(linked, ["/srv/app", "/srv/old"]);
+    }
 
     #[test]
     fn a_host_path_round_trips_a_machine_and_an_absolute_path() {
@@ -2301,6 +3351,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(HostFolders::load(&paths).folders.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_is_looked_for_where_it_would_be_started() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // Keep `/usr/bin` out of `.profile`'s PATH so packaged system binaries
+        // such as `/usr/bin/claude` on Linux do not leak into the test.
+        let profile = format!("PATH={}; export PATH\n", bin.display());
+        std::fs::write(home.path().join(".profile"), profile).unwrap();
+        let agent = bin.join("agy");
+        std::fs::write(&agent, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = home.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::copy(&agent, tools.join("codex")).unwrap();
+        // Use an empty directory instead of `/usr/bin:/bin` so packaged
+        // system binaries such as `/usr/bin/claude` on Linux do not leak in.
+        let empty_path = home.path().join("empty-path");
+        std::fs::create_dir(&empty_path).unwrap();
+        let ask_in = |kind: &str, bin_dir: Option<&str>| {
+            let argv = host_agent_probe_argv(kind, bin_dir).unwrap();
+            std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("SHELL", "/bin/sh")
+                .env("HOME", home.path())
+                .env("PATH", &empty_path)
+                .status()
+                .unwrap()
+                .code()
+        };
+        let ask = |kind: &str| ask_in(kind, None);
+        assert_eq!(ask("antigravity"), Some(0));
+        assert_eq!(ask("claude"), Some(NO_HOST_AGENT));
+        // Where Tempest's own tools are, a launch finds it only if told to look.
+        assert_eq!(ask("codex"), Some(NO_HOST_AGENT));
+        assert_eq!(ask_in("codex", tools.to_str()), Some(0));
+        assert_eq!(ask_in("antigravity", tools.to_str()), Some(0));
+        assert_eq!(host_agent_probe_argv("terminal", None), None);
     }
 
     #[test]
@@ -2786,6 +3878,8 @@ mod tests {
                 "/home/me/.local/share/tempest/runtime/agy-settings-0123456789ab.json".into(),
             ),
             pi_extension: Some("/home/me/.local/share/tempest/runtime/pi.ts".into()),
+            pi_review_extension: Some("/home/me/.local/share/tempest/runtime/review.ts".into()),
+            vibe_add_dir: Some("/home/me/.local/share/tempest/runtime/vibe-plugins/abc".into()),
         };
         let claude = host_agent_command(&HostAgentSpec {
             kind: "claude",
@@ -2798,6 +3892,7 @@ mod tests {
             effort: Some("high"),
             prompt: Some("fix it"),
             injection: Some(&inj),
+            ..Default::default()
         })
         .unwrap();
         assert!(claude[2].contains("/home/me/.local/share/tempest/bin"));
@@ -3068,6 +4163,722 @@ mod tests {
     }
 
     #[test]
+    fn remote_vibe_session_exists_handles_multiline_meta_without_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let vibe_home = dir.path().join("vibe");
+        let sessions = vibe_home.join("logs/session");
+        let matching_id = "abcdef12-0000-4000-8000-000000000001";
+        let colliding_id = "abcdef12-0000-4000-8000-000000000002";
+        let unified_id = "11111111-2222-3333-4444-555555555555";
+
+        let legacy_dir = sessions.join("session_20261219_abcdef12");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("meta.json"),
+            format!("{{\n  \"session_id\":\n    \"{matching_id}\"\n}}\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sessions.join("unified").join(unified_id)).unwrap();
+
+        // Construct a PATH containing POSIX utilities without python3 so the
+        // grep fallback is exercised directly.
+        let no_py_bin = dir.path().join("no-py-bin");
+        std::fs::create_dir_all(&no_py_bin).unwrap();
+        for tool in ["cut", "grep", "tr"] {
+            let src = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("missing system binary {tool}"));
+            std::os::unix::fs::symlink(src, no_py_bin.join(tool)).unwrap();
+        }
+
+        let run = |id: &str, path_env: Option<&Path>| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", REMOTE_VIBE_SESSION_EXISTS_SCRIPT, "_", id])
+                .env("VIBE_HOME", &vibe_home);
+            if let Some(p) = path_env {
+                cmd.env("PATH", p);
+            }
+            cmd.status().unwrap()
+        };
+
+        for path_env in [None, Some(no_py_bin.as_path())] {
+            assert!(
+                run(matching_id, path_env).success(),
+                "multiline meta.json matching id must exit 0 (path={path_env:?})"
+            );
+            assert_eq!(
+                run(colliding_id, path_env).code(),
+                Some(1),
+                "colliding short-prefix legacy dir with contradictory multiline meta.json must exit 1 (path={path_env:?})"
+            );
+            assert!(
+                run(unified_id, path_env).success(),
+                "unified session dir must exit 0 (path={path_env:?})"
+            );
+        }
+    }
+
+    /// A listing asked for and answered at these seconds after `start`.
+    fn listing(
+        start: Instant,
+        seconds: std::ops::Range<u64>,
+        paths: &[(&str, Option<&str>)],
+    ) -> HostListing {
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let worktrees = paths.iter().map(|(path, branch)| ListedHostWorktree {
+            path: (*path).to_owned(),
+            branch: branch.map(str::to_owned),
+        });
+        HostListing {
+            asked: at(seconds.start),
+            answered: at(seconds.end),
+            worktrees: worktrees.collect(),
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_listing_forgets_only_what_was_not_seen_since_it_was_asked_for() {
+        let start = Instant::now();
+        let listing = |seconds, paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|path| (*path, None)).collect();
+            super::tests::listing(start, seconds, &paths)
+        };
+        let mut kept = HostFolders::default();
+        let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
+        kept.add_repo(serde_json::from_value(repo).unwrap());
+        // Each of them was missing from an earlier listing too.
+        let said_gone = ["old", "task", "new"].map(|name| format!("ssh://box/{name}"));
+        let sync = |kept: &mut HostFolders, listing: &HostListing| {
+            kept.sync_worktrees("box", "/r", listing, &said_gone)
+        };
+        sync(&mut kept, &listing(0..1, &["/r", "/old", "/task"]));
+
+        // Asked for before `/new` was made, and before `/task` was made again
+        // where the one that is known was; used after both.
+        let stale = listing(2..3, &["/r"]);
+        assert!(kept.add_listed("box", "/r", &listing(4..5, &["/r", "/task", "/new"])));
+        let gone = vec!["ssh://box/old".to_owned()];
+        let old_leaves = SyncedWorktrees { gone, changed: true, ..Default::default() };
+        assert_eq!(sync(&mut kept, &stale), old_leaves);
+        assert!(kept.find("ssh://box/task").is_some() && kept.find("ssh://box/new").is_some());
+
+        // Two were asked for at once: which git answered first is not known.
+        sync(&mut kept, &listing(6..9, &["/r", "/task", "/new"]));
+        let unchanged = SyncedWorktrees::default();
+        assert_eq!(sync(&mut kept, &listing(7..8, &["/r", "/new"])), unchanged);
+        // The next one settles it. An older answer used late does not put
+        // off when a worktree was last seen.
+        kept.add_listed("box", "/r", &listing(4..5, &["/r", "/task", "/new"]));
+        let synced = sync(&mut kept, &listing(10..11, &["/r"]));
+        assert_eq!(synced.gone, ["ssh://box/task", "ssh://box/new"]);
+
+        // What was read from disk was there before anything was asked.
+        sync(&mut kept, &listing(12..13, &["/r", "/task"]));
+        let json = serde_json::to_string(&kept).unwrap();
+        let mut read: HostFolders = serde_json::from_str(&json).unwrap();
+        assert_eq!(sync(&mut read, &listing(0..1, &["/r"])).gone, ["ssh://box/task"]);
+
+        // When a worktree was seen is forgotten with it, however it leaves.
+        assert_eq!(kept.seen.len(), 2);
+        let mut without_task = kept.clone();
+        without_task.remove("ssh://box/task");
+        assert_eq!(without_task.seen.keys().collect::<Vec<_>>(), ["ssh://box/r"]);
+        let mut without_repo = kept.clone();
+        without_repo.remove_repo("box", "/r");
+        kept.remove_machine("box");
+        assert!(without_repo.seen.is_empty() && kept.seen.is_empty());
+    }
+
+    /// The answer that first lacks a worktree can be from before another was
+    /// made in its place, which nothing here knows of yet.
+    #[test]
+    fn a_worktree_is_forgotten_once_a_second_listing_lacks_it_too() {
+        let start = Instant::now();
+        let listing = |seconds, paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|path| (*path, None)).collect();
+            super::tests::listing(start, seconds, &paths)
+        };
+        let mut kept = HostFolders::default();
+        let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
+        kept.add_repo(serde_json::from_value(repo).unwrap());
+        kept.sync_worktrees("box", "/r", &listing(0..1, &["/r", "/task", "/other"]), &[]);
+        let task = "ssh://box/task".to_owned();
+        let in_doubt = SyncedWorktrees { in_doubt: vec![task.clone()], ..Default::default() };
+
+        // Made again by the time git is asked once more: it stays.
+        let without_it = listing(2..3, &["/r", "/other"]);
+        assert_eq!(kept.sync_worktrees("box", "/r", &without_it, &[]), in_doubt);
+        let again = listing(4..5, &["/r", "/task", "/other"]);
+        let doubted = &in_doubt.in_doubt;
+        let unchanged = SyncedWorktrees::default();
+        assert_eq!(kept.sync_worktrees("box", "/r", &again, doubted), unchanged);
+        assert!(kept.find(&task).is_some());
+
+        // Really gone. What only the second one lacks is in doubt in turn.
+        let gone = listing(6..7, &["/r", "/other"]);
+        assert_eq!(kept.sync_worktrees("box", "/r", &gone, &[]), in_doubt);
+        let synced = kept.sync_worktrees("box", "/r", &listing(8..9, &["/r"]), doubted);
+        let other = vec!["ssh://box/other".to_owned()];
+        assert_eq!(
+            synced,
+            SyncedWorktrees {
+                gone: vec![task.clone()],
+                in_doubt: other,
+                changed: true,
+                ..Default::default()
+            }
+        );
+        assert!(kept.find(&task).is_none() && kept.find("ssh://box/other").is_some());
+    }
+
+    /// What is left of `kept` once it is saved and read back.
+    fn kept_on_disk(kept: &HostFolders) -> HostFolders {
+        let (seen, as_of, synced) = Default::default();
+        HostFolders { seen, as_of, synced, ..kept.clone() }
+    }
+
+    /// `/task` on `box` was missing from an earlier listing too.
+    fn task_is_gone() -> [String; 1] {
+        ["ssh://box/task".to_owned()]
+    }
+
+    /// `/r` and `/other` on `box` are kept, with what their git lists.
+    fn two_repos(first: &HostListing, second: &HostListing) -> HostFolders {
+        let mut kept = HostFolders::default();
+        for (path, listing) in [("/r", first), ("/other", second)] {
+            let repo = serde_json::json!({ "machine": "box", "path": path, "name": "r" });
+            kept.add_repo(serde_json::from_value(repo).unwrap());
+            kept.sync_worktrees("box", path, listing, &[]);
+        }
+        kept
+    }
+
+    #[test]
+    fn an_older_listing_does_not_undo_what_a_newer_one_said() {
+        let start = Instant::now();
+        let on = |branch| [("/r", Some("main")), ("/task", Some(branch))];
+        let other = [("/other", Some("main"))];
+        let others = [("/other", Some("main")), ("/task", Some("theirs"))];
+        let task = |kept: &HostFolders| {
+            let folder = kept.find("ssh://box/task")?;
+            Some((folder.repo.clone().unwrap(), folder.branch.clone().unwrap()))
+        };
+        let is = |repo: &str, branch: &str| Some((repo.to_owned(), branch.to_owned()));
+        let first = || two_repos(&listing(start, 0..1, &on("old")), &listing(start, 0..1, &other));
+
+        // Made again on another branch. The older answer is one from before
+        // that, or one that git was still at when the newer was asked for.
+        for older in [2..3, 2..9] {
+            let older = listing(start, older, &on("old"));
+            let mut kept = first();
+            kept.sync_worktrees("box", "/r", &listing(start, 4..5, &on("new")), &[]);
+            assert!(!kept.add_listed("box", "/r", &older));
+            assert_eq!(kept.sync_worktrees("box", "/r", &older, &[]), SyncedWorktrees::default());
+            assert_eq!(task(&kept), is("/r", "new"));
+            // In the order they were asked for, the newer one counts.
+            let mut kept = first();
+            kept.sync_worktrees("box", "/r", &older, &[]);
+            assert!(kept.add_listed("box", "/r", &listing(start, 4..5, &on("new"))));
+            assert_eq!(task(&kept), is("/r", "new"));
+        }
+
+        // Made again from another repository.
+        let mut kept = first();
+        kept.add_listed("box", "/other", &listing(start, 4..5, &others));
+        assert!(!kept.add_listed("box", "/r", &listing(start, 2..3, &on("old"))));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+        // It goes back to the first one once a newer answer says so.
+        assert!(kept.add_listed("box", "/r", &listing(start, 6..7, &on("old"))));
+        assert_eq!(task(&kept), is("/r", "old"));
+
+        // It was the first one's for a while, which was over by the time of
+        // that one's newest list: an answer from then does not take it back.
+        let mut kept = first();
+        kept.add_listed("box", "/other", &listing(start, 2..3, &others));
+        let without_it = listing(start, 6..7, &[("/r", Some("main"))]);
+        kept.sync_worktrees("box", "/r", &without_it, &[]);
+        assert!(!kept.add_listed("box", "/r", &listing(start, 4..5, &on("old"))));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+
+        // That one's list does not say whether another repository has it now.
+        // An answer that does is used, though it was asked for before that.
+        let mut kept = first();
+        let synced = kept.sync_worktrees("box", "/r", &without_it, &task_is_gone());
+        assert_eq!(synced.gone, ["ssh://box/task"]);
+        assert!(kept.add_listed("box", "/other", &listing(start, 4..5, &others)));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+    }
+
+    /// Two repositories can both list a path: git goes on listing a locked
+    /// worktree whose folder is gone. Only being told whose it is moves it.
+    #[test]
+    fn a_worktree_another_repository_lists_too_stays_until_it_is_handed_over() {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let ours = [("/r", None), ("/task", Some("ours"))];
+        let theirs = [("/other", None), ("/task", Some("theirs"))];
+        let task = |kept: &HostFolders| {
+            let folder = kept.find("ssh://box/task").expect("it is kept");
+            (folder.repo.clone().unwrap(), folder.branch.clone().unwrap())
+        };
+        let is = |repo: &str, branch: &str| (repo.to_owned(), branch.to_owned());
+
+        let mut kept = two_repos(&listing(start, 0..1, &ours), &listing(start, 0..1, &theirs[..1]));
+        for second in [2, 4] {
+            let answer = listing(start, second..second + 1, &theirs);
+            let synced = kept.sync_worktrees("box", "/other", &answer, &[]);
+            assert_eq!(synced.contested, [("ssh://box/task".to_owned(), "/r".to_owned())]);
+            assert!(!synced.changed && synced.in_doubt.is_empty());
+            assert_eq!(task(&kept), is("/r", "ours"));
+        }
+        // An answer from before the newest list of the other one still counts, as
+        // that list did not say that it has none. Not one from before its own.
+        let to = Some(("/other", Some("theirs")));
+        assert!(!kept.hand_over("box", "/r", "/task", to, at(0)));
+        assert!(kept.hand_over("box", "/r", "/task", to, at(3)));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+        // Now it is the first one that lists what is not its own.
+        let synced = kept.sync_worktrees("box", "/r", &listing(start, 6..7, &ours), &[]);
+        assert_eq!(synced.contested, [("ssh://box/task".to_owned(), "/other".to_owned())]);
+        assert_eq!(task(&kept), is("/other", "theirs"));
+    }
+
+    /// The host did not say in time whose the worktree at a path is.
+    #[test]
+    fn a_worktree_nobody_could_tell_about_stays_as_it_is_kept() {
+        let start = Instant::now();
+        let task = || ListedHostWorktree { path: "/task".into(), branch: Some("old".into()) };
+        let unsure = |seconds| HostListing {
+            unsure: vec![task()],
+            ..listing(start, seconds, &[("/r", None)])
+        };
+        let ours = [("/r", None), ("/task", Some("ours"))];
+        let theirs = [("/other", None), ("/task", Some("theirs"))];
+        let kept_as = |kept: &HostFolders| {
+            kept.find("ssh://box/task").map(|folder| (folder.repo.clone(), folder.branch.clone()))
+        };
+        let gone = task_is_gone();
+
+        // This repository's, another's, a plain folder, and none.
+        let of_ours = two_repos(&listing(start, 0..1, &ours), &listing(start, 0..1, &theirs[..1]));
+        let of_theirs =
+            two_repos(&listing(start, 0..1, &ours[..1]), &listing(start, 0..1, &theirs));
+        let mut plain = of_ours.clone();
+        assert!(plain.hand_over(
+            "box",
+            "/r",
+            "/task",
+            None,
+            start + std::time::Duration::from_secs(1)
+        ));
+        let none =
+            two_repos(&listing(start, 0..1, &ours[..1]), &listing(start, 0..1, &theirs[..1]));
+        for mut kept in [of_ours, of_theirs, plain, none] {
+            let before = kept_as(&kept);
+            let synced = kept.sync_worktrees("box", "/r", &unsure(2..3), &gone);
+            assert_eq!(synced, SyncedWorktrees::default());
+            assert!(!kept.add_listed("box", "/r", &unsure(4..5)));
+            assert_eq!(kept_as(&kept), before);
+        }
+        // One that was a link to another before does not get that one's branch.
+        let main_only = listing(start, 0..1, &ours[..1]);
+        let mut kept = two_repos(&main_only, &listing(start, 0..1, &theirs[..1]));
+        let link = LinkedFolder { kept: "/task".into(), path: Some("/w/q".into()) };
+        let was_link = HostListing {
+            linked: vec![link],
+            ..listing(start, 1..2, &[("/r", None), ("/w/q", Some("q"))])
+        };
+        kept.add("box", "/task");
+        kept.sync_worktrees("box", "/r", &was_link, &[]);
+        let before = (Some("/r".to_owned()), Some("q".to_owned()));
+        assert_eq!(kept_as(&kept), Some(before.clone()));
+        let both = HostListing {
+            unsure: vec![task()],
+            ..listing(start, 3..4, &[("/r", None), ("/w/q", Some("q2"))])
+        };
+        kept.sync_worktrees("box", "/r", &both, &[]);
+        assert_eq!(kept_as(&kept), Some(before));
+        let q = kept.find("ssh://box/w/q").expect("it is another one by now");
+        assert_eq!(q.branch.as_deref(), Some("q2"));
+        // Tempest knows of one it just made.
+        let mut made = unsure(2..3);
+        made.is_known("/task");
+        assert_eq!((made.worktrees.last(), made.unsure.len()), (Some(&task()), 0));
+    }
+
+    /// Made again from a repository that is not kept as one: a bare one.
+    #[test]
+    fn a_worktree_that_becomes_a_plain_folder_outlives_its_repository_s_listing() {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let (main, with_task) = ([("/r", None)], [("/r", None), ("/task", Some("task"))]);
+        let first = || two_repos(&listing(start, 2..3, &with_task), &listing(start, 0..1, &[]));
+        let task = |kept: &HostFolders| {
+            let folder = kept.find("ssh://box/task").expect("it is kept");
+            (folder.repo.clone(), folder.branch.clone())
+        };
+        let is_ours = (Some("/r".to_owned()), Some("task".to_owned()));
+
+        let mut kept = first();
+        assert!(kept.hand_over("box", "/r", "/task", None, at(4)));
+        assert_eq!(task(&kept), (None, None));
+        let without_it = listing(start, 5..6, &main);
+        let synced = kept.sync_worktrees("box", "/r", &without_it, &task_is_gone());
+        assert_eq!(synced, SyncedWorktrees::default());
+        assert_eq!(task(&kept), (None, None));
+        // An older answer does not take it back; one from since then does.
+        assert!(!kept.add_listed("box", "/r", &listing(start, 3..4, &with_task)));
+        assert_eq!(task(&kept), (None, None));
+        assert!(kept.add_listed("box", "/r", &listing(start, 7..8, &with_task)));
+        assert_eq!(task(&kept), is_ours);
+
+        // It says nothing of one that a newer answer has listed since, nor of
+        // one that is another repository's or not there.
+        let mut kept = first();
+        assert!(!kept.hand_over("box", "/r", "/task", None, at(1)));
+        assert!(!kept.hand_over("box", "/other", "/task", None, at(4)));
+        assert!(!kept.hand_over("box", "/r", "/none", None, at(4)));
+        assert_eq!(task(&kept), is_ours);
+    }
+
+    #[test]
+    fn a_branch_nobody_could_look_up_is_not_taken_from_an_older_listing() {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let main = [("/r", Some("main"))];
+        let on = |branch| [("/r", Some("main")), ("/task", Some(branch))];
+        let branch = |kept: &HostFolders| kept.find("ssh://box/task").unwrap().branch.clone();
+        // Listed while its prepare script ran, which then changed the branch.
+        let meanwhile = listing(start, 4..5, &on("task"));
+        let made = HostListing::of_one_made("/task", at(2), at(8));
+        for meanwhile_first in [true, false] {
+            let mut kept = two_repos(&listing(start, 0..1, &main), &listing(start, 0..1, &[]));
+            let mut both = [&meanwhile, &made];
+            if !meanwhile_first {
+                both.reverse();
+            }
+            for listing in both {
+                kept.add_listed("box", "/r", listing);
+            }
+            assert_eq!(branch(&kept), None, "meanwhile first: {meanwhile_first}");
+            kept.add_listed("box", "/r", &listing(start, 10..11, &on("elsewhere")));
+            assert_eq!(branch(&kept).as_deref(), Some("elsewhere"));
+        }
+        // It was there when it was made, which does not say that it still is.
+        let mut kept = two_repos(&listing(start, 0..1, &main), &listing(start, 0..1, &[]));
+        kept.add_listed("box", "/r", &made);
+        let synced =
+            kept.sync_worktrees("box", "/r", &listing(start, 4..5, &main), &task_is_gone());
+        assert_eq!(synced.gone, ["ssh://box/task"]);
+    }
+
+    #[test]
+    fn an_older_listing_does_not_bring_back_a_worktree_that_is_gone() {
+        let start = Instant::now();
+        let main = [("/r", Some("main"))];
+        let with_task = [("/r", Some("main")), ("/task", Some("task"))];
+        let other = [("/other", Some("main"))];
+        let is_there = |kept: &HostFolders| kept.find("ssh://box/task").is_some();
+        let first = || two_repos(&listing(start, 0..1, &with_task), &listing(start, 0..1, &other));
+
+        // Its machine's git no longer lists it, and an older answer of its
+        // repository does not say otherwise.
+        let mut kept = first();
+        let synced =
+            kept.sync_worktrees("box", "/r", &listing(start, 4..5, &main), &task_is_gone());
+        assert_eq!(synced.gone, ["ssh://box/task"]);
+        assert!(!kept.add_listed("box", "/r", &listing(start, 2..3, &with_task)));
+        assert!(!is_there(&kept));
+        // It was made and deleted again between two answers.
+        kept.sync_worktrees("box", "/r", &listing(start, 8..9, &main), &[]);
+        assert!(!kept.add_listed("box", "/r", &listing(start, 6..7, &with_task)));
+        assert!(!is_there(&kept));
+        // One made since is listed, also by an answer that was asked for while
+        // git was still at the one without it.
+        kept.sync_worktrees("box", "/r", &listing(start, 10..14, &main), &[]);
+        assert!(kept.add_listed("box", "/r", &listing(start, 12..13, &with_task)));
+        assert!(is_there(&kept));
+
+        // Taken out of the sidebar here, before it is deleted there. Git was
+        // asked just before that, and answers late.
+        let just_after = |listing: HostListing| HostListing {
+            asked: listing.asked + std::time::Duration::from_nanos(1),
+            ..listing
+        };
+        let mut kept = first();
+        kept.remove("ssh://box/task");
+        assert!(!kept.add_listed("box", "/r", &just_after(listing(start, 0..60, &with_task))));
+        assert!(!is_there(&kept));
+        // It could not be deleted: the next answer lists it again.
+        let later = Instant::now();
+        assert!(kept.add_listed("box", "/r", &listing(later, 1..2, &with_task)));
+        assert!(is_there(&kept));
+
+        // Letting go of what was open in one that git said is gone does not
+        // hold back the one made in its place, listed before that was done.
+        let mut kept = first();
+        kept.seen.clear();
+        let synced =
+            kept.sync_worktrees("box", "/r", &listing(start, 0..1, &main), &task_is_gone());
+        assert_eq!(synced.gone, ["ssh://box/task"]);
+        kept.remove("ssh://box/task");
+        assert!(kept.add_listed("box", "/r", &just_after(listing(start, 0..1, &with_task))));
+        assert!(is_there(&kept));
+    }
+
+    #[test]
+    fn a_moved_clone_keeps_its_main_checkout_by_the_path_it_is_kept_under() {
+        let start = Instant::now();
+        let repo = |path: &str| HostRepo {
+            machine: "box".into(),
+            path: path.into(),
+            name: "app".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
+        // `/srv/app` was moved to `/data/app`, and a link left in its place.
+        // Git lists the main checkout by where the link leads.
+        let moved = |seconds| HostListing {
+            moved: Some(MovedMain {
+                kept: "/srv/app".into(),
+                path: "/data/app".into(),
+                leads_elsewhere: false,
+            }),
+            ..listing(start, seconds, &[("/data/app", Some("main")), ("/data/wt/fix", None)])
+        };
+        let main_of = |kept: &HostFolders| -> Vec<(String, bool)> {
+            let repo = kept.repo_at("box", "/srv/app").unwrap();
+            let folders = kept.worktrees_of(repo);
+            folders.iter().map(|f| (f.path.clone(), kept.is_main_checkout(f))).collect()
+        };
+
+        // Kept from before it was moved: it is not gone, and stays the main
+        // checkout, with no second one by git's path.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        kept.sync_worktrees("box", "/srv/app", &listing(start, 0..1, &[("/srv/app", None)]), &[]);
+        let said_gone = ["ssh://box/srv/app".to_owned()];
+        let synced = kept.sync_worktrees("box", "/srv/app", &moved(2..3), &said_gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        let expected = vec![("/srv/app".to_owned(), true), ("/data/wt/fix".to_owned(), false)];
+        assert_eq!(main_of(&kept), expected);
+        assert_eq!(kept.find("ssh://box/srv/app").unwrap().branch.as_deref(), Some("main"));
+        assert!(kept.find("ssh://box/data/app").is_none());
+        // Nor when the listing does not say that git's path is the main one.
+        let unsure = HostListing { moved: None, ..moved(4..5) };
+        let synced = kept.sync_worktrees("box", "/srv/app", &unsure, &said_gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        assert!(kept.is_main_checkout(kept.find("ssh://box/srv/app").unwrap()));
+
+        // First listed after it was moved: it is kept by the same path.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        kept.sync_worktrees("box", "/srv/app", &moved(0..1), &[]);
+        assert_eq!(main_of(&kept), expected);
+        assert_eq!(kept.find("ssh://box/srv/app").unwrap().name, "app");
+
+        // One kept by git's path, by a Tempest that did not tell the two apart,
+        // is the main checkout too, and stays without a second.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        kept.add_listed("box", "/srv/app", &HostListing { moved: None, ..moved(0..1) });
+        let synced = kept.sync_worktrees("box", "/srv/app", &moved(2..3), &said_gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        // That it is the main one is news, though the folders are as they were.
+        assert!(synced.changed);
+        assert!(!kept.sync_worktrees("box", "/srv/app", &moved(3..4), &said_gone).changed);
+        assert_eq!(
+            main_of(&kept),
+            vec![("/data/app".to_owned(), true), ("/data/wt/fix".to_owned(), false)]
+        );
+        // Git's own path is what it is kept by, for whoever has that one.
+        let last = moved(3..4);
+        assert_eq!(kept.kept_path_of("box", "/srv/app", &last, "/data/app"), "/data/app");
+        // Not when git no longer says the link leads there.
+        kept.sync_worktrees("box", "/srv/app", &listing(start, 4..5, &[("/srv/app", None)]), &[]);
+        let legacy = kept.find("ssh://box/data/app").unwrap();
+        assert!(!kept.is_main_checkout(legacy));
+
+        // `/srv/app` was made a link to a worktree of the clone instead. That
+        // worktree is no main checkout, and the one git calls that is.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        let mut elsewhere = moved(0..1);
+        elsewhere.moved.as_mut().unwrap().leads_elsewhere = true;
+        kept.sync_worktrees("box", "/srv/app", &elsewhere, &[]);
+        assert_eq!(main_of(&kept), [("/data/app".into(), true), ("/data/wt/fix".into(), false)]);
+
+        // A repository kept by git's path is not changed by the link to it.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/data/app"));
+        kept.sync_worktrees("box", "/data/app", &moved(0..1), &[]);
+        let paths: Vec<&str> = kept.folders.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["/data/app", "/data/wt/fix"]);
+        assert!(kept.is_main_checkout(&kept.folders[0]));
+    }
+
+    #[test]
+    fn a_worktree_is_kept_by_the_path_that_leads_to_it() {
+        let start = Instant::now();
+        let with = |links: &[(&str, Option<&str>)], listing: HostListing| HostListing {
+            linked: links
+                .iter()
+                .map(|(kept, path)| LinkedFolder {
+                    kept: (*kept).into(),
+                    path: path.map(str::to_owned),
+                })
+                .collect(),
+            ..listing
+        };
+        let two_repos = || {
+            let mut kept = HostFolders::default();
+            for path in ["/a", "/b"] {
+                let repo = serde_json::json!({ "machine": "box", "path": path, "name": "r" });
+                kept.add_repo(serde_json::from_value(repo).unwrap());
+            }
+            let first = listing(start, 0..1, &[("/a", None), ("/work/task", Some("old"))]);
+            kept.sync_worktrees("box", "/a", &first, &[]);
+            kept.sync_worktrees("box", "/b", &listing(start, 0..1, &[("/b", None)]), &[]);
+            kept
+        };
+        let shown = |kept: &HostFolders| -> Vec<(String, Option<String>, Option<String>)> {
+            let folders = kept.folders.iter().filter(|folder| !folder.is_main_checkout());
+            folders.map(|f| (f.path.clone(), f.repo.clone(), f.branch.clone())).collect()
+        };
+        let one = |path: &str, repo: Option<&str>, branch: Option<&str>| {
+            (path.to_owned(), repo.map(str::to_owned), branch.map(str::to_owned))
+        };
+        let gone = ["ssh://box/work/task".to_owned()];
+        let link = [("/work/task", Some("/data/work/task"))];
+        let of_a = |seconds| listing(start, seconds, &[("/a", None), ("/data/work/task", None)]);
+
+        // `/work` was moved to `/data/work`, and a link left in its place.
+        let mut kept = two_repos();
+        let synced = kept.sync_worktrees("box", "/a", &with(&link, of_a(2..3)), &gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        assert_eq!(shown(&kept), [one("/work/task", Some("/a"), None)]);
+        // Known from then on, when a listing does not tell.
+        let synced = kept.sync_worktrees("box", "/a", &of_a(4..5), &gone);
+        assert_eq!(synced, SyncedWorktrees::default());
+        assert_eq!(shown(&kept).len(), 1);
+        let last = of_a(4..5);
+        assert_eq!(kept.kept_path_of("box", "/a", &last, "/data/work/task"), "/work/task");
+        // Until one says that it leads there no more.
+        let apart = with(&[("/work/task", None)], of_a(6..7));
+        assert_eq!(kept.sync_worktrees("box", "/a", &apart, &gone).gone, gone);
+        kept.sync_worktrees("box", "/a", &of_a(8..9), &[]);
+        assert_eq!(shown(&kept), [one("/data/work/task", Some("/a"), None)]);
+
+        // Made again there from another repository: it is that one's.
+        let of_b = |seconds| {
+            let worktrees = [("/b", None), ("/data/work/task", Some("new"))];
+            with(&link, listing(start, seconds, &worktrees))
+        };
+        let mut kept = two_repos();
+        let contested = [(gone[0].clone(), "/a".to_owned())];
+        let synced = kept.sync_worktrees("box", "/b", &of_b(2..3), &[]);
+        assert_eq!((synced.changed, synced.contested.as_slice()), (false, &contested[..]));
+        assert!(kept.add_listed("box", "/b", &of_b(4..5)));
+        assert_eq!(shown(&kept), [one("/work/task", Some("/b"), Some("new"))]);
+
+        // That one had it already by git's path: there is no second worktree,
+        // but what is open by the other path stays.
+        let mut kept = two_repos();
+        let by_git = with(&[], of_b(2..3));
+        kept.sync_worktrees("box", "/b", &by_git, &[]);
+        assert_eq!(kept.sync_worktrees("box", "/b", &of_b(4..5), &[]).contested, contested);
+        assert!(kept.hand_over(
+            "box",
+            "/a",
+            "/work/task",
+            None,
+            start + std::time::Duration::from_secs(5)
+        ));
+        let only_main = listing(start, 6..7, &[("/a", None)]);
+        assert_eq!(kept.sync_worktrees("box", "/a", &only_main, &gone).gone, [""; 0]);
+        let both = [one("/work/task", None, None), one("/data/work/task", Some("/b"), Some("new"))];
+        assert_eq!(shown(&kept), both);
+        assert!(!kept.sync_worktrees("box", "/b", &of_b(8..9), &[]).changed);
+
+        // Asked about another only, what is known of this one still counts.
+        let mut kept = two_repos();
+        let two = |links: &[(&str, Option<&str>)], seconds, paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|path| (*path, None)).collect();
+            with(links, listing(start, seconds, &paths))
+        };
+        let both = [link[0], ("/work/other", Some("/data/work/other"))];
+        kept.sync_worktrees(
+            "box",
+            "/a",
+            &two(&[], 2..3, &["/a", "/work/task", "/work/other"]),
+            &[],
+        );
+        let moved = two(&both, 4..5, &["/a", "/data/work/task", "/data/work/other"]);
+        assert!(!kept.sync_worktrees("box", "/a", &moved, &[]).changed);
+        let other = ["ssh://box/work/other".to_owned()];
+        let without = two(&[("/work/other", None)], 6..7, &["/a", "/data/work/task"]);
+        assert_eq!(kept.sync_worktrees("box", "/a", &without, &other).gone, other);
+        assert_eq!(shown(&kept), [one("/work/task", Some("/a"), None)]);
+        // Taken out, an older answer does not list it by git's path either.
+        kept.remove(&gone[0]);
+        let before = HostListing { asked: start, ..of_a(8..9) };
+        kept.add_listed("box", "/a", &before);
+        assert_eq!(shown(&kept), []);
+
+        // Listed first by an answer that did not tell of the link: the one added
+        // by git's path makes way, unless something goes by that path.
+        let by_git = "ssh://box/data/work/task";
+        for is_used in [false, true] {
+            let mut kept = two_repos();
+            assert_eq!(kept.sync_worktrees("box", "/a", &of_a(2..3), &[]).in_doubt, gone);
+            assert_eq!(shown(&kept).len(), 2);
+            let told = with(&link, of_a(4..5));
+            let settled = kept.settle_linked("box", "/a", &told, |path| is_used && path == by_git);
+            assert_eq!(settled, !is_used);
+            assert_eq!(kept.sync_worktrees("box", "/a", &told, &gone).gone, [""; 0]);
+            let expected = match is_used {
+                false => vec![one("/work/task", Some("/a"), None)],
+                true => {
+                    vec![one("/work/task", None, None), one("/data/work/task", Some("/a"), None)]
+                }
+            };
+            assert_eq!(shown(&kept), expected);
+        }
+        // Deleting it failed: it is back by the path it was kept by.
+        let mut kept = two_repos();
+        let told = with(&link, of_a(2..3));
+        kept.sync_worktrees("box", "/a", &told, &[]);
+        let folder = kept.find(&gone[0]).unwrap().clone();
+        kept.remove(&gone[0]);
+        kept.put_back(folder, "/data/work/task");
+        kept.sync_worktrees("box", "/a", &of_a(100..101), &[]);
+        assert_eq!(shown(&kept), [one("/work/task", Some("/a"), None)]);
+        // Moved back, and another made where it was: they are two.
+        let two = [("/a", None), ("/work/task", None), ("/data/work/task", None)];
+        kept.sync_worktrees("box", "/a", &listing(start, 102..103, &two), &[]);
+        assert_eq!(shown(&kept).len(), 2);
+        // But one when git lists it by the old path only as an old record.
+        let mut kept = two_repos();
+        let record = [("/a", None), ("/work/task", Some("old")), ("/data/work/task", Some("new"))];
+        kept.sync_worktrees("box", "/a", &with(&link, listing(start, 2..3, &record)), &[]);
+        assert_eq!(shown(&kept), [one("/work/task", Some("/a"), Some("new"))]);
+
+        // An agent was started by git's path before it was listed.
+        let mut kept = two_repos();
+        let told = with(&link, of_a(2..3));
+        assert!(kept.settle_linked("box", "/a", &told, |path| path == by_git));
+        kept.sync_worktrees("box", "/a", &told, &[]);
+        assert_eq!(kept.find(by_git).unwrap().repo.as_deref(), Some("/a"));
+        assert_eq!(kept.find(&gone[0]).unwrap().repo, None);
+    }
+
+    #[test]
     fn a_repository_on_a_host_keeps_its_worktrees_as_folders() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
@@ -3080,25 +4891,20 @@ mod tests {
             path: "/srv/app".into(),
             name: "app".into(),
             local_repo: Some("/Users/me/code/app".into()),
-            origin: Some("git@example.com:team/app.git".into()),
+            origin: RemoteId::of("git@example.com:team/app.git"),
             managed: false,
         };
         assert!(kept.add_repo(repo.clone()).is_some());
-        let listed = |paths: &[(&str, Option<&str>)]| -> Vec<ListedHostWorktree> {
-            paths
-                .iter()
-                .map(|(path, branch)| ListedHostWorktree {
-                    path: (*path).to_owned(),
-                    branch: branch.map(str::to_owned),
-                })
-                .collect()
+        // Each listing is asked for after the one before was answered.
+        let start = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let listed = |paths: &[(&str, Option<&str>)]| {
+            asked.set(asked.get() + 2);
+            listing(start, asked.get()..asked.get() + 1, paths)
         };
-        let (gone, changed) = kept.sync_worktrees(
-            "box",
-            "/srv/app",
-            &listed(&[("/srv/wt/fix", Some("fix")), ("/srv/app", Some("main"))]),
-        );
-        assert!(changed && gone.is_empty());
+        let first = listed(&[("/srv/wt/fix", Some("fix")), ("/srv/app", Some("main"))]);
+        let changed = SyncedWorktrees { changed: true, ..Default::default() };
+        assert_eq!(kept.sync_worktrees("box", "/srv/app", &first, &[]), changed);
         let repo = kept.repo_at("box", "/srv/app").unwrap().clone();
         let names: Vec<(&str, Option<&str>, bool)> = kept
             .worktrees_of(&repo)
@@ -3116,21 +4922,45 @@ mod tests {
 
         // Asked again with nothing new: nothing changes.
         let same = listed(&[("/srv/app", Some("main")), ("/srv/wt/fix", Some("fix"))]);
-        assert_eq!(kept.sync_worktrees("box", "/srv/app", &same), (Vec::new(), false));
+        let unchanged = SyncedWorktrees::default();
+        assert_eq!(kept.sync_worktrees("box", "/srv/app", &same, &[]), unchanged);
         // A worktree removed there leaves; a branch changed there is seen.
-        let (gone, changed) =
-            kept.sync_worktrees("box", "/srv/app", &listed(&[("/srv/app", Some("next"))]));
-        assert_eq!((gone, changed), (vec!["ssh://box/srv/wt/fix".to_owned()], true));
+        let next = listed(&[("/srv/app", Some("next"))]);
+        let fix = ["ssh://box/srv/wt/fix".to_owned()];
+        let synced = kept.sync_worktrees("box", "/srv/app", &next, &fix);
+        assert_eq!(synced, SyncedWorktrees { gone: fix.to_vec(), ..changed });
         // A repository that is not kept is not synced.
-        assert_eq!(kept.sync_worktrees("box", "/srv/other", &same), (Vec::new(), false));
+        assert_eq!(kept.sync_worktrees("box", "/srv/other", &same, &fix), unchanged);
 
         // Read back as written; adding the same repository again keeps its link.
         kept.save(&paths).unwrap();
-        assert_eq!(HostFolders::load(&paths), kept);
+        assert_eq!(HostFolders::load(&paths), kept_on_disk(&kept));
         kept.add_repo(HostRepo { local_repo: None, origin: None, managed: true, ..repo.clone() });
         let again = kept.repo_at("box", "/srv/app").unwrap();
         assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));
         assert!(again.managed && again.origin.is_some());
+        // A later worktree in it did not make it, which does not make it another.
+        kept.add_repo(repo.clone());
+        kept.saw_remote("box", "/srv/app", repo.origin.as_ref());
+        assert!(kept.repo_at("box", "/srv/app").unwrap().managed);
+        // What is found at its path does not say that it is the one linked.
+        let other = RemoteId::of("git@example.com:team/other.git");
+        kept.add_repo(HostRepo { local_repo: None, origin: other, ..repo.clone() });
+        let there = kept.repo_at("box", "/srv/app").unwrap();
+        assert_eq!((&there.origin, there.managed), (&repo.origin, false));
+        // Nor is one without a remote the one that Tempest made.
+        kept.add_repo(HostRepo { managed: true, ..repo.clone() });
+        assert!(kept.repo_at("box", "/srv/app").unwrap().managed);
+        kept.saw_remote("box", "/srv/app", None);
+        let there = kept.repo_at("box", "/srv/app").unwrap();
+        assert_eq!((&there.origin, there.managed), (&repo.origin, false));
+        // Its remote can be changed there to one that is only on that machine.
+        let url = Some("https://example.com/team/app");
+        assert!(kept.repo_for("box", "/elsewhere", url).is_some());
+        let local = Some(RemoteId::of_clone("/srv/git/other.git"));
+        kept.add_repo(HostRepo { origin: local, ..repo.clone() });
+        assert_eq!(kept.repo_for("box", "/elsewhere", url), None);
+        assert_eq!(kept.repo_for("box", "/elsewhere", Some("/srv/git/other.git")), None);
 
         // Whether a host takes work is off until said, and goes with the machine.
         assert!(!kept.takes_work("box"));
@@ -3170,5 +5000,446 @@ mod tests {
         )
         .unwrap();
         assert_eq!(HostFolders::load(&paths).folders[0].repo, None);
+    }
+
+    #[test]
+    fn every_clone_of_a_repository_on_a_host_is_offered_the_linked_first() {
+        let mut kept = HostFolders::default();
+        let clone = |machine: &str, path: &str, local_repo: Option<&str>, origin: &str| HostRepo {
+            machine: machine.into(),
+            path: path.into(),
+            name: "app".into(),
+            local_repo: local_repo.map(str::to_owned),
+            origin: RemoteId::of(origin),
+            managed: false,
+        };
+        let (app, other) = ("git@example.com:team/app.git", "git@example.com:team/other.git");
+        kept.add_repo(clone("box", "/srv/first", None, app));
+        kept.add_repo(clone("box", "/srv/other", None, other));
+        kept.add_repo(clone("box", "/srv/second", Some("/Users/me/code/app"), other));
+        kept.add_repo(clone("box", "/srv/third", None, app));
+        kept.add_repo(clone("vps", "/srv/app", Some("/Users/me/code/app"), app));
+        let paths = |local_repo: &str, origin: Option<&str>| {
+            kept.repos_for("box", local_repo, origin)
+                .into_iter()
+                .map(|repo| repo.path.as_str())
+                .collect::<Vec<_>>()
+        };
+        let here = "/Users/me/code/app";
+        assert_eq!(paths(here, Some(app)), ["/srv/second", "/srv/first", "/srv/third"]);
+        assert_eq!(paths(here, None), ["/srv/second"]);
+        assert_eq!(paths("/elsewhere", Some(app)), ["/srv/first", "/srv/third"]);
+        assert_eq!(paths("/elsewhere", Some("https://example.com/team/app")).len(), 2);
+        assert!(paths("/elsewhere", None).is_empty());
+        let mut again = kept.clone();
+        again.prefer_repo("box", "/srv/third");
+        again.prefer_repo("box", "/srv/not-kept");
+        let by_origin = again.repos_for("box", "/elsewhere", Some(app));
+        let by_origin: Vec<_> = by_origin.iter().map(|repo| repo.path.as_str()).collect();
+        assert_eq!(by_origin, ["/srv/third", "/srv/first"]);
+        // The one preferred is the first of them.
+        assert_eq!(kept.repo_for("box", here, Some(app)).unwrap().path, "/srv/second");
+        assert_eq!(kept.repo_for("box", "/elsewhere", Some(app)).unwrap().path, "/srv/first");
+    }
+
+    #[test]
+    fn addresses_of_remotes_are_taken_out_of_a_file_that_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let file = dir.path().join("hosts.json");
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let repo = |path: &str, origin: &str| serde_json::json!({ "machine": "box", "path": path, "name": "app", "origin": origin });
+        // An address can look like anything, an id too.
+        let digits = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        let saved = serde_json::json!({
+            "folders": [{ "machine": "box", "path": "/srv/app", "name": "app", "repo": "/srv/app" }],
+            "repos": [
+                repo("/srv/app", "https://build:s3cret@forge.test/team/app.git"),
+                repo("/srv/other", "https://forge.test/s3cret/team/other.git?token=s3cret"),
+                repo("/srv/local", "/srv/git/s3cret.git"),
+                repo("/srv/digits", &digits),
+            ],
+            "clientId": "0123456789ab",
+            "hostSettings": { "box": { "takesWork": true } },
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+
+        // Whoever only reads it leaves it as it is.
+        let loaded = HostFolders::load(&paths);
+        assert_eq!(read(), saved.to_string());
+        assert_eq!(HostFolders::load_to_keep(&paths), loaded);
+        let cleaned = read();
+        assert!(!cleaned.contains("s3cret") && !cleaned.contains("forge.test"), "{cleaned}");
+        assert!(!cleaned.contains("origin") && !cleaned.contains(&digits), "{cleaned}");
+        assert_eq!(HostFolders::load(&paths), loaded);
+        assert_eq!(loaded.client_id.as_deref(), Some("0123456789ab"));
+        assert!(loaded.takes_work("box") && loaded.folders[0].is_main_checkout());
+
+        // A repository here is still matched, whatever form its address has.
+        let found = |origin: &str| {
+            loaded.repo_for("box", "/here", Some(origin)).map(|repo| repo.path.as_str())
+        };
+        assert_eq!(found("git@forge.test:team/app.git"), Some("/srv/app"));
+        assert_eq!(found(&digits), Some("/srv/digits"));
+        assert_eq!(found("https://forge.test/team/other.git"), None);
+        assert_eq!(
+            found("https://forge.test/s3cret/team/other.git?token=s3cret"),
+            Some("/srv/other")
+        );
+        // One without an id is not that of an address that has none either.
+        assert_eq!(found("/srv/git/s3cret.git"), None);
+
+        // Two paths on the machine are two repositories. An empty id was once
+        // saved for all of them, and says nothing.
+        let on_record = |path: &str| loaded.repo_at("box", path).unwrap().origin.clone();
+        assert_eq!(on_record("/srv/local"), Some(RemoteId::of_clone("/srv/git/s3cret.git")));
+        assert_ne!(on_record("/srv/local"), Some(RemoteId::of_clone("/srv/git/other.git")));
+        let empty = r#"{"repos":[{"machine":"box","path":"/r","name":"r","remoteId":""}]}"#;
+        std::fs::write(&file, empty).unwrap();
+        assert_eq!(HostFolders::load(&paths).repo_at("box", "/r").unwrap().origin, None);
+
+        // With none in it, or when it cannot be understood, it is not written.
+        for text in [cleaned.replace("  ", " "), r#"{"repos":[{"origin":"a@b:c"}]}"#.to_owned()] {
+            std::fs::write(&file, &text).unwrap();
+            HostFolders::load_to_keep(&paths);
+            assert_eq!(read(), text);
+        }
+    }
+
+    #[test]
+    fn host_agent_command_wraps_omlx_for_supported_harnesses() {
+        let omlx_cfg = crate::config::OmlxConfig {
+            host: Some("127.0.0.1".into()),
+            port: Some(8000),
+            model: Some("qwen3-coder".into()),
+        };
+
+        let inner = |cmd: Vec<String>| -> String { cmd.last().unwrap().replace("'\\''", "'") };
+
+        // Claude with oMLX
+        let claude = inner(
+            host_agent_command(&HostAgentSpec {
+                kind: "claude",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                omlx_config: Some(&omlx_cfg),
+                omlx_args: &["--verbose".to_owned()],
+                prompt: Some("fix tests"),
+                ..Default::default()
+            })
+            .expect("claude oMLX host command"),
+        );
+        assert!(
+            claude.contains(
+                "'/usr/local/bin/omlx-cli' 'launch' 'claude' '--host' '127.0.0.1' '--port' '8000' '--model' 'qwen3-coder' '--verbose' '--'"
+            ),
+            "{claude}"
+        );
+        assert!(claude.contains("'fix tests'"), "{claude}");
+
+        // Pi with oMLX strips conflicting `--model` / `--provider` from `configured`
+        // while keeping `--name -migration` intact.
+        let pi_extra = vec![
+            "--model".to_owned(),
+            "anthropic/claude".to_owned(),
+            "--provider=anthropic".to_owned(),
+            "--name".to_owned(),
+            "-migration".to_owned(),
+            "--verbose".to_owned(),
+        ];
+        let pi = inner(
+            host_agent_command(&HostAgentSpec {
+                kind: "pi",
+                configured: &pi_extra,
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                omlx_config: Some(&omlx_cfg),
+                ..Default::default()
+            })
+            .expect("pi oMLX host command"),
+        );
+        let after_sep = pi.split_once(" '--' ").unwrap().1;
+        assert!(after_sep.contains("'--name' '-migration' '--verbose'"), "{pi}");
+        assert!(!after_sep.contains("anthropic"), "{pi}");
+
+        // Codex and Vibe are supported; Antigravity is refused.
+        assert!(
+            host_agent_command(&HostAgentSpec {
+                kind: "codex",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                ..Default::default()
+            })
+            .is_some()
+        );
+        assert!(
+            host_agent_command(&HostAgentSpec {
+                kind: "vibe",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                ..Default::default()
+            })
+            .is_some()
+        );
+        assert!(
+            host_agent_command(&HostAgentSpec {
+                kind: "antigravity",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        // Remote oMLX probe runs through the login shell and rejects newline-bearing paths.
+        let argv = remote_omlx_probe_argv();
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-c");
+        assert!(argv[2].contains("\"${SHELL:-/bin/sh}\" -l -c"), "{argv:?}");
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "Welcome to box\n\nTEMPEST_OMLX_BEGIN\n/opt/custom/bin/omlx-cli\nTEMPEST_OMLX_END\n"
+            )
+            .as_deref(),
+            Some("/opt/custom/bin/omlx-cli")
+        );
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "TEMPEST_OMLX_BEGIN\n\nTEMPEST_OMLX_BEGIN\n/opt/custom/bin/omlx-cli\nTEMPEST_OMLX_END\n"
+            )
+            .as_deref(),
+            Some("/opt/custom/bin/omlx-cli"),
+            "last marker frame must win over a login banner beginning with the marker"
+        );
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "\nTEMPEST_OMLX_BEGIN\n/opt/Local\nTools/omlx-cli\nTEMPEST_OMLX_END\n"
+            ),
+            None,
+            "path containing a literal newline must be rejected, not truncated"
+        );
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "\nTEMPEST_OMLX_BEGIN\nrelative/omlx\nTEMPEST_OMLX_END\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_path_on_a_windows_host_keeps_its_drive() {
+        let path = host_path("box", "C:/Users/me").unwrap();
+        assert_eq!(path, "ssh://box/C:/Users/me");
+        assert_eq!(parse_host_path(&path), Some(("box", "C:/Users/me")));
+        assert_eq!(join_host_path(&path, "a.txt"), "ssh://box/C:/Users/me/a.txt");
+        assert_eq!(host_relative_path(&path, "ssh://box/C:/Users/me/a/b"), Some("a/b"));
+        assert_eq!(host_relative_path("ssh://box/C:/", &path), Some("Users/me"));
+        assert_eq!(host_parent_dir(&path).as_deref(), Some("ssh://box/C:/Users"));
+        assert_eq!(host_parent_dir("ssh://box/C:/Users").as_deref(), Some("ssh://box/C:/"));
+        assert_eq!(host_parent_dir("ssh://box/C:/"), None);
+        // One that would be read as another, or is relative to a drive.
+        for other in ["/C:/Users", "C:", "C:Users", "C:\\Users", "relative"] {
+            assert_eq!(host_path("box", other), None, "{other}");
+        }
+        assert_eq!(host_path("box", "/c/Users").as_deref(), Some("ssh://box/c/Users"));
+
+        assert_eq!(typed_path_there("c:\\Users\\me\\"), "C:/Users/me/");
+        assert_eq!(typed_path_there("/srv/a\\b"), "/srv/a\\b");
+
+        let mut folders = HostFolders::default();
+        assert_eq!(folders.add("box", "C:/src/app/").as_deref(), Some("ssh://box/C:/src/app"));
+        assert_eq!(folders.add("box", "D:/").as_deref(), Some("ssh://box/D:/"));
+        assert_eq!(folders.find("ssh://box/C:/src/app").unwrap().name, "app");
+
+        assert_eq!(folder_query("C:/Us"), Some(("C:/".to_owned(), "Us")));
+        assert_eq!(folder_query("C:/Users/"), Some(("C:/Users".to_owned(), "")));
+        assert_eq!(folder_query("C:"), None);
+        let names = ["Users".to_owned(), "Windows".to_owned()];
+        assert_eq!(complete_folder("C:/U", &names).as_deref(), Some("C:/Users/"));
+    }
+
+    #[test]
+    fn the_paths_of_gits_own_shell_are_told_from_those_of_windows() {
+        assert!(["/c/Users/me", "/tmp", "/"].into_iter().all(is_git_shell_path));
+        assert!(!["C:/Users/me", "//server/share"].into_iter().any(is_git_shell_path));
+    }
+
+    /// What [`find_folder_line`] finds in `home`, on a machine whose `uname`
+    /// says `system`; none if there is no folder.
+    fn found_in(home: &Path, system: &str, path: &str, alike: &[&str]) -> Option<String> {
+        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike)
+    }
+
+    /// The same in a shell that has run `first`.
+    fn found_after(home: &Path, first: &str, path: &str, alike: &[&str]) -> Option<String> {
+        let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
+        let line = format!("{first}\n{}", find_folder_line(path, &alike));
+        let mut shell = std::process::Command::new("/bin/sh");
+        for locale in ["LANG", "LC_ALL", "LC_CTYPE"] {
+            shell.env_remove(locale);
+        }
+        let ran = shell.args(["-c", &line]).current_dir(home).output().unwrap();
+        let printed = String::from_utf8(ran.stdout).unwrap();
+        ran.status.success().then(|| super::found_folder(path, &printed))
+    }
+
+    const WINDOWS_UNAME: &str = "MINGW64_NT-10.0-26100";
+
+    #[test]
+    fn a_drive_is_no_full_path_where_there_are_none() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("C:/a b")).unwrap();
+        let is_there =
+            |system: &str, path: &str| found_in(home.path(), system, path, &[]).is_some();
+        assert!(!is_there("Linux", "C:/a b") && !is_there("Darwin", "C:/a b"));
+        assert!(is_there(WINDOWS_UNAME, "C:/a b"));
+        assert!(!is_there(WINDOWS_UNAME, "C:/other"));
+        assert!(is_there("Linux", "/") && !is_there("Linux", "/no/such"));
+    }
+
+    #[test]
+    fn a_folder_on_a_drive_goes_by_the_capitals_it_has_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["Users/Me/My [App]", "Users/Me/.Config", "Users/Zoë/É", "Users/Other"] {
+            std::fs::create_dir_all(home.path().join("C:").join(folder)).unwrap();
+        }
+        std::fs::create_dir(home.path().join("D:")).unwrap();
+        // Another name for a folder is not one to change to.
+        std::os::unix::fs::symlink("Users", home.path().join("C:/A link")).unwrap();
+        let find = |path: &str, alike: &[&str]| found_in(home.path(), WINDOWS_UNAME, path, alike);
+        for exact in ["C:/Users/Me/My [App]", "C:/A link/Me", "C:/", "D:/"] {
+            assert_eq!(find(exact, &[]).as_deref(), Some(exact));
+        }
+        if !home.path().join("C:/users").exists() {
+            // This disk tells capitals apart, as a folder on Windows can.
+            assert_eq!(find("C:/users/Me", &[]), None);
+            return;
+        }
+        for (typed, there) in [
+            ("C:/users/ME/my [aPP]", "C:/Users/Me/My [App]"),
+            ("C:/USERS//me/./.config/", "C:/Users/Me/.Config"),
+            ("C:/a LINK/me", "C:/A link/Me"),
+            ("C:/users/ZOË/é", "C:/Users/Zoë/É"),
+        ] {
+            assert_eq!(find(typed, &[]).as_deref(), Some(there), "{typed}");
+        }
+        assert_eq!(find("C:/users/you", &[]), None);
+
+        // One that was added in other capitals keeps the path it has.
+        let kept = "C:/users/me";
+        assert_eq!(find("C:/Users/Me", &[kept]).as_deref(), Some(kept));
+        assert_eq!(find("C:/Users/Me", &["C:/gone", kept]).as_deref(), Some(kept));
+        let another = "C:/Users/Other";
+        assert_eq!(find("C:/users/me", &[another]).as_deref(), Some("C:/Users/Me"));
+        assert_eq!(find("D:/", &["D:/"]).as_deref(), Some("D:/"));
+
+        // Names that may not be listed stay as they were typed.
+        let users = home.path().join("C:/Users");
+        let allow = |mode| {
+            std::fs::set_permissions(&users, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o311);
+        let hidden = find("C:/users/me/.config", &[]);
+        allow(0o755);
+        assert_eq!(hidden.as_deref(), Some("C:/Users/me/.Config"));
+    }
+
+    #[test]
+    fn a_folder_on_a_share_goes_by_the_capitals_it_has_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["Src/My [App]", "Src/Zoë", "Src/Other"] {
+            std::fs::create_dir_all(home.path().join(folder)).unwrap();
+        }
+        // `//` is `/` here, so the first two folders of this one's path stand in
+        // for a server and a share.
+        let share = format!("/{}", home.path().display());
+        let at = |path: &str| format!("{share}/{path}");
+        let find = |path: &str, alike: &[&str]| found_in(home.path(), WINDOWS_UNAME, path, alike);
+        let app = at("Src/My [App]");
+        assert_eq!(find(&app, &[]), Some(app.clone()));
+        assert_eq!(find(&at("Src/none"), &[]), None);
+        let twice = at("Src//Other/.");
+        assert_eq!(find(&twice, &[]), Some(at("Src/Other")));
+        // Where Windows does not run it stays as it was typed.
+        for system in ["Linux", "Darwin"] {
+            assert_eq!(found_in(home.path(), system, &twice, &[&app]), Some(twice.clone()));
+            assert_eq!(found_in(home.path(), system, &at("Src/none"), &[]), None);
+        }
+        // Nor is it replaced by what else is printed there.
+        let greets = format!("uname() {{ echo Linux; }}; echo '{}/'", at("SRC/other"));
+        assert_eq!(found_after(home.path(), &greets, &twice, &[]), Some(twice.clone()));
+        // One that is kept by the very path it is typed in is found before any
+        // name is looked up.
+        let stops = format!("uname() {{ echo {WINDOWS_UNAME}; }}; shopt() {{ exit 9; }}");
+        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app]);
+        assert_eq!(at_once(&format!("{app}/")), Some(app.clone()));
+        assert_eq!(at_once(&at("Src/Other")), None);
+        // Also in a shell that takes a variable that is not set for an error.
+        let strict = format!("uname() {{ echo {WINDOWS_UNAME}; }}; set -u");
+        for alike in [&[][..], &[app.as_str()]] {
+            assert_eq!(found_after(home.path(), &strict, &twice, alike), Some(at("Src/Other")));
+        }
+        if !home.path().join("src").exists() {
+            assert_eq!(find(&at("src/My [App]"), &[]), None);
+            return;
+        }
+        assert_eq!(find(&at("SRC/my [aPP]/"), &[]), Some(app.clone()));
+        assert_eq!(find(&at("src/ZOË"), &[]), Some(at("Src/Zoë")));
+        // The server's and the share's names are not looked up.
+        let names: Vec<&str> = share.splitn(5, '/').collect();
+        let (server, inside) = (names[2..4].join("/"), names[4]);
+        let shouted = |path: &str| format!("//{}/{inside}/{path}", server.to_uppercase());
+        assert_eq!(find(&shouted("src/other"), &[]), Some(shouted("Src/Other")));
+
+        // One that was added in other capitals keeps the path it has.
+        let kept = shouted("src/MY [app]");
+        for typed in [&app, &at("SRC/my [aPP]")] {
+            assert_eq!(find(typed, &[&at("Src/Other"), &kept]), Some(kept.clone()));
+        }
+        assert_eq!(find(&app, &[&at("Src/Other")]), Some(app.clone()));
+        // Also where the names may not be listed.
+        let folder = home.path().join("Src");
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o311);
+        let hidden = (find(&at("src/zoë"), &[]), find(&app, &[&kept]));
+        allow(0o755);
+        assert_eq!(hidden, (Some(at("Src/zoë")), Some(kept)));
+    }
+
+    #[test]
+    fn folders_that_differ_in_capitals_are_kept_for_the_machine_to_tell_apart() {
+        let mut folders = HostFolders::default();
+        for path in ["C:/src/App", "C:/src/app/", "C:/src/app/sub", "C:/src/É", "C:/ΟΣ"] {
+            folders.add("box", path).unwrap();
+        }
+        folders.add("other", "C:/src/APP").unwrap();
+        assert_eq!(folders.of("box").count(), 5);
+        assert_eq!(folders.alike("box", "C:/SRC/app"), ["C:/src/App", "C:/src/app"]);
+        assert_eq!(folders.alike("box", "C:/src/app/"), ["C:/src/app", "C:/src/App"]);
+        assert_eq!(folders.alike("box", "C:/src/é"), ["C:/src/É"]);
+        assert_eq!(folders.alike("box", "C:/src//É/."), ["C:/src/É"]);
+        for sigma in ["C:/Οσ", "C:/οσ"] {
+            assert_eq!(folders.alike("box", sigma), ["C:/ΟΣ"]);
+        }
+        assert!(folders.alike("box", "C:/src").is_empty());
+        folders.add("box", "//server/share/App").unwrap();
+        assert_eq!(folders.alike("box", "//SERVER/Share/app/"), ["//server/share/App"]);
+        assert!(folders.alike("box", "//server/other/App").is_empty());
+    }
+
+    #[test]
+    fn only_a_path_on_a_drive_or_a_share_is_replaced_by_what_a_machine_prints() {
+        let found = found_folder("C:/users/me/", "Welcome\nC:/Users/Me/");
+        assert_eq!(found, "C:/Users/Me");
+        assert_eq!(found_folder("c:/", "\nC:/"), "C:/");
+        for printed in ["", "Welcome", "C:/Users/Me/\nWelcome", "C:/Users/You/"] {
+            assert_eq!(found_folder("C:/users/me/", printed), "C:/users/me");
+        }
+        assert_eq!(found_folder("//box/s/app/", "\n//box/s/App/"), "//box/s/App");
+        for printed in ["", "Welcome", "/box/s/App/", "//", "C:/s/App/", "//box/s/old/"] {
+            assert_eq!(found_folder("//box/s/app/", printed), "//box/s/app");
+        }
+        for printed in ["", "/home/me", "C:/Users/Me/", "//box/s/App/"] {
+            assert_eq!(found_folder("/srv/app", printed), "/srv/app");
+        }
     }
 }

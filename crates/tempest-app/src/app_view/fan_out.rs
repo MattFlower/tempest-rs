@@ -3,7 +3,7 @@
 //! diff / PR, keeping one contestant safely, and marking run worktrees lightly
 //! in the sidebar.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
@@ -12,18 +12,24 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_control::placement::{ContestantPlacer, ContestantWorktree};
-use tempest_control::service::{Caller, Control};
+use tempest_control::service::{Caller, Control, busy_doing, cut_short_message};
 use tempest_control::types::LaunchAgentParams;
+use tempest_core::archive_request::{
+    ArchiveAnswer, ArchiveReport, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
+};
 use tempest_core::attention::Activity;
 use tempest_core::fan_out::{
     CleanupDisposition, ContestantCleanupInput, ContestantSpec, FanOutContestant, FanOutRun,
     FanOutStore, MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, plan_keep_cleanup, plan_run,
     reserve_agent_slots,
 };
+use tempest_core::host_worktrees::{self, HostRemoval};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
+use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
-use tempest_core::vcs::BaseSpec;
-use tempest_core::worktree::{Worktree, holds};
+use tempest_core::vcs::{BaseSpec, SubmoduleWork};
+use tempest_core::worktree::{UnsavedWork, Worktree, holds};
+use tempest_hc::{HcTerminal, labels};
 
 use super::AppView;
 use super::core::AppCore;
@@ -65,21 +71,59 @@ pub(super) struct KeepContext {
     pub run_generation: u64,
 }
 
+impl KeepContext {
+    /// Whether the worktree that is kept is still among those here, which one on a
+    /// host is not.
+    pub fn winner_is_listed(&self, core: &AppCore) -> bool {
+        matches!(self.winner_identity, WinnerIdentity::Host { .. })
+            || core.worktrees.values().flatten().any(|wt| wt.path == self.winner_path)
+    }
+
+    /// Fails unless the worktree that is kept is still there, for before another one
+    /// is deleted. Asks its host, so not on the main thread.
+    pub fn check_winner(&self, client: Option<&tempest_hc::HcClient>) -> Result<(), String> {
+        let is_there = match &self.winner_identity {
+            WinnerIdentity::Local(identity) => Ok(identity.matches(Path::new(&self.winner_path))),
+            WinnerIdentity::Host { machine, repo, branch, there } => match client {
+                Some(client) => {
+                    let (client, machine) = (client.clone(), machine.clone());
+                    let runner = tempest_control::placement::HcRunner { client, machine };
+                    host_worktrees::kept_contestant_at(&runner, repo, branch, there)
+                        .map(|found| found.is_some())
+                }
+                None => Err("herdr-core is not running".to_owned()),
+            },
+        };
+        let name = &self.winner_name;
+        match is_there {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                Err(format!("Stopped cleanup: kept worktree {name} is missing or was replaced."))
+            }
+            Err(error) => {
+                Err(format!("Stopped cleanup: kept worktree {name} could not be checked: {error}"))
+            }
+        }
+    }
+}
+
 /// How the kept contestant is known to still be the one kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WinnerIdentity {
     /// A worktree here, by the identity recorded when it was made.
     Local(WorktreeIdentity),
     /// A worktree on a host: found there, at its path and on its branch,
-    /// when Keep began. Nothing here can replace it meanwhile.
-    Host,
+    /// when Keep began. Its host is asked again before another one is deleted
+    /// ([`KeepContext::check_winner`]).
+    Host { machine: String, repo: String, branch: String, there: String },
 }
 
 impl WinnerIdentity {
     pub(super) fn matches(&self, path: &Path) -> bool {
         match self {
             WinnerIdentity::Local(identity) => identity.matches(path),
-            WinnerIdentity::Host => true,
+            // Not known without its host.
+            WinnerIdentity::Host { .. } => true,
         }
     }
 }
@@ -92,10 +136,38 @@ pub(super) struct HostLoser {
     pub machine: String,
     /// The main checkout there it is a worktree of.
     pub repo: String,
-    /// Its absolute path there.
+    /// Its absolute path there, as git has it.
     pub there: String,
     pub branch: String,
     pub has_uncommitted: Option<bool>,
+    /// Whether a submodule or other repository in it has commits or stashes that
+    /// are on no remote branch.
+    pub submodules: Option<bool>,
+}
+
+/// What is asked before losing contestants on hosts are deleted there.
+fn host_losers_question(winner: &str, losers: &[HostLoser]) -> String {
+    let names: Vec<String> =
+        losers.iter().map(|loser| format!("{} on {}", loser.name, loser.machine)).collect();
+    let mut detail = vec![format!(
+        "Kept {winner}. These contestants' worktrees are removed from their hosts: {}.",
+        names.join(", ")
+    )];
+    let those = |may_lose: fn(&HostLoser) -> Option<bool>| {
+        let found = losers.iter().filter(|loser| may_lose(loser) != Some(false));
+        let names: Vec<&str> = found.map(|loser| loser.name.as_str()).collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    if let Some(dirty) = those(|loser| loser.has_uncommitted) {
+        detail.push(format!("{dirty} may have uncommitted changes, which will be lost."));
+    }
+    if let Some(with_commits) = those(|loser| loser.submodules) {
+        detail.push(format!(
+            "Submodules or other repositories in {with_commits} may have commits or stashes that \
+             are on no remote branch, which will be lost."
+        ));
+    }
+    detail.join(" ")
 }
 
 /// One sibling worktree queued for user-confirmed deletion by "Keep this one".
@@ -107,17 +179,29 @@ pub(super) struct KeepDeleteCandidate {
     pub expected_identity: WorktreeIdentity,
 }
 
-fn keep_dirty_warning(has_uncommitted: Option<bool>) -> Option<String> {
-    match has_uncommitted {
+/// What is to be confirmed before a worktree is deleted: its uncommitted changes,
+/// and the commits of submodules and other repositories in it (`submodules`).
+fn keep_dirty_warning(has_uncommitted: Option<bool>, submodules: Option<bool>) -> Option<String> {
+    let changes = match has_uncommitted {
+        Some(false) => None,
+        Some(true) => {
+            Some("This worktree has uncommitted changes that will be permanently discarded.")
+        }
+        None => Some("Could not verify whether this worktree has uncommitted changes."),
+    };
+    let commits = match submodules {
         Some(false) => None,
         Some(true) => Some(
-            "This worktree has uncommitted changes that will be permanently discarded.".to_owned(),
+            "A submodule or other repository in it has commits or stashes that are on no remote branch, which will be deleted.",
         ),
         None => Some(
-            "Could not verify whether this worktree has uncommitted changes. Confirm below before deleting."
-                .to_owned(),
+            "Whether a submodule or other repository in it has commits or stashes that are on no remote branch could not be told. Any will be deleted.",
         ),
-    }
+    };
+    let unsure = has_uncommitted.is_none() || submodules.is_none();
+    let confirm = unsure.then_some("Confirm below before deleting.");
+    let said: Vec<&str> = [changes, commits, confirm].into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// Commands that leave the Compare Agent Runs view open (same rule as Worktree Manager).
@@ -135,8 +219,11 @@ pub(super) fn keeps_fan_out_view(command_id: &str) -> bool {
             | "open-settings"
             | "console-log"
             | "notifications.toggle-silence"
+            | "pr-auto-review.toggle"
+            | "ticket-pickup.toggle"
             | "add-repo"
             | "clone-repo"
+            | "create-repo"
             | "add-host"
             | "install-herdr-core"
             | "check-for-updates"
@@ -153,7 +240,7 @@ impl AppCore {
             .hosted
             .values()
             .filter(|h| {
-                matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe")
                     && tempest_core::fan_out::counts_toward_agent_cap(h.state.as_deref())
             })
             .count();
@@ -191,7 +278,7 @@ impl AppCore {
         let hosted_live = self.hosted.values().any(|h| {
             (on_host || !h.address.contains('/'))
                 && h.worktree == worktree_path
-                && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe")
         });
         if hosted_live {
             return true;
@@ -220,30 +307,44 @@ impl AppCore {
         })
     }
 
-    /// True if any built-in editor buffer belonging to `worktree_path` (in its
-    /// primary tree, any detached window, or any open editor under that root)
-    /// has unsaved edits in memory.
-    pub(super) fn has_unsaved_editors_in_worktree(&self, worktree_path: &str, cx: &App) -> bool {
-        for (_, tree) in self.all_trees().into_iter().filter(|(wt, _)| *wt == worktree_path) {
-            for pane in tree.all_panes() {
-                for tab in &pane.tabs {
-                    if self.editors.get(&tab.id).is_some_and(|ed| ed.read(cx).is_dirty()) {
-                        return true;
-                    }
-                }
-            }
-        }
+    /// The files with unsaved edits in memory in built-in editors belonging to
+    /// `worktree_path` (in its primary tree, any detached window, or any open
+    /// editor under that root): `(tab_id, file name)`.
+    pub(super) fn unsaved_editors_in_worktree(
+        &self,
+        worktree_path: &str,
+        cx: &App,
+    ) -> Vec<(String, String)> {
+        let in_tabs: HashSet<&str> = self
+            .all_trees()
+            .into_iter()
+            .filter(|(wt, _)| *wt == worktree_path)
+            .flat_map(|(_, tree)| tree.all_panes())
+            .flat_map(|pane| pane.tabs.iter().map(|tab| tab.id.as_str()))
+            .collect();
         let wt_root = Path::new(worktree_path);
         let canon_wt = self.worktree_canon_cache.get(worktree_path);
-        self.editors.values().any(|ed| {
-            let editor = ed.read(cx);
-            editor.is_dirty()
-                && (editor.path().starts_with(wt_root)
+        let mut unsaved: Vec<(String, String)> = self
+            .editors
+            .iter()
+            .filter_map(|(tab_id, ed)| {
+                let editor = ed.read(cx);
+                let belongs = in_tabs.contains(tab_id.as_str())
+                    || editor.path().starts_with(wt_root)
                     || canon_wt.is_some_and(|cw| {
                         editor.path().starts_with(cw)
                             || editor.canonical_path().is_some_and(|cf| cf.starts_with(cw))
-                    }))
-        })
+                    });
+                (editor.is_dirty() && belongs).then(|| (tab_id.clone(), editor.file_name()))
+            })
+            .collect();
+        unsaved.sort_by(|(a_tab, a), (b_tab, b)| (a, a_tab).cmp(&(b, b_tab)));
+        unsaved
+    }
+
+    /// True if any editor of [`Self::unsaved_editors_in_worktree`] is open.
+    pub(super) fn has_unsaved_editors_in_worktree(&self, worktree_path: &str, cx: &App) -> bool {
+        !self.unsaved_editors_in_worktree(worktree_path, cx).is_empty()
     }
 
     /// Build the live status snapshot for every contestant across all stored runs.
@@ -254,15 +355,27 @@ impl AppCore {
                 if out.contains_key(&contestant.worktree_path) {
                     continue;
                 }
-                let exists =
-                    self.worktrees.values().flatten().any(|wt| wt.path == contestant.worktree_path)
-                        || self.host_folders.find(&contestant.worktree_path).is_some();
+                let path = &contestant.worktree_path;
+                let is_here = self.worktrees.values().flatten().any(|wt| wt.path == *path);
+                let folder = self.host_folders.find(path);
+                let listed = is_here || folder.is_some();
+                let host_branch = folder.and_then(|folder| folder.branch.clone());
+                let host_repo = self.host_folders.repo_of(path).map(|repo| repo.path.clone());
+                // One on a host may not be listed yet: the host is asked.
+                let exists = listed || tempest_core::hosts::is_host_path(&contestant.worktree_path);
                 let status = self
                     .contestant_status(&contestant.worktree_path, contestant.agent_id.as_deref());
                 let checks_summary = self.cheap_checks_summary(&contestant.worktree_path);
                 out.insert(
                     contestant.worktree_path.clone(),
-                    ContestantLive { status, checks_summary, worktree_exists: exists },
+                    ContestantLive {
+                        status,
+                        checks_summary,
+                        worktree_exists: exists,
+                        host_branch,
+                        listed,
+                        host_repo,
+                    },
                 );
             }
         }
@@ -273,7 +386,7 @@ impl AppCore {
         let hosted = agent_id.and_then(|id| self.hosted.get(id)).or_else(|| {
             self.hosted.values().find(|h| {
                 h.worktree == worktree_path
-                    && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                    && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe")
             })
         });
         let Some(hosted) = hosted else {
@@ -400,6 +513,268 @@ impl AppCore {
     }
 }
 
+/// An agent asking for the worktree it works in to be archived
+/// (`archive_worktree`, `tempest_core::archive_request`). It asks and is
+/// answered through labels on its own terminal; nothing is archived while
+/// that would interrupt another tab or lose changes, until it has been told
+/// of that and then says so.
+impl AppCore {
+    /// The agent in `terminal_id` asks for its worktree to be archived.
+    /// `label` is the request as its terminal carries it.
+    pub(super) fn archive_asked(&mut self, terminal_id: &str, label: &str, cx: &mut Context<Self>) {
+        let Some(request) = from_label::<ArchiveRequest>(label) else {
+            return;
+        };
+        // Still starting: the terminals are listed again when that is done.
+        let (Some(host), Some(manager)) = (self.host.clone(), self.manager.clone()) else {
+            return;
+        };
+        let Some(address) = self.hosted.get(terminal_id).map(|hosted| hosted.address.clone())
+        else {
+            return;
+        };
+        // Every change of a terminal's labels brings all of them again.
+        let seen = self.archives_asked.insert(terminal_id.to_owned(), request.id);
+        if seen == Some(request.id) || request.has_lapsed(now_ms()) {
+            return;
+        }
+        let worktree = self.archivable_worktree_of(terminal_id);
+        let (terminal_id, label) = (terminal_id.to_owned(), label.to_owned());
+        cx.spawn(async move |this, cx| {
+            let looked = match worktree {
+                Ok(worktree) => {
+                    let host = host.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            // Not while the manager is locked: it can take a while
+                            // to go through all that is ignored.
+                            let target = manager.lock().sidebar_target(&worktree.path);
+                            let target =
+                                target.ok_or_else(|| "the worktree is gone.".to_owned())?;
+                            // There may be some where that could not be told.
+                            let work = target.submodule_work();
+                            let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
+                            let changes = match (target.has_uncommitted_changes(), work) {
+                                (Ok(true), _)
+                                | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
+                                (Ok(false), Ok(SubmoduleWork { uncommitted: false, .. })) => {
+                                    Ok(false)
+                                }
+                                (Err(err), _) | (_, Err(err)) => Err(err),
+                            };
+                            // Last, so that it is as fresh as can be.
+                            let terminals = host.hosted().map_err(|error| {
+                                format!("what its tabs are doing could not be told ({error}).")
+                            })?;
+                            Ok((terminals, changes, commits))
+                        })
+                        .await
+                }
+                Err(reason) => Err(reason),
+            };
+            // Decided and begun in one go: a tab that got busy in between
+            // would be ended unasked. The answer follows. The asking terminal
+            // may end before it is there, which says the same.
+            let decided = this.update(cx, |this, cx| {
+                let refused = |reason| Some((ArchiveVerdict::Refused { reason }, None, Vec::new()));
+                let (terminals, changes, commits) = match looked {
+                    Ok(looked) => looked,
+                    Err(reason) => return refused(reason),
+                };
+                let asking = terminals.get(&terminal_id).map(|terminal| &terminal.labels);
+                let asking = |name| asking.and_then(|labels| labels.get(name));
+                // The agent stopped waiting, and was told that nothing came
+                // of it, or has asked again since.
+                if asking(labels::ARCHIVE) != Some(&label) || request.has_lapsed(now_ms()) {
+                    return None;
+                }
+                // Answered before the app was last started: what was in the
+                // way then may be gone, but the agent has been told no.
+                let answered = asking(labels::ARCHIVE_ANSWER);
+                let answered = answered.and_then(|label| from_label::<ArchiveAnswer>(label));
+                if answered.is_some_and(|answer| answer.id == request.id) {
+                    return None;
+                }
+                let worktree = match this.archivable_worktree_of(&terminal_id) {
+                    Ok(worktree) => worktree,
+                    Err(reason) => return refused(reason),
+                };
+                let busy = this.busy_tabs(&worktree.path, &terminal_id, &terminals, cx);
+                // The tool takes an answer off the terminal once it has read
+                // it. While one is there, nobody was told what it says.
+                let told = match asking(labels::ARCHIVE_ANSWER) {
+                    None => this.archives_told.get(&terminal_id).cloned().unwrap_or_default(),
+                    Some(_) => ArchiveReport::default(),
+                };
+                let changes = changes.map_err(|error| error.0);
+                let now = now_ms();
+                let (verdict, report) =
+                    ArchiveVerdict::on(&request, &told, busy, changes, commits, now);
+                if verdict != ArchiveVerdict::Archiving {
+                    return Some((verdict, Some(report), Vec::new()));
+                }
+                let there = this.terminals_in(&worktree.path, &terminals);
+                let there = there.into_iter().map(|(_, _, terminal)| terminal.clone()).collect();
+                this.show_notice(
+                    format!("Archiving {}, as an agent in it asked.", worktree.label()),
+                    cx,
+                );
+                // It is gone by the time its archive script writes something,
+                // so the user is told of that (`kept_notice`).
+                let work = UnsavedWork::Discard {
+                    changes: told.confirms_loss(&request, now),
+                    submodules: told.confirms_submodules(&request, now),
+                };
+                this.archive_worktree_now(worktree, None, work, cx);
+                Some((verdict, None, there))
+            });
+            let Ok(Some((verdict, report, there))) = decided else {
+                return;
+            };
+            let answered = cx
+                .background_executor()
+                .spawn(async move {
+                    let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
+                    let answer = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), answer)]);
+                    let answered = host.client().label(&address, &answer).is_ok();
+                    // Archiving ends the terminals of open tabs. One whose
+                    // worktree has not been shown since the app started has no
+                    // tab yet, and one from before a rename is not found by the
+                    // new path: neither is to run on in a folder that is gone.
+                    for terminal in there {
+                        let _ = host.end(&terminal);
+                    }
+                    // Later than this the agent may have stopped waiting.
+                    answered && !request.has_lapsed(now_ms())
+                })
+                .await;
+            // Only the report of the last answer counts. This answer took the
+            // place of the one before, read or not, and a refusal has no
+            // report. An agent that has ended asks nothing more.
+            let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
+                Some(report) if this.archives_asked.contains_key(&terminal_id) => {
+                    this.archives_told.insert(terminal_id, report);
+                }
+                _ => {
+                    this.archives_told.remove(&terminal_id);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The worktree a terminal is in, if it is one that can be archived;
+    /// otherwise why not.
+    fn archivable_worktree_of(&self, terminal_id: &str) -> Result<Worktree, String> {
+        let path = match self.tabs_by_terminal().get(terminal_id) {
+            Some((path, _)) => (*path).to_owned(),
+            None => self.hosted.get(terminal_id).map(|it| it.worktree.clone()).unwrap_or_default(),
+        };
+        let all = || self.worktrees.values().flatten();
+        let Some(worktree) = all().find(|worktree| worktree.path == path) else {
+            return Err("this is not a worktree Tempest keeps on this Mac.".to_owned());
+        };
+        if worktree.path == worktree.repo_path {
+            return Err("this is the repository's own folder, not a worktree of it.".to_owned());
+        }
+        let inside: Vec<&str> = all()
+            .filter(|other| holds(&worktree.path, &other.path))
+            .map(|other| other.name.as_str())
+            .collect();
+        if !inside.is_empty() {
+            return Err(format!(
+                "it holds other worktrees ({}). Those have to be archived first.",
+                inside.join(", ")
+            ));
+        }
+        Ok(worktree.clone())
+    }
+
+    /// Each terminal on this Mac that has a tab, with the worktree the tab
+    /// is in and what it is called. A worktree not opened since the app
+    /// started has its tabs only in the saved session. A tab in a host's
+    /// folder is left out: its terminal is there, and one here may have the
+    /// same id.
+    fn tabs_by_terminal(&self) -> HashMap<&str, (&str, &str)> {
+        let unopened = self.session.iter().flat_map(|session| session.all_pane_states());
+        let unopened = unopened.filter(|(path, _)| !self.trees.contains_key(*path)).flat_map(
+            |(path, tree)| {
+                tree.tabs().into_iter().filter_map(move |tab| {
+                    Some((tab.terminal_id.as_deref()?, (path, tab.label.as_str())))
+                })
+            },
+        );
+        let open = self.all_trees().into_iter().flat_map(|(path, tree)| {
+            tree.all_panes().into_iter().flat_map(|pane| &pane.tabs).filter_map(move |tab| {
+                Some((tab.terminal_id.as_deref()?, (path, tab.label.as_str())))
+            })
+        });
+        unopened
+            .chain(open)
+            .filter(|(_, (path, _))| !tempest_core::hosts::is_host_path(path))
+            .collect()
+    }
+
+    /// The terminals on this Mac that belong to a worktree, each with its
+    /// id and what its tab is called. Its tab says which worktree that is;
+    /// only one without a tab is taken at its label's word, as a renamed
+    /// worktree's terminals keep the old path there, which another worktree
+    /// may have by now.
+    fn terminals_in<'a>(
+        &self,
+        path: &str,
+        terminals: &'a BTreeMap<String, HcTerminal>,
+    ) -> Vec<(&'a str, String, &'a HcTerminal)> {
+        let tabs = self.tabs_by_terminal();
+        terminals
+            .iter()
+            .filter(|(_, terminal)| !tempest_term::hosted::is_remote(&terminal.address))
+            .filter_map(|(id, terminal)| {
+                let label = |name| terminal.labels.get(name).map(String::as_str);
+                let (worktree, name) = match tabs.get(id.as_str()) {
+                    Some((worktree, name)) => (Some(*worktree), Some(*name)),
+                    None => (label(labels::WORKTREE), label(labels::LABEL)),
+                };
+                if worktree != Some(path) {
+                    return None;
+                }
+                let name = name.filter(|name| !name.is_empty()).or(label(labels::KIND));
+                Some((id.as_str(), name.unwrap_or_default().to_owned(), terminal))
+            })
+            .collect()
+    }
+
+    /// What archiving `path` would interrupt, other than in the terminal
+    /// `asking` for it: agents and commands in its tabs, scripts in its Run
+    /// pane, and editors with unsaved changes. Each comes with the ID of its
+    /// terminal, or for an editor that of its tab.
+    fn busy_tabs(
+        &self,
+        path: &str,
+        asking: &str,
+        terminals: &BTreeMap<String, HcTerminal>,
+        cx: &App,
+    ) -> Vec<(String, BusyTab)> {
+        let mut busy: Vec<(String, BusyTab)> = self
+            .terminals_in(path, terminals)
+            .into_iter()
+            .filter(|(id, _, _)| *id != asking)
+            .filter_map(|(id, name, terminal)| {
+                let kind = terminal.labels.get(labels::KIND).map(String::as_str);
+                let agent = kind.and_then(AgentKind::parse).map(|_| id.to_owned());
+                Some((id.to_owned(), BusyTab::new(&name, agent, busy_doing(terminal)?)))
+            })
+            .collect();
+        let named = |doing: &'static str| {
+            move |(id, name): (String, String)| (id, BusyTab::new(&name, None, doing))
+        };
+        busy.extend(self.running_scripts(path, cx).into_iter().map(named("running a script")));
+        let unsaved = self.unsaved_editors_in_worktree(path, cx);
+        busy.extend(unsaved.into_iter().map(named("holding unsaved changes")));
+        busy
+    }
+}
+
 impl AppView {
     /// Open the "Run with Several Agents" dialog for `repo_id` (or the selected
     /// worktree's repository). Refuses clearly on SSH host folders.
@@ -410,7 +785,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if repo_id.is_none() && self.selected_host().is_some() {
-            self.notice = Some(
+            self.notice.set(
                 "Running several agents at once is not supported on SSH host folders.".to_owned(),
             );
             cx.notify();
@@ -431,7 +806,7 @@ impl AppView {
             (current_worktree, repo, core.manager.clone())
         };
         let Some(repo) = repo else {
-            self.notice = Some("Add a repository first to run several agents.".to_owned());
+            self.notice.set("Add a repository first to run several agents.".to_owned());
             cx.notify();
             return;
         };
@@ -510,7 +885,8 @@ impl AppView {
             0 => AgentKind::Claude,
             1 => AgentKind::Codex,
             2 => AgentKind::Antigravity,
-            3 => AgentKind::Pi,
+            3 => AgentKind::Vibe,
+            4 => AgentKind::Pi,
             _ => AgentKind::Claude,
         };
         let row = FanOutContestantRow {
@@ -759,6 +1135,9 @@ impl AppView {
                     let mut created_tabs: Vec<(String, PaneTab, Option<AgentLaunchOverride>)> =
                         Vec::new();
                     let mut latest_runs: Option<Vec<FanOutRun>> = None;
+                    // What was said of each contestant that may be running
+                    // although its launch failed.
+                    let mut unsure: Vec<String> = Vec::new();
 
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -766,20 +1145,25 @@ impl AppView {
                         .filter(|p| p.is_file());
 
                     // Each contestant goes where there is room: this Mac
-                    // until it is busy, then a host with the base commit.
-                    let (placement_config, origin, prepare_script) = {
+                    // until it is busy, then a host with the base commit that
+                    // the repository's settings allow.
+                    let (placement_config, origin, settings) = {
                         let mgr = manager.lock();
                         (
                             mgr.config().placement.clone().unwrap_or_default(),
                             mgr.origin_url(&repo.path),
-                            mgr.repo_settings(&repo.path).prepare_script,
+                            mgr.repo_settings(&repo.path),
                         )
                     };
-                    let placer = host.as_ref().map(|session_host| {
+                    let prepare_script = settings.prepare_script;
+                    let allowed_hosts = settings.automatic_hosts.unwrap_or_default();
+                    let placed_by = host.as_ref().filter(|_| repo.can_have_host_worktrees());
+                    let placer = placed_by.map(|session_host| {
                         ContestantPlacer::new(
                             session_host.client(),
                             &paths,
                             placement_config,
+                            allowed_hosts,
                             &repo.path,
                             origin,
                             &resolved_base.commit,
@@ -818,7 +1202,7 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
-                                    result: Err(err),
+                                    result: Err(cut_short_message(err, &unsure)),
                                 };
                             }
                         };
@@ -846,7 +1230,7 @@ impl AppView {
                                 control.mcp_hint = mcp_binary.is_some();
                                 match control.launch(LaunchAgentParams {
                                     agent: Some(planned.spec.agent),
-                                    prompt: Some(plan.prompt.clone()),
+                                    prompt: Some(created.prompt(repo.vcs_type, &plan.prompt)),
                                     worktree: Some(created.worktree_path.clone()),
                                     cwd_fallback: None,
                                     model: planned.spec.model.clone(),
@@ -862,7 +1246,13 @@ impl AppView {
                                         reservation.consume_one();
                                         (Some(launched.id), None, true, None)
                                     }
-                                    Err(err) => (None, Some(err.message), false, None),
+                                    Err(err) => {
+                                        if err.agent_may_be_running {
+                                            let name = &created.worktree_name;
+                                            unsure.push(format!("{name}: {}", err.message));
+                                        }
+                                        (None, Some(err.message), false, None)
+                                    }
                                 }
                             } else {
                                 // Harness tests (`live_mode = false`): allocate the tab's
@@ -894,6 +1284,7 @@ impl AppView {
 
                         let is_initial = run.contestants.is_empty();
                         run.contestants.push(FanOutContestant {
+                            host_repo: created.host_repo,
                             id: uuid::Uuid::new_v4().to_string(),
                             agent: planned.spec.agent,
                             model: planned.spec.model,
@@ -920,7 +1311,10 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
-                                    result: Err(format!("Could not save run record: {err}")),
+                                    result: Err(cut_short_message(
+                                        format!("Could not save run record: {err}"),
+                                        &unsure,
+                                    )),
                                 };
                             }
                         }
@@ -990,7 +1384,7 @@ impl AppView {
                                         this.dialog = None;
                                         this.open_fan_out_view(Some(run.id.clone()), window, cx);
                                     } else {
-                                        this.notice = Some(format!(
+                                        this.notice.set(format!(
                                             "Started fan-out run '{}' ({} contestants).",
                                             run.name,
                                             run.contestants.len()
@@ -1002,7 +1396,7 @@ impl AppView {
                                     if same_dialog {
                                         this.fail_dialog(error.clone(), cx);
                                     } else {
-                                        this.notice = Some(error.clone());
+                                        this.notice.set(error.clone());
                                         cx.notify();
                                     }
                                 }
@@ -1068,11 +1462,8 @@ impl AppView {
         }
 
         let host_client = self.core.read(cx).host.as_ref().map(|host| host.client().clone());
-        let view = cx.new(|cx| {
-            let mut view = FanOutView::new(runs, select_run_id.clone(), live, manager, cx);
-            view.set_host_client(host_client);
-            view
-        });
+        let view = cx
+            .new(|cx| FanOutView::new(runs, select_run_id.clone(), live, manager, host_client, cx));
         cx.subscribe_in(
             &view,
             window,
@@ -1166,14 +1557,14 @@ impl AppView {
     ) {
         if tempest_core::hosts::is_host_path(&worktree_path) {
             if matches!(action, ContestantAction::OpenPr) {
-                self.notice = Some(
+                self.notice.set(
                     "Pull requests are not opened from worktrees on SSH hosts yet.".to_owned(),
                 );
                 cx.notify();
                 return;
             }
             if self.core.read(cx).host_folders.find(&worktree_path).is_none() {
-                self.notice = Some(
+                self.notice.set(
                     "That contestant's worktree is not listed on its host (yet, or any more)."
                         .to_owned(),
                 );
@@ -1187,7 +1578,7 @@ impl AppView {
             // viewing navigation if registered, but refuse PR creation on an
             // unverified path so a replacement worktree cannot be targeted.
             if matches!(action, ContestantAction::OpenPr) {
-                self.notice = Some(
+                self.notice.set(
                     "Cannot open a pull request from this legacy run record because its worktree identity was not recorded; open the worktree from the sidebar instead."
                         .to_owned(),
                 );
@@ -1195,7 +1586,7 @@ impl AppView {
                 return;
             }
             if !self.core.read(cx).worktrees.values().flatten().any(|wt| wt.path == worktree_path) {
-                self.notice = Some("That contestant's worktree is no longer present.".to_owned());
+                self.notice.set("That contestant's worktree is no longer present.".to_owned());
                 cx.notify();
                 return;
             }
@@ -1217,7 +1608,7 @@ impl AppView {
                         .flatten()
                         .any(|wt| wt.path == worktree_path)
                 {
-                    this.notice = Some(
+                    this.notice.set(
                         "Contestant worktree is missing or was replaced by a different worktree."
                             .to_owned(),
                     );
@@ -1425,15 +1816,15 @@ impl AppView {
         let (manager, paths, kept_name, snapshots, client) = {
             let core = self.core.read(cx);
             if core.live && core.host.is_none() {
-                self.notice = Some(
+                self.notice.set(
                     "Cannot delete sibling worktrees from Keep without a connected terminal session (herdr-core); cannot verify whether agents are still running.".to_owned(),
                 );
                 cx.notify();
                 return;
             }
             if core.keep_deleting_worktrees.contains(&kept_worktree_path) {
-                self.notice =
-                    Some("Cannot keep this worktree: it is currently being deleted.".to_owned());
+                self.notice
+                    .set("Cannot keep this worktree: it is currently being deleted.".to_owned());
                 cx.notify();
                 return;
             }
@@ -1464,11 +1855,11 @@ impl AppView {
                     let unsaved = core.has_unsaved_editors_in_worktree(&c.worktree_path, cx);
                     let on_host = tempest_core::hosts::parse_host_path(&c.worktree_path).map(
                         |(machine, _)| {
-                            let repo = core
-                                .host_folders
-                                .repo_of(&c.worktree_path)
-                                .map(|repo| repo.path.clone())
-                                .unwrap_or_default();
+                            // Not another one that has something at its path now.
+                            let repo = c.host_repo.clone().or_else(|| {
+                                Some(core.host_folders.repo_of(&c.worktree_path)?.path.clone())
+                            });
+                            let repo = repo.unwrap_or_default();
                             (machine.to_owned(), repo, c.branch_name.clone())
                         },
                     );
@@ -1505,35 +1896,36 @@ impl AppView {
                     // cannot drive destructive Keep cleanup).
                     // A contestant on a host is the one made for the run when
                     // its host's git lists it at its path, on its branch.
-                    let found_on_host = |snap: &SiblingSnapshot| -> bool {
-                        let (Some((machine, repo, branch)), Some(client), Some((_, there))) = (
-                            &snap.on_host,
-                            &client,
-                            tempest_core::hosts::parse_host_path(&snap.path),
-                        ) else {
-                            return false;
+                    // `Err` when the host could not tell.
+                    let found_on_host = |snap: &SiblingSnapshot| -> Result<Option<String>, String> {
+                        let (Some((machine, repo, branch)), Some((_, there))) =
+                            (&snap.on_host, tempest_core::hosts::parse_host_path(&snap.path))
+                        else {
+                            return Ok(None);
                         };
+                        let Some(client) = client.clone() else {
+                            return Err("herdr-core is not running".to_owned());
+                        };
+                        let machine = machine.clone();
+                        let runner = tempest_control::placement::HcRunner { client, machine };
                         if repo.is_empty() {
-                            return false;
+                            return Err("Tempest does not know its repository there".to_owned());
                         }
-                        let runner = tempest_control::placement::HcRunner {
-                            client: client.clone(),
-                            machine: machine.clone(),
-                        };
-                        tempest_core::host_worktrees::list_worktrees(&runner, repo).is_ok_and(
-                            |listed| {
-                                listed.iter().any(|wt| {
-                                    wt.path == there && wt.branch.as_deref() == Some(branch)
-                                })
-                            },
-                        )
+                        // By git's path, which is the one to delete.
+                        match snap.path == kept_path_bg {
+                            true => host_worktrees::kept_contestant_at(&runner, repo, branch, there),
+                            false => host_worktrees::contestant_at(&runner, repo, branch, there),
+                        }
                     };
+                    let mut untold = None;
                     let winner_identity = snapshots
                         .iter()
                         .find(|s| s.path == kept_path_bg)
                         .and_then(|winner| {
-                            if winner.on_host.is_some() {
-                                return found_on_host(winner).then_some(WinnerIdentity::Host);
+                            if let Some((machine, repo, branch)) = winner.on_host.clone() {
+                                let found = found_on_host(winner);
+                                let found = found.map_err(|error| untold = Some(error)).ok()?;
+                                return found.map(|there| WinnerIdentity::Host { machine, repo, branch, there });
                             }
                             let path = Path::new(&winner.path);
                             if winner.worktree.is_none() || !path.exists() {
@@ -1542,6 +1934,9 @@ impl AppView {
                             let id = winner.expected_identity.as_ref()?;
                             id.matches(path).then(|| WinnerIdentity::Local(id.clone()))
                         });
+                    if let Some(error) = untold {
+                        return Err(format!("Cannot keep {kept_name_bg}: {error}. Try again."));
+                    }
                     let Some(winner_identity) = winner_identity else {
                         return Err(format!(
                             "Cannot keep {kept_name_bg}: its worktree identity was not recorded, or the worktree is missing or was replaced."
@@ -1579,24 +1974,41 @@ impl AppView {
                     let mut host_losers: HashMap<String, HostLoser> = HashMap::new();
                     for snap in snapshots {
                         if let Some((machine, repo, branch)) = snap.on_host.clone() {
-                            let found = found_on_host(&snap);
-                            let there = tempest_core::hosts::parse_host_path(&snap.path)
-                                .map(|(_, there)| there.to_owned())
-                                .unwrap_or_default();
-                            let has_uncommitted = if found {
-                                client.as_ref().and_then(|client| {
-                                    let runner = tempest_control::placement::HcRunner {
-                                        client: client.clone(),
-                                        machine: machine.clone(),
-                                    };
-                                    tempest_core::host_worktrees::uncommitted_count(&runner, &there)
+                            let there = found_on_host(&snap);
+                            if let Err(error) = &there
+                                && snap.path != kept_path_bg
+                            {
+                                unrecorded_siblings.push(format!(
+                                    "{} ({error}; delete it later if intended.)",
+                                    snap.name
+                                ));
+                            }
+                            let there = there.ok().flatten();
+                            let found = there.is_some();
+                            let there = there.unwrap_or_default();
+                            let runner = client.as_ref().map(|client| {
+                                tempest_control::placement::HcRunner {
+                                    client: client.clone(),
+                                    machine: machine.clone(),
+                                }
+                            });
+                            let outer_uncommitted = if found {
+                                runner.as_ref().and_then(|runner| {
+                                    host_worktrees::uncommitted_count(runner, &there)
                                         .ok()
                                         .map(|count| count > 0)
                                 })
                             } else {
                                 Some(false)
                             };
+                            let mut has_uncommitted = outer_uncommitted;
                             if snap.path != kept_path_bg && found {
+                                let work = runner.as_ref().and_then(|runner| {
+                                    host_worktrees::submodule_work(runner, &there).ok()
+                                });
+                                has_uncommitted =
+                                    SubmoduleWork::uncommitted_with(work, outer_uncommitted);
+                                let submodules = work.map(|it| it.commits);
                                 host_losers.insert(
                                     snap.path.clone(),
                                     HostLoser {
@@ -1607,6 +2019,7 @@ impl AppView {
                                         there,
                                         branch,
                                         has_uncommitted,
+                                        submodules,
                                     },
                                 );
                             }
@@ -1677,7 +2090,7 @@ impl AppView {
                     match prepared {
                         Ok(ok) => ok,
                         Err(msg) => {
-                            this.notice = Some(msg);
+                            this.notice.set(msg);
                             cx.notify();
                             return;
                         }
@@ -1754,10 +2167,9 @@ impl AppView {
                 }
 
                 if !blocked_messages.is_empty() {
-                    this.notice =
-                        Some(format!("Kept {kept_name}. Skipped: {}", blocked_messages.join("; ")));
+                    this.notice.set(format!("Kept {kept_name}. Skipped: {}", blocked_messages.join("; ")));
                 } else if queue.is_empty() && host_queue.is_empty() {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Kept {kept_name}. No other contestant worktrees remain to delete."
                     ));
                 }
@@ -1797,24 +2209,7 @@ impl AppView {
         let Some(host) = self.core.read(cx).host.clone() else {
             return;
         };
-        let names: Vec<String> =
-            losers.iter().map(|loser| format!("{} on {}", loser.name, loser.machine)).collect();
-        let mut detail = vec![format!(
-            "Kept {}. These contestants' worktrees are removed from their hosts: {}.",
-            keep_ctx.winner_name,
-            names.join(", ")
-        )];
-        let dirty: Vec<&str> = losers
-            .iter()
-            .filter(|loser| loser.has_uncommitted != Some(false))
-            .map(|loser| loser.name.as_str())
-            .collect();
-        if !dirty.is_empty() {
-            detail.push(format!(
-                "{} may have uncommitted changes, which will be lost.",
-                dirty.join(", ")
-            ));
-        }
+        let detail = host_losers_question(&keep_ctx.winner_name, &losers);
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!(
@@ -1822,7 +2217,7 @@ impl AppView {
                 losers.len(),
                 if losers.len() == 1 { "worktree" } else { "worktrees" }
             ),
-            Some(&detail.join(" ")),
+            Some(&detail),
             &["Delete with Branches", "Delete Worktrees", "Keep Them"],
             cx,
         );
@@ -1842,13 +2237,29 @@ impl AppView {
                     return;
                 }
             };
+            // Not once the one that is kept is gone, which can be since they were asked.
+            let (checked, client) = (keep_ctx.clone(), host.client().clone());
+            let winner = cx
+                .background_executor()
+                .spawn(async move { checked.check_winner(Some(&client)) })
+                .await;
+            if let Err(error) = winner {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.notice.set(error);
+                    cx.notify();
+                });
+                return;
+            }
             // Their tabs first, which ends what runs in them.
+            let mut folders = HashMap::new();
             let _ = this.update_in(cx, |this, window, cx| {
                 for loser in &losers {
+                    let folder = this.core.read(cx).host_folders.find(&loser.path).cloned();
+                    folders.extend(folder.map(|folder| (loser.path.clone(), folder)));
                     this.forget_host_folder(&loser.path, window, cx);
                 }
             });
-            let removing = losers.clone();
+            let (removing, checked) = (losers.clone(), keep_ctx.clone());
             let results = cx
                 .background_executor()
                 .spawn(async move {
@@ -1859,39 +2270,67 @@ impl AppView {
                                 client: host.client().clone(),
                                 machine: loser.machine.clone(),
                             };
-                            let removed = tempest_core::host_worktrees::remove_worktree(
-                                &runner,
-                                &loser.repo,
-                                &loser.there,
-                                loser.has_uncommitted != Some(false),
-                                with_branches.then_some(loser.branch.as_str()),
-                            );
+                            // Again for each: the ones before can take a while.
+                            let removed =
+                                checked.check_winner(Some(host.client())).and_then(|()| {
+                                    tempest_core::host_worktrees::remove_worktree(
+                                        &runner,
+                                        &loser.repo,
+                                        &loser.there,
+                                        HostRemoval::agreed(
+                                            loser.has_uncommitted,
+                                            loser.submodules,
+                                        ),
+                                        with_branches.then_some(loser.branch.as_str()),
+                                    )
+                                });
                             let listed =
                                 tempest_core::host_worktrees::list_worktrees(&runner, &loser.repo);
-                            (loser, removed, listed)
+                            // Its repository can be gone too, and then lists nothing.
+                            let is_gone = removed.is_err()
+                                && listed.is_err()
+                                && host_worktrees::is_gone_with_repo(
+                                    &runner,
+                                    &loser.repo,
+                                    &loser.there,
+                                );
+                            (loser, removed, listed, is_gone)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut problems = Vec::new();
-                for (loser, removed, listed) in results {
+                for (loser, removed, listed, is_gone) in results {
+                    let deleted = removed.is_ok().then(|| loser.path.clone());
                     match removed {
                         Ok(None) => {}
                         Ok(Some(branch_error)) => problems.push(format!(
                             "{} was deleted, but its branch was not: {branch_error}",
                             loser.name
                         )),
-                        Err(error) => problems.push(format!(
-                            "{} could not be deleted on {}: {error}",
-                            loser.name, loser.machine
-                        )),
+                        Err(error) => {
+                            problems.push(format!(
+                                "{} could not be deleted on {}: {error}",
+                                loser.name, loser.machine
+                            ));
+                            // By the path the run has it by, not git's.
+                            let folder = folders.remove(&loser.path);
+                            this.core.update(cx, |core, cx| match folder {
+                                _ if is_gone => {
+                                    core.forget_host_issues(std::slice::from_ref(&loser.path), cx)
+                                }
+                                Some(folder) => core.host_folders.put_back(folder, &loser.there),
+                                None => {}
+                            });
+                        }
                     }
                     if let Ok(listed) = listed {
                         this.apply_listed_worktrees(
                             &loser.machine,
                             &loser.repo,
                             &listed,
+                            deleted.as_slice(),
                             window,
                             cx,
                         );
@@ -1899,7 +2338,7 @@ impl AppView {
                 }
                 this.host_folders_changed(cx);
                 if !problems.is_empty() {
-                    this.notice = Some(problems.join("\n"));
+                    this.notice.set(problems.join("\n"));
                 }
                 if !queue.is_empty() && this.dialog.is_none() {
                     this.advance_keep_queue(keep_ctx, queue, window, cx);
@@ -1963,34 +2402,35 @@ impl AppView {
             };
             if let Some(notice) = skip_reason {
                 if let Some(msg) = notice {
-                    self.notice = Some(msg);
+                    self.notice.set(msg);
                 }
                 continue;
             }
 
             let next_path = next.worktree.path.clone();
             let expected_identity = next.expected_identity.clone();
-            let winner_path = keep_ctx.winner_path.clone();
-            let winner_identity = keep_ctx.winner_identity.clone();
+            let checked = keep_ctx.clone();
+            let client = self.core.read(cx).host.as_ref().map(|host| host.client().clone());
             cx.spawn_in(window, async move |this, cx| {
-                let (winner_ok, still_matches, has_uncommitted) = cx
+                let (winner_ok, still_matches, has_uncommitted, submodules) = cx
                     .background_executor()
                     .spawn(async move {
-                        let winner_ok = winner_identity.matches(Path::new(&winner_path));
-                        if !winner_ok {
-                            return (false, false, Some(false));
+                        let winner_ok = checked.check_winner(client.as_ref());
+                        if winner_ok.is_err() {
+                            return (winner_ok, false, Some(false), Some(false));
                         }
                         let path = Path::new(&next_path);
                         let matches = path.exists() && expected_identity.matches(path);
                         if !matches {
-                            return (true, false, Some(false));
+                            return (Ok(()), false, Some(false), Some(false));
                         }
                         let targets = manager.lock().sidebar_targets();
-                        let dirty = targets
-                            .iter()
-                            .find(|t| t.worktree_path == next_path)
-                            .and_then(|t| t.has_uncommitted_changes().ok());
-                        (true, true, dirty)
+                        let target = targets.iter().find(|t| t.worktree_path == next_path);
+                        let outer = target.and_then(|t| t.has_uncommitted_changes().ok());
+                        let work = target.and_then(|t| t.submodule_work().ok());
+                        let dirty = SubmoduleWork::uncommitted_with(work, outer);
+                        let submodules = work.map(|it| it.commits);
+                        (Ok(()), true, dirty, submodules)
                     })
                     .await;
 
@@ -2016,10 +2456,7 @@ impl AppView {
                     let (winner_present, present, busy, unsaved) = {
                         let core = this.core.read(cx);
                         (
-                            core.worktrees
-                                .values()
-                                .flatten()
-                                .any(|wt| wt.path == keep_ctx.winner_path),
+                            keep_ctx.winner_is_listed(core),
                             core.worktrees
                                 .values()
                                 .flatten()
@@ -2028,16 +2465,20 @@ impl AppView {
                             core.has_unsaved_editors_in_worktree(&next.worktree.path, cx),
                         )
                     };
-                    if !winner_ok || !winner_present {
-                        this.notice = Some(format!(
+                    let winner_ok = winner_ok.and_then(|()| match winner_present {
+                        true => Ok(()),
+                        false => Err(format!(
                             "Stopped cleanup: kept worktree {} is missing or was replaced.",
                             keep_ctx.winner_name
-                        ));
+                        )),
+                    });
+                    if let Err(error) = winner_ok {
+                        this.notice.set(error);
                         cx.notify();
                         return;
                     }
                     if !present || !still_matches {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Skipped {}: its worktree is missing or was replaced.",
                             next.worktree.name
                         ));
@@ -2045,7 +2486,7 @@ impl AppView {
                         return;
                     }
                     if busy {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Skipped {}: its agent is running or busy.",
                             next.worktree.name
                         ));
@@ -2053,17 +2494,18 @@ impl AppView {
                         return;
                     }
                     if unsaved {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Skipped {}: it has unsaved editor changes.",
                             next.worktree.name
                         ));
                         this.advance_keep_queue(keep_ctx, queue, window, cx);
                         return;
                     }
-                    let dirty_warning = keep_dirty_warning(has_uncommitted);
                     this.open_delete_worktree_for_keep(
                         next.worktree,
-                        dirty_warning,
+                        keep_dirty_warning(has_uncommitted, submodules),
+                        has_uncommitted,
+                        submodules,
                         next.expected_identity,
                         keep_ctx,
                         queue,
@@ -2119,6 +2561,26 @@ impl AppView {
                 .child(div().truncate().child(label))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+impl AppCore {
+    /// Record a run, given as JSON, on disk and in the app.
+    pub(super) fn record_run(&mut self, run: serde_json::Value) {
+        let mut run: FanOutRun = serde_json::from_value(run).unwrap();
+        for contestant in &mut run.contestants {
+            // Of those on this Mac.
+            contestant.worktree_identity =
+                WorktreeIdentity::capture(Path::new(&contestant.worktree_path));
+        }
+        FanOutStore::append_run(&self.paths, run.clone()).unwrap();
+        self.fan_out_runs = vec![run];
+    }
+
+    /// The worktree that was kept of a run on disk.
+    pub(super) fn kept_of_run(&self, id: &str) -> Option<String> {
+        FanOutStore::load(&self.paths).find(id)?.kept_worktree_path.clone()
     }
 }
 
@@ -2262,6 +2724,79 @@ mod tests {
         // Persisted on disk in fan-out-runs.json.
         let reloaded = FanOutStore::load(&tempest_core::config::Paths::new(&scratch.config));
         assert_eq!(reloaded.runs.len(), 1);
+    }
+
+    /// herdr-core starts the first contestant's agent, but its answer makes no
+    /// sense, and the second worktree cannot be made. The dialog tells of both.
+    #[gpui_kit::test]
+    fn a_fan_out_that_ends_early_tells_of_an_agent_that_may_be_running(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc, labels};
+        use tempest_term::hosted::SessionHost;
+
+        let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let state = tempfile::Builder::new().prefix("fo").tempdir_in("/tmp").unwrap();
+        let session = format!("fan-out-unsure-{}", std::process::id());
+        let hosted = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        let spoiling = hosted.spoiling_launch_answers(Spoilt::Unreadable);
+        let client = HcClient::connect_socket(&spoiling).unwrap();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let agent = scratch.config.join("stand-in-agent");
+        std::fs::write(&agent, "#!/bin/sh\nsleep 600\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = agent.to_string_lossy().into_owned();
+        let worktrees_root = scratch.config.join("wt-root");
+        let slug = tempest_core::worktree::repo_slug(&scratch.worktree);
+        std::fs::create_dir_all(worktrees_root.join(slug).join("cut-codex/taken")).unwrap();
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            cfg.claude_path = Some(agent.clone());
+            cfg.codex_path = Some(agent);
+            mgr.save_config(cfg).unwrap();
+        }
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host = Some(SessionHost::from_client(client)));
+            app.run_command("fan-out.start", window, cx);
+            let Some(DialogState {
+                dialog: Dialog::FanOut { prompt, name, contestants, .. }, ..
+            }) = &app.dialog
+            else {
+                panic!("expected Dialog::FanOut");
+            };
+            assert_eq!(contestants[0].agent, AgentKind::Claude);
+            assert_eq!(contestants[1].agent, AgentKind::Codex);
+            prompt.update(cx, |p, cx| p.set_value("go", window, cx));
+            name.update(cx, |n, cx| n.set_value("cut", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        let mut error = String::new();
+        eventually(cx, "the dialog says why the run ended", |cx| {
+            error = view.read_with(cx, |app, _| {
+                app.dialog.as_ref().and_then(|state| state.error.clone()).unwrap_or_default()
+            });
+            !error.is_empty()
+        });
+
+        let told = error.split_once("\ncut-claude: ");
+        let (why, unsure) = told.unwrap_or_else(|| panic!("no word of the first: {error}"));
+        assert!(why.contains("cut-codex"), "{error}");
+        let running = hosted.connect().unwrap().list(&Default::default()).unwrap();
+        assert_eq!(running.len(), 1);
+        let id = &running[0].labels[labels::TERMINAL];
+        assert!(unsure.contains(&format!("look for {id} ")), "{error}");
+        // The run has it too.
+        view.read_with(cx, |app, cx| {
+            let run = &app.core.read(cx).fan_out_runs[0];
+            assert_eq!(run.contestants.len(), 1);
+            assert_eq!(run.contestants[0].launch_error.as_deref(), Some(unsure));
+        });
     }
 
     #[gpui_kit::test]
@@ -2512,7 +3047,7 @@ mod tests {
         });
 
         view.read_with(cx, |app, _| {
-            let notice = app.notice.clone().unwrap_or_default();
+            let notice = app.notice.clone_text().unwrap_or_default();
             assert!(notice.contains("busy"), "busy contestant must be reported: {notice}");
         });
 
@@ -2541,6 +3076,213 @@ mod tests {
         assert!(!Path::new(&dirty_wt).exists(), "confirmed worktree removed");
         assert!(Path::new(&winner).exists(), "kept contestant preserved");
         assert!(Path::new(&busy_wt).exists(), "busy contestant never deleted");
+    }
+
+    /// Confirming either agrees to lose stashes too, so both have to name them.
+    #[test]
+    fn the_warning_names_stashes_also_where_it_could_not_be_told_if_there_are_any() {
+        for submodules in [Some(true), None] {
+            for has_uncommitted in [Some(false), Some(true), None] {
+                let said = super::keep_dirty_warning(has_uncommitted, submodules).unwrap();
+                assert!(said.contains("commits or stashes"), "{said}");
+                let of_changes = said.contains("uncommitted changes");
+                assert_eq!(of_changes, has_uncommitted != Some(false), "{said}");
+            }
+        }
+        assert_eq!(super::keep_dirty_warning(Some(false), Some(false)), None);
+    }
+
+    #[test]
+    fn the_question_about_losers_on_hosts_names_what_each_may_lose() {
+        let loser = |name: &str, has_uncommitted, submodules| super::HostLoser {
+            path: format!("ssh://box/{name}"),
+            name: name.to_owned(),
+            machine: "box".to_owned(),
+            repo: "/app".to_owned(),
+            there: format!("/{name}"),
+            branch: name.to_owned(),
+            has_uncommitted,
+            submodules,
+        };
+        let clean = loser("clean", Some(false), Some(false));
+        let said = super::host_losers_question("best", std::slice::from_ref(&clean));
+        assert_eq!(
+            said,
+            "Kept best. These contestants' worktrees are removed from their hosts: clean on box."
+        );
+        let losers = [
+            clean,
+            loser("changed", Some(true), Some(false)),
+            loser("stashed", Some(true), Some(true)),
+            loser("ignored", Some(false), Some(true)),
+            loser("unsure", None, None),
+        ];
+        let said = super::host_losers_question("best", &losers);
+        assert!(said.contains(" changed, stashed, unsure may have uncommitted changes"), "{said}");
+        let commits =
+            " Submodules or other repositories in stashed, ignored, unsure may have commits";
+        assert!(said.contains(commits), "{said}");
+    }
+
+    #[gpui_kit::test]
+    fn keep_this_one_tells_of_a_submodules_stash_before_it_is_confirmed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root").to_string_lossy().into_owned();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let mut manager = core.manager.as_ref().unwrap().lock();
+                let mut config = manager.config().clone();
+                config.worktree_root = worktrees_root.clone();
+                manager.save_config(config).unwrap();
+                drop(manager);
+                core.config.worktree_root = worktrees_root;
+            });
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("fan-out.start", window, cx);
+            app.fan_out_add_contestant(window, cx);
+            app.fan_out_add_contestant(window, cx);
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
+                &app.dialog
+            {
+                prompt.update(cx, |p, cx| p.set_value("Submodules", window, cx));
+                name.update(cx, |n, cx| n.set_value("submodules", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the run is made", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).fan_out_runs.first().is_some_and(|r| r.contestants.len() == 4)
+            })
+        });
+        let (run_id, paths) = view.read_with(cx, |app, cx| {
+            let run = &app.core.read(cx).fan_out_runs[0];
+            let paths = run.contestants.iter().map(|it| it.worktree_path.clone());
+            (run.id.clone(), paths.collect::<Vec<_>>())
+        });
+
+        // Two that have uncommitted changes, among them a submodule.
+        let sh = |dir: &Path, script: &str| {
+            let script = format!(
+                "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+                 GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@e.test GIT_COMMITTER_NAME=T \
+                 GIT_COMMITTER_EMAIL=t@e.test\n{script}"
+            );
+            let mut shell = std::process::Command::new("sh");
+            let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        sh(
+            &scratch.config,
+            "git init -q library; cd library; echo a > a; git add a; git commit -q -m a",
+        );
+        let library = scratch.config.join("library").to_string_lossy().into_owned();
+        let add = "git -c protocol.file.allow=always submodule --quiet add";
+        let stash = "cd lib; echo stashed > a; git stash -q";
+        for path in &paths[1..3] {
+            sh(Path::new(path), &format!("{add} '{library}' lib"));
+        }
+        let (told, later) = (Path::new(&paths[1]), Path::new(&paths[2]));
+        sh(told, stash);
+        // And one that has none, but a stash in a folder that is ignored.
+        let ignored = Path::new(&paths[3]);
+        sh(
+            ignored,
+            &format!(
+                "git clone -q '{library}' in/lib; echo in/ > .gitignore; git add .gitignore
+                 git commit -q -m ignore; cd in; {stash}"
+            ),
+        );
+
+        let asked_about = |path: &Path, cx: &mut gpui_kit::VisualTestContext| {
+            let mut said = None;
+            eventually(cx, "the dialog asks", |cx| {
+                said = view.read_with(cx, |app, _| match &app.dialog {
+                    Some(DialogState {
+                        busy: false,
+                        dialog:
+                            Dialog::Archive {
+                                worktree,
+                                branch: ArchiveBranchState::Ready(_),
+                                dirty_warning,
+                                dirty_confirmed: false,
+                                ..
+                            },
+                        ..
+                    }) if Path::new(&worktree.path) == path => dirty_warning.clone(),
+                    _ => None,
+                });
+                said.is_some()
+            });
+            said.unwrap()
+        };
+        let confirm = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| {
+                if let Some(DialogState {
+                    dialog: Dialog::Archive { dirty_confirmed, .. }, ..
+                }) = &mut app.dialog
+                {
+                    *dirty_confirmed = true;
+                }
+                app.submit_dialog(window, cx);
+            });
+        };
+
+        // It says so at once, and is confirmed with the changes.
+        view.update_in(cx, |app, window, cx| {
+            app.keep_contestant(run_id.clone(), paths[0].clone(), window, cx);
+        });
+        let said = asked_about(told, cx);
+        assert!(said.contains("uncommitted changes"), "{said}");
+        assert!(said.contains("A submodule or other repository in it has commits"), "{said}");
+        confirm(cx);
+        // The next one has none, and nothing is said of any.
+        let said = asked_about(later, cx);
+        assert!(said.contains("uncommitted changes") && !said.contains("submodule"), "{said}");
+        assert!(!told.exists());
+
+        // Until one turns up, which was not confirmed.
+        sh(later, stash);
+        confirm(cx);
+        eventually(cx, "the dialog asks about the stash", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Archive { dirty_warning: Some(said), .. },
+                        ..
+                    }) if said.contains("a submodule or other repository in it has")
+                )
+            })
+        });
+        assert!(later.join("lib/.git").exists());
+        confirm(cx);
+
+        // Git would delete it without a word. Confirming it is not confirming that
+        // changes are lost.
+        let said = asked_about(ignored, cx);
+        assert!(!later.exists());
+        assert!(!said.contains("uncommitted") && said.contains("commits or stashes"), "{said}");
+        std::fs::write(ignored.join("draft.txt"), "draft").unwrap();
+        confirm(cx);
+        eventually(cx, "the dialog asks about the draft", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Archive { dirty_warning: Some(said), .. },
+                        ..
+                    }) if said.contains("Uncommitted changes appeared")
+                )
+            })
+        });
+        assert!(ignored.join("in/lib/.git").exists());
+        std::fs::remove_file(ignored.join("draft.txt")).unwrap();
+        confirm(cx);
+        eventually(cx, "it is deleted", |cx| view.read_with(cx, |app, _| app.dialog.is_none()));
+        assert!(!ignored.exists() && Path::new(&paths[0]).exists());
     }
 
     #[gpui_kit::test]
@@ -2573,7 +3315,20 @@ mod tests {
                 assert!(!core.is_worktree_agent_busy("/home/me/tempest/worktrees/app/a"));
             });
         });
-        assert!(super::WinnerIdentity::Host.matches(Path::new(there)));
+        let kept = super::KeepContext {
+            run_id: "r".into(),
+            winner_path: there.into(),
+            winner_name: "a".into(),
+            winner_identity: super::WinnerIdentity::Host {
+                machine: "box".into(),
+                repo: "/app".into(),
+                branch: "a".into(),
+                there: "/home/me/tempest/worktrees/app/a".into(),
+            },
+            generation: 0,
+            run_generation: 0,
+        };
+        assert!(kept.check_winner(None).unwrap_err().contains("could not be checked"));
     }
 
     #[gpui_kit::test]
@@ -2585,7 +3340,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("fan-out.start", window, cx));
         view.read_with(cx, |app, _| {
             assert!(app.dialog.is_none(), "dialog must not open on an SSH host folder");
-            let notice = app.notice.clone().unwrap_or_default();
+            let notice = app.notice.clone_text().unwrap_or_default();
             assert!(!notice.is_empty(), "a clear notice must be shown");
         });
     }
@@ -2672,7 +3427,7 @@ mod tests {
         //    with `dirty_warning: None` and empty `keep_queue` (the exact 2-agent clean case).
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| core.hosted.clear());
-            app.notice = None;
+            app.notice.clear();
             app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
         });
         eventually(cx, "clean delete dialog opened", |cx| {
@@ -2976,7 +3731,7 @@ mod tests {
         // Archive sibling and immediately create a brand-new unrelated worktree at the same path!
         {
             let mut mgr = manager.lock();
-            mgr.archive_worktree_deleting_branch(&sibling_id, None).unwrap();
+            mgr.archive_worktree(&sibling_id, false).unwrap();
             let replacement = mgr
                 .create_worktree(&repo_id, &sibling_name, Some("unrelated-work"), false)
                 .unwrap();
@@ -3338,6 +4093,63 @@ mod tests {
         assert!(ran_file.is_file(), "Phase 1 archive script ran before quiescence gate");
         assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted with new dirty editor");
         assert!(editor.read_with(cx, |ed, _| ed.is_dirty()), "dirty editor must remain intact");
+
+        // Case C: the script itself makes a worktree inside, and writes a file.
+        // The first stops it, and deleting the second is asked about. Trying again
+        // goes on from there each time: the script is not run again.
+        drop(editor);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.editors.remove(&tab_id));
+        });
+        let _ = std::fs::remove_file(&ran_file);
+        std::fs::write(scratch.repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+        let script = format!(
+            "git worktree add -q --detach .claude/child; echo hello > handoff.txt; echo ran >> '{}'",
+            ran_file.display()
+        );
+        super::super::test_support::set_archive_script(&scratch, &script, &view, cx);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree inside stops it", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy
+                        && s.error.as_deref().is_some_and(|e| {
+                            e.contains("it holds other worktrees (\".claude/child\")")
+                        })
+                })
+            })
+        });
+        let child = Path::new(&sibling).join(".claude/child");
+        assert!(child.exists());
+        super::super::test_support::git(
+            &scratch.repo,
+            &["worktree", "remove", "--force", &child.to_string_lossy()],
+        );
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "changes from the script are asked about", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Archive { dirty_warning: Some(warning), .. },
+                        ..
+                    }) if warning.contains("archive script may have written them")
+                )
+            })
+        });
+        assert!(Path::new(&sibling).join("handoff.txt").exists());
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::Archive { dirty_confirmed, .. }, .. }) =
+                &mut app.dialog
+            else {
+                panic!("the dialog is open");
+            };
+            *dirty_confirmed = true;
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the sibling is deleted", |_| !Path::new(&sibling).exists());
+        assert_eq!(std::fs::read_to_string(&ran_file).unwrap().lines().count(), 1);
     }
 
     #[gpui_kit::test]
@@ -3386,6 +4198,7 @@ mod tests {
             kept_worktree_path: None,
             contestants: vec![
                 FanOutContestant {
+                    host_repo: None,
                     id: "la".into(),
                     agent: AgentKind::Claude,
                     model: None,
@@ -3401,6 +4214,7 @@ mod tests {
                     worktree_include: None,
                 },
                 FanOutContestant {
+                    host_repo: None,
                     id: "lb".into(),
                     agent: AgentKind::Codex,
                     model: None,
@@ -3618,7 +4432,7 @@ mod tests {
         became_busy.store(false, Ordering::SeqCst);
         {
             let mut mgr = manager.lock();
-            mgr.archive_worktree_deleting_branch(&winner_id, None).unwrap();
+            mgr.archive_worktree(&winner_id, false).unwrap();
         }
         assert!(!Path::new(&winner).exists());
         view.update_in(cx, |app, window, cx| {
@@ -4510,7 +5324,7 @@ mod tests {
             c.worktrees.values().flatten().find(|w| w.path == wt1).cloned().unwrap()
         });
         core.update(cx, |c, cx| {
-            c.archive_worktree_now(wt1_obj, None, None, cx);
+            c.archive_worktree_now(wt1_obj, None, tempest_core::worktree::UnsavedWork::Keep, cx);
         });
         eventually(cx, "wt1 archived and win3 unassigned", |cx| {
             !Path::new(&wt1).exists()
@@ -4806,5 +5620,601 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("fan-out-include-missing-0").is_none());
         assert!(cx.debug_bounds("fan-out-include-missing-1").is_some());
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use serde_json::json;
+    use tempest_core::pane::PaneTab;
+    use tempest_core::types::{PaneTabKind, ScriptOutputBehavior};
+    use tempest_hc::{HcClient, HcEvent, RunParams};
+    use tempest_term::hosted::SessionHost;
+
+    use super::super::AppView;
+    use super::super::test_support::{
+        Scratch, add_second_worktree, app_on_repo, eventually, git, set_archive_script,
+    };
+    use super::*;
+    use crate::host_fs::test_support::ScratchHost;
+    use crate::palette::ScriptChoice;
+
+    /// Reports a status as an agent's hooks do, then waits.
+    fn agent_that_is(state: &str) -> Vec<String> {
+        let script = format!("printf '\\033]7501;state={state}:app=claude\\033\\\\'; sleep 600");
+        ["/bin/sh", "-c", &script].map(str::to_owned).to_vec()
+    }
+
+    /// Start a terminal of Tempest's in a worktree, and return its address.
+    fn terminal(
+        client: &HcClient,
+        id: &str,
+        kind: &str,
+        worktree: &str,
+        argv: Vec<String>,
+    ) -> String {
+        let label = format!("The {id}");
+        let labels = [
+            (labels::OWNER, "1"),
+            (labels::TERMINAL, id),
+            (labels::KIND, kind),
+            (labels::WORKTREE, worktree),
+            (labels::LABEL, &label),
+        ];
+        let labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let started = client.run(RunParams {
+            argv,
+            cwd: Some(worktree.to_owned()),
+            labels: labels.into(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        });
+        started.unwrap().address
+    }
+
+    /// The app connected to a scratch herdr-core.
+    fn connect(host: &ScratchHost, view: &Entity<AppView>, cx: &mut VisualTestContext) {
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+            });
+        });
+    }
+
+    /// Tell the app what herdr-core has, as its first listing does.
+    fn list(host: &ScratchHost, view: &Entity<AppView>, cx: &mut VisualTestContext) {
+        let terminals = host.client.list(&BTreeMap::new()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_snapshot(terminals, cx));
+        });
+    }
+
+    /// Ask as `archive_worktree` does: the label, and the event it raises.
+    fn ask(
+        host: &ScratchHost,
+        address: &str,
+        request: ArchiveRequest,
+        view: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+    ) {
+        let label = BTreeMap::from([(labels::ARCHIVE.to_owned(), to_label(&request))]);
+        host.client.label(address, &label).unwrap();
+        raise(address, request, view, cx);
+    }
+
+    fn raise(
+        address: &str,
+        request: ArchiveRequest,
+        view: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+    ) {
+        let event = HcEvent {
+            seq: 1,
+            kind: "labels".to_owned(),
+            terminal: Some(address.to_owned()),
+            data: json!({ "labels": { labels::ARCHIVE: to_label(&request) } }),
+        };
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_event(event, cx));
+        });
+    }
+
+    /// Read the answer as `archive_worktree` does, which takes it off then.
+    fn answer(
+        host: &ScratchHost,
+        address: &str,
+        request: ArchiveRequest,
+        cx: &mut VisualTestContext,
+    ) -> ArchiveVerdict {
+        let verdict = unread_answer(host, address, request, cx);
+        take_off_answer(host, address);
+        verdict
+    }
+
+    fn take_off_answer(host: &ScratchHost, address: &str) {
+        let none = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), String::new())]);
+        host.client.label(address, &none).unwrap();
+    }
+
+    /// The answer, left on the terminal: whoever asked never got to read it.
+    fn unread_answer(
+        host: &ScratchHost,
+        address: &str,
+        request: ArchiveRequest,
+        cx: &mut VisualTestContext,
+    ) -> ArchiveVerdict {
+        let mut found = None;
+        eventually(cx, "the app answers", |_| {
+            let labels = host.client.get(address).unwrap().labels;
+            let answer = labels.get(labels::ARCHIVE_ANSWER);
+            found = answer
+                .and_then(|label| from_label::<ArchiveAnswer>(label))
+                .filter(|answer| answer.id == request.id);
+            found.is_some()
+        });
+        found.unwrap().verdict
+    }
+
+    fn listed(view: &Entity<AppView>, path: &str, cx: &mut VisualTestContext) -> bool {
+        view.read_with(cx, |app, cx| {
+            app.core.read(cx).worktrees.values().flatten().any(|worktree| worktree.path == path)
+        })
+    }
+
+    fn live(host: &ScratchHost, address: &str) -> bool {
+        host.client.get(address).is_ok_and(|terminal| terminal.is_live())
+    }
+
+    fn branch_exists(scratch: &Scratch, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+            .current_dir(&scratch.repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_archives_its_worktree_once_what_is_in_the_way_is_confirmed(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start("archive-asked") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "done-with", &view, cx);
+        connect(&host, &view, cx);
+        let client = &host.client;
+        // The one that asks is working itself, as it is while it asks.
+        let asking = terminal(client, "asking", "claude", &worktree, agent_that_is("working"));
+        let other = terminal(client, "other", "codex", &worktree, agent_that_is("working"));
+        let idle = terminal(client, "idle", "claude", &worktree, agent_that_is("idle"));
+        let sleep = ["/bin/sleep", "600"].map(str::to_owned).to_vec();
+        let shell = terminal(client, "shell", "shell", &worktree, sleep);
+        // Busy, but in another worktree.
+        let elsewhere =
+            terminal(client, "elsewhere", "claude", &scratch.worktree, agent_that_is("working"));
+        eventually(cx, "each agent has said what it is doing", |_| {
+            [&asking, &other, &idle, &elsewhere]
+                .iter()
+                .all(|address| client.get(address).unwrap().status.is_some())
+                && client.get(&shell).unwrap().foreground.is_some_and(|it| it.name == "sleep")
+        });
+        list(&host, &view, cx);
+        std::fs::write(Path::new(&worktree).join("notes.txt"), "not committed\n").unwrap();
+
+        // Both are said at once, and nothing has happened: it had not been
+        // told of either, so confirming them counted for nothing.
+        let first = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &asking, first, &view, cx);
+        let ArchiveVerdict::Unconfirmed { busy_tabs, uncommitted_changes, .. } =
+            answer(&host, &asking, first, cx)
+        else {
+            panic!("two tabs are busy");
+        };
+        assert!(uncommitted_changes);
+        assert_eq!(
+            busy_tabs,
+            [
+                BusyTab::new("The other", Some("other".to_owned()), "working"),
+                BusyTab::new("The shell", None, "running sleep"),
+            ]
+        );
+        assert!(Path::new(&worktree).exists() && live(&host, &asking) && live(&host, &other));
+
+        // Confirming the busy tabs does not give away the changes.
+        let second = ArchiveRequest::new(true, false, now_ms());
+        ask(&host, &asking, second, &view, cx);
+        assert_eq!(
+            answer(&host, &asking, second, cx),
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: Vec::new(),
+                more_busy_tabs: 0,
+                uncommitted_changes: true,
+                changes_unknown: None,
+                submodule_commits: false,
+            }
+        );
+        assert!(Path::new(&worktree).exists());
+
+        // A tab that got busy since is asked about, and no other.
+        let late = terminal(client, "late", "claude", &worktree, agent_that_is("blocked"));
+        eventually(cx, "the late one has said it waits", |_| {
+            client.get(&late).unwrap().status.is_some()
+        });
+        let third = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &asking, third, &view, cx);
+        let waits = "waiting for the user's answer";
+        assert_eq!(
+            answer(&host, &asking, third, cx),
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![BusyTab::new("The late", Some("late".to_owned()), waits)],
+                more_busy_tabs: 0,
+                uncommitted_changes: false,
+                changes_unknown: None,
+                submodule_commits: false,
+            }
+        );
+        assert!(Path::new(&worktree).exists() && live(&host, &late));
+
+        let fourth = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &asking, fourth, &view, cx);
+        eventually(cx, "the worktree is archived", |cx| {
+            !Path::new(&worktree).exists() && !listed(&view, &worktree, cx)
+        });
+        // Its terminals end, though none of them had a tab yet.
+        eventually(cx, "its terminals end", |_| {
+            [&asking, &other, &idle, &shell, &late].iter().all(|address| !live(&host, address))
+        });
+        assert!(live(&host, &elsewhere), "another worktree's go on");
+        assert!(branch_exists(&scratch, "done-with"), "its branch is kept");
+    }
+
+    #[gpui_kit::test]
+    fn what_turns_up_after_an_agent_was_answered_is_kept_and_the_user_told(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start("archive-late") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let kept = add_second_worktree(&scratch, "kept", &view, cx);
+        let agreed = add_second_worktree(&scratch, "agreed", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        connect(&host, &view, cx);
+        let start = |id: &str, folder: &str| {
+            terminal(&host.client, id, "claude", folder, agent_that_is("working"))
+        };
+        let (asking, other) = (start("asking", &kept), start("other", &agreed));
+        list(&host, &view, cx);
+
+        // It was told of no changes, so agreeing to lose them counts for nothing.
+        ask(&host, &asking, ArchiveRequest::new(false, true, now_ms()), &view, cx);
+        let mut notice = String::new();
+        eventually(cx, "the user is told", |cx| {
+            let told = view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text());
+            notice = told.unwrap_or_default();
+            notice.contains("not archived")
+        });
+        assert!(notice.contains("kept was not archived after all"), "{notice}");
+        assert!(notice.contains("it has uncommitted changes"), "{notice}");
+        assert!(notice.contains("Its archive script may have written them"), "{notice}");
+        assert!(Path::new(&kept).join("handoff.txt").exists() && listed(&view, &kept, cx));
+        eventually(cx, "the agent that asked ends", |_| !live(&host, &asking));
+
+        // Where it was told of some and that was confirmed, the script's go as well.
+        std::fs::write(Path::new(&agreed).join("notes.txt"), "not committed\n").unwrap();
+        let first = ArchiveRequest::new(false, false, now_ms());
+        ask(&host, &other, first, &view, cx);
+        let told = answer(&host, &other, first, cx);
+        assert!(matches!(told, ArchiveVerdict::Unconfirmed { uncommitted_changes: true, .. }));
+        ask(&host, &other, ArchiveRequest::new(false, true, now_ms()), &view, cx);
+        eventually(cx, "the worktree is archived", |cx| {
+            !Path::new(&agreed).exists() && !listed(&view, &agreed, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_an_answer_nobody_read_says_cannot_be_confirmed(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-unread") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "unread", &view, cx);
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        list(&host, &view, cx);
+        std::fs::write(Path::new(&worktree).join("notes.txt"), "not committed\n").unwrap();
+        let changes = ArchiveVerdict::Unconfirmed {
+            busy_tabs: Vec::new(),
+            more_busy_tabs: 0,
+            uncommitted_changes: true,
+            changes_unknown: None,
+            submodule_commits: false,
+        };
+        let ask = |sure, cx: &mut VisualTestContext| {
+            let request = ArchiveRequest::new(sure, sure, now_ms());
+            ask(&host, &asking, request, &view, cx);
+            request
+        };
+        let relist = |inner: &str, there, cx: &mut VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.refresh_worktrees(cx)));
+            eventually(cx, "the worktrees are listed again", |cx| {
+                listed(&view, inner, cx) == there
+            });
+        };
+
+        // The one that asked lost herdr-core before it had the answer.
+        let lost = ask(false, cx);
+        assert_eq!(unread_answer(&host, &asking, lost, cx), changes);
+        let again = ask(true, cx);
+        assert_eq!(unread_answer(&host, &asking, again, cx), changes);
+
+        // A refusal takes the place of that one, and is read. It says nothing
+        // of the changes.
+        let inner = Path::new(&worktree).join("inner").to_string_lossy().into_owned();
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "inner", &inner]);
+        relist(&inner, true, cx);
+        let refused = ask(true, cx);
+        let verdict = answer(&host, &asking, refused, cx);
+        assert!(matches!(verdict, ArchiveVerdict::Refused { .. }), "{verdict:?}");
+        git(&scratch.repo, &["worktree", "remove", &inner]);
+        relist(&inner, false, cx);
+        let told = ask(true, cx);
+        assert_eq!(answer(&host, &asking, told, cx), changes);
+        assert!(Path::new(&worktree).join("notes.txt").exists() && live(&host, &asking));
+
+        // That one was read.
+        ask(true, cx);
+        eventually(cx, "the worktree is archived", |_| !Path::new(&worktree).exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_running_script_and_an_unsaved_editor_are_busy_tabs(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-tabs") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "tabs", &view, cx);
+        view.update_in(cx, |app, window, cx| app.select_worktree(&worktree, window, cx));
+        cx.run_until_parked();
+        let script = |name: &str, script: &str| ScriptChoice {
+            source: "Custom",
+            name: name.to_owned(),
+            script: Some(script.to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
+        };
+        let running = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).running_scripts(&worktree, cx))
+        };
+        for choice in [script("Server", "sleep 600"), script("Build", "true")] {
+            view.update_in(cx, |app, window, cx| {
+                app.run_script(worktree.clone(), choice, window, cx)
+            });
+        }
+        eventually(cx, "one script has ended and the other runs", |cx| {
+            let started = view.read_with(cx, |app, cx| {
+                app.core.read(cx).run_terminals().filter(|(path, _, _)| *path == worktree).count()
+            });
+            started == 2 && running(cx).iter().map(|(_, name)| name).eq(["Server"])
+        });
+
+        let file = Path::new(&worktree).join("notes.txt").to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.open_file(&file, None, None, window, cx);
+        });
+        let mut editor = None;
+        eventually(cx, "the file is open", |cx| {
+            editor = view.read_with(cx, |app, cx| {
+                let editors = &app.core.read(cx).editors;
+                editors.values().find(|editor| !editor.read(cx).text(cx).is_empty()).cloned()
+            });
+            editor.is_some()
+        });
+        editor.unwrap().update_in(cx, |editor, window, cx| {
+            editor.set_text_for_test("typed and not saved\n", window, cx);
+        });
+
+        // An agent's tab goes by the name the user sees.
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        let helper = terminal(&host.client, "helper", "pi", &worktree, agent_that_is("blocked"));
+        eventually(cx, "the helper has said it waits", |_| {
+            host.client.get(&helper).unwrap().status.is_some()
+        });
+        list(&host, &view, cx);
+        view.update_in(cx, |app, window, cx| {
+            let pane = app.current_pane(cx).unwrap().id.clone();
+            let mut tab = PaneTab::new(PaneTabKind::Pi, "Reviewer");
+            tab.terminal_id = Some("helper".to_owned());
+            app.add_tab(&pane, tab, window, cx);
+        });
+
+        let request = ArchiveRequest::new(false, true, now_ms());
+        ask(&host, &asking, request, &view, cx);
+        let ArchiveVerdict::Unconfirmed { busy_tabs, uncommitted_changes, .. } =
+            answer(&host, &asking, request, cx)
+        else {
+            panic!("three tabs are busy");
+        };
+        assert!(!uncommitted_changes);
+        assert_eq!(
+            busy_tabs,
+            [
+                BusyTab::new(
+                    "Reviewer",
+                    Some("helper".to_owned()),
+                    "waiting for the user's answer"
+                ),
+                BusyTab::new("Server", None, "running a script"),
+                BusyTab::new("notes.txt", None, "holding unsaved changes"),
+            ]
+        );
+        assert!(Path::new(&worktree).exists());
+
+        // Told of all three, it can confirm all three.
+        let confirmed = ArchiveRequest::new(true, false, now_ms());
+        ask(&host, &asking, confirmed, &view, cx);
+        eventually(cx, "the worktree is archived", |_| !Path::new(&worktree).exists());
+    }
+
+    #[gpui_kit::test]
+    fn what_cannot_be_archived_or_is_no_longer_asked_for_stays(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-refused") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "outer", &view, cx);
+        connect(&host, &view, cx);
+        let start = |id: &str, folder: &str| {
+            terminal(&host.client, id, "claude", folder, agent_that_is("working"))
+        };
+        let (own, outer) = (start("own", &scratch.worktree), start("outer", &worktree));
+        list(&host, &view, cx);
+        let confirmed = ArchiveRequest::new(true, true, now_ms());
+        let why = |verdict| match verdict {
+            ArchiveVerdict::Refused { reason } => reason,
+            other => panic!("refused, not {other:?}"),
+        };
+
+        ask(&host, &own, confirmed, &view, cx);
+        let reason = why(answer(&host, &own, confirmed, cx));
+        assert!(reason.contains("repository's own folder"), "{reason}");
+
+        // Whether anything would be lost cannot be told, which it is told of
+        // before it can agree to that.
+        let broken = add_second_worktree(&scratch, "broken", &view, cx);
+        let in_broken = start("in-broken", &broken);
+        list(&host, &view, cx);
+        std::fs::write(Path::new(&broken).join(".git"), "not a git file\n").unwrap();
+        let first = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &in_broken, first, &view, cx);
+        let verdict = answer(&host, &in_broken, first, cx);
+        let ArchiveVerdict::Unconfirmed { uncommitted_changes: true, changes_unknown, .. } =
+            verdict
+        else {
+            panic!("there may be changes, not {verdict:?}");
+        };
+        assert!(changes_unknown.is_some());
+        assert!(Path::new(&broken).exists() && live(&host, &in_broken));
+
+        // Too old: left in the label from before the app was opened.
+        let old = ArchiveRequest::new(true, true, now_ms() - 60_000);
+        ask(&host, &outer, old, &view, cx);
+        // Taken back before the app got to it.
+        let withdrawn = ArchiveRequest::new(true, true, now_ms());
+        raise(&outer, withdrawn, &view, cx);
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(Path::new(&worktree).exists() && live(&host, &outer));
+        assert!(!host.client.get(&outer).unwrap().labels.contains_key(labels::ARCHIVE_ANSWER));
+
+        // Removing its folder would remove the worktree inside it.
+        let inner = Path::new(&worktree).join("inner").to_string_lossy().into_owned();
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "inner", &inner]);
+        view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.refresh_worktrees(cx)));
+        eventually(cx, "the inner worktree is listed", |cx| listed(&view, &inner, cx));
+        let nested = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &outer, nested, &view, cx);
+        let reason = why(answer(&host, &outer, nested, cx));
+        assert!(reason.contains("holds other worktrees (inner)"), "{reason}");
+        assert!(Path::new(&inner).exists());
+    }
+    #[gpui_kit::test]
+    fn only_the_archived_worktrees_own_terminals_end(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-own") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "reused", &view, cx);
+        let unopened = add_second_worktree(&scratch, "unopened", &view, cx);
+        connect(&host, &view, cx);
+        let start = |id: &str, folder: &str| {
+            terminal(&host.client, id, "claude", folder, agent_that_is("working"))
+        };
+        // Two with one id, of which the app keeps the later.
+        let twin = start("twin", &scratch.worktree);
+        let own_twin = start("twin", &worktree);
+        // These were started when their worktrees had the path this one has
+        // now: a rename leaves the label as it was, and moves the tab.
+        let moved = start("moved", &worktree);
+        let moved_unopened = start("moved-unopened", &worktree);
+        let asking = start("asking", &worktree);
+        // A tab in a host's folder has the id of a terminal here.
+        let far = start("far", &worktree);
+        view.update_in(cx, |app, window, cx| {
+            let tab = |id: &str| PaneTab {
+                terminal_id: Some(id.to_owned()),
+                ..PaneTab::new(PaneTabKind::Claude, "Moved")
+            };
+            let far = PaneNode::Leaf(Pane::new(Some(tab("far"))));
+            app.core.update(cx, |core, _| {
+                let session = core.session.as_mut().unwrap();
+                session.save_pane_state("ssh://box/home/me/app", far.to_state());
+            });
+            for (path, id) in [(&unopened, "moved-unopened"), (&scratch.worktree, "moved")] {
+                app.select_worktree(path, window, cx);
+                let pane = app.current_pane(cx).unwrap().id.clone();
+                app.add_tab(&pane, tab(id), window, cx);
+            }
+            app.core.update(cx, |core, cx| {
+                core.save_tree(&unopened, cx);
+                core.trees.remove(&unopened);
+            });
+        });
+
+        // Asked for while the app was not listening: the list tells it.
+        let request = ArchiveRequest::new(false, false, now_ms());
+        let label = |request| BTreeMap::from([(labels::ARCHIVE.to_owned(), to_label(&request))]);
+        host.client.label(&asking, &label(request)).unwrap();
+        list(&host, &view, cx);
+        let ArchiveVerdict::Unconfirmed { busy_tabs, .. } = answer(&host, &asking, request, cx)
+        else {
+            panic!("two tabs are busy");
+        };
+        let busy: Vec<_> = busy_tabs.iter().filter_map(|tab| tab.agent_id.as_deref()).collect();
+        assert_eq!(busy, ["far", "twin"]);
+
+        // Started again, the app knows nothing of having answered. What it
+        // said stands, though nothing is in the way of this request now.
+        let answered = ArchiveRequest::new(true, true, now_ms());
+        let said = ArchiveAnswer {
+            id: answered.id,
+            verdict: ArchiveVerdict::Refused { reason: "not now.".to_owned() },
+        };
+        let mut both = label(answered);
+        both.insert(labels::ARCHIVE_ANSWER.to_owned(), to_label(&said));
+        host.client.label(&asking, &both).unwrap();
+        list(&host, &view, cx);
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(Path::new(&worktree).exists() && live(&host, &asking));
+        take_off_answer(&host, &asking);
+
+        let request = ArchiveRequest::new(true, false, now_ms());
+        ask(&host, &asking, request, &view, cx);
+        eventually(cx, "the worktree is archived and its terminals end", |_| {
+            !Path::new(&worktree).exists()
+                && [&asking, &own_twin, &far].iter().all(|address| !live(&host, address))
+        });
+        for other in [&twin, &moved, &moved_unopened] {
+            assert!(live(&host, other), "another worktree's goes on");
+        }
     }
 }

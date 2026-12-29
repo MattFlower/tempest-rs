@@ -11,11 +11,75 @@ use super::{
 };
 use crate::types::{AgentKind, ScriptOutputBehavior, ScriptRunMode};
 
-/// Which Linear tickets automatic pickup considers for a repository.
+/// A tracker Tempest can take a repository's tickets from. ptrack is
+/// self-hosted and answers Linear's GraphQL API, so the two share the shape of
+/// their settings and most of their code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueTracker {
+    #[default]
+    Linear,
+    Ptrack,
+}
+
+impl IssueTracker {
+    pub const ALL: [Self; 2] = [Self::Linear, Self::Ptrack];
+
+    /// What it is called, to people.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Ptrack => "ptrack",
+        }
+    }
+
+    /// Its key on disk, and the prefix that names it in `ptrack:TEM-9`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Ptrack => "ptrack",
+        }
+    }
+}
+
+impl std::fmt::Display for IssueTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Something kept for each tracker, by tracker: `kept[tracker]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PerTracker<T> {
+    pub linear: T,
+    pub ptrack: T,
+}
+
+impl<T> std::ops::Index<IssueTracker> for PerTracker<T> {
+    type Output = T;
+
+    fn index(&self, tracker: IssueTracker) -> &T {
+        match tracker {
+            IssueTracker::Linear => &self.linear,
+            IssueTracker::Ptrack => &self.ptrack,
+        }
+    }
+}
+
+impl<T> std::ops::IndexMut<IssueTracker> for PerTracker<T> {
+    fn index_mut(&mut self, tracker: IssueTracker) -> &mut T {
+        match tracker {
+            IssueTracker::Linear => &mut self.linear,
+            IssueTracker::Ptrack => &mut self.ptrack,
+        }
+    }
+}
+
+/// Which tickets automatic pickup considers for a repository.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LinearTicketScope {
-    /// Any ticket matching the repository's Linear filters.
+    /// Any ticket matching the repository's filters.
     #[default]
     Any,
     /// Unassigned tickets or tickets assigned to the signed-in person.
@@ -36,20 +100,21 @@ impl LinearTicketScope {
     }
 }
 
-/// Per-repository Linear workflow status mapping and automatic ticket pickup.
+/// Per-repository workflow status mapping and automatic ticket pickup, for
+/// Linear or for ptrack (a repository keeps one of these for each).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearRepoConfig {
-    /// Continually pick up "Available" Linear tickets up to `max_concurrent`.
+    /// Continually pick up "Available" tickets up to `max_concurrent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_pickup: Option<bool>,
-    /// Maximum number of active Linear ticket worktrees for this repository.
+    /// Maximum number of active ticket worktrees for this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<usize>,
-    /// Linear team key (e.g. `TEM`) to restrict automatic pickup to.
+    /// Team key (e.g. `TEM`) to restrict automatic pickup to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_key: Option<String>,
-    /// Optional Linear label name required for automatic pickup.
+    /// Optional label name required for automatic pickup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Whose tickets automatic pickup considers.
@@ -92,7 +157,7 @@ impl LinearRepoConfig {
         self.auto_pickup == Some(true)
     }
 
-    /// Whether automatic Linear ticket pickup has been configured for this
+    /// Whether automatic ticket pickup has been configured for this
     /// repository: currently enabled, explicitly disabled after setup, or
     /// carrying auto-pickup-only options from an earlier configuration.
     pub fn is_auto_pickup_configured(&self) -> bool {
@@ -208,6 +273,81 @@ impl LinearRepoConfig {
     }
 }
 
+/// Which SSH hosts Tempest may choose by itself for a repository's work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomaticHostsMode {
+    /// Every host that takes new worktrees.
+    #[default]
+    Any,
+    /// Only those of them that are named.
+    Selected,
+    /// None: the work stays on this Mac.
+    ThisMac,
+}
+
+impl AutomaticHostsMode {
+    pub const ALL: [Self; 3] = [Self::Any, Self::Selected, Self::ThisMac];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any host",
+            Self::Selected => "Only selected hosts",
+            Self::ThisMac => "This Mac only",
+        }
+    }
+}
+
+/// The SSH hosts automatic placement may use for a repository: for tickets
+/// picked up automatically, for worktrees whose place is Automatic, and for the
+/// contestants of fan-out runs. It narrows the hosts that take new worktrees
+/// (`takesWork` in `hosts.json`) and never adds one. A host asked for by name is
+/// used whatever this says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutomaticHosts {
+    pub mode: AutomaticHostsMode,
+    /// The hosts selected, by herdr-core's machine name as in `hosts.json`. One
+    /// can be out of reach, or removed since.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+impl AutomaticHosts {
+    /// Whether automatic placement may use `machine`.
+    pub fn allows(&self, machine: &str) -> bool {
+        match self.mode {
+            AutomaticHostsMode::Any => true,
+            AutomaticHostsMode::Selected => self.is_selected(machine),
+            AutomaticHostsMode::ThisMac => false,
+        }
+    }
+
+    pub fn is_selected(&self, machine: &str) -> bool {
+        self.hosts.iter().any(|host| host == machine)
+    }
+
+    pub fn select(&mut self, machine: &str, selected: bool) {
+        self.hosts.retain(|host| host != machine);
+        if selected {
+            self.hosts.push(machine.to_owned());
+        }
+    }
+
+    /// As it is saved: nothing for any host, and no names that do not count.
+    pub fn normalized(mut self) -> Option<Self> {
+        match self.mode {
+            AutomaticHostsMode::Any => return None,
+            AutomaticHostsMode::Selected => {
+                self.hosts.sort();
+                self.hosts.dedup();
+            }
+            AutomaticHostsMode::ThisMac => self.hosts.clear(),
+        }
+        Some(self)
+    }
+}
+
 /// A value a custom script asks for before it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,9 +428,20 @@ pub struct RepoSettings {
     /// Do not copy `.worktreeinclude` files into new worktrees of this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_worktree_include: Option<bool>,
+    /// The SSH hosts automatic placement may use for this repository; any when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_hosts: Option<AutomaticHosts>,
+    /// The tracker this repository's tickets are in: the one automatic pickup
+    /// takes them from, and what an ID alone (`TEM-9`) means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_tracker: Option<IssueTracker>,
     /// Linear status transitions and automatic ticket pickup for this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<LinearRepoConfig>,
+    /// The same for ptrack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptrack: Option<LinearRepoConfig>,
     /// Overrides merged over the global formatting settings.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub formatting: Option<FormattingConfig>,
@@ -302,6 +453,62 @@ pub struct RepoSettings {
 }
 
 impl RepoSettings {
+    /// The tracker chosen for this repository. Settings made for Linear before
+    /// there was a choice are one.
+    pub fn chosen_tracker(&self) -> Option<IssueTracker> {
+        self.issue_tracker.or(self.linear.as_ref().map(|_| IssueTracker::Linear))
+    }
+
+    /// The tracker this repository's tickets are in; Linear when none was chosen.
+    pub fn tracker(&self) -> IssueTracker {
+        self.chosen_tracker().unwrap_or_default()
+    }
+
+    /// What is configured for issues in `tracker`. Status moves go by the
+    /// tracker an issue is in, whichever one the repository has chosen.
+    pub fn tracker_config(&self, tracker: IssueTracker) -> Option<&LinearRepoConfig> {
+        match tracker {
+            IssueTracker::Linear => self.linear.as_ref(),
+            IssueTracker::Ptrack => self.ptrack.as_ref(),
+        }
+    }
+
+    pub fn tracker_config_mut(&mut self, tracker: IssueTracker) -> &mut Option<LinearRepoConfig> {
+        match tracker {
+            IssueTracker::Linear => &mut self.linear,
+            IssueTracker::Ptrack => &mut self.ptrack,
+        }
+    }
+
+    /// The settings kept for `tracker`, made if there are none, to change.
+    pub fn edit_tracker_config(&mut self, tracker: IssueTracker) -> &mut LinearRepoConfig {
+        self.tracker_config_mut(tracker).get_or_insert_with(Default::default)
+    }
+
+    /// Choose the tracker this repository's tickets are in. Automatic pickup
+    /// is turned off in the other one, whose settings are otherwise kept.
+    pub fn choose_tracker(&mut self, tracker: IssueTracker) {
+        for other in IssueTracker::ALL.into_iter().filter(|other| *other != tracker) {
+            if let Some(config) = self.tracker_config_mut(other)
+                && config.is_auto_pickup_enabled()
+            {
+                config.auto_pickup = Some(false);
+            }
+        }
+        if self.chosen_tracker() != Some(tracker) {
+            self.issue_tracker = Some(tracker);
+        }
+    }
+
+    /// The chosen tracker with its settings, when automatic pickup is on
+    /// there. A repository picks up from one tracker, never both: the other's
+    /// settings are kept for when it is chosen again.
+    pub fn auto_pickup(&self) -> Option<(IssueTracker, &LinearRepoConfig)> {
+        let tracker = self.tracker();
+        let config = self.tracker_config(tracker)?;
+        config.is_auto_pickup_enabled().then_some((tracker, config))
+    }
+
     /// Take what Manage Scripts edits from `from`: the scripts Run Script
     /// offers and how they run. Everything else stays as it is here.
     pub fn take_scripts_from(&mut self, from: &RepoSettings) {
@@ -320,14 +527,17 @@ impl RepoSettings {
     }
 
     /// Take what Repository Settings edits from `from`: the worktree
-    /// scripts, worktree setup and language servers. Everything else stays
-    /// as it is here.
+    /// scripts, worktree setup, SSH hosts, language servers and issue
+    /// trackers. Everything else stays as it is here.
     pub fn take_general_from(&mut self, from: &RepoSettings) {
         self.prepare_script = from.prepare_script.clone();
         self.archive_script = from.archive_script.clone();
         self.disable_worktree_include = from.disable_worktree_include;
         self.disable_lsp = from.disable_lsp;
+        self.automatic_hosts = from.automatic_hosts.clone();
+        self.issue_tracker = from.issue_tracker;
         self.linear = from.linear.clone();
+        self.ptrack = from.ptrack.clone();
     }
 
     /// Read one repository's entry. An entry that cannot be read as a whole
@@ -471,6 +681,60 @@ mod tests {
     }
 
     #[test]
+    fn automatic_hosts_narrow_where_work_goes_and_keep_the_names_of_lost_hosts() {
+        let names = |hosts: &[&str]| hosts.iter().map(|host| (*host).to_owned()).collect();
+        let hosts = |mode, hosts: &[&str]| AutomaticHosts { mode, hosts: names(hosts) };
+
+        // Any host unless something is said, and nothing is written for it.
+        let unset: RepoSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(unset.automatic_hosts, None);
+        assert!(AutomaticHosts::default().allows("box"));
+        assert_eq!(hosts(AutomaticHostsMode::Any, &["box"]).normalized(), None);
+
+        // Only those selected; none selected is none allowed.
+        let mut selected = hosts(AutomaticHostsMode::Selected, &["vps", "box", "vps"]);
+        assert!(selected.allows("box") && selected.allows("vps"));
+        assert!(!selected.allows("mini") && !selected.allows("Box"));
+        assert!(!hosts(AutomaticHostsMode::Selected, &[]).allows("box"));
+        assert_eq!(
+            selected.clone().normalized(),
+            Some(hosts(AutomaticHostsMode::Selected, &["box", "vps"]))
+        );
+        selected.select("vps", false);
+        selected.select("mini", true);
+        assert_eq!(selected, hosts(AutomaticHostsMode::Selected, &["box", "mini"]));
+
+        // None at all, whatever was selected before.
+        let here = hosts(AutomaticHostsMode::ThisMac, &["box"]);
+        assert!(!here.allows("box"));
+        assert_eq!(here.normalized(), Some(hosts(AutomaticHostsMode::ThisMac, &[])));
+
+        // Names are kept through a save, whether or not such a host is known.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let file = json!({ "/repo": {
+            "prepareScript": "", "archiveScript": "",
+            "automaticHosts": { "mode": "selected", "hosts": ["gone", "box"] },
+        }});
+        std::fs::write(paths.repo_settings_file(), file.to_string()).unwrap();
+        let mut store = RepoSettingsStore::load(&paths);
+        let mut settings = store.get("/repo");
+        assert!(settings.automatic_hosts.as_ref().unwrap().is_selected("gone"));
+        settings.prepare_script = "make".into();
+        store.set("/repo", &settings);
+        store.save(&paths).unwrap();
+        let on_disk = read_json(&paths.repo_settings_file()).unwrap();
+        assert_eq!(on_disk["/repo"]["automaticHosts"], file["/repo"]["automaticHosts"]);
+
+        // Repository Settings edits it; Manage Scripts leaves it alone.
+        let mut target = RepoSettings::default();
+        target.take_scripts_from(&settings);
+        assert_eq!(target.automatic_hosts, None);
+        target.take_general_from(&settings);
+        assert_eq!(target.automatic_hosts, settings.automatic_hosts);
+    }
+
+    #[test]
     fn a_missing_file_is_an_empty_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = RepoSettingsStore::load(&Paths::new(dir.path()));
@@ -580,6 +844,50 @@ mod tests {
         let source = RepoSettings { linear: Some(normalized.clone()), ..Default::default() };
         target.take_general_from(&source);
         assert_eq!(target.linear, Some(normalized));
+    }
+
+    #[test]
+    fn a_repository_picks_up_from_one_tracker_and_keeps_both_settings() {
+        // Written before there was a choice: Linear, and written back as it was.
+        let before = serde_json::json!({ "linear": { "autoPickup": true, "teamKey": "TEM" } });
+        let mut settings: RepoSettings = serde_json::from_value(before).unwrap();
+        assert_eq!(settings.chosen_tracker(), Some(IssueTracker::Linear));
+        let (tracker, config) = settings.auto_pickup().unwrap();
+        assert_eq!((tracker, config.team_key.as_deref()), (IssueTracker::Linear, Some("TEM")));
+        let kept = serde_json::to_value(&settings).unwrap();
+        assert!(kept.get("issueTracker").is_none() && kept.get("ptrack").is_none(), "{kept}");
+
+        settings.choose_tracker(IssueTracker::Linear);
+        assert_eq!(serde_json::to_value(&settings).unwrap(), kept, "chosen already");
+
+        // Choosing ptrack takes nothing over from Linear, and starts nothing.
+        settings.choose_tracker(IssueTracker::Ptrack);
+        assert_eq!(settings.auto_pickup(), None);
+        assert_eq!(settings.tracker_config(IssueTracker::Ptrack), None);
+        let linear = settings.linear.as_ref().unwrap();
+        assert_eq!((linear.auto_pickup, linear.team_key.as_deref()), (Some(false), Some("TEM")));
+
+        // Were pickup on in both on disk, only the chosen one's would count.
+        settings.linear.as_mut().unwrap().auto_pickup = Some(true);
+        *settings.tracker_config_mut(IssueTracker::Ptrack) = Some(LinearRepoConfig {
+            auto_pickup: Some(true),
+            team_key: Some("PT".into()),
+            ..Default::default()
+        });
+        let (tracker, config) = settings.auto_pickup().unwrap();
+        assert_eq!((tracker, config.team_key.as_deref()), (IssueTracker::Ptrack, Some("PT")));
+        let kept = serde_json::to_value(&settings).unwrap();
+        assert_eq!(kept["issueTracker"], "ptrack");
+        assert_eq!(serde_json::from_value::<RepoSettings>(kept).unwrap(), settings);
+        settings.issue_tracker = Some(IssueTracker::Linear);
+        assert_eq!(settings.auto_pickup().unwrap().1.team_key.as_deref(), Some("TEM"));
+
+        let mut target = RepoSettings::default();
+        target.take_general_from(&settings);
+        assert_eq!(target, settings);
+
+        let unset = RepoSettings::default();
+        assert_eq!((unset.chosen_tracker(), unset.tracker()), (None, IssueTracker::Linear));
     }
 
     #[test]

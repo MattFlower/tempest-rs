@@ -438,6 +438,8 @@ mod tests {
                 "Check for Updates…",
                 "---",
                 "Toggle Silence All Notifications",
+                "Toggle PR Auto-Review Globally",
+                "Toggle Automatic Ticket Pickup Globally",
                 "Install herdr-core…",
                 "Settings…",
                 "---",
@@ -701,7 +703,10 @@ mod tests {
         );
 
         // Opening Console Log via AppView::run_command while PR Review is open
-        // leaves PR Review open in the main window.
+        // leaves PR Review open in the main window. Keep `gh` off the network.
+        core.update(cx, |core, _| {
+            core.set_gh_path_for_test("/usr/bin/false");
+        });
         view.update_in(cx, |app, window, cx| {
             app.run_command("pr-dashboard", window, cx);
             app.run_command("console-log", window, cx);

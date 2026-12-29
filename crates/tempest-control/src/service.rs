@@ -17,19 +17,28 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_core::agents::{
-    AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
-    HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
+    AgentCommand, AgentLauncher, CHANGE_REVIEW_ENV, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV,
+    HOST_MACHINE_ENV, HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust,
+    terminal_context_env,
+};
+use tempest_core::archive_request::{
+    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
-use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
+use tempest_core::config::{
+    AppConfig, AutomaticHosts, AutomaticHostsMode, ChangeReviewMode, McpToolConfig, PathResolver,
+    Paths,
+};
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run, reserve_agent_slots,
 };
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
-use tempest_core::placement::{Placed, Placement, Want};
+use tempest_core::issue::one_line;
+use tempest_core::placement::{BusyHere, Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
-use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
+use tempest_core::types::VcsType;
+use tempest_core::worktree::{SourceRepo, StartOnHost, Worktree, WorktreeManager};
 use tempest_core::worktree_titles::{TitleOutcome, TitleSource};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
 
@@ -38,11 +47,11 @@ use crate::text::{
 };
 use crate::time::{iso8601, now_ms};
 use crate::types::{
-    ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult, ControlError,
-    CreateWorktreeParams, CreateWorktreeResult, Delivery, ExitCode, FanOutParams, InboxMessage,
-    InboxStatus, IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
-    SendMessageParams, SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus,
-    WaitTarget, WhoamiResult, WorktreeInfo,
+    ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult,
+    ArchiveWorktreeResult, ControlError, CreateWorktreeParams, CreateWorktreeResult, Delivery,
+    ExitCode, FanOutParams, InboxMessage, InboxStatus, IncomingMessage, LaunchAgentParams,
+    LaunchAgentResult, ReadOutputResult, RepoInfo, SendMessageParams, SendMessageResult,
+    SetWorktreeTitleResult, WaitResult, WaitStatus, WaitTarget, WhoamiResult, WorktreeInfo,
 };
 use crate::{inbox, resolve};
 
@@ -70,6 +79,13 @@ const ROWS: u16 = 36;
 /// Self-expires in 5 s if never attached (`rm: true`), and exits immediately on
 /// `ABORT` over its bound stdin channel — so the Mac never has to call `hc.kill`
 /// by mutable `alias/tN` address.
+///
+/// `ABORT` also withdraws a message that still waits for a person's draft: the
+/// helper kills its `hc connect`, and this host's core (from 0.1.20; `READY`
+/// says which runs) then never types it. The helper answers `withdrawn`, or
+/// with the core's own answer if that came first. Nothing tells the helper
+/// that the Mac is gone, so with `quiet_limit` in the metadata it withdraws
+/// the message as well after that many seconds without a word (`KEEP`).
 const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import base64, errno, json, os, re, select, shutil, stat, subprocess, sys, time, tty, uuid
 
 nonce = sys.argv[1]
@@ -332,7 +348,11 @@ try:
         emit("ACK:ERR:remote_send_failed:hello failed;")
         sys.exit(0)
     core_id = (hello.get("result") or {}).get("core", {}).get("id") or ""
-    emit(f"READY:{core_id}:{nonce};")
+    # Not to be repaired: one that is not clearly a version is none.
+    version = str((hello.get("result") or {}).get("version") or "")
+    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version):
+        version = ""
+    emit(f"READY:{core_id}:{nonce}:{version};")
 
     # Phase 1: receive metadata ONLY (`VERIFY:<b64_meta>\n`) — ZERO body bytes —
     # and prove both `core_id` and the exact live target terminal identity on
@@ -358,6 +378,7 @@ try:
     sender_label_key = payload.get("sender_label_key") or ""
     label_only = bool(payload.get("label_only", False))
     force = bool(payload.get("force", False))
+    quiet_limit = payload.get("quiet_limit")
 
     if not expected_core_id or core_id != expected_core_id:
         emit("ACK:ERR:target_changed:remote core id mismatch;")
@@ -415,6 +436,7 @@ try:
         sys.exit(0)
     if not line2 or not line2.startswith(b"BODY:"):
         sys.exit(0)
+    heard = time.monotonic()
     text_bytes = base64.b64decode(line2[5:])
     if len(text_bytes) > MAX_MSG_BYTES:
         emit("ACK:ERR:invalid_request:message exceeds maximum size;")
@@ -439,6 +461,56 @@ try:
         emit("ACK:ERR:multiline_unsafe:refusing to send raw newlines to remote terminal;")
         sys.exit(0)
 
+    def answered(line):
+        global msg_fname
+        sent = json.loads(line.decode("utf-8"))
+        if "error" in sent:
+            cleanup_written()
+            kind = (sent["error"].get("data") or {}).get("kind")
+            if kind == "blocked":
+                emit("ACK:ERR:agent_needs_input:blocked;")
+            elif kind in ("not_found", "finished"):
+                emit("ACK:ERR:agent_not_running:not running;")
+            else:
+                msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
+                emit(f"ACK:ERR:remote_send_failed:{msg};")
+        else:
+            if sender_id and sender_label_key:
+                try:
+                    rpc_line(
+                        send_proc,
+                        4,
+                        "terminal.label",
+                        {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
+                    )
+                except Exception:
+                    pass
+            if msg_dir_fd is not None and msg_fname is not None:
+                prune_messages_dir(msg_dir_fd, msg_fname)
+                msg_fname = None
+            emit("ACK:OK;")
+        sys.exit(0)
+
+    # What the Mac says from here on. It may have come with the body's end, and
+    # in pieces.
+    ctrl = in_buf
+
+    def told_to_stop():
+        global heard
+        chunk = os.read(0, 4096)
+        heard = time.monotonic()
+        ctrl.extend(chunk)
+        stop = not chunk or b"ABORT" in ctrl
+        del ctrl[:-8]
+        return stop
+
+    stop = b"ABORT" in ctrl or (select.select([0], [], [], 0)[0] and told_to_stop())
+    # Putting the message in a file may have taken long.
+    if stop or (quiet_limit is not None and time.monotonic() - heard >= quiet_limit):
+        cleanup_written()
+        emit("ACK:ERR:withdrawn:;")
+        sys.exit(0)
+
     # Issue real `terminal.send` on `send_proc` (preserving `draft_wait` and
     # `blocked`) while also watching stdin (fd 0) for bound-channel `ABORT`.
     # Once `terminal.send` has been written to `send_proc`, only a definite
@@ -458,14 +530,17 @@ try:
     send_buf = bytearray()
     send_deadline = time.monotonic() + 85.0
     while True:
-        rem = send_deadline - time.monotonic()
+        now = time.monotonic()
+        rem = send_deadline - now
         if rem <= 0:
             emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
             sys.exit(0)
+        stop = False
+        if quiet_limit is not None:
+            quiet_rem = heard + quiet_limit - now
+            stop = quiet_rem <= 0
+            rem = max(0, min(rem, quiet_rem))
         r, _, _ = select.select([send_fd, 0], [], [], rem)
-        if not r:
-            emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
-            sys.exit(0)
         if send_fd in r:
             chunk = os.read(send_fd, 65536)
             if not chunk:
@@ -474,38 +549,19 @@ try:
             send_buf.extend(chunk)
             nl = send_buf.find(b"\n")
             if nl != -1:
-                sent = json.loads(bytes(send_buf[:nl]).decode("utf-8"))
-                if "error" in sent:
-                    cleanup_written()
-                    kind = (sent["error"].get("data") or {}).get("kind")
-                    if kind == "blocked":
-                        emit("ACK:ERR:agent_needs_input:blocked;")
-                    elif kind in ("not_found", "finished"):
-                        emit("ACK:ERR:agent_not_running:not running;")
-                    else:
-                        msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
-                        emit(f"ACK:ERR:remote_send_failed:{msg};")
-                else:
-                    if sender_id and sender_label_key:
-                        try:
-                            rpc_line(
-                                send_proc,
-                                4,
-                                "terminal.label",
-                                {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
-                            )
-                        except Exception:
-                            pass
-                    if msg_dir_fd is not None and msg_fname is not None:
-                        prune_messages_dir(msg_dir_fd, msg_fname)
-                        msg_fname = None
-                    emit("ACK:OK;")
-                sys.exit(0)
+                answered(bytes(send_buf[:nl]))
         if 0 in r:
-            ctrl_chunk = os.read(0, 4096)
-            if not ctrl_chunk or b"ABORT" in ctrl_chunk:
-                send_proc.kill()
-                sys.exit(0)
+            stop = told_to_stop()
+        if stop:
+            # Hanging up withdraws it, unless the core has answered already.
+            send_proc.kill()
+            send_proc.wait(timeout=2)
+            send_buf.extend(send_proc.stdout.read())
+            nl = send_buf.find(b"\n")
+            if nl != -1:
+                answered(bytes(send_buf[:nl]))
+            emit("ACK:ERR:withdrawn:;")
+            sys.exit(0)
 except Exception as e:
     if not dispatched:
         cleanup_written()
@@ -547,10 +603,18 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 enum HelperEvent {
-    Ready { core_id: String, nonce: String },
+    /// `version` is that of the core running there; empty if it did not say.
+    Ready {
+        core_id: String,
+        nonce: String,
+        version: String,
+    },
     Verified,
     AckOk,
-    AckErr { code: String, message: String },
+    AckErr {
+        code: String,
+        message: String,
+    },
     Closed,
 }
 
@@ -584,11 +648,13 @@ impl HelperSink {
             && let Some(end) = clean[pos..].find(';')
         {
             let body = &clean[pos + 6..pos + end];
-            if let Some((core_id, nonce)) = body.split_once(':') {
+            if let Some((core_id, rest)) = body.split_once(':') {
+                let (nonce, version) = rest.split_once(':').unwrap_or((rest, ""));
                 self.sent_ready = true;
                 let _ = self.tx.send(HelperEvent::Ready {
                     core_id: core_id.trim().to_owned(),
                     nonce: nonce.trim().to_owned(),
+                    version: version.trim().to_owned(),
                 });
             }
         }
@@ -640,6 +706,34 @@ fn machine_id_for_address(hc: &HcClient, address: &str) -> Option<String> {
 /// `terminal.send` waits out a person's unfinished draft for up to a
 /// minute before it gives its answer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Takes back a message that [`Control::send`] is having typed on an SSH host
+/// (see [`Control::withdrawal`]). Copies are one and the same.
+#[derive(Clone, Debug, Default)]
+pub struct Withdrawal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Withdrawal {
+    /// The message is not to be typed any more, if it has not been yet. The
+    /// `send` under way then ends, with the code `withdrawn` once the host has
+    /// said that it will not be.
+    pub fn withdraw(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_withdrawn(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How often a send that can be withdrawn looks whether it was.
+const WITHDRAWN_POLL: Duration = Duration::from_millis(50);
+/// How long the helper on a host has to say what became of a message that was
+/// withdrawn.
+const WITHDRAWN_WITHIN: Duration = Duration::from_secs(3);
+/// How often the helper is told that a message that can be withdrawn is still
+/// wanted, and how many seconds it waits for that before it withdraws it.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+const QUIET_LIMIT_SECS: u64 = 10;
 
 /// Context present when `tempest` / `tempest mcp` runs inside an SSH host
 /// terminal managed by Tempest on another machine.
@@ -753,11 +847,80 @@ impl Agent {
     }
 }
 
+/// What ending a terminal would interrupt, if anything: an agent that is
+/// working, waiting for an answer, or cannot be told to be idle, or a
+/// program running in a shell.
+pub fn busy_doing(terminal: &HcTerminal) -> Option<String> {
+    if !terminal.is_live() {
+        return None;
+    }
+    if let Some(agent) = Agent::of(terminal.clone()) {
+        return match agent.activity() {
+            ActivityLabel::Working => Some("working".to_owned()),
+            ActivityLabel::NeedsInput => Some("waiting for the user's answer".to_owned()),
+            ActivityLabel::Unknown => {
+                Some("running, without saying whether it is working".to_owned())
+            }
+            ActivityLabel::Idle => None,
+        };
+    }
+    let program = terminal.foreground.as_ref()?;
+    (!program.is_shell_at_prompt()).then(|| format!("running {}", program.name))
+}
+
+/// Why a repository that cannot have worktrees on hosts gets none on `machine`.
+fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
+    ControlError::bad_request(format!(
+        "No worktree of {} can be made on {machine}: a Jujutsu repository needs a .git folder beside .jj for that.",
+        one_line(&repo.name)
+    ))
+}
+
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => ControlError::new(500, &kind, message),
         other => ControlError::new(503, "herdr_core_unavailable", other.to_string()),
     }
+}
+
+/// Why the terminal of the agent `id` was not started, on `machine` if it was
+/// to be on another. Where it may be running all the same, this says so.
+fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
+    let failed = |message| ControlError::new(500, "pty_create_failed", message);
+    if !error.may_be_done() {
+        return failed(error.to_string());
+    }
+    // An escape sequence it does not end would take the rest with it.
+    let reason = sanitize_message(&error.to_string());
+    let unlisted = match (error.kind(), machine) {
+        (Some("unreadable"), _) => {
+            " It can be missing there, as the list leaves out what this version cannot read."
+                .to_owned()
+        }
+        (_, Some(machine)) => format!(" It is listed only while {machine} is connected."),
+        _ => String::new(),
+    };
+    let message = format!(
+        "{}. The agent may be running all the same: before starting another, look for {id} in the list of all agents.{unlisted}",
+        reason.trim_end_matches('.')
+    );
+    ControlError { agent_may_be_running: true, ..failed(message) }
+}
+
+/// Why a fan-out run ended early (`message`), and of which contestants `unsure`
+/// told that they may be running: whoever asked is not shown the run. Each is
+/// cleaned by itself: an escape sequence one does not end would take the rest
+/// with it where the whole is cleaned.
+pub fn cut_short_message(message: String, unsure: &[String]) -> String {
+    let parts = std::iter::once(&message).chain(unsure);
+    parts.map(|part| sanitize_message(part)).collect::<Vec<_>>().join("\n")
+}
+
+/// [`cut_short_message`] as an error.
+fn cut_short(status: u16, code: &str, message: String, unsure: &[String]) -> ControlError {
+    let agent_may_be_running = !unsure.is_empty();
+    let message = cut_short_message(message, unsure);
+    ControlError { agent_may_be_running, ..ControlError::new(status, code, message) }
 }
 
 fn worktree_name_from_path(path: &str) -> Option<String> {
@@ -867,13 +1030,27 @@ pub struct Control {
     pub wait_slice: Duration,
     /// How often to look again when herdr-core has nothing to wait on.
     pub poll: Duration,
+    /// How long the app is given to answer a request to archive a worktree.
+    pub app_wait: Duration,
     /// MCP tool toggles propagated from the Mac when running on an SSH host.
     pub mcp_tools_override: Option<McpToolConfig>,
     /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
     pub host_agent_args: Option<HostAgentArgs>,
+    /// The Mac's Change Review setting when running on an SSH host, for the
+    /// agents launched from there.
+    pub host_change_review: ChangeReviewMode,
+    /// Variables for the agents started on SSH hosts from this Mac, such as
+    /// where they reach this Mac's ssh-agent when it is forwarded there.
+    pub host_env: BTreeMap<String, String>,
     /// Optional binary resolver override for host launches (used in tests so
     /// host launches never invoke the real system agent CLIs).
     pub host_path_resolver: Option<PathResolver>,
+    /// Set for a message to an agent on an SSH host that must not be typed
+    /// once it is withdrawn, or once that host cannot hear from here. It is
+    /// refused with `herdr_core_too_old`, before it is sent there, if the core
+    /// running there would type it all the same. (On this machine,
+    /// [`HcClient::hang_up`] withdraws one.)
+    pub withdrawal: Option<Withdrawal>,
     manager: Option<WorktreeManager>,
     /// Optional test hook invoked immediately before launching the remote
     /// handshake helper, allowing integration tests to deterministically
@@ -889,15 +1066,14 @@ pub struct Control {
     /// helper address and immediately before `attach_checked`, allowing tests
     /// to rebind an SSH alias between helper creation and attach.
     before_helper_attach_hook: Option<HelperAttachHook>,
-    /// Asks Linear about issues for `from_issue`; tests give a stand-in.
-    linear: tempest_linear::LinearIssueProvider,
+    /// Ask Linear and ptrack about issues for `from_issue`; tests give
+    /// stand-ins.
+    trackers: tempest_linear::Providers,
 }
 
 impl Control {
     pub fn new(hc: HcClient, paths: Paths, caller: Caller) -> Control {
-        let linear = tempest_linear::LinearIssueProvider::new(
-            tempest_linear::LinearClient::from_paths(&paths),
-        );
+        let trackers = tempest_linear::provider::from_paths(&paths);
         Control {
             hc,
             paths,
@@ -908,15 +1084,19 @@ impl Control {
             serving_agent: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
+            app_wait: tempest_core::archive_request::ANSWER_WAIT,
             mcp_tools_override: None,
             host_agent_args: None,
+            host_change_review: ChangeReviewMode::Off,
+            host_env: BTreeMap::new(),
             host_path_resolver: None,
+            withdrawal: None,
             manager: None,
             before_remote_send_hook: None,
             before_machine_id_lookup_hook: None,
             after_remote_ack_hook: None,
             before_helper_attach_hook: None,
-            linear,
+            trackers,
         }
     }
 
@@ -945,9 +1125,10 @@ impl Control {
     }
 
     #[doc(hidden)]
-    /// Use `provider` for Linear issues instead of Linear's API.
-    pub fn set_linear_provider(&mut self, provider: tempest_linear::LinearIssueProvider) {
-        self.linear = provider;
+    /// Use `provider` for its tracker's issues.
+    pub fn set_issue_provider(&mut self, provider: tempest_linear::LinearIssueProvider) {
+        let tracker = provider.client().tracker();
+        self.trackers[tracker] = provider;
     }
 
     pub fn set_before_helper_attach_hook(&mut self, hook: Option<HelperAttachHook>) {
@@ -1058,6 +1239,20 @@ impl Control {
             }))
     }
 
+    /// Whether an agent still runs in a worktree on an SSH host, given as
+    /// its `ssh://` path. The host must be connected for this to say so.
+    pub fn has_live_agent_in_host_worktree(
+        &self,
+        worktree_path: &str,
+    ) -> Result<bool, ControlError> {
+        let there = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::WORKTREE.to_owned(), worktree_path.to_owned()),
+        ]);
+        let terminals = self.hc.list_all(&there).map_err(hc_error)?;
+        Ok(terminals.into_iter().filter(HcTerminal::is_live).any(|t| Agent::of(t).is_some()))
+    }
+
     /// Every agent terminal, live local ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
@@ -1118,7 +1313,7 @@ impl Control {
                 403,
                 "not_an_agent",
                 format!(
-                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi, antigravity and vibe tabs can be controlled)"
                 ),
             )),
         }
@@ -1272,7 +1467,7 @@ impl Control {
                 403,
                 "not_an_agent",
                 format!(
-                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi, antigravity and vibe tabs can be controlled)"
                 ),
             )
         })
@@ -1312,6 +1507,7 @@ impl Control {
             user_typing: None,
             created_at: Some(iso8601(agent.terminal.created_ms)),
             notify_on_complete: agent.label(labels::NOTIFY_ON_COMPLETE).as_deref() != Some("0"),
+            omlx: agent.label(labels::OMLX).as_deref() == Some("1"),
         }
     }
 
@@ -1328,10 +1524,9 @@ impl Control {
             Err(error) if error.code == "not_an_agent" => None,
             Err(error) => return Err(error),
         };
-        Ok(agent.map(|agent| Sender {
-            id: agent.id.clone(),
-            kind: agent.kind,
-            worktree_name: worktree_name_from_path(&agent.worktree_path()),
+        Ok(agent.map(|agent| {
+            let worktree = worktree_name_from_path(&agent.worktree_path());
+            Sender::new(agent.id.clone(), agent.kind, worktree.as_deref())
         }))
     }
 
@@ -1481,6 +1676,58 @@ impl Control {
                 "--plan-mode is only supported for claude",
             ));
         }
+        if params.omlx && params.agent.is_none() {
+            return Err(ControlError::bad_request("omlx requires agent"));
+        }
+        if params.omlx && params.agent.is_some_and(|agent| !agent.supports_omlx()) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "--omlx is only supported for claude, codex, pi, and vibe",
+            ));
+        }
+        let want = crate::placement::parse_want(params.place.as_deref());
+        if params.omlx && matches!(want, Want::Host(_)) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "oMLX local models are only available on this Mac, not on SSH hosts",
+            ));
+        }
+        if params.omlx
+            && let Some(agent) = params.agent
+        {
+            if let Some(model) = params.model.as_deref().map(str::trim).filter(|m| !m.is_empty())
+                && (model.starts_with('-') || model.chars().any(char::is_control))
+            {
+                return Err(ControlError::bad_request(format!(
+                    "Invalid oMLX model name: {model:?}"
+                )));
+            }
+            let config = self.manager().config().clone();
+            let resolver = self.host_path_resolver.clone().unwrap_or_default();
+            resolver.resolve_omlx(config.omlx_path.as_deref()).map_err(|error| {
+                ControlError::new(
+                    500,
+                    "command_build_failed",
+                    format!("Failed to prepare {agent} command: {error}"),
+                )
+            })?;
+            let (bin, configured) = match agent {
+                AgentKind::Claude => ("claude", config.claude_path.as_deref()),
+                AgentKind::Codex => ("codex", config.codex_path.as_deref()),
+                AgentKind::Pi => ("pi", config.pi_path.as_deref()),
+                AgentKind::Vibe => ("vibe", config.vibe_path.as_deref()),
+                AgentKind::Antigravity => ("agy", config.antigravity_path.as_deref()),
+            };
+            resolver.resolve(bin, configured).map_err(|error| {
+                ControlError::new(
+                    500,
+                    "command_build_failed",
+                    format!("Failed to prepare {agent} command: {error}"),
+                )
+            })?;
+        }
         let (repos, all) = self.repos_and_worktrees();
         let context = params
             .caller_worktree
@@ -1489,27 +1736,48 @@ impl Control {
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
 
-        // Which machine: only a plain new worktree of a Git repository can
-        // go to a host, where it is made by that machine's own git.
-        let want = crate::placement::parse_want(params.place.as_deref());
+        // Which machine: only a plain new worktree of a repository git can
+        // clone can go to a host, where it is made by that machine's own git.
         let plain = from_pr.is_none() && from_issue.is_none();
-        let can_go_to_host = plain && repo.vcs_type == tempest_core::types::VcsType::Git;
+        let can_go_to_host = plain && !params.omlx && repo.can_have_host_worktrees();
         if let Want::Host(machine) = &want
             && !can_go_to_host
         {
+            if !repo.can_have_host_worktrees() {
+                return Err(not_on_host(&repo, machine));
+            }
             return Err(ControlError::bad_request(format!(
                 "Only a plain new worktree of a Git repository can be made on {machine}: not one from a pull request or an issue."
             )));
         }
-        let want = if can_go_to_host { want } else { Want::Here };
-        let (placed, host_repo) = self.place_worktree(&repo, &want)?;
+        let mut want = if can_go_to_host { want } else { Want::Here };
+        // An existing bookmark is where a jj workspace starts, not what it has
+        // out, and so it is on a host.
+        let bookmark = params.branch.as_deref().map(str::trim).filter(|branch| {
+            params.use_existing_branch && repo.vcs_type == VcsType::Jj && !branch.is_empty()
+        });
+        let mut start_from = None;
+        if let Some(bookmark) = bookmark.filter(|_| want != Want::Here) {
+            let tools = {
+                let manager = self.manager();
+                tempest_core::pr::Tools::new(manager.config(), manager.resolver())
+            };
+            let start = StartOnHost::of_bookmark(&tools, &repo.path, bookmark);
+            // No host could start from one that was not pushed.
+            if want == Want::Auto && !start.is_pushed {
+                want = Want::Here;
+            }
+            start_from = Some(start.branch);
+        }
+        let allowed = self.manager().repo_settings(&repo.path).automatic_hosts.unwrap_or_default();
+        let (placed, host_repo, unsure) = self.place_worktree(&repo, &want, &allowed)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
             let host_repo = host_repo.ok_or_else(|| {
                 ControlError::new(
                     500,
                     "placement_failed",
-                    format!("No clone of {} is kept on {machine}", repo.name),
+                    format!("No clone of {} is kept on {machine}", one_line(&repo.name)),
                 )
             })?;
             return self.create_host_worktree(
@@ -1517,22 +1785,46 @@ impl Control {
                 &machine,
                 &host_repo,
                 because,
+                &allowed,
                 &name,
+                start_from,
                 params,
                 reservation,
             );
         }
-        let busy_note = match placed.placement {
-            Placement::Here { busy: Some(because) } => Some(format!(
-                "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
-                repo.name
-            )),
+        let busy_note = match &placed.placement {
+            Placement::Here { busy: Some(busy @ BusyHere { because, .. }) } => {
+                Some(match allowed.mode {
+                    AutomaticHostsMode::Any => format!(
+                        "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} {}, so it was made here.",
+                        one_line(&repo.name),
+                        busy.no_room()
+                    ),
+                    AutomaticHostsMode::Selected => format!(
+                        "This Mac is busy ({because}), but no SSH host that the settings of {} allow, that takes new worktrees and that keeps a clone of it {}, so it was made here.",
+                        one_line(&repo.name),
+                        busy.no_room()
+                    ),
+                    AutomaticHostsMode::ThisMac => format!(
+                        "This Mac is busy ({because}), but the settings of {} keep its work on this Mac, so it was made here.",
+                        one_line(&repo.name)
+                    ),
+                })
+            }
             _ => None,
         };
+        let busy_note = busy_note.map(|note| match unsure.is_empty() {
+            true => note,
+            false => format!(
+                "{note} Whether a clone is kept could not be told of {}, which may have room.",
+                unsure.join(", ")
+            ),
+        });
 
         let mut linked_issue = None;
         let mut pr_url = None;
         let mut default_issue_prompt = None;
+        let prompt = params.prompt.filter(|p| !p.trim().is_empty());
 
         let mut created = if let Some(pr_spec) = from_pr {
             if !name.is_empty() && !tempest_core::worktree::is_valid_worktree_name(&name) {
@@ -1570,16 +1862,19 @@ impl Control {
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         } else if let Some(issue_spec) = from_issue {
-            let issue_ref =
-                tempest_core::issue::parse_any_issue_target(&issue_spec).ok_or_else(|| {
-                    ControlError::bad_request(format!(
-                        "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, GitHub issue URL, Linear issue ID (TEM-9) or Linear issue URL."
-                    ))
-                })?;
-            let linear = self.linear.clone();
+            let trackers = self.trackers.clone();
             let manager = self.manager();
-            let detail = match issue_ref.source {
-                tempest_core::issue::IssueSource::Github => {
+            let settings = manager.repo_settings(&repo.path);
+            let issue_ref = tempest_core::issue::parse_any_issue_target(&issue_spec, || {
+                tempest_linear::provider::tracker_of(&trackers, &settings)
+            })
+            .ok_or_else(|| {
+                ControlError::bad_request(format!(
+                    "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, GitHub issue URL, or an issue in Linear or ptrack: its ID (TEM-9, linear:TEM-9 or ptrack:TEM-9) or URL."
+                ))
+            })?;
+            let detail = match issue_ref.source.tracker() {
+                None => {
                     let tools = tempest_core::pr::Tools::new(manager.config(), manager.resolver());
                     let provider = tempest_core::issue::GithubIssueProvider::new(tools);
                     tempest_core::issue::IssueProvider::fetch_issue(
@@ -1588,15 +1883,20 @@ impl Control {
                         &issue_ref,
                     )
                 }
-                tempest_core::issue::IssueSource::Linear => {
-                    tempest_core::issue::IssueProvider::fetch_issue(
-                        &linear,
-                        Path::new(&repo.path),
-                        &issue_ref,
-                    )
-                }
+                Some(tracker) => tempest_core::issue::IssueProvider::fetch_issue(
+                    &trackers[tracker],
+                    Path::new(&repo.path),
+                    &issue_ref,
+                ),
             }
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+            // Only for an agent that is given the issue to work on.
+            let images = detail
+                .source
+                .tracker()
+                .filter(|_| params.agent.is_some() && prompt.is_none())
+                .map(|tracker| trackers[tracker].client().download_images(&detail))
+                .unwrap_or_default();
             let mut created = manager
                 .create_worktree_from_issue(
                     &repo.id,
@@ -1605,19 +1905,28 @@ impl Control {
                     &detail,
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
-            let linear_cfg = manager.repo_settings(&repo.path).linear.unwrap_or_default();
-            if detail.source == tempest_core::issue::IssueSource::Linear
-                && linear_cfg.should_move_to_in_progress()
-                && let Some(identifier) = detail.identifier.as_deref()
+            if let (Some(tracker), Some(identifier)) =
+                (detail.source.tracker(), detail.identifier.as_deref())
             {
-                let target = linear_cfg.effective_in_progress_status();
-                if let Err(error) = linear.client().update_issue_state_by_name(identifier, target) {
+                let config = settings.tracker_config(tracker).cloned().unwrap_or_default();
+                let target = config.effective_in_progress_status();
+                if config.should_move_to_in_progress()
+                    && let Err(error) = trackers[tracker]
+                        .client()
+                        .on_server_of(&detail.url)
+                        .update_issue_state_by_name(identifier, target)
+                {
                     created.warnings.push(format!(
-                        "Could not move Linear issue {identifier} to \"{target}\": {error}"
+                        "Could not move {tracker} issue {identifier} to \"{target}\": {error}"
                     ));
                 }
             }
-            default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail));
+            let images = images.save(
+                Path::new(&created.worktree.path),
+                params.agent.and_then(AgentKind::sees_attached_images_only),
+            );
+            created.warnings.extend(images.warning(detail.source.display_name(), &detail.label()));
+            default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail, &images));
             linked_issue = Some(detail.to_linked());
             created
         } else {
@@ -1648,24 +1957,32 @@ impl Control {
             }
         }
 
-        let prompt = params.prompt.filter(|p| !p.trim().is_empty()).or(default_issue_prompt);
-        let agent = match params.agent {
-            Some(agent) => Some(self.launch(LaunchAgentParams {
-                agent: Some(agent),
-                prompt,
-                worktree: Some(created.worktree.path.clone()),
-                cwd_fallback: None,
-                model: params.model,
-                effort: params.effort,
-                plan_mode: params.plan_mode,
-                label: params.label,
-                focus: params.focus,
-                notify_on_complete: params.notify_on_complete,
-                from_agent_id: params.from_agent_id,
-                no_header: params.no_header,
-                ..Default::default()
-            })?),
-            None => None,
+        let prompt = prompt.or(default_issue_prompt);
+        let launched = match params.agent {
+            Some(agent) => self
+                .launch(LaunchAgentParams {
+                    agent: Some(agent),
+                    prompt,
+                    worktree: Some(created.worktree.path.clone()),
+                    cwd_fallback: None,
+                    model: params.model,
+                    effort: params.effort,
+                    plan_mode: params.plan_mode,
+                    omlx: params.omlx,
+                    label: params.label,
+                    focus: params.focus,
+                    notify_on_complete: params.notify_on_complete,
+                    from_agent_id: params.from_agent_id,
+                    no_header: params.no_header,
+                    ..Default::default()
+                })
+                .map(Some),
+            None => Ok(None),
+        };
+        // The worktree is there either way, and its caller has to hear where.
+        let (agent, launch_error, agent_may_be_running) = match launched {
+            Ok(agent) => (agent, None, false),
+            Err(error) => (None, Some(error.message), error.agent_may_be_running),
         };
         Ok(CreateWorktreeResult {
             worktree: Self::worktree_info(&repo, &created.worktree, &[]),
@@ -1677,6 +1994,8 @@ impl Control {
             pr_url,
             title_note,
             agent,
+            launch_error,
+            agent_may_be_running,
             machine: None,
             placement: busy_note,
         })
@@ -1684,42 +2003,76 @@ impl Control {
 
     /// Decide which machine a new worktree of `repo` is made on, and
     /// reserve its room there. With a host, also the clone kept there that
-    /// it is to be a worktree of.
+    /// it is to be a worktree of. Only the hosts `allowed` are chosen; one
+    /// asked for by name need not be. Last come the hosts that were not chosen as
+    /// they could not say whether they keep one.
     fn place_worktree(
         &mut self,
         repo: &SourceRepo,
         want: &Want,
-    ) -> Result<(Placed, Option<hosts::HostRepo>), ControlError> {
+        allowed: &AutomaticHosts,
+    ) -> Result<(Placed, Option<hosts::HostRepo>, Vec<String>), ControlError> {
         let host_folders = hosts::HostFolders::load(&self.paths);
         let config = self.manager().config().placement.clone().unwrap_or_default();
         let origin = match want {
             Want::Here => None,
             _ => self.manager().origin_url(&repo.path),
         };
-        let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
+        let ask = |machine: &str| {
+            let runner =
+                crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
+            tempest_core::host_worktrees::clone_to_use(
+                &runner,
+                &host_folders,
+                machine,
+                &repo.path,
+                origin.as_deref(),
+            )
+        };
+        let mut named = None;
         if let Want::Host(machine) = want {
             self.check_host_reachable(machine)?;
-            if kept(machine).is_none() {
+            named = ask(machine).map_err(|error| {
+                ControlError::new(
+                    503,
+                    "host_unreachable",
+                    format!("{machine} could not be asked about its clone: {error}"),
+                )
+            })?;
+            if named.is_none() {
                 return Err(ControlError::new(
                     400,
                     "host_repo_missing",
                     format!(
                         "{machine} keeps no clone of {}. Make one worktree of it there from New Worktree in Tempest first (it clones the repository there).",
-                        repo.name
+                        one_line(&repo.name)
                     ),
                 ));
             }
         }
+        // The clone each host was chosen for. One that cannot be told about is no
+        // reason to choose its host.
+        let found = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let unsure = std::cell::RefCell::new(Vec::new());
         let placed = crate::placement::place_new_worktree(
             &self.hc,
             &self.paths,
             &config,
             &host_folders,
+            allowed,
             want,
-            &|machine| kept(machine).is_some(),
+            &|machine| {
+                let clone = ask(machine).unwrap_or_else(|_| {
+                    unsure.borrow_mut().push(one_line(machine));
+                    None
+                });
+                found.borrow_mut().insert(machine.to_owned(), clone);
+                clone.is_some()
+            },
         );
-        let host_repo = placed.placement.machine().and_then(kept).cloned();
-        Ok((placed, host_repo))
+        let chosen = |machine: &str| found.borrow().get(machine).copied().flatten();
+        let host_repo = named.or_else(|| placed.placement.machine().and_then(chosen)).cloned();
+        Ok((placed, host_repo, unsure.take()))
     }
 
     /// Refuse a host asked for by name that herdr-core does not know or
@@ -1744,6 +2097,8 @@ impl Control {
 
     /// Make a new worktree in the clone of `repo` kept on `machine`, run
     /// the prepare script there, and start the agent asked for in it.
+    /// `because` is why this Mac was too busy for it, or `None` if the host was
+    /// asked for by name, which need not be one of those `allowed`.
     #[allow(clippy::too_many_arguments)]
     fn create_host_worktree(
         &mut self,
@@ -1751,7 +2106,9 @@ impl Control {
         machine: &str,
         host_repo: &hosts::HostRepo,
         because: Option<String>,
+        allowed: &AutomaticHosts,
         name: &str,
+        start_from: Option<String>,
         params: CreateWorktreeParams,
         reservation: crate::placement::ReservationGuard,
     ) -> Result<CreateWorktreeResult, ControlError> {
@@ -1759,20 +2116,38 @@ impl Control {
             return Err(ControlError::bad_request("Worktree name contains invalid characters"));
         }
         let prepare = self.manager().repo_settings(&repo.path).prepare_script;
+        let branch = params.branch.clone().filter(|branch| !branch.trim().is_empty());
+        let is_jj = repo.vcs_type == VcsType::Jj;
         let runner =
             crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
+        let failed = |error| ControlError::new(400, "workspace_create_failed", error);
+        // Only someone who named the host says that a clone which has another
+        // remote now is still the right one.
+        let accepted = match because {
+            Some(_) => {
+                let ours = self.manager().origin_url(&repo.path);
+                let ours = ours.as_deref();
+                tempest_core::host_worktrees::probe_same_clone(&runner, host_repo, ours)
+                    .map(Some)
+                    .map_err(failed)?
+            }
+            None => None,
+        };
         let started = tempest_core::host_worktrees::start_worktree(
             &runner,
             &tempest_core::host_worktrees::StartHostWorktree {
                 repo: Some(host_repo.path.clone()),
-                origin: host_repo.origin.clone(),
+                accepted,
+                origin: None,
                 name: name.to_owned(),
-                branch: params.branch.clone().filter(|branch| !branch.trim().is_empty()),
-                use_existing_branch: params.use_existing_branch,
+                branch: branch.filter(|_| start_from.is_none()),
+                use_existing_branch: params.use_existing_branch && start_from.is_none(),
+                start_from,
                 prepare_script: Some(prepare),
+                skip_list: false,
             },
         )
-        .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+        .map_err(failed)?;
         let path = hosts::host_path(machine, &started.created.path).ok_or_else(|| {
             ControlError::new(
                 500,
@@ -1791,32 +2166,56 @@ impl Control {
                 "It starts from {base} on {machine}: commits not pushed from this Mac are not in it."
             ));
         }
+        if is_jj {
+            warnings.push(format!(
+                "It is a plain Git worktree on {machine}, not a jj workspace: use git in it."
+            ));
+        }
+        if let Some(error) = &started.list_error {
+            warnings.push(format!(
+                "It was made, but {machine} could not list its worktrees afterwards: {error}"
+            ));
+        }
         let title_note = params.title.as_ref().map(|_| {
             "Titles are not kept for worktrees on SSH hosts yet; it is listed by its name."
                 .to_owned()
         });
         let placement = Some(match &because {
             Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
-            None => format!("It was made on {machine}, as asked."),
+            None if allowed.allows(machine) => format!("It was made on {machine}, as asked."),
+            None => format!(
+                "It was made on {machine}, as asked, though the settings of {} keep automatic placement from using that host.",
+                one_line(&repo.name)
+            ),
         });
-        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
-        let agent = match params.agent {
-            Some(agent) => Some(self.launch(LaunchAgentParams {
-                agent: Some(agent),
-                prompt,
-                worktree: Some(path.clone()),
-                cwd_fallback: None,
-                model: params.model,
-                effort: params.effort,
-                plan_mode: params.plan_mode,
-                label: params.label,
-                focus: params.focus,
-                notify_on_complete: params.notify_on_complete,
-                from_agent_id: params.from_agent_id,
-                no_header: params.no_header,
-                ..Default::default()
-            })?),
-            None => None,
+        let prompt = params
+            .prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map(|prompt| tempest_core::host_worktrees::prompt_on_host(repo.vcs_type, prompt));
+        let launched = match params.agent {
+            Some(agent) => self
+                .launch(LaunchAgentParams {
+                    agent: Some(agent),
+                    prompt,
+                    worktree: Some(path.clone()),
+                    cwd_fallback: None,
+                    model: params.model,
+                    effort: params.effort,
+                    plan_mode: params.plan_mode,
+                    label: params.label,
+                    focus: params.focus,
+                    notify_on_complete: params.notify_on_complete,
+                    from_agent_id: params.from_agent_id,
+                    no_header: params.no_header,
+                    ..Default::default()
+                })
+                .map(Some),
+            None => Ok(None),
+        };
+        // The worktree is there either way, and its caller has to hear where.
+        let (agent, launch_error, agent_may_be_running) = match launched {
+            Ok(agent) => (agent, None, false),
+            Err(error) => (None, Some(error.message), error.agent_may_be_running),
         };
         Ok(CreateWorktreeResult {
             worktree: WorktreeInfo {
@@ -1838,6 +2237,8 @@ impl Control {
             pr_url: None,
             title_note,
             agent,
+            launch_error,
+            agent_may_be_running,
             machine: Some(machine.to_owned()),
             placement,
         })
@@ -1910,6 +2311,170 @@ impl Control {
         })
     }
 
+    /// The terminal of the app's that the caller runs in. Codex starts its
+    /// MCP servers without the variables that name it, so failing those it
+    /// is the terminal this process descends from.
+    fn own_terminal(&self) -> Result<Option<HcTerminal>, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        let mut here = self.hc.list(&ours).map_err(hc_error)?;
+        here.retain(|terminal| terminal.is_live() && !terminal.address.contains('/'));
+        let named = here.iter().position(|terminal| match &self.caller.hc_terminal {
+            Some(address) => terminal.address == *address,
+            None => {
+                self.caller.agent_id.is_some()
+                    && terminal.labels.get(labels::TERMINAL) == self.caller.agent_id.as_ref()
+            }
+        });
+        let found = named.or_else(|| {
+            let line = tempest_hc::ancestry(std::process::id());
+            here.iter().position(|terminal| terminal.pid.is_some_and(|pid| line.contains(&pid)))
+        });
+        Ok(found.map(|index| here.swap_remove(index)))
+    }
+
+    /// Ask the app to archive the worktree the caller works in. Nothing is
+    /// archived while other tabs there are busy or it has changes that are
+    /// not committed, until asked again with those confirmed, once an answer
+    /// has named them. The app decides (see `tempest_core::archive_request`):
+    /// this asks and waits.
+    pub fn archive_worktree(
+        &mut self,
+        confirm_busy: bool,
+        discard_changes: bool,
+    ) -> Result<ArchiveWorktreeResult, ControlError> {
+        self.ensure_not_on_host("archive_worktree")?;
+        let Some(terminal) = self.own_terminal()? else {
+            return Err(ControlError::new(
+                400,
+                "not_in_a_tab",
+                "Only an agent running in one of Tempest's tabs can archive its worktree. Nothing was archived.",
+            ));
+        };
+        let request = ArchiveRequest::new(confirm_busy, discard_changes, now_ms());
+        let label = |name: &str, value: String| {
+            self.hc.label(&terminal.address, &BTreeMap::from([(name.to_owned(), value)]))
+        };
+        label(labels::ARCHIVE, to_label(&request)).map_err(hc_error)?;
+        let deadline = Instant::now() + self.app_wait;
+        let verdict = loop {
+            match self.hc.get(&terminal.address) {
+                Ok(now) if now.is_live() => {
+                    let answer = now.labels.get(labels::ARCHIVE_ANSWER);
+                    let answer = answer.and_then(|label| from_label::<ArchiveAnswer>(label));
+                    if let Some(answer) = answer.filter(|answer| answer.id == request.id) {
+                        break Some(answer.verdict);
+                    }
+                }
+                // Ended with the rest of the worktree's.
+                Ok(_) => break Some(ArchiveVerdict::Archiving),
+                Err(error) if error.kind() == Some("not_found") => {
+                    break Some(ArchiveVerdict::Archiving);
+                }
+                Err(error) => return Err(hc_error(error)),
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(self.poll.min(Duration::from_millis(100)));
+        };
+        // Taken back, unless another call has asked since: that one is still
+        // waiting for its own. An answer that came too late to be read stays,
+        // which tells the app that nobody was told what it says.
+        if let Ok(now) = self.hc.get(&terminal.address) {
+            let of = |name| now.labels.get(name).map(String::as_str).unwrap_or_default();
+            if from_label::<ArchiveRequest>(of(labels::ARCHIVE)) == Some(request) {
+                let _ = label(labels::ARCHIVE, String::new());
+            }
+            if verdict.is_some()
+                && from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
+                    .is_some_and(|answer| answer.id == request.id)
+            {
+                let _ = label(labels::ARCHIVE_ANSWER, String::new());
+            }
+        }
+        match verdict {
+            Some(ArchiveVerdict::Archiving) => Ok(ArchiveWorktreeResult {
+                archiving: true,
+                busy_tabs: Vec::new(),
+                uncommitted_changes: false,
+                submodule_commits: false,
+                note: "Tempest is archiving this worktree. Its tabs, this one included, end now."
+                    .to_owned(),
+            }),
+            Some(ArchiveVerdict::Unconfirmed {
+                busy_tabs,
+                more_busy_tabs,
+                uncommitted_changes,
+                changes_unknown,
+                submodule_commits,
+            }) => {
+                let minutes = REPORT_LIFETIME.as_secs() / 60;
+                let mut needed = Vec::new();
+                if !busy_tabs.is_empty() {
+                    let more = match more_busy_tabs {
+                        0 => String::new(),
+                        more => format!(
+                            " ({more} more are not listed: later answers list them, once these are confirmed)"
+                        ),
+                    };
+                    needed.push(format!("Other tabs in this worktree are busy{more}."));
+                    if confirm_busy {
+                        needed.push(format!(
+                            "confirm_busy did not count for them: it counts only for tabs Tempest has listed for you and not found idle since, until {minutes} minutes after its last answer or until it is started again."
+                        ));
+                    }
+                }
+                if uncommitted_changes {
+                    needed.push(match changes_unknown {
+                        None => "This worktree has changes that are not committed, which archiving deletes.".to_owned(),
+                        Some(error) => format!(
+                            "Whether this worktree has changes that are not committed could not be told ({error}). Archiving deletes any it has."
+                        ),
+                    });
+                }
+                if submodule_commits {
+                    needed.push("A submodule or other repository in this worktree has, or may have, commits or stashes that are on no remote branch, which archiving deletes. Pushing them keeps them.".to_owned());
+                }
+                let loses = uncommitted_changes || submodule_commits;
+                if loses && discard_changes {
+                    needed.push(format!(
+                        "discard_changes did not count: it counts only once Tempest has told you so and not found otherwise since, until {minutes} minutes after its last answer or until it is started again."
+                    ));
+                }
+                // Those given already are needed again.
+                let flags: Vec<&str> = [
+                    (confirm_busy || !busy_tabs.is_empty(), "confirm_busy=true"),
+                    (discard_changes || loses, "discard_changes=true"),
+                ]
+                .into_iter()
+                .filter_map(|(needed, flag)| needed.then_some(flag))
+                .collect();
+                let note = format!(
+                    "Nothing was archived. {} Unless the user has already agreed to that, ask them. Then call archive_worktree again with {}, within {minutes} minutes: later, or for anything else that gets in the way, you are told again first.",
+                    needed.join(" "),
+                    flags.join(" and "),
+                );
+                Ok(ArchiveWorktreeResult {
+                    archiving: false,
+                    busy_tabs,
+                    uncommitted_changes,
+                    submodule_commits,
+                    note,
+                })
+            }
+            Some(ArchiveVerdict::Refused { reason }) => Err(ControlError::new(
+                409,
+                "cannot_archive",
+                format!("Nothing was archived: {reason}"),
+            )),
+            None => Err(ControlError::new(
+                503,
+                "app_not_answering",
+                "Tempest did not answer, so nothing was archived. The app has to be open for this: ask the user to open it.",
+            )),
+        }
+    }
+
     // --- Multi-agent fan-out runs ---
 
     fn ensure_not_on_host(&self, action: &str) -> Result<(), ControlError> {
@@ -1954,18 +2519,15 @@ impl Control {
             resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
 
         // Which machines: automatic, this Mac, or one host by name. Only a
-        // Git repository's contestants can go to a host.
+        // repository git can clone can have contestants on a host.
         let want = crate::placement::parse_want(params.place.as_deref());
         if let Want::Host(machine) = &want {
-            if repo.vcs_type != tempest_core::types::VcsType::Git {
-                return Err(ControlError::bad_request(format!(
-                    "Only a Git repository's contestants can be made on {machine}."
-                )));
+            if !repo.can_have_host_worktrees() {
+                return Err(not_on_host(&repo, machine));
             }
             self.check_host_reachable(machine)?;
         }
-        let want =
-            if repo.vcs_type == tempest_core::types::VcsType::Git { want } else { Want::Here };
+        let want = if repo.can_have_host_worktrees() { want } else { Want::Here };
 
         let max_concurrent_agents = self.manager().config().max_concurrent_agents;
         let mut existing_worktrees: Vec<String> =
@@ -2008,18 +2570,21 @@ impl Control {
             .map_err(|error| ControlError::new(400, "invalid_base", error.0))?;
 
         // Each contestant goes where there is room: this Mac until it is
-        // busy, then a host that has the base commit; or all of them where
-        // the caller asked. A host asked for is checked, and the names
-        // taken there avoided, before any agent's slot is held.
+        // busy, then a host that the repository's settings allow and that has
+        // the base commit; or all of them where the caller asked. A host asked
+        // for is checked, and the names taken there avoided, before any
+        // agent's slot is held.
         let hc = self.hc.clone();
         let paths = self.paths.clone();
         let placement_config = self.manager().config().placement.clone().unwrap_or_default();
         let origin = self.manager().origin_url(&repo.path);
-        let prepare_script = self.manager().repo_settings(&repo.path).prepare_script;
+        let settings = self.manager().repo_settings(&repo.path);
+        let prepare_script = settings.prepare_script;
         let placer = crate::placement::ContestantPlacer::new(
             &hc,
             &paths,
             placement_config,
+            settings.automatic_hosts.unwrap_or_default(),
             &repo.path,
             origin,
             &resolved_base.commit,
@@ -2057,6 +2622,8 @@ impl Control {
             contestants: Vec::with_capacity(plan.contestants.len()),
         };
 
+        // What was said of each contestant that may be running although its launch failed.
+        let mut unsure: Vec<String> = Vec::new();
         for planned in plan.contestants {
             reservation.touch();
             let created = match placer.create(
@@ -2092,17 +2659,21 @@ impl Control {
                     } else {
                         String::new()
                     };
-                    return Err(ControlError::new(
+                    // As in `cut_short_message`, for the note that follows.
+                    let reason = sanitize_message(&error);
+                    return Err(cut_short(
                         400,
                         "workspace_create_failed",
-                        format!("{error}{note}"),
+                        format!("{reason}{note}"),
+                        &unsure,
                     ));
                 }
             };
 
+            let prompt = created.prompt(repo.vcs_type, &plan.prompt);
             let launched = self.launch(LaunchAgentParams {
                 agent: Some(planned.spec.agent),
-                prompt: Some(plan.prompt.clone()),
+                prompt: Some(prompt),
                 worktree: Some(created.worktree_path.clone()),
                 cwd_fallback: None,
                 model: planned.spec.model.clone(),
@@ -2118,7 +2689,12 @@ impl Control {
 
             let (agent_id, launch_error) = match launched {
                 Ok(result) => (Some(result.id), None),
-                Err(error) => (None, Some(error.message)),
+                Err(error) => {
+                    if error.agent_may_be_running {
+                        unsure.push(format!("{}: {}", created.worktree_name, error.message));
+                    }
+                    (None, Some(error.message))
+                }
             };
 
             let is_initial = run.contestants.is_empty();
@@ -2132,6 +2708,7 @@ impl Control {
                 worktree_path: created.worktree_path,
                 branch_name: planned.branch_name,
                 worktree_identity: created.identity,
+                host_repo: created.host_repo,
                 agent_id,
                 prepare_error: created.prepare_error,
                 launch_error,
@@ -2139,7 +2716,7 @@ impl Control {
             });
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {
-                return Err(ControlError::new(
+                return Err(cut_short(
                     500,
                     "run_persist_failed",
                     format!(
@@ -2147,12 +2724,13 @@ impl Control {
                         run.contestants.len(),
                         run.id
                     ),
+                    &unsure,
                 ));
             }
         }
 
         reservation.release();
-        Ok(run)
+        Ok(to_show(run))
     }
 
     /// List recorded fan-out runs, optionally filtered by repository.
@@ -2170,6 +2748,7 @@ impl Control {
             .runs
             .into_iter()
             .filter(|run| only.as_ref().is_none_or(|id| run.repo_id == *id))
+            .map(to_show)
             .collect())
     }
 
@@ -2178,7 +2757,7 @@ impl Control {
         self.ensure_not_on_host("Viewing fan-out runs")?;
         let id = id.trim();
         let store = FanOutStore::load(&self.paths);
-        store.find(id).cloned().ok_or_else(|| {
+        store.find(id).cloned().map(to_show).ok_or_else(|| {
             ControlError::not_found("run_not_found", format!("Fan-out run not found: {id}"))
         })
     }
@@ -2435,6 +3014,7 @@ impl Control {
             AgentKind::Codex => launcher.codex(params),
             AgentKind::Pi => launcher.pi(params),
             AgentKind::Antigravity => launcher.antigravity(params),
+            AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
             ControlError::new(
@@ -2458,7 +3038,7 @@ impl Control {
         }
         config.mcp_tools =
             Some(self.mcp_tools_override.clone().unwrap_or_else(McpToolConfig::all_disabled));
-        config.change_review = Some(tempest_core::config::ChangeReviewMode::Off);
+        config.change_review = Some(self.host_change_review);
         let resolver = self.host_path_resolver.clone().unwrap_or_default();
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
             probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
@@ -2490,6 +3070,7 @@ impl Control {
             AgentKind::Codex => launcher.codex(params),
             AgentKind::Pi => launcher.pi(params),
             AgentKind::Antigravity => launcher.antigravity(params),
+            AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
             ControlError::new(
@@ -2562,24 +3143,13 @@ impl Control {
         };
 
         let terminal_id = uuid::Uuid::new_v4().to_string();
-        let command = self.build_host_command(
-            agent,
-            &LaunchParams {
-                worktree_path: remote_dir.clone(),
-                terminal_id: Some(terminal_id.clone()),
-                plan_mode: params.plan_mode,
-                prompt,
-                model: params.model,
-                effort: params.effort,
-                ..Default::default()
-            },
-        )?;
-        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
             .label
             .map(|label| label.trim().to_owned())
             .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| agent.default_label().to_owned());
+            .unwrap_or_else(|| {
+                if params.omlx { agent.omlx_label() } else { agent.default_label().to_owned() }
+            });
         let parent = sender.as_ref().map(|sender| sender.id.clone());
 
         let mut env =
@@ -2605,6 +3175,32 @@ impl Control {
         {
             env.insert(HOST_AGENT_ARGS_ENV.into(), text);
         }
+        env.insert(CHANGE_REVIEW_ENV.into(), self.host_change_review.key().into());
+        let mut mcp_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| k.starts_with("TEMPEST_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Ok(session) = std::env::var("TEMPEST_HC_SESSION")
+            && !session.trim().is_empty()
+        {
+            mcp_env.insert("TEMPEST_HC_SESSION".into(), session);
+        }
+        let command = self.build_host_command(
+            agent,
+            &LaunchParams {
+                worktree_path: remote_dir.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                mcp_env,
+                use_omlx: params.omlx,
+                ..Default::default()
+            },
+        )?;
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         env.extend([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -2629,6 +3225,7 @@ impl Control {
             (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+            (labels::OMLX, params.omlx.then(|| "1".to_owned())),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -2647,7 +3244,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+            .map_err(|error| run_error(error, &terminal_id, None))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -2665,7 +3262,52 @@ impl Control {
             ),
             header_attached: header.is_some(),
             notify_on_complete,
+            omlx: false,
         })
+    }
+
+    /// What the repository of a folder on a machine is kept with here: Git
+    /// when none here is known to be the same.
+    fn vcs_here_of(
+        &self,
+        folders: &hosts::HostFolders,
+        machine: &str,
+        folder: &str,
+        worktree_path: &str,
+    ) -> VcsType {
+        let is_jj = |repo: &hosts::HostRepo| {
+            let local = repo.local_repo.as_deref().map(Path::new);
+            local.is_some_and(|local| {
+                tempest_core::vcs::detect_vcs_type(local).is_ok_and(|vcs| vcs == VcsType::Jj)
+            })
+        };
+        let jj: Vec<String> = folders
+            .repos
+            .iter()
+            .filter(|repo| repo.machine == machine && is_jj(repo))
+            .map(|repo| repo.path.clone())
+            .collect();
+        if jj.is_empty() {
+            return VcsType::Git;
+        }
+        let main = match folders.repo_of(worktree_path) {
+            Some(repo) => Some(repo.path.clone()),
+            // Only the app writes down a worktree that was made, once it sees it.
+            None => {
+                let runner = crate::placement::HcRunner {
+                    client: self.hc.clone(),
+                    machine: machine.to_owned(),
+                };
+                let probe = tempest_core::host_worktrees::probe_repo(&runner, folder);
+                probe.ok().flatten().and_then(|probe| {
+                    tempest_core::host_worktrees::kept_main(&runner, &jj, &probe.main).ok()
+                })
+            }
+        };
+        match main.is_some_and(|main| jj.contains(&main)) {
+            true => VcsType::Jj,
+            false => VcsType::Git,
+        }
     }
 
     /// Start an agent from this Mac in a folder on an SSH host, as the app
@@ -2678,7 +3320,15 @@ impl Control {
         folder: &str,
         agent: AgentKind,
         params: LaunchAgentParams,
+        may_start: &dyn Fn(&str) -> Result<(), ControlError>,
     ) -> Result<LaunchAgentResult, ControlError> {
+        if params.omlx {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "oMLX local models are only available on this Mac, not on SSH hosts",
+            ));
+        }
         let folder = if folder.len() > 1 { folder.trim_end_matches('/') } else { folder };
         let worktree_path = hosts::host_path(machine, folder)
             .ok_or_else(|| ControlError::bad_request(format!("Invalid host path: {folder}")))?;
@@ -2713,6 +3363,10 @@ impl Control {
 
         let sender = self.sender(params.from_agent_id.as_deref())?;
         let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let prompt = prompt.map(|prompt| {
+            let vcs = self.vcs_here_of(&host_folders, machine, folder, &worktree_path);
+            tempest_core::host_worktrees::prompt_on_host(vcs, prompt)
+        });
         let header = sender.as_ref().filter(|_| prompt.is_some() && !params.no_header);
         let mcp_hint = self.mcp_hint && agent != AgentKind::Pi;
         let prompt = match (&prompt, header) {
@@ -2742,16 +3396,19 @@ impl Control {
             secrets: keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
             known_helpers: None,
         };
-        let prepared = crate::host_launch::prepare_host_agent_launch_with(
+        let failed = |error| ControlError::new(500, "host_launch_failed", error);
+        let (prepared, prompt_to_save) = crate::host_launch::prepare_host_agent_launch_unsaved(
             &self.hc,
             &request,
             &crate::host_launch::HostAgentOptions {
                 model: params.model.as_deref(),
                 effort: params.effort.as_deref(),
                 plan_mode: params.plan_mode,
+                use_omlx: false,
+                approved_target: Some(&live.target),
             },
         )
-        .map_err(|error| ControlError::new(500, "host_launch_failed", error))?;
+        .map_err(failed)?;
         let command = prepared.command;
         let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
@@ -2763,6 +3420,7 @@ impl Control {
 
         let mut env = command.env;
         env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
+        env.extend(self.host_env.clone());
         // Only the app mints browser capabilities for host terminals.
         env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.into(), String::new());
 
@@ -2782,11 +3440,24 @@ impl Control {
             (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+            (labels::OMLX, params.omlx.then(|| "1".to_owned())),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
                 terminal_labels.insert(name.to_owned(), value);
             }
+        }
+        let mut saved_prompt = None;
+        if let Some(prompt) = prompt_to_save {
+            // Asked before too, so that it is not written into another project.
+            may_start(&worktree_path)?;
+            saved_prompt = Some(prompt.save().map_err(failed)?);
+        }
+        if let Err(refused) = may_start(&worktree_path) {
+            if let Some(prompt) = saved_prompt {
+                prompt.remove();
+            }
+            return Err(refused);
         }
         let terminal = self
             .hc
@@ -2799,7 +3470,7 @@ impl Control {
                 rows: ROWS,
                 on: Some(machine.to_owned()),
             })
-            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+            .map_err(|error| run_error(error, &terminal_id, Some(machine)))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -2817,17 +3488,40 @@ impl Control {
             ),
             header_attached: header.is_some(),
             notify_on_complete,
+            omlx: false,
         })
     }
 
-    /// Start an agent in a new terminal. The app, if it is open, gives the
-    /// terminal a tab when it hears of it.
-    pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
+    /// [`Self::launch`] from this Mac in the folder at `worktree_path` on an SSH
+    /// host. That path is taken as it is, where `launch` leaves out the spaces
+    /// around the one it is given: a folder's name can end in one, and without
+    /// it be another's. `params.worktree` is not looked at.
+    ///
+    /// Preparing a launch takes a while, in which something else can be put
+    /// there. So `may_start` is asked about that path once all else is done, and
+    /// its error keeps the agent from being started. If the prompt has to be
+    /// saved in a file there, it is asked before that as well, and the file is
+    /// taken away if the answer has changed by the time it is written.
+    pub fn launch_in_host_worktree(
+        &mut self,
+        worktree_path: &str,
+        params: LaunchAgentParams,
+        may_start: &dyn Fn(&str) -> Result<(), ControlError>,
+    ) -> Result<LaunchAgentResult, ControlError> {
+        let agent = Self::agent_to_launch(&params)?;
+        let (machine, folder) = hosts::parse_host_path(worktree_path).ok_or_else(|| {
+            ControlError::bad_request(format!("{worktree_path} is not on an SSH host"))
+        })?;
+        self.launch_on_machine(machine, folder, agent, params, may_start)
+    }
+
+    /// The agent `params` ask for, unless it cannot do what they ask of it.
+    fn agent_to_launch(params: &LaunchAgentParams) -> Result<AgentKind, ControlError> {
         let Some(agent) = params.agent else {
             return Err(ControlError::new(
                 400,
                 "invalid_agent",
-                "Unsupported agent. Expected one of: claude, codex, pi, antigravity",
+                "Unsupported agent. Expected one of: claude, codex, pi, antigravity, vibe",
             ));
         };
         if params.plan_mode && agent != AgentKind::Claude {
@@ -2837,7 +3531,28 @@ impl Control {
                 format!("--plan-mode is only supported for claude (not {agent})"),
             ));
         }
+        if params.omlx && !agent.supports_omlx() {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                format!("--omlx is not supported for {agent} (supported: claude, codex, pi, vibe)"),
+            ));
+        }
+        Ok(agent)
+    }
+
+    /// Start an agent in a new terminal. The app, if it is open, gives the
+    /// terminal a tab when it hears of it.
+    pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
+        let agent = Self::agent_to_launch(&params)?;
         if let Some(host) = self.caller.host.clone() {
+            if params.omlx {
+                return Err(ControlError::new(
+                    400,
+                    "unsupported_option",
+                    "oMLX local models are only available on this Mac, not on SSH hosts",
+                ));
+            }
             return self.launch_on_host(host, agent, params);
         }
         if let Some((machine, folder)) = params
@@ -2847,7 +3562,7 @@ impl Control {
             .and_then(hosts::parse_host_path)
             .map(|(machine, folder)| (machine.to_owned(), folder.to_owned()))
         {
-            return self.launch_on_machine(&machine, &folder, agent, params);
+            return self.launch_on_machine(&machine, &folder, agent, params, &|_| Ok(()));
         }
         let (repos, worktrees) = self.repos_and_worktrees();
         let context =
@@ -2902,26 +3617,13 @@ impl Control {
         };
 
         let terminal_id = uuid::Uuid::new_v4().to_string();
-        let command = self.build_command(
-            agent,
-            &LaunchParams {
-                worktree_path: worktree.path.clone(),
-                terminal_id: Some(terminal_id.clone()),
-                plan_mode: params.plan_mode,
-                permission_mode: params.permission_mode,
-                prompt,
-                model: params.model,
-                effort: params.effort,
-                ..Default::default()
-            },
-        )?;
-        // Pi has no hooks to speak of, whatever was injected.
-        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
             .label
             .map(|label| label.trim().to_owned())
             .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| agent.default_label().to_owned());
+            .unwrap_or_else(|| {
+                if params.omlx { agent.omlx_label() } else { agent.default_label().to_owned() }
+            });
         let parent = sender.as_ref().map(|sender| sender.id.clone());
 
         let mut env = terminal_context_env(
@@ -2935,6 +3637,28 @@ impl Control {
         // So the `tempest` command line inside finds the same data.
         env.insert("TEMPEST_CONFIG_DIR".into(), self.paths.root().to_string_lossy().into_owned());
         env.insert("TEMPEST_HC_SESSION".into(), tempest_hc::session_name());
+        let mcp_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| k.starts_with("TEMPEST_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let command = self.build_command(
+            agent,
+            &LaunchParams {
+                worktree_path: worktree.path.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                permission_mode: params.permission_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                mcp_env,
+                use_omlx: params.omlx,
+                ..Default::default()
+            },
+        )?;
+        // Pi has no hooks to speak of, whatever was injected.
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         env.extend([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -2960,6 +3684,7 @@ impl Control {
             (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+            (labels::OMLX, params.omlx.then(|| "1".to_owned())),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -2978,7 +3703,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+            .map_err(|error| run_error(error, &terminal_id, None))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -2996,6 +3721,7 @@ impl Control {
             ),
             header_attached: header.is_some(),
             notify_on_complete,
+            omlx: params.omlx,
         })
     }
 
@@ -3351,7 +4077,7 @@ impl Control {
                 // Wait for our verified helper to report its local `core.id`
                 // BEFORE releasing a single byte of the message payload.
                 let handshake_deadline = Instant::now() + Duration::from_secs(10);
-                let verified = loop {
+                let (verified, core_version) = loop {
                     let Some(rem) = handshake_deadline.checked_duration_since(Instant::now())
                     else {
                         let _ = stream.write_checked(b"ABORT\n");
@@ -3363,8 +4089,8 @@ impl Control {
                         ));
                     };
                     match events.recv_timeout(rem) {
-                        Ok(HelperEvent::Ready { core_id, nonce: got_nonce }) => {
-                            break got_nonce == nonce && core_id == expected_core_id;
+                        Ok(HelperEvent::Ready { core_id, nonce: got_nonce, version }) => {
+                            break (got_nonce == nonce && core_id == expected_core_id, version);
                         }
                         Ok(HelperEvent::AckErr { code, message }) => {
                             stream.detach();
@@ -3393,11 +4119,34 @@ impl Control {
                         format!("SSH target for {machine_name} changed; send refused."),
                     ));
                 }
+                if self.withdrawal.is_some()
+                    && !tempest_hc::version_withdraws_on_hang_up(&core_version)
+                {
+                    let _ = stream.write_checked(b"ABORT\n");
+                    stream.detach();
+                    return Err(ControlError::new(
+                        409,
+                        "herdr_core_too_old",
+                        format!(
+                            "The herdr-core running on {machine_name} is too old to withdraw a message, so nothing was typed."
+                        ),
+                    ));
+                }
+                let is_withdrawn =
+                    || self.withdrawal.as_ref().is_some_and(Withdrawal::is_withdrawn);
+                let withdrawn = || {
+                    ControlError::new(
+                        409,
+                        "withdrawn",
+                        format!("The message to {} was withdrawn.", target.id),
+                    )
+                };
 
                 // Helper error mapper shared across Phase 1 (VERIFY) and Phase 2 (BODY).
                 let map_ack_err = |code: String, message: String| -> ControlError {
                     match code.as_str() {
                         "agent_needs_input" => blocked(),
+                        "withdrawn" => withdrawn(),
                         "agent_not_running" => ControlError::new(
                             409,
                             "agent_not_running",
@@ -3451,6 +4200,7 @@ impl Control {
                     "sender_id": sender.as_ref().map(|s| s.id.as_str()),
                     "sender_label_key": labels::SENDER,
                     "force": params.now,
+                    "quiet_limit": self.withdrawal.is_some().then_some(QUIET_LIMIT_SECS),
                 })
                 .to_string();
                 let verify_line = format!("VERIFY:{}\n", base64_encode(meta_json.as_bytes()));
@@ -3511,14 +4261,27 @@ impl Control {
                     ));
                 }
                 for chunk in body_line.as_bytes().chunks(4096) {
+                    // The helper types nothing until the line has ended, and
+                    // soon gives up waiting for that.
+                    if is_withdrawn() {
+                        stream.detach();
+                        return Err(withdrawn());
+                    }
                     if let Err(err) = stream.write_checked(chunk) {
                         stream.detach();
                         return Err(hc_error(err));
                     }
                 }
 
-                let ack_deadline = Instant::now() + SEND_TIMEOUT;
+                let mut ack_deadline = Instant::now() + SEND_TIMEOUT;
+                let mut aborted = false;
+                let mut last_word = Instant::now();
                 let ack = loop {
+                    if !aborted && is_withdrawn() {
+                        aborted = true;
+                        let _ = stream.write_checked(b"ABORT\n");
+                        ack_deadline = Instant::now() + WITHDRAWN_WITHIN;
+                    }
                     let Some(rem) = ack_deadline.checked_duration_since(Instant::now()) else {
                         let _ = stream.write_checked(b"ABORT\n");
                         stream.detach();
@@ -3531,7 +4294,18 @@ impl Control {
                             ),
                         ));
                     };
-                    match events.recv_timeout(rem) {
+                    let wait = if self.withdrawal.is_some() && !aborted {
+                        if last_word.elapsed() >= KEEP_EVERY {
+                            last_word = Instant::now();
+                            let _ = stream.write_checked(b"KEEP\n");
+                        }
+                        rem.min(WITHDRAWN_POLL)
+                    } else {
+                        rem
+                    };
+                    match events.recv_timeout(wait) {
+                        // Looked at again above, or out of time there.
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(HelperEvent::AckOk) => break Ok(()),
                         Ok(HelperEvent::AckErr { code, message }) => {
                             break Err(map_ack_err(code, message));
@@ -3683,7 +4457,7 @@ impl Control {
                 break false;
             };
             match events.recv_timeout(rem) {
-                Ok(HelperEvent::Ready { core_id, nonce: got_nonce }) => {
+                Ok(HelperEvent::Ready { core_id, nonce: got_nonce, .. }) => {
                     break got_nonce == nonce && !core_id.is_empty() && core_id == expected_core_id;
                 }
                 Ok(HelperEvent::AckErr { .. } | HelperEvent::Closed) | Err(_) => break false,
@@ -4184,9 +4958,296 @@ impl Control {
     }
 }
 
+/// A run as callers are told of it: without the clones on hosts, as the path of one
+/// can hold a sign-in.
+fn to_show(mut run: FanOutRun) -> FanOutRun {
+    for contestant in &mut run.contestants {
+        contestant.host_repo = None;
+    }
+    run
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Caller, bracketed_paste_setting};
+    use std::collections::BTreeMap;
+
+    use tempest_hc::{Foreground, HcError, HcTerminal, Status, labels};
+
+    use super::{
+        Caller, REMOTE_HANDSHAKE_SEND_PYTHON, base64_encode, bracketed_paste_setting, busy_doing,
+        cut_short, run_error,
+    };
+
+    /// A stand-in for `hc connect` on a host. It logs what is asked of it, and
+    /// answers a message only once there is a file `typed` beside it.
+    const HOST_HC: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+for line in sys.stdin:
+    asked = json.loads(line)
+    with open(here + "/log", "a") as log:
+        log.write(asked["method"] + "\n")
+    if asked["method"] == "terminal.send":
+        while not os.path.exists(here + "/typed"):
+            time.sleep(0.02)
+    result = {
+        "hello": {"core": {"id": "core"}, "version": os.environ["HOST_VERSION"]},
+        "terminal.get": {
+            "address": "t1", "state": "live", "created_ms": 1,
+            "labels": {"tempest": "1", "tempest.terminal": "a1"},
+        },
+    }.get(asked["method"], {})
+    print(json.dumps({"id": asked["id"], "result": result}), flush=True)
+"#;
+
+    /// Has the helper take a second and a half to put a message in a file, once
+    /// there is a file `slow` beside this one.
+    const SLOW_DISK: &str = r#"
+import os, time
+fsync = os.fsync
+def slow(fd):
+    if os.path.exists(os.path.dirname(os.path.abspath(__file__)) + "/slow"):
+        time.sleep(1.5)
+    fsync(fd)
+os.fsync = slow
+"#;
+
+    /// The helper that types a message on a host, run here.
+    struct Helper {
+        dir: tempfile::TempDir,
+        child: std::process::Child,
+        said: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    impl Helper {
+        /// One on a host whose herdr-core says it is of `version`, and what it
+        /// says first.
+        fn on(version: &str) -> (Helper, String) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let hc = dir.path().join("hc");
+            std::fs::write(&hc, HOST_HC).unwrap();
+            std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.path().join("sitecustomize.py"), SLOW_DISK).unwrap();
+            let path = std::env::var("PATH").unwrap_or_default();
+            let mut child = std::process::Command::new("python3")
+                .args(["-c", REMOTE_HANDSHAKE_SEND_PYTHON, "nonce"])
+                .env("PATH", format!("{}:{path}", dir.path().display()))
+                .env("PYTHONPATH", dir.path())
+                .env("HOME", dir.path())
+                .env("HOST_VERSION", version)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let said = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut helper = Helper { dir, child, said };
+            let ready = helper.says();
+            (helper, ready)
+        }
+
+        /// One that has been told whom the message is for.
+        fn start(quiet_limit: Option<f32>) -> Helper {
+            let (mut helper, ready) = Helper::on("0.1.22");
+            assert_eq!(ready, "READY:core:nonce:0.1.22;");
+            let meta = serde_json::json!({
+                "expected_core_id": "core", "short_addr": "t1", "target_id": "a1",
+                "quiet_limit": quiet_limit,
+            });
+            helper.tell(&format!("VERIFY:{}\n", base64_encode(meta.to_string().as_bytes())));
+            assert_eq!(helper.says(), "VERIFIED:;");
+            helper
+        }
+
+        fn tell(&mut self, what: &str) {
+            use std::io::Write as _;
+            self.child.stdin.as_mut().unwrap().write_all(what.as_bytes()).unwrap();
+        }
+
+        fn says(&mut self) -> String {
+            use std::io::BufRead as _;
+            let mut line = String::new();
+            self.said.read_line(&mut line).unwrap();
+            line.trim_end().to_owned()
+        }
+
+        /// Whether the message has been handed to the host's herdr-core.
+        fn has_sent(&self) -> bool {
+            let log = std::fs::read_to_string(self.dir.path().join("log")).unwrap();
+            log.lines().any(|method| method == "terminal.send")
+        }
+
+        fn wait_until_sent(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !self.has_sent() {
+                assert!(std::time::Instant::now() < deadline, "the message was never sent");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn body(text: &str) -> String {
+        format!("BODY:{}\n", base64_encode(text.as_bytes()))
+    }
+
+    #[test]
+    fn a_message_withdrawn_as_it_arrives_on_a_host_is_not_sent_there() {
+        let mut helper = Helper::start(Some(10.0));
+        helper.tell(&format!("{}ABORT\n", body("one\ntwo")));
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(!helper.has_sent());
+        // Nor is the file it was put in left there.
+        let messages = helper.dir.path().join(".local/share/tempest/messages");
+        assert_eq!(std::fs::read_dir(messages).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_message_that_waits_on_a_host_is_withdrawn_when_told_to() {
+        let mut helper = Helper::start(Some(10.0));
+        helper.tell(&body("hello"));
+        helper.wait_until_sent();
+        for part in ["KEEP\n", "KEEP\nAB", "ORT\n"] {
+            helper.tell(part);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+    }
+
+    #[test]
+    fn a_message_that_waits_on_a_host_is_withdrawn_when_nothing_is_heard() {
+        let mut helper = Helper::start(Some(0.35));
+        helper.tell(&body("hello"));
+        // It waits on for as long as it is told that it is wanted.
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            helper.tell("KEEP\n");
+        }
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(started.elapsed() > std::time::Duration::from_millis(750));
+    }
+
+    #[test]
+    fn silence_counts_while_a_message_is_put_in_a_file_on_a_host() {
+        let mut helper = Helper::start(Some(0.35));
+        std::fs::write(helper.dir.path().join("slow"), "").unwrap();
+        helper.tell(&body("one\ntwo"));
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(!helper.has_sent());
+    }
+
+    #[test]
+    fn a_host_that_does_not_clearly_say_its_version_says_none() {
+        assert_eq!(Helper::on("0.2.0-beta.1").1, "READY:core:nonce:0.2.0-beta.1;");
+        for unclear in ["0.1.19 2", "0.1.19;2", "0.1.1:92", "0.1.192\n", ""] {
+            assert_eq!(Helper::on(unclear).1, "READY:core:nonce:;", "{unclear:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_withdrawn_waits_without_a_word() {
+        let mut helper = Helper::start(None);
+        helper.tell(&body("hello"));
+        helper.wait_until_sent();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::write(helper.dir.path().join("typed"), "").unwrap();
+        assert_eq!(helper.says(), "ACK:OK;");
+    }
+
+    #[test]
+    fn an_agent_that_may_have_started_is_told_of_with_its_id() {
+        let refused = |kind: &str, message: &str| HcError::Refused {
+            kind: kind.into(),
+            message: message.into(),
+        };
+        let error = run_error(HcError::Disconnected, "a1", None);
+        assert!(error.agent_may_be_running);
+        assert_eq!(
+            error.message,
+            "the connection to herdr-core was lost. The agent may be running all the same: \
+             before starting another, look for a1 in the list of all agents."
+        );
+        assert_eq!(error.to_json()["agentMayBeRunning"], true);
+
+        // The list does not have every agent, so that it is not there may say nothing.
+        let lost = refused("unavailable", "lost the line to box during the call");
+        let error = run_error(lost, "a1", Some("box"));
+        assert!(error.agent_may_be_running);
+        assert!(error.message.ends_with("It is listed only while box is connected."), "{error}");
+        let error = run_error(refused("unreadable", "no address."), "a1", None);
+        assert!(error.agent_may_be_running && error.message.starts_with("no address. The agent"));
+        assert!(error.message.contains("It can be missing there"), "{error}");
+
+        let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");
+        let error = run_error(unended, "a1", Some("box"));
+        let shown = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+        assert!(shown.contains("during the call. The agent may") && shown.contains("for a1 in"));
+        // One that is ended, in any of the ways there are, takes nothing with it.
+        for title in ["\u{1b}]0;box\u{9c}", "\u{1b}]0;box\u{7}", "\u{9d}0;box\u{9c}"] {
+            let error = run_error(refused("unavailable", &format!("{title}reset")), "a1", None);
+            assert!(error.message.starts_with("reset. The agent may"), "{error}");
+        }
+
+        let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"));
+        assert_eq!(error.message, "no such program");
+        assert!(!error.agent_may_be_running && !error.to_json().contains_key("agentMayBeRunning"));
+    }
+
+    #[test]
+    fn an_unended_escape_sequence_does_not_hide_which_agents_may_be_running() {
+        let unsure = ["cut-claude\u{1b}P: look for a1".to_owned(), "cut-codex: look for a2".into()];
+        for start in ["\u{1b}]", "\u{1b}P", "\u{1b}[", "\u{9d}", "\u{1b}"] {
+            let error = cut_short(400, "failed", format!("no folder /r/{start}"), &unsure);
+            let shown = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+            assert!(shown.starts_with("no folder /r/\ncut-claude"), "{start:?}: {shown:?}");
+            assert!(shown.ends_with("\ncut-codex: look for a2"), "{start:?}: {shown:?}");
+            assert!(error.agent_may_be_running);
+        }
+        let error = cut_short(400, "failed", "no\nfolder".into(), &[]);
+        assert!(error.message == "no\nfolder" && !error.agent_may_be_running);
+    }
+
+    #[test]
+    fn a_terminal_is_busy_when_ending_it_would_interrupt_something() {
+        let terminal = |kind: &str, state: Option<&str>, program: Option<&str>| HcTerminal {
+            state: "live".into(),
+            labels: BTreeMap::from([
+                (labels::TERMINAL.to_owned(), "t".to_owned()),
+                (labels::KIND.to_owned(), kind.to_owned()),
+            ]),
+            status: state.map(|state| Status { state: state.into(), ..Default::default() }),
+            foreground: program.map(|name| Foreground { name: name.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let doing = |kind, state, program| busy_doing(&terminal(kind, state, program));
+
+        assert_eq!(doing("claude", Some("working"), None).as_deref(), Some("working"));
+        assert!(doing("codex", Some("blocked"), None).unwrap().contains("answer"));
+        // An agent that reports nothing may be in the middle of anything.
+        assert!(doing("pi", None, None).is_some());
+        // Its own program in the foreground is not what makes one busy.
+        assert_eq!(doing("claude", Some("idle"), Some("claude")), None);
+        assert_eq!(doing("claude", Some("done"), Some("claude")), None);
+
+        assert_eq!(doing("shell", None, Some("cargo")).as_deref(), Some("running cargo"));
+        assert_eq!(doing("shell", None, Some("-zsh")), None);
+        assert_eq!(doing("shell", None, None), None);
+        // A script goes by its shell's name.
+        let mut script = terminal("shell", None, Some("bash"));
+        script.foreground.as_mut().unwrap().argv = vec!["/bin/bash".into(), "build.sh".into()];
+        assert_eq!(busy_doing(&script).as_deref(), Some("running bash"));
+
+        let finished = HcTerminal { state: "finished".into(), ..terminal("pi", None, None) };
+        assert_eq!(busy_doing(&finished), None);
+    }
 
     #[test]
     fn the_caller_worktree_comes_from_either_name_of_the_variable() {

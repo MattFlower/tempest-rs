@@ -127,7 +127,7 @@ impl AppView {
                 (core.host.clone(), core.git_list_width)
             };
             let Some(host) = host else {
-                self.notice = Some(
+                self.notice.set(
                     "Git on another machine needs herdr-core (hc), which is not running here."
                         .to_owned(),
                 );
@@ -460,14 +460,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(path) = self.selected.clone() else {
-            self.notice =
-                Some("Select a Git worktree first to restore discarded changes.".to_owned());
+            self.notice.set("Select a Git worktree first to restore discarded changes.".to_owned());
             cx.notify();
             return;
         };
         if !hosts::is_host_path(&path) && self.worktree_vcs(&path, cx) == VcsType::Jj {
-            self.notice =
-                Some("Restore Discarded Changes is only available in Git repositories.".to_owned());
+            self.notice
+                .set("Restore Discarded Changes is only available in Git repositories.".to_owned());
             cx.notify();
             return;
         }
@@ -487,8 +486,7 @@ impl AppView {
             return;
         };
         if !hosts::is_host_path(&path) && self.worktree_vcs(&path, cx) == VcsType::Jj {
-            self.notice =
-                Some("Per-hunk staging is only available in Git repositories.".to_owned());
+            self.notice.set("Per-hunk staging is only available in Git repositories.".to_owned());
             cx.notify();
             return;
         }

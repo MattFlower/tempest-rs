@@ -16,12 +16,14 @@
 //! with its reason, and can be asked for.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::scope::{ChangeScope, relative_path};
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+use super::scope::{self, ChangeScope, relative_path};
 use super::{
-    Cause, Check, Consequence, Finding, Harm, Holds, Intent, Origin, RawFinding, Reading, Severity,
-    Tier, Trigger, WithheldAs,
+    Cause, Check, CitationProvenance, Consequence, Finding, Harm, Holds, Intent, Origin,
+    RawFinding, Reading, Severity, Since, Tier, Trigger, WithheldAs, is_request_source,
 };
 use crate::pr::understanding::{normalize_ws, strip_quote_marks};
 
@@ -36,10 +38,266 @@ pub(super) const MIN_QUOTE_CHARS: usize = 12;
 /// Files larger than this are not read to check a quotation.
 const MAX_FILE_BYTES: u64 = 2_000_000;
 
+/// Whether `text` contains a standalone finding ID token such as `F1`, `f12`,
+/// or Markdown-emphasised `_F2_` / `__F2__` (bounded on both sides by non-word
+/// characters or emphasis underscores not attached to an alphanumeric
+/// identifier character).
+pub fn contains_finding_id_token(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let is_left_boundary = |idx: usize| {
+        if idx == 0 {
+            return true;
+        }
+        let prev = chars[idx - 1];
+        if prev.is_alphanumeric() {
+            return false;
+        }
+        if prev != '_' {
+            return true;
+        }
+        // Leading emphasis underscores (`_F2_`, `__F2__`) are a boundary unless
+        // preceded by an alphanumeric identifier character (`foo_f1`).
+        let mut k = idx - 1;
+        while k > 0 && chars[k - 1] == '_' {
+            k -= 1;
+        }
+        k == 0 || !chars[k - 1].is_alphanumeric()
+    };
+    let is_right_boundary = |idx: usize| {
+        if idx == chars.len() {
+            return true;
+        }
+        let next = chars[idx];
+        if next.is_alphanumeric() {
+            return false;
+        }
+        if next != '_' {
+            return true;
+        }
+        // Trailing emphasis underscores (`_F2_`, `__F2__`) are a boundary
+        // unless followed by an alphanumeric identifier character (`F10_KEY`).
+        let mut k = idx + 1;
+        while k < chars.len() && chars[k] == '_' {
+            k += 1;
+        }
+        k == chars.len() || !chars[k].is_alphanumeric()
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], 'F' | 'f') && is_left_boundary(i) {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && is_right_boundary(j) {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Keep a harm explanation only when it stands on its own without citing a
+/// finding ID (`F1`, `f12`, …). Never guesses a replacement in prose.
+pub fn standalone_harm_why(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || contains_finding_id_token(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+enum BaseBlob {
+    Present(String),
+    Absent,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseMatch {
+    Matched,
+    NotMatched,
+    Unavailable,
+}
+
+enum WorktreeFile {
+    Present(String),
+    Missing,
+    /// Regular file inside the worktree whose full contents could not be read
+    /// (for example, larger than `MAX_FILE_BYTES`, non-UTF-8, or unreadable).
+    Unavailable,
+    /// Non-plain path or path escaping the worktree boundary (symlink, dir, FIFO).
+    Refused,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewedMatch {
+    Matched,
+    NotMatched,
+    Unavailable,
+}
+
+/// Whether any component of `path` is `.git` (case-insensitive for macOS volumes).
+fn has_git_metadata_component(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+}
+
+fn read_worktree_file(worktree: &Path, worktree_root: Option<&Path>, rel: &str) -> WorktreeFile {
+    if has_git_metadata_component(Path::new(rel)) {
+        return WorktreeFile::Refused;
+    }
+    let on_disk = worktree.join(rel);
+    // A plain file only: a link could lead out of the worktree,
+    // and a pipe would never finish being read.
+    let meta = match std::fs::symlink_metadata(&on_disk) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return WorktreeFile::Missing;
+        }
+        Err(_) => return WorktreeFile::Unavailable,
+    };
+    if !meta.is_file() {
+        return WorktreeFile::Refused;
+    }
+    let Some(root) = worktree_root else {
+        return WorktreeFile::Unavailable;
+    };
+    let Ok(real) = on_disk.canonicalize() else {
+        return WorktreeFile::Unavailable;
+    };
+    let Ok(rel_real) = real.strip_prefix(root) else {
+        return WorktreeFile::Refused;
+    };
+    if has_git_metadata_component(rel_real) {
+        return WorktreeFile::Refused;
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return WorktreeFile::Unavailable;
+    }
+    match std::fs::read_to_string(&real) {
+        Ok(text) => WorktreeFile::Present(normalize_ws(&text)),
+        Err(_) => WorktreeFile::Unavailable,
+    }
+}
+
+fn read_base_blob(worktree: &Path, base: &str, git: Option<&Path>, rel: &str) -> BaseBlob {
+    let Some(git) = git else {
+        return BaseBlob::Unavailable;
+    };
+    let base = base.trim();
+    if base.is_empty()
+        || base.starts_with('-')
+        || !base.bytes().all(|b| b.is_ascii_hexdigit())
+        || has_git_metadata_component(Path::new(rel))
+    {
+        return BaseBlob::Unavailable;
+    }
+    let Ok(entry) = scope::git(worktree, git, &["ls-tree", "-l", "-z", base, "--", rel]) else {
+        return BaseBlob::Unavailable;
+    };
+    let Some(first) = entry.split('\0').find(|part| !part.is_empty()) else {
+        return BaseBlob::Absent;
+    };
+    let Some((meta, path)) = first.split_once('\t') else {
+        return BaseBlob::Unavailable;
+    };
+    if path != rel {
+        return BaseBlob::Unavailable;
+    }
+    let mut parts = meta.split_whitespace();
+    let (Some(mode), Some(kind), Some(oid), Some(size_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return BaseBlob::Unavailable;
+    };
+    // Regular files only: never follow symlink blobs (`120000`) or read oversized blobs.
+    if kind != "blob" || !matches!(mode, "100644" | "100755") {
+        return BaseBlob::Unavailable;
+    }
+    let Ok(size) = size_str.parse::<u64>() else {
+        return BaseBlob::Unavailable;
+    };
+    if size > MAX_FILE_BYTES || oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return BaseBlob::Unavailable;
+    }
+    match scope::git(worktree, git, &["cat-file", "blob", oid]) {
+        Ok(text) => BaseBlob::Present(normalize_ws(&text)),
+        Err(_) => BaseBlob::Unavailable,
+    }
+}
+
+fn extract_source_path(source: &str) -> &str {
+    // `src/a.rs:12-14`, `src/a.rs (some_function)`.
+    let path = source.split_whitespace().next().unwrap_or_default();
+    path.split(':').next().unwrap_or_default()
+}
+
+/// Architecture citations split on the last `:` (`docs/Design Notes.md:12`),
+/// matching `architecture::verified`.
+fn extract_arch_source_path(source: &str) -> Option<&str> {
+    source.trim().rsplit_once(':').map(|(file, _)| file)
+}
+
+/// Cached per-file search haystacks keeping versions and diff hunks separate.
+struct FileSearch {
+    /// Whether the full file (or full deleted text file diff) was inspected.
+    /// When `false`, a miss reports [`CitationProvenance::Unavailable`] rather
+    /// than [`CitationProvenance::Unverified`].
+    complete: bool,
+    /// Self-contained version or single-hunk haystacks (normalized whitespace,
+    /// comment marks removed), searched independently so matches never stitch
+    /// incompatible versions or separate diff hunks.
+    version_haystacks: Vec<String>,
+    /// Single-hunk combined (`Context` + `Removed` + `Added`) haystacks for
+    /// hunks that both removed and added lines. Searched only for contiguous
+    /// single-fragment quotes to preserve legitimate `DiffSpan` evidence
+    /// without stitching ellipsis fragments across incompatible versions.
+    combined_hunk_haystacks: Vec<String>,
+    /// Whitespace-normalized file and hunk texts (keeping comment marks) for
+    /// code-evidence grounding in [`assess`].
+    evidence_haystacks: Vec<String>,
+}
+
+impl FileSearch {
+    fn matches_quote(&self, quote: &str, min_chars: usize) -> bool {
+        let normalized = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
+        let pieces: Vec<&str> =
+            normalized.split("...").map(str::trim).filter(|piece| !piece.is_empty()).collect();
+        if pieces.is_empty() || !pieces.iter().any(|piece| piece.chars().count() >= min_chars) {
+            return false;
+        }
+        if self
+            .version_haystacks
+            .iter()
+            .any(|haystack| quote_matches_pieces(&pieces, haystack, min_chars))
+        {
+            return true;
+        }
+        pieces.len() == 1
+            && self
+                .combined_hunk_haystacks
+                .iter()
+                .any(|haystack| quote_matches_pieces(&pieces, haystack, min_chars))
+    }
+}
+
+enum QuoteLookup {
+    MatchedRequest,
+    MatchedFile(String),
+    Missed { complete: bool },
+}
+
 /// The worktree's files as the checks read them, each read once.
 pub struct Sources<'a> {
     scope: &'a ChangeScope,
-    files: HashMap<String, Option<String>>,
+    worktree_root: Option<PathBuf>,
+    worktree_files: HashMap<String, WorktreeFile>,
+    file_searches: HashMap<String, FileSearch>,
+    base_files: HashMap<String, BaseBlob>,
     rules: String,
 }
 
@@ -47,33 +305,213 @@ impl<'a> Sources<'a> {
     pub fn new(scope: &'a ChangeScope) -> Self {
         let rules =
             scope.rules.iter().map(|(_, text)| normalize_ws(text)).collect::<Vec<_>>().join(" ");
-        Sources { scope, files: HashMap::new(), rules }
+        let worktree_root = scope.worktree.canonicalize().ok();
+        Sources {
+            scope,
+            worktree_root,
+            worktree_files: HashMap::new(),
+            file_searches: HashMap::new(),
+            base_files: HashMap::new(),
+            rules,
+        }
     }
 
-    /// `path` as it is now and every line the diff shows for it (so that
-    /// a removed line can be quoted), whitespace made uniform.
-    fn text(&mut self, path: &str) -> Option<&str> {
+    /// `path` as a plain file on disk in the worktree (without diff rows),
+    /// whitespace made uniform, distinguishing missing, unreadable, and refused paths.
+    fn worktree_file(&mut self, path: &str) -> &WorktreeFile {
         let scope = self.scope;
-        self.files
+        let worktree_root = self.worktree_root.as_deref();
+        self.worktree_files
             .entry(path.to_owned())
-            .or_insert_with(|| {
-                let on_disk = scope.worktree.join(path);
-                // A plain file only: a link could lead out of the worktree,
-                // and a pipe would never finish being read.
-                let small = std::fs::symlink_metadata(&on_disk)
-                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
-                let mut text = small
-                    .then(|| std::fs::read_to_string(&on_disk).ok())
-                    .flatten()
-                    .map(|text| normalize_ws(&text));
-                if let Some(file) = scope.files.iter().find(|file| file.path == path) {
-                    let rows: Vec<&str> = file.rows.iter().map(|row| row.text.as_str()).collect();
-                    let rows = normalize_ws(&rows.join("\n"));
-                    text = Some(text.map_or(rows.clone(), |text| format!("{text} {rows}")));
+            .or_insert_with(|| read_worktree_file(&scope.worktree, worktree_root, path))
+    }
+
+    /// Build and cache separate version and per-hunk search haystacks for `path`.
+    fn file_search(&mut self, path: &str) -> &FileSearch {
+        if !self.file_searches.contains_key(path) {
+            let mut version_haystacks = Vec::new();
+            let mut combined_hunk_haystacks = Vec::new();
+            let mut evidence_haystacks = Vec::new();
+
+            let (worktree_present, worktree_missing, worktree_refused) =
+                match self.worktree_file(path) {
+                    WorktreeFile::Present(text) => {
+                        evidence_haystacks.push(text.clone());
+                        version_haystacks.push(without_comment_marks(text));
+                        (true, false, false)
+                    }
+                    WorktreeFile::Missing => (false, true, false),
+                    WorktreeFile::Unavailable => (false, false, false),
+                    WorktreeFile::Refused => (false, false, true),
+                };
+
+            let diff_file = if worktree_refused {
+                None
+            } else {
+                self.scope.files.iter().find(|file| file.path == path)
+            };
+            let complete =
+                worktree_present || (worktree_missing && self.scope.is_deleted_text_file(path));
+
+            if let Some(file) = diff_file.filter(|file| !file.binary) {
+                for hunk in self.scope.hunk_blocks(&file.path) {
+                    let combined_norm = normalize_ws(&hunk.combined);
+                    if !combined_norm.is_empty() {
+                        evidence_haystacks.push(combined_norm.clone());
+                    }
+                    if let Some(base) = hunk.base_side {
+                        let norm = without_comment_marks(&normalize_ws(&base));
+                        if !norm.is_empty() {
+                            version_haystacks.push(norm);
+                        }
+                    }
+                    if let Some(reviewed) = hunk.reviewed_side {
+                        let norm = without_comment_marks(&normalize_ws(&reviewed));
+                        if !norm.is_empty() {
+                            version_haystacks.push(norm);
+                        }
+                    }
+                    let combined_clean = without_comment_marks(&combined_norm);
+                    if !combined_clean.is_empty() {
+                        if hunk.has_removed && hunk.has_added {
+                            combined_hunk_haystacks.push(combined_clean);
+                        } else {
+                            version_haystacks.push(combined_clean);
+                        }
+                    }
                 }
-                text
-            })
-            .as_deref()
+            }
+
+            self.file_searches.insert(
+                path.to_owned(),
+                FileSearch {
+                    complete,
+                    version_haystacks,
+                    combined_hunk_haystacks,
+                    evidence_haystacks,
+                },
+            );
+        }
+        self.file_searches.get(path).expect("file search inserted above")
+    }
+
+    fn has_evidence(&mut self, path: &str, evidence: &str) -> bool {
+        let search = self.file_search(path);
+        quoted_code_is_there_in(evidence, &search.evidence_haystacks)
+    }
+
+    fn base_match(
+        &mut self,
+        git: Option<&Path>,
+        path: &str,
+        quote: &str,
+        min_chars: usize,
+    ) -> BaseMatch {
+        if git.is_none() {
+            return BaseMatch::Unavailable;
+        }
+        let scope = self.scope;
+        let blob = self
+            .base_files
+            .entry(path.to_owned())
+            .or_insert_with(|| read_base_blob(&scope.worktree, &scope.base, git, path));
+        match blob {
+            BaseBlob::Present(text) => {
+                if quote_matches(quote, &without_comment_marks(text), min_chars) {
+                    BaseMatch::Matched
+                } else {
+                    BaseMatch::NotMatched
+                }
+            }
+            BaseBlob::Absent => BaseMatch::NotMatched,
+            BaseBlob::Unavailable => BaseMatch::Unavailable,
+        }
+    }
+
+    fn quote_in_removed_diff_blocks(&self, quote: &str, min_chars: usize) -> bool {
+        self.scope.removed_blocks().iter().any(|block| {
+            quote_matches(quote, &without_comment_marks(&normalize_ws(block)), min_chars)
+        })
+    }
+
+    fn reviewed_match(&mut self, rel: &str, quote: &str, min_chars: usize) -> ReviewedMatch {
+        match self.worktree_file(rel) {
+            WorktreeFile::Present(text) => {
+                if quote_matches(quote, &without_comment_marks(text), min_chars)
+                    || self.scope.present_diff_blocks(rel).iter().any(|block| {
+                        quote_matches(
+                            quote,
+                            &without_comment_marks(&normalize_ws(block)),
+                            min_chars,
+                        )
+                    })
+                {
+                    ReviewedMatch::Matched
+                } else {
+                    ReviewedMatch::NotMatched
+                }
+            }
+            WorktreeFile::Missing => ReviewedMatch::NotMatched,
+            WorktreeFile::Unavailable => {
+                if self.scope.present_diff_blocks(rel).iter().any(|block| {
+                    quote_matches(quote, &without_comment_marks(&normalize_ws(block)), min_chars)
+                }) {
+                    ReviewedMatch::Matched
+                } else {
+                    ReviewedMatch::Unavailable
+                }
+            }
+            WorktreeFile::Refused => ReviewedMatch::Unavailable,
+        }
+    }
+
+    fn classify_file_provenance(
+        &mut self,
+        git: Option<&Path>,
+        rel: &str,
+        quote: &str,
+        min_chars: usize,
+    ) -> CitationProvenance {
+        let in_reviewed = self.reviewed_match(rel, quote, min_chars);
+        let base_or_removed = |in_reviewed: ReviewedMatch| match in_reviewed {
+            ReviewedMatch::NotMatched => CitationProvenance::BaseRemoved,
+            // Conservative when the reviewed file could not be read on disk:
+            // never claim text was removed without inspecting the reviewed version.
+            ReviewedMatch::Matched | ReviewedMatch::Unavailable => CitationProvenance::Base,
+        };
+        let at_rel = self.base_match(git, rel, quote, min_chars);
+        if at_rel == BaseMatch::Matched {
+            return base_or_removed(in_reviewed);
+        }
+        // Account conservatively for renamed/moved files detected by `git diff -M`.
+        let old_path = self
+            .scope
+            .files
+            .iter()
+            .find(|file| file.path == rel)
+            .and_then(|file| file.old_path.as_deref())
+            .filter(|old| *old != rel)
+            .and_then(|old| relative_path(&self.scope.worktree, old));
+        let at_old = old_path.as_deref().map(|old| self.base_match(git, old, quote, min_chars));
+        if at_old == Some(BaseMatch::Matched) {
+            return base_or_removed(in_reviewed);
+        }
+        // Account conservatively for contiguous blocks moved out of another file
+        // (or removed from this file when base git data is unavailable).
+        if self.quote_in_removed_diff_blocks(quote, min_chars) {
+            return base_or_removed(in_reviewed);
+        }
+        if at_rel == BaseMatch::Unavailable || at_old == Some(BaseMatch::Unavailable) {
+            return CitationProvenance::BaseUnavailable;
+        }
+        match in_reviewed {
+            ReviewedMatch::Matched => CitationProvenance::ReviewedOnly,
+            // Both base and reviewed files were inspected cleanly, and the quote
+            // matched only across combined diff rows (e.g. removed + added lines).
+            ReviewedMatch::NotMatched => CitationProvenance::DiffSpan,
+            // The reviewed file could not be read cleanly on disk.
+            ReviewedMatch::Unavailable => CitationProvenance::BaseUnavailable,
+        }
     }
 }
 
@@ -89,31 +527,292 @@ fn without_comment_marks(text: &str) -> String {
 }
 
 impl Sources<'_> {
-    /// Whether `quote` is written where `source` says: a file of the
-    /// worktree (`src/a.rs:12`), or the request. An ellipsis in the
-    /// quotation stands for words left out.
-    pub fn has_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> bool {
+    fn check_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> QuoteLookup {
         let source = source.trim();
-        let haystack = if source.to_lowercase().starts_with("request") {
-            request.map(without_comment_marks)
-        } else {
-            // `src/a.rs:12-14`, `src/a.rs (some_function)`.
-            let path = source.split_whitespace().next().unwrap_or_default();
-            let path = path.split(':').next().unwrap_or_default();
-            relative_path(&self.scope.worktree, path)
-                .and_then(|path| self.text(&path).map(without_comment_marks))
+        if source.is_empty() {
+            return QuoteLookup::Missed { complete: false };
+        }
+        if is_request_source(source) {
+            let Some(request) = request.filter(|text| !text.trim().is_empty()) else {
+                return QuoteLookup::Missed { complete: false };
+            };
+            return if quote_is_in(quote, &without_comment_marks(request)) {
+                QuoteLookup::MatchedRequest
+            } else {
+                QuoteLookup::Missed { complete: true }
+            };
+        }
+        let path = extract_source_path(source);
+        let Some(rel) = relative_path(&self.scope.worktree, path) else {
+            return QuoteLookup::Missed { complete: false };
         };
-        let Some(haystack) = haystack else {
+        let search = self.file_search(&rel);
+        if search.matches_quote(quote, MIN_QUOTE_CHARS) {
+            QuoteLookup::MatchedFile(rel)
+        } else {
+            QuoteLookup::Missed { complete: search.complete }
+        }
+    }
+
+    /// Whether `quote` is written where `source` says: a file of the
+    /// worktree (`src/a.rs:12`), or the review request (`request`). Bare
+    /// `request` (and request-prefixed labels such as `request: ...` or
+    /// `request (paragraph 2)`) always inspects only the review request; a
+    /// root file named `request` must be cited explicitly as `./request:12`.
+    /// Neither side falls back to the other on a miss. An ellipsis (`...` or
+    /// `…`) stands for words left out while requiring at least one substantial
+    /// fragment and every nonempty fragment in order without overlap.
+    pub fn has_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> bool {
+        matches!(
+            self.check_quote(source, quote, request),
+            QuoteLookup::MatchedRequest | QuoteLookup::MatchedFile(_)
+        )
+    }
+
+    /// Verify `quote` at `source` with the exact same semantics as
+    /// [`Self::has_quote`], and classify informational provenance for the owner.
+    /// A miss when only partial diff rows could be inspected (such as an
+    /// oversized file on disk) reports [`CitationProvenance::Unavailable`],
+    /// preserving the distinction from fully inspected or deleted text files.
+    pub fn verify_citation(
+        &mut self,
+        git: Option<&Path>,
+        source: &str,
+        quote: &str,
+        request: Option<&str>,
+    ) -> (bool, CitationProvenance) {
+        match self.check_quote(source, quote, request) {
+            QuoteLookup::MatchedRequest => (true, CitationProvenance::Request),
+            QuoteLookup::MatchedFile(rel) => {
+                let provenance = self.classify_file_provenance(git, &rel, quote, MIN_QUOTE_CHARS);
+                (true, provenance)
+            }
+            QuoteLookup::Missed { complete: true } => (false, CitationProvenance::Unverified),
+            QuoteLookup::Missed { complete: false } => (false, CitationProvenance::Unavailable),
+        }
+    }
+
+    /// Classify informational provenance for an architecture citation whose
+    /// `found` flag was determined by `architecture::verified`.
+    pub fn provenance_for_verified(
+        &mut self,
+        git: Option<&Path>,
+        source: &str,
+        quote: &str,
+        request: Option<&str>,
+        found: bool,
+    ) -> CitationProvenance {
+        let source = source.trim();
+        if source.is_empty() {
+            return CitationProvenance::Unavailable;
+        }
+        // Match `architecture::verified`, which reserves only exact `request`.
+        if source.eq_ignore_ascii_case("request") {
+            if found {
+                return CitationProvenance::Request;
+            }
+            return if request.is_some_and(|text| !text.trim().is_empty()) {
+                CitationProvenance::Unverified
+            } else {
+                CitationProvenance::Unavailable
+            };
+        }
+        let Some(path) = extract_arch_source_path(source) else {
+            return CitationProvenance::Unavailable;
+        };
+        let Some(rel) = relative_path(&self.scope.worktree, path) else {
+            return CitationProvenance::Unavailable;
+        };
+        if !found {
+            return match self.worktree_file(&rel) {
+                WorktreeFile::Present(_) => CitationProvenance::Unverified,
+                WorktreeFile::Missing | WorktreeFile::Unavailable | WorktreeFile::Refused => {
+                    CitationProvenance::Unavailable
+                }
+            };
+        }
+        // `architecture::verified` accepts short verbatim doc/comment quotes
+        // without the 12-character minimum used by ordinary findings.
+        self.classify_file_provenance(git, &rel, quote, 1)
+    }
+}
+
+/// Scripts that do not separate words with whitespace, where adjacent letters
+/// should not block boundary checks on quoted fragments.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF66..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x3FFFF // CJK Unified Ideographs Extensions B-I & Compat
+    )
+}
+
+fn is_spaced_word_char(c: char) -> bool {
+    c.is_alphanumeric() && !is_unspaced_script(c)
+}
+
+/// Whether byte offset `idx` cuts through a single extended grapheme cluster
+/// (for example between a base letter and a combining mark, or inside a
+/// ZWJ emoji sequence such as `👩‍💻`).
+fn splits_grapheme(haystack: &str, idx: usize) -> bool {
+    if idx == 0 || idx == haystack.len() {
+        return false;
+    }
+    let Some(prev) = haystack[..idx].chars().next_back() else {
+        return false;
+    };
+    let Some(next) = haystack[idx..].chars().next() else {
+        return false;
+    };
+    if prev.is_ascii() && next.is_ascii() && !(prev == '\r' && next == '\n') {
+        return false;
+    }
+    matches!(GraphemeCursor::new(idx, haystack.len(), true).is_boundary(haystack, 0), Ok(false))
+}
+
+fn prev_grapheme(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut cursor = GraphemeCursor::new(s.len(), s.len(), true);
+    let start = cursor.prev_boundary(s, 0).ok()??;
+    Some(&s[start..])
+}
+
+fn next_grapheme(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut cursor = GraphemeCursor::new(0, s.len(), true);
+    let end = cursor.next_boundary(s, 0).ok()??;
+    Some(&s[..end])
+}
+
+fn is_spaced_word_grapheme(grapheme: &str) -> bool {
+    // Keycap emoji sequences (`1️⃣`, `#️⃣`) contain an ASCII digit/symbol plus
+    // U+20E3 (combining enclosing keycap) and act as list/symbol markers, not word chars.
+    !grapheme.contains('\u{20E3}') && grapheme.chars().any(is_spaced_word_char)
+}
+
+fn is_left_boundary(haystack: &str, start: usize, piece_starts_word: bool) -> bool {
+    if splits_grapheme(haystack, start) {
+        return false;
+    }
+    if !piece_starts_word {
+        return true;
+    }
+    let prefix = &haystack[..start];
+    let Some(prev) = prev_grapheme(prefix) else {
+        return true;
+    };
+    if is_spaced_word_grapheme(prev) {
+        return false;
+    }
+    if prev != "_" {
+        return true;
+    }
+    // Leading emphasis underscores (`_not_`, `__not__`) are a boundary unless
+    // preceded by an identifier word character (`foo_not`).
+    let before = prefix.trim_end_matches('_');
+    prev_grapheme(before).is_none_or(|g| !is_spaced_word_grapheme(g))
+}
+
+fn is_right_boundary(haystack: &str, end: usize, piece_ends_word: bool) -> bool {
+    if splits_grapheme(haystack, end) {
+        return false;
+    }
+    if !piece_ends_word {
+        return true;
+    }
+    let suffix = &haystack[end..];
+    let Some(next) = next_grapheme(suffix) else {
+        return true;
+    };
+    if is_spaced_word_grapheme(next) {
+        return false;
+    }
+    if next != "_" {
+        return true;
+    }
+    // Trailing emphasis underscores (`_not_`, `__not__`) are a boundary unless
+    // followed by an identifier word character (`not_found`).
+    let after = suffix.trim_start_matches('_');
+    next_grapheme(after).is_none_or(|g| !is_spaced_word_grapheme(g))
+}
+
+/// Find the earliest valid occurrence of `piece` in `haystack` starting at or
+/// after byte offset `from`, returning the byte offset immediately after the
+/// match so later fragments cannot overlap it. Short fragments enforce word
+/// boundaries so e.g. `"not"` is not matched inside `"nothing"`.
+fn find_piece(
+    haystack: &str,
+    piece: &str,
+    from: usize,
+    enforce_word_bounds: bool,
+) -> Option<usize> {
+    if !enforce_word_bounds {
+        let rel = haystack[from..].find(piece)?;
+        return Some(from + rel + piece.len());
+    }
+    let piece_starts_word = piece.graphemes(true).next().is_some_and(is_spaced_word_grapheme);
+    let piece_ends_word = piece.graphemes(true).next_back().is_some_and(is_spaced_word_grapheme);
+    let mut search_from = from;
+    while search_from <= haystack.len() {
+        let rel = haystack[search_from..].find(piece)?;
+        let start = search_from + rel;
+        let end = start + piece.len();
+        if is_left_boundary(haystack, start, piece_starts_word)
+            && is_right_boundary(haystack, end, piece_ends_word)
+        {
+            return Some(end);
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    None
+}
+
+fn quote_matches_pieces(pieces: &[&str], haystack: &str, min_chars: usize) -> bool {
+    let mut cursor = 0;
+    for piece in pieces {
+        let enforce_word_bounds = piece.chars().count() < min_chars;
+        let Some(next_cursor) = find_piece(haystack, piece, cursor, enforce_word_bounds) else {
             return false;
         };
-        let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
-        let pieces: Vec<&str> = quote
-            .split("...")
-            .map(str::trim)
-            .filter(|piece| piece.chars().count() >= MIN_QUOTE_CHARS)
-            .collect();
-        !pieces.is_empty() && pieces.iter().all(|piece| haystack.contains(piece))
+        cursor = next_cursor;
     }
+    true
+}
+
+/// Whether `quote` is in `haystack`, which has had its comment marks taken
+/// out. An ellipsis in the quotation stands for words left out.
+fn quote_is_in(quote: &str, haystack: &str) -> bool {
+    quote_matches(quote, haystack, MIN_QUOTE_CHARS)
+}
+
+fn quote_matches(quote: &str, haystack: &str, min_chars: usize) -> bool {
+    let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
+    let pieces: Vec<&str> =
+        quote.split("...").map(str::trim).filter(|piece| !piece.is_empty()).collect();
+    if pieces.is_empty() || !pieces.iter().any(|piece| piece.chars().count() >= min_chars) {
+        return false;
+    }
+    quote_matches_pieces(&pieces, haystack, min_chars)
+}
+
+/// Whether `quote` is written in `text`, a file's contents.
+pub fn quoted_in_text(quote: &str, text: &str) -> bool {
+    quote_is_in(quote, &without_comment_marks(&normalize_ws(text)))
 }
 
 /// A quoted line as the file would have it: without the line number and
@@ -126,7 +825,10 @@ fn without_diff_margin(line: &str) -> &str {
 
 /// Whether the code a finding quotes is really in the file it names: at
 /// least one telling line, and at least half of those quoted.
-fn quoted_code_is_there(evidence: &str, haystack: &str) -> bool {
+fn quoted_code_is_there_in(evidence: &str, haystacks: &[String]) -> bool {
+    if haystacks.is_empty() {
+        return false;
+    }
     let lines: Vec<String> = evidence
         .lines()
         .filter(|line| !line.trim_start().starts_with("```"))
@@ -136,10 +838,12 @@ fn quoted_code_is_there(evidence: &str, haystack: &str) -> bool {
     let found = lines
         .iter()
         .filter(|line| {
-            haystack.contains(line.as_str())
-                || Some(normalize_ws(without_diff_margin(line)))
-                    .filter(|bare| bare.chars().count() >= MIN_EVIDENCE_CHARS)
-                    .is_some_and(|bare| haystack.contains(&bare))
+            let bare = Some(normalize_ws(without_diff_margin(line)))
+                .filter(|bare| bare.chars().count() >= MIN_EVIDENCE_CHARS);
+            haystacks.iter().any(|haystack| {
+                haystack.contains(line.as_str())
+                    || bare.as_deref().is_some_and(|bare| haystack.contains(bare))
+            })
         })
         .count();
     found > 0 && found * 2 >= lines.len()
@@ -227,9 +931,10 @@ pub fn assess(
         || file.as_deref().is_some_and(|path| scope.touches(path, raw.line));
     let written = cause.as_deref().is_some_and(|path| scope.writes(path, raw.caused_by_line))
         || file.as_deref().is_some_and(|path| scope.writes(path, raw.line));
-    let grounded = [file.as_deref(), cause.as_deref()].into_iter().flatten().any(|path| {
-        sources.text(path).is_some_and(|text| quoted_code_is_there(&raw.evidence, text))
-    });
+    let grounded = [file.as_deref(), cause.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|path| sources.has_evidence(path, &raw.evidence));
     // Reviewers are shown the rules as a quotation, and may copy its `>`.
     let rule: Vec<&str> =
         strip_quote_marks(&raw.rule).split_whitespace().filter(|word| *word != ">").collect();
@@ -264,6 +969,21 @@ pub fn assess(
         grounded,
         rule_verified,
         withheld,
+    }
+}
+
+/// In a re-review, where `assess` was given the edit since the earlier
+/// review as the change: a finding not tied to that edit is withheld as
+/// outside it, whatever else is true of it. The earlier review covered
+/// those lines, and a second opinion on them is how a change grows; so it
+/// is not offered as a follow-up either.
+pub fn outside_fix(assessed: &mut Assessed) {
+    if !assessed.in_change {
+        assessed.on_written_line = false;
+        assessed.withheld = Some((
+            WithheldAs::OutsideFix,
+            "not tied to a line written since the last review, which covered the rest".to_owned(),
+        ));
     }
 }
 
@@ -315,6 +1035,10 @@ fn shown(finding: &Assessed) -> bool {
 }
 
 fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
+    report_one_with_lead(group, reviewer_names).0
+}
+
+fn report_one_with_lead(group: &[&Assessed], reviewer_names: &[String]) -> (Finding, usize) {
     let any_shown = group.iter().any(|f| shown(f));
     let all_shown = group.iter().all(|f| shown(f));
     let grounded = group.iter().any(|f| f.grounded);
@@ -363,52 +1087,166 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
     let mut reviewers: Vec<String> =
         group.iter().filter_map(|f| reviewer_names.get(f.reviewer).cloned()).collect();
     reviewers.dedup();
-    Finding {
-        architecture: false,
-        id: String::new(),
-        tier,
-        severity,
-        title: raw.title.trim().to_owned(),
-        file: lead.file.clone().unwrap_or_else(|| raw.file.trim().to_owned()),
-        line: raw.line,
-        failure_scenario: raw.failure_scenario.trim().to_owned(),
-        consequence: raw.consequence,
-        trigger: raw.trigger,
-        origin: raw.origin,
-        evidence: evidence.trim().to_owned(),
-        rule: if lead.rule_verified { raw.rule.trim().to_owned() } else { String::new() },
-        // Either account calling it a secret leak counts, so that the
-        // ticket caution is not lost when the other account leads.
-        security: group
-            .iter()
-            .any(|f| f.raw.security || f.raw.consequence == Consequence::SecretLeak),
-        focused: group.iter().any(|f| f.raw.focused),
-        reviewers,
-        corroborated,
-        grounded,
-        why,
-        withheld_as,
-        check: None,
-    }
+    (
+        Finding {
+            architecture: false,
+            id: String::new(),
+            tier,
+            severity,
+            title: raw.title.trim().to_owned(),
+            file: lead.file.clone().unwrap_or_else(|| raw.file.trim().to_owned()),
+            line: raw.line,
+            failure_scenario: raw.failure_scenario.trim().to_owned(),
+            consequence: raw.consequence,
+            trigger: raw.trigger,
+            origin: raw.origin,
+            evidence: evidence.trim().to_owned(),
+            rule: if lead.rule_verified { raw.rule.trim().to_owned() } else { String::new() },
+            // Either account calling it a secret leak counts, so that the
+            // ticket caution is not lost when the other account leads.
+            security: group
+                .iter()
+                .any(|f| f.raw.security || f.raw.consequence == Consequence::SecretLeak),
+            focused: group.iter().any(|f| f.raw.focused),
+            reviewers,
+            corroborated,
+            grounded,
+            why,
+            withheld_as,
+            check: None,
+            carried: None,
+        },
+        lead.reviewer,
+    )
 }
 
-fn in_order(findings: &mut [Finding]) {
-    findings.sort_by(|x, y| {
-        // Within a tier: of what the user decides, what would be serious to leave,
-        // then what both reviewers found, then the more severe, then what
-        // quotes code that is there.
-        let serious = |f: &Finding| {
-            matches!(f.tier, Tier::Ask | Tier::FollowUp)
-                && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
-        };
-        let key = |f: &Finding| {
-            (f.tier, !serious(f), !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded)
-        };
-        (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
-    });
+fn order_cmp(x: &Finding, y: &Finding) -> std::cmp::Ordering {
+    // Within a tier: of what the user decides, what would be serious to leave,
+    // then what both reviewers found, then the more severe, then what
+    // quotes code that is there.
+    let serious = |f: &Finding| {
+        matches!(f.tier, Tier::Ask | Tier::FollowUp)
+            && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
+    };
+    let key = |f: &Finding| {
+        (f.tier, !serious(f), !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded)
+    };
+    (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
+}
+
+pub(super) fn in_order(findings: &mut [Finding]) {
+    findings.sort_by(order_cmp);
     for (index, finding) in findings.iter_mut().enumerate() {
         finding.id = format!("F{}", index + 1);
     }
+}
+
+/// Same ordering and renumbering as [`in_order`], while permuting `tracked`
+/// alongside `findings` so callers can map pre-sort metadata to final ids.
+fn in_order_tracking_with<T>(findings: &mut [Finding], tracked: &mut [T]) {
+    assert_eq!(findings.len(), tracked.len());
+    let mut perm: Vec<usize> = (0..findings.len()).collect();
+    perm.sort_by(|&i, &j| order_cmp(&findings[i], &findings[j]));
+    let mut placed = vec![false; findings.len()];
+    for start in 0..findings.len() {
+        if placed[start] {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            placed[cur] = true;
+            let next = perm[cur];
+            if next == start {
+                break;
+            }
+            findings.swap(cur, next);
+            tracked.swap(cur, next);
+            cur = next;
+        }
+    }
+    for (index, finding) in findings.iter_mut().enumerate() {
+        finding.id = format!("F{}", index + 1);
+    }
+}
+
+/// Same ordering and renumbering as [`in_order`], while permuting `tracked`
+/// alongside `findings` so callers can map pre-sort ids to final ids.
+pub(super) fn in_order_tracking(findings: &mut [Finding], tracked: &mut [Option<String>]) {
+    in_order_tracking_with(findings, tracked);
+}
+
+/// Accepted pair metadata observed directly at `decide`'s existing lead
+/// selection and tracked through initial ordering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AcceptedPairTrack {
+    pub slot_a: usize,
+    pub slot_b: usize,
+    pub lead_reviewer: usize,
+    pub grounded_a: bool,
+    pub grounded_b: bool,
+    pub pre_sort_id: String,
+}
+
+/// Same as [`decide`], while also returning tracked slot/lead/grounding
+/// metadata for each accepted pair mapped to its initial post-sort finding ID.
+pub(super) fn decide_tracking(
+    a: &[Assessed],
+    b: &[Assessed],
+    pairs: &[(usize, usize)],
+    reviewer_names: &[String],
+) -> (Vec<Finding>, Vec<AcceptedPairTrack>) {
+    struct RawPairSlot {
+        slot_a: usize,
+        slot_b: usize,
+        lead_reviewer: usize,
+        grounded_a: bool,
+        grounded_b: bool,
+    }
+    let (mut paired_a, mut paired_b) = (HashSet::new(), HashSet::new());
+    let mut findings = Vec::new();
+    let mut slots: Vec<Option<RawPairSlot>> = Vec::new();
+    for &(i, j) in pairs {
+        let (Some(left), Some(right)) = (a.get(i), b.get(j)) else {
+            continue;
+        };
+        if paired_a.contains(&i) || paired_b.contains(&j) {
+            continue;
+        }
+        paired_a.insert(i);
+        paired_b.insert(j);
+        let (finding, lead_reviewer) = report_one_with_lead(&[left, right], reviewer_names);
+        findings.push(finding);
+        slots.push(Some(RawPairSlot {
+            slot_a: i,
+            slot_b: j,
+            lead_reviewer,
+            grounded_a: left.grounded,
+            grounded_b: right.grounded,
+        }));
+    }
+    let alone_a = a.iter().enumerate().filter(|(i, _)| !paired_a.contains(i)).map(|(_, f)| f);
+    let alone_b = b.iter().enumerate().filter(|(j, _)| !paired_b.contains(j)).map(|(_, f)| f);
+    for f in alone_a.chain(alone_b) {
+        findings.push(report_one(&[f], reviewer_names));
+        slots.push(None);
+    }
+    in_order_tracking_with(&mut findings, &mut slots);
+    let tracked = findings
+        .iter()
+        .zip(slots)
+        .filter_map(|(finding, meta)| {
+            let meta = meta?;
+            Some(AcceptedPairTrack {
+                slot_a: meta.slot_a,
+                slot_b: meta.slot_b,
+                lead_reviewer: meta.lead_reviewer,
+                grounded_a: meta.grounded_a,
+                grounded_b: meta.grounded_b,
+                pre_sort_id: finding.id.clone(),
+            })
+        })
+        .collect();
+    (findings, tracked)
 }
 
 /// Put assessed findings into order: those that passed the rules above
@@ -446,6 +1284,19 @@ pub fn decide(
 /// Where a checked finding goes, and why.
 fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
     match (check.holds, check.cause) {
+        // A re-review is of the edit. What the reviewed code already did,
+        // shown by that code, is not raised again. One older than the whole
+        // change is still offered as a follow-up, below.
+        (Holds::Yes, Cause::Change | Cause::NewPath | Cause::Unclear)
+            if check.since_review == Since::ThereBefore && check.reviewed_found =>
+        {
+            Some((
+                Tier::Withheld,
+                Some(WithheldAs::OutsideFix),
+                "the code did this when it was last reviewed, and the edit since did not bring it"
+                    .to_owned(),
+            ))
+        }
         (Holds::Yes, Cause::Unclear) => None,
         (Holds::Yes, Cause::Change) if check.intent == Intent::Stated => Some((
             Tier::Ask,
@@ -547,7 +1398,7 @@ pub fn would_be_weighed(finding: &Finding, check: &Check) -> bool {
 /// and of those only so many of one reviewer's are listed. `decided` are
 /// the ids of those the user has already dealt with as follow-ups. Returns
 /// how many stay unchecked.
-pub fn settle(
+fn apply_settlement(
     findings: &mut [Finding],
     mut checks: HashMap<String, Check>,
     decided: &HashSet<String>,
@@ -558,6 +1409,7 @@ pub fn settle(
         findings.iter_mut().filter(|finding| finding.tier == Tier::Fix || may_be_follow_up(finding))
     {
         let answer = checks.remove(&finding.id).and_then(|mut check| {
+            check.harm_why = standalone_harm_why(&check.harm_why);
             if finding.architecture {
                 super::architecture::pin(&mut check);
             }
@@ -593,7 +1445,29 @@ pub fn settle(
                 format!("one reviewer only, unchecked, and past the first {MAX_UNCONFIRMED} such");
         }
     }
+    unchecked
+}
+
+pub fn settle(
+    findings: &mut [Finding],
+    checks: HashMap<String, Check>,
+    decided: &HashSet<String>,
+) -> usize {
+    let unchecked = apply_settlement(findings, checks, decided);
     in_order(findings);
+    unchecked
+}
+
+/// Same as [`settle`], while tracking pre-sort finding ids across ordering
+/// and renumbering.
+pub(super) fn settle_tracking(
+    findings: &mut [Finding],
+    tracked: &mut [Option<String>],
+    checks: HashMap<String, Check>,
+    decided: &HashSet<String>,
+) -> usize {
+    let unchecked = apply_settlement(findings, checks, decided);
+    in_order_tracking(findings, tracked);
     unchecked
 }
 
@@ -881,6 +1755,298 @@ mod tests {
     }
 
     #[test]
+    fn quote_matcher_requires_all_ellipsis_fragments_in_order_with_short_word_boundaries() {
+        // Short negation qualifier is required and ordered.
+        assert!(quoted_in_text(
+            "Never ... publish private reports",
+            "Never publish private reports"
+        ));
+        assert!(!quoted_in_text("Never ... publish private reports", "publish private reports"));
+        assert!(!quoted_in_text(
+            "Never ... publish private reports",
+            "publish private reports Never"
+        ));
+        assert!(!quoted_in_text(
+            "publish private reports ... Never",
+            "Never publish private reports"
+        ));
+
+        // Repeated fragments require distinct nonoverlapping occurrences.
+        assert!(!quoted_in_text(
+            "keep ... keep ... publish private reports",
+            "keep publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "keep ... keep ... publish private reports",
+            "keep calm and keep going to publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "publish private reports ... publish private reports",
+            "publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "publish private reports ... publish private reports",
+            "publish private reports and publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "--- ... --- ... publish private reports",
+            "---- publish private reports"
+        ));
+
+        // Both ASCII and Unicode ellipsis spellings, with or without spaces, and comments.
+        assert!(quoted_in_text(
+            "Never … publish private reports",
+            "Never ever publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "Never...publish private reports",
+            "Never ever publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "Never…publish private reports",
+            "Never ever publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "// Never ...\n// publish private reports",
+            "// Never\n// publish private reports\n"
+        ));
+        assert!(quoted_in_text(
+            "/* Never … */\n* publish private reports",
+            "/* Never */\n* publish private reports\n"
+        ));
+        assert!(quoted_in_text(
+            "# Never ...\n# publish private reports",
+            "# Never\n# publish private reports\n"
+        ));
+        assert!(quoted_in_text(
+            "> Never ...\n> publish private reports",
+            "> Never\n> publish private reports\n"
+        ));
+
+        // Short-word boundaries stop "not" matching inside "nothing", "cannot", or "not_found".
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "nothing prevents us from choosing to publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "cannot publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "annotated: publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "handle not_found then publish private reports"
+        ));
+        // Normal punctuation, Markdown emphasis, and later standalone occurrence still match.
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "Do not, ever, publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "Do _not_ publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "Do **not** publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "nothing here; do not publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "don't ... publish private reports",
+            "Please don't publish private reports!"
+        ));
+        // Boundary scan advances by one char so an overlapping valid match is not skipped.
+        assert!(quoted_in_text(
+            "a-a ... publish private reports",
+            "xa-a-a publish private reports"
+        ));
+
+        // Substantial anchors (>= 12 chars) keep legacy substring matching, such as a
+        // passage starting right after an escaped `\n` inside a raw string literal.
+        assert!(quoted_in_text(
+            "CONFIG_URL = example",
+            r##"let doc = r#"intro\nCONFIG_URL = example"#;"##
+        ));
+        assert!(quoted_in_text(
+            "Never ... CONFIG_URL = example",
+            r##"let doc = r#"Never use\nCONFIG_URL = example"#;"##
+        ));
+
+        // Unicode: spaced scripts enforce boundaries and grapheme integrity; unspaced CJK matches.
+        assert!(quoted_in_text(
+            "nicht ... private Berichte veröffentlichen",
+            "Bitte nicht private Berichte veröffentlichen."
+        ));
+        assert!(!quoted_in_text(
+            "nicht ... private Berichte veröffentlichen",
+            "nichts gegen private Berichte veröffentlichen."
+        ));
+        assert!(quoted_in_text(
+            "café ... publish private reports",
+            "At café, publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "café ... publish private reports",
+            "At cafés, publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "cafe ... publish private reports",
+            "At cafe\u{0301}, publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "cafe\u{0301} ... publish private reports",
+            "At cafe\u{0301}, publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "cafe\u{0301} ... publish private reports",
+            "At cafe\u{0301}s, publish private reports."
+        ));
+        // A combining mark on a preceding letter must not create a false left boundary.
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "cafe\u{0301}not publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "cafe\u{0301}_not publish private reports"
+        ));
+        // A component inside a ZWJ emoji grapheme cluster must not match standalone.
+        assert!(!quoted_in_text(
+            "💻 ... publish private reports",
+            "👩\u{200d}💻 publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "👩\u{200d}💻 ... publish private reports",
+            "👩\u{200d}💻 publish private reports"
+        ));
+        // Keycap emoji list markers act as separators while plain digits stay word chars.
+        assert!(quoted_in_text(
+            "Never ... publish private reports.",
+            "1\u{fe0f}\u{20e3}Never publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "Never ... publish private reports.",
+            "1Never publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "не ... публиковать приватные отчёты",
+            "Никогда не публиковать приватные отчёты."
+        ));
+        assert!(!quoted_in_text(
+            "не ... публиковать приватные отчёты",
+            "нет причин публиковать приватные отчёты."
+        ));
+        assert!(quoted_in_text(
+            "不要 ... 发布私密报告并保留审计日志",
+            "注意：不要发布私密报告并保留审计日志。"
+        ));
+        assert!(!quoted_in_text(
+            "不要 ... 发布私密报告并保留审计日志",
+            "注意：发布私密报告并保留审计日志。"
+        ));
+
+        // At least one substantial fragment (>= MIN_QUOTE_CHARS) is still required.
+        assert!(!quoted_in_text("Never ... do it", "Never do it"));
+        assert!(!quoted_in_text("...", "publish private reports"));
+        assert!(!quoted_in_text("…", "publish private reports"));
+    }
+
+    #[test]
+    fn reviewed_match_fallback_never_joins_across_hunk_boundaries() {
+        let dir = repository();
+        let root = dir.path();
+        super::super::scope::tests::sh(root, "git checkout -q -f main");
+        let mut lines: Vec<String> = (0..100).map(|i| format!("policy line {i}")).collect();
+        std::fs::write(root.join("large"), format!("{}\n", lines.join("\n"))).unwrap();
+        super::super::scope::tests::sh(root, "git add large && git commit -q -m add_large");
+        super::super::scope::tests::sh(root, "git checkout -q -b oversized-hunks");
+        lines[0] = "x".repeat(MAX_FILE_BYTES as usize + 1);
+        lines[99] = "last line changed".to_owned();
+        std::fs::write(root.join("large"), format!("{}\n", lines.join("\n"))).unwrap();
+
+        let sc = scope(root);
+        let mut sources = Sources::new(&sc);
+        let across_hunks = format!("{} {}", lines[3], lines[96]);
+        assert!(
+            sources.reviewed_match("large", &across_hunks, MIN_QUOTE_CHARS)
+                == ReviewedMatch::Unavailable
+        );
+        assert!(
+            sources.reviewed_match("large", &lines[2], MIN_QUOTE_CHARS) == ReviewedMatch::Matched
+        );
+        assert!(
+            sources.reviewed_match("large", "last line changed", MIN_QUOTE_CHARS)
+                == ReviewedMatch::Matched
+        );
+        assert!(
+            sources.reviewed_match("large", &lines[50], MIN_QUOTE_CHARS)
+                == ReviewedMatch::Unavailable
+        );
+    }
+
+    #[test]
+    fn captured_added_diff_lines_still_verify_if_edited_on_disk_during_review() {
+        let dir = repository();
+        let root = dir.path();
+        super::super::scope::tests::sh(root, "git checkout -q -f main");
+        std::fs::write(root.join("src/replace.rs"), "// Old policy line.\nfn f() {}\n").unwrap();
+        std::fs::write(root.join("src/append.rs"), "fn g() {}\n").unwrap();
+        super::super::scope::tests::sh(
+            root,
+            "git add src/replace.rs src/append.rs && git commit -q -m add_mid_review_files",
+        );
+        super::super::scope::tests::sh(root, "git checkout -q -b mid-review-edit");
+        std::fs::write(
+            root.join("src/replace.rs"),
+            "// Never skip audit logging.\n// Always publish private reports safely.\nfn f() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/append.rs"),
+            "fn g() {}\n// Added policy line seen by reviewer.\n",
+        )
+        .unwrap();
+        let sc = scope(root);
+
+        // Simulate the worktree being edited again after the diff was captured.
+        std::fs::write(root.join("src/replace.rs"), "fn f() {}\n").unwrap();
+        std::fs::write(root.join("src/append.rs"), "fn g() {}\n").unwrap();
+
+        let git = Path::new("git");
+        let mut sources = Sources::new(&sc);
+        assert!(sources.has_quote(
+            "src/replace.rs:1-2",
+            "Never ... publish private reports safely.",
+            None
+        ));
+        assert_eq!(
+            sources.verify_citation(
+                Some(git),
+                "src/replace.rs:1-2",
+                "Never ... publish private reports safely.",
+                None
+            ),
+            (true, CitationProvenance::ReviewedOnly)
+        );
+        assert!(sources.has_quote("src/append.rs:2", "Added policy line seen by reviewer.", None));
+        assert_eq!(
+            sources.verify_citation(
+                Some(git),
+                "src/append.rs:2",
+                "Added policy line seen by reviewer.",
+                None
+            ),
+            (true, CitationProvenance::ReviewedOnly)
+        );
+    }
+
+    #[test]
     fn one_reviewers_word_unchecked_is_listed_only_so_far() {
         let dir = repository();
         let scope = scope(dir.path());
@@ -1006,5 +2172,127 @@ mod tests {
         assert!(pair_by_text(&a, &far).is_empty());
         let other = [at(20, "The cache is never evicted and memory grows.")];
         assert!(pair_by_text(&a, &other).is_empty());
+    }
+
+    #[test]
+    fn decide_tracking_preserves_slots_lead_grounding_and_renumbering_identically_to_stock() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let mut make = |reviewer| {
+            assess(
+                &mut sources,
+                finding(Consequence::WrongResult, Trigger::NormalUse),
+                reviewer,
+                true,
+            )
+        };
+        let mut a = vec![make(0), make(0), make(0)];
+        let mut b = vec![make(1), make(1), make(1)];
+        // Identical title, line, scenario and file for the two paired leads.
+        // The ungrounded evidence belongs to a different side in each pair.
+        a[0].grounded = false;
+        b[1].grounded = false;
+        a[0].raw.evidence = "missing A".to_owned();
+        b[1].raw.evidence = "missing B".to_owned();
+        let pairs = [(99, 0), (0, 0), (0, 2), (2, 0), (1, 1)];
+        let mut stock = decide(&a, &b, &pairs, &names());
+        let (mut traced, tracked) = decide_tracking(&a, &b, &pairs, &names());
+        assert_eq!(stock, traced);
+        assert_eq!(serde_json::to_vec(&stock).unwrap(), serde_json::to_vec(&traced).unwrap());
+        assert_eq!(traced.len(), 4);
+        assert!(traced[..2].iter().all(|f| f.grounded && f.corroborated));
+        assert_eq!(traced[0].failure_scenario, traced[1].failure_scenario);
+        assert_eq!(
+            tracked,
+            vec![
+                AcceptedPairTrack {
+                    slot_a: 0,
+                    slot_b: 0,
+                    lead_reviewer: 1,
+                    grounded_a: false,
+                    grounded_b: true,
+                    pre_sort_id: "F1".to_owned(),
+                },
+                AcceptedPairTrack {
+                    slot_a: 1,
+                    slot_b: 1,
+                    lead_reviewer: 0,
+                    grounded_a: true,
+                    grounded_b: false,
+                    pre_sort_id: "F2".to_owned(),
+                },
+            ]
+        );
+
+        let mut ids: Vec<_> = traced.iter().map(|f| Some(f.id.clone())).collect();
+        let make_check =
+            |holds, cause, intent| Check { holds, cause, intent, ..Default::default() };
+        let checks = HashMap::from([
+            ("F1".to_owned(), make_check(Holds::Yes, Cause::NewPath, Intent::None)),
+            ("F2".to_owned(), make_check(Holds::Yes, Cause::Change, Intent::None)),
+            ("F3".to_owned(), make_check(Holds::No, Cause::Change, Intent::None)),
+            ("F4".to_owned(), make_check(Holds::Yes, Cause::Change, Intent::None)),
+        ]);
+        let old_count = settle(&mut stock, checks.clone(), &HashSet::new());
+        let new_count = settle_tracking(&mut traced, &mut ids, checks, &HashSet::new());
+        assert_eq!(old_count, new_count);
+        assert_eq!(stock, traced);
+        assert_eq!(serde_json::to_vec(&stock).unwrap(), serde_json::to_vec(&traced).unwrap());
+
+        let pre_to_final: HashMap<_, _> =
+            traced.iter().zip(ids).filter_map(|(f, old)| Some((old?, f.id.clone()))).collect();
+        // Pre-sort F2 (Fix) renumbers to final F1; pre-sort F1 (Ask) moves after Fix.
+        assert_eq!(pre_to_final[&tracked[1].pre_sort_id], "F1");
+        assert_ne!(pre_to_final[&tracked[0].pre_sort_id], "F1");
+        assert_eq!(
+            traced.iter().find(|f| f.id == pre_to_final[&tracked[0].pre_sort_id]).unwrap().tier,
+            Tier::Ask
+        );
+        assert_eq!(traced[0].tier, Tier::Fix);
+    }
+
+    #[test]
+    fn decide_tracking_keeps_slot_identity_when_all_text_matches() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let mut make = |reviewer| {
+            assess(
+                &mut sources,
+                finding(Consequence::WrongResult, Trigger::NormalUse),
+                reviewer,
+                true,
+            )
+        };
+        let a = vec![make(0), make(0)];
+        let b = vec![make(1), make(1)];
+        let pairs = [(1, 0), (0, 1)];
+        let (findings, tracked) = decide_tracking(&a, &b, &pairs, &names());
+        assert_eq!(findings, decide(&a, &b, &pairs, &names()));
+        assert_eq!(
+            tracked,
+            vec![
+                AcceptedPairTrack {
+                    slot_a: 1,
+                    slot_b: 0,
+                    lead_reviewer: 1,
+                    grounded_a: true,
+                    grounded_b: true,
+                    pre_sort_id: "F1".to_owned(),
+                },
+                AcceptedPairTrack {
+                    slot_a: 0,
+                    slot_b: 1,
+                    lead_reviewer: 1,
+                    grounded_a: true,
+                    grounded_b: true,
+                    pre_sort_id: "F2".to_owned(),
+                },
+            ]
+        );
+        let (alone, empty_tracked) = decide_tracking(&a, &b, &[], &names());
+        assert_eq!(alone, decide(&a, &b, &[], &names()));
+        assert!(empty_tracked.is_empty());
     }
 }

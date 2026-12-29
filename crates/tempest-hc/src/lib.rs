@@ -8,6 +8,9 @@
 //! thread; writing to an attached terminal does not wait for anything.
 
 pub mod labels;
+mod process;
+mod spoilt;
+pub mod windows;
 mod wire;
 
 use std::collections::{BTreeMap, HashMap};
@@ -18,12 +21,15 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use process::{ancestry, is_shell_name};
+pub use spoilt::Spoilt;
+pub use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
 /// How long a call waits for its reply.
@@ -39,6 +45,8 @@ pub enum HcError {
     /// The connection to the core was lost.
     #[error("the connection to herdr-core was lost")]
     Disconnected,
+    /// No answer came in time. That does not say that nothing was done: the
+    /// request may have been carried out, or be yet.
     #[error("herdr-core did not answer {0} in time")]
     Timeout(String),
     /// The core refused the call. `kind` is its stable error kind, such as
@@ -53,6 +61,28 @@ impl HcError {
         match self {
             HcError::Refused { kind, .. } => Some(kind),
             _ => None,
+        }
+    }
+
+    /// Whether the core may have done what it was asked all the same: no
+    /// answer came, or none that this version can read.
+    pub fn may_be_done(&self) -> bool {
+        /// How the core words it when nothing was sent to a machine.
+        const NOT_SENT: [&str; 4] =
+            [" is unreachable", "still connecting to ", " needs a login", " is not connected"];
+        match self {
+            HcError::Unavailable(_) => false,
+            HcError::Disconnected | HcError::Timeout(_) => true,
+            HcError::Refused { kind, message } => match kind.as_str() {
+                "unreadable" => true,
+                // A line to a machine that was lost during the call, or one that
+                // was down before it. Only the words tell them apart.
+                "unavailable" => {
+                    message.contains("during the call")
+                        || !NOT_SENT.iter().any(|words| message.contains(words))
+                }
+                _ => false,
+            },
         }
     }
 }
@@ -83,6 +113,38 @@ pub struct Foreground {
     pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: String,
+}
+
+impl Foreground {
+    /// Whether this is a shell waiting at its prompt. One that was given a
+    /// script or a command (`bash build.sh`, `sh -c make`) is running it,
+    /// under the shell's own name.
+    pub fn is_shell_at_prompt(&self) -> bool {
+        if !is_shell_name(&self.name) {
+            return false;
+        }
+        let mut args = self.argv.iter().skip(1).map(String::as_str);
+        while let Some(arg) = args.next() {
+            // An option not known to take the next one leaves it to be looked
+            // at: better to call a prompt busy than a command a prompt.
+            let takes_the_next = matches!(
+                arg,
+                "-o" | "-O" | "--rcfile" | "--init-file" | "--config" | "--env-config"
+            );
+            let runs_something = match arg.strip_prefix('-') {
+                None => true,
+                Some(long) if long.starts_with('-') => long.starts_with("-command"),
+                Some(letters) => letters.contains(['c', 'C']),
+            };
+            if runs_something {
+                return false;
+            }
+            if takes_the_next {
+                args.next();
+            }
+        }
+        true
+    }
 }
 
 /// A terminal as the core describes it.
@@ -187,7 +249,8 @@ pub struct Machine {
     /// Its hc version when last seen.
     #[serde(default)]
     pub version: String,
-    /// connecting, connected, needs_login or unreachable.
+    /// connecting, connected, needs_login or unreachable. Empty if the core did
+    /// not say.
     #[serde(default)]
     pub state: String,
     /// Why it is not connected, when the core knows.
@@ -201,7 +264,65 @@ pub struct Machine {
 
 impl Machine {
     pub fn is_connected(&self) -> bool {
-        self.state == "connected"
+        self.connection() == Some(true)
+    }
+
+    /// Whether it is connected. None if the core did not say, or gave a state
+    /// that this version does not know.
+    pub fn connection(&self) -> Option<bool> {
+        match self.state.as_str() {
+            "connected" => Some(true),
+            "connecting" | "needs_login" | "unreachable" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// The machines herdr-core said it has, as far as this version can read them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineList {
+    pub machines: Vec<Machine>,
+    /// Those left out of `machines`, as this version cannot read them or their name
+    /// is blank, which is no machine's name: the name of each, if it has one that
+    /// can be read.
+    pub unread: Vec<Option<String>>,
+}
+
+impl MachineList {
+    /// `Err` if there is no list in the answer. One machine that cannot be read
+    /// does not keep the others from being used.
+    fn read(answer: &Value) -> Result<Self, HcError> {
+        let entries = answer["machines"].as_array().ok_or_else(Self::not_said)?;
+        let mut list = Self::default();
+        for entry in entries {
+            let name = entry["name"].as_str().filter(|name| !name.trim().is_empty());
+            match HcClient::machine(entry.clone()) {
+                Ok(machine) if name.is_some() => list.machines.push(machine),
+                _ => list.unread.push(name.map(str::to_owned)),
+            }
+        }
+        Ok(list)
+    }
+
+    /// The machine called `name`, if there is one. `Err` if that cannot be told,
+    /// as it may be one of those left out.
+    pub fn named(&self, name: &str) -> Result<Option<&Machine>, HcError> {
+        let found = self.machines.iter().find(|machine| machine.name == name);
+        let is_it = |unread: &Option<String>| unread.as_deref().is_none_or(|it| it == name);
+        if found.is_none() && self.unread.iter().any(is_it) {
+            return Err(Self::not_said());
+        }
+        Ok(found)
+    }
+
+    /// Not of the kind `unreadable`, which says that what was asked for may have
+    /// been done ([`HcError::may_be_done`]): the machines are also asked for
+    /// before something else is, which is then not sent.
+    fn not_said() -> HcError {
+        HcError::Refused {
+            kind: "machines_unreadable".into(),
+            message: "herdr-core did not say which hosts are connected".into(),
+        }
     }
 }
 
@@ -254,6 +375,9 @@ pub trait AttachSink: Send + 'static {
     /// The stream is over. `reason` is the core's, such as
     /// `{"reason":"exited","exit_code":0}`; null if the connection dropped.
     fn closed(&mut self, reason: Value);
+    /// The terminal is this size, and a whole repaint at it follows. Only
+    /// a watcher that asked for it ([`HcClient::watch`]) is told.
+    fn resized(&mut self, _cols: u16, _rows: u16) {}
 }
 
 /// A change the core announced.
@@ -292,6 +416,8 @@ enum Pending {
 }
 
 struct Inner {
+    /// The release of the core at the other end, if it could be told.
+    version: Option<[u32; 3]>,
     writer: Mutex<UnixStream>,
     pending: Mutex<HashMap<u64, Pending>>,
     streams: Mutex<HashMap<u32, Box<dyn AttachSink>>>,
@@ -300,11 +426,52 @@ struct Inner {
     events_channel: AtomicU64,
     next_id: AtomicU64,
     closed: AtomicBool,
+    /// What machines were found to run, by name, each with its core's id: a
+    /// name can be given to another machine.
+    systems: Mutex<HashMap<String, (String, System)>>,
+}
+
+/// What a machine runs, as far as it matters to what can be run there.
+#[derive(Clone)]
+enum System {
+    /// It has a `/bin/sh` of its own.
+    Posix,
+    Windows(WindowsMachine),
 }
 
 impl Inner {
+    /// A machine that was taken for a Windows one is to be asked again.
+    fn forget_windows(&self, machine: &str) {
+        let mut systems = self.systems.lock();
+        if let Some((_, System::Windows(_))) = systems.get(machine) {
+            systems.remove(machine);
+        }
+    }
+
     fn send(&self, frame: &[u8]) -> Result<(), HcError> {
-        self.writer.lock().write_all(frame).map_err(|_| HcError::Disconnected)
+        self.write(&mut self.writer.lock(), frame)
+    }
+
+    /// A write that fails is the end of the connection, though the reader can
+    /// still have answers to hand over that came before.
+    fn write(&self, writer: &mut UnixStream, frame: &[u8]) -> Result<(), HcError> {
+        writer.write_all(frame).map_err(|_| {
+            self.closed.store(true, Ordering::Release);
+            HcError::Disconnected
+        })
+    }
+
+    /// [`Self::send`], unless it is `until` before the frame can be sent. That
+    /// is looked at with the connection in hand, since other threads' frames
+    /// can take a while. False if the time was up, and nothing was sent.
+    fn send_before(&self, until: Instant, frame: &[u8]) -> Result<bool, HcError> {
+        let Some(mut writer) = self.writer.try_lock_until(until) else {
+            return Ok(false);
+        };
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        self.write(&mut writer, frame).map(|()| true)
     }
 
     /// Fail everything that is waiting; the connection is gone.
@@ -413,6 +580,16 @@ impl Inner {
                     let consumed = (frame.payload.len() as u32).to_le_bytes();
                     if self.send(&wire::frame(channel, CREDIT, &consumed)).is_err() {
                         break;
+                    }
+                }
+                (channel, RESIZE) => {
+                    if let (Some(sink), [c0, c1, r0, r1]) =
+                        (self.streams.lock().get_mut(&channel), frame.payload.as_slice())
+                    {
+                        sink.resized(
+                            u16::from_le_bytes([*c0, *c1]),
+                            u16::from_le_bytes([*r0, *r1]),
+                        );
                     }
                 }
                 (channel, CLOSE) => {
@@ -545,6 +722,49 @@ pub fn scratch_socket(state_home: &Path, session: &str) -> PathBuf {
     state_home.join("herdr-core").join(session).join(format!("{session}.sock"))
 }
 
+/// Whether the `hc` a test would start is older than `needed`, the first
+/// release that does what the test is about. Says so, for a test to be skipped
+/// as it is without `hc`. A version that cannot be told is not taken for an old
+/// one: the test is run.
+pub fn skipped_for_old_hc(needed: [u32; 3]) -> bool {
+    let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        return false;
+    };
+    let Ok(said) = Command::new(&hc).arg("--version").output() else {
+        return false;
+    };
+    let said = String::from_utf8_lossy(&said.stdout);
+    let is_old = hc_version(&said).is_some_and(|version| version < needed);
+    if is_old {
+        let [major, minor, patch] = needed;
+        eprintln!("skipped: needs hc {major}.{minor}.{patch} or later, not {}", said.trim());
+    }
+    is_old
+}
+
+/// The version in what `hc --version` prints: `hc 0.1.22`.
+fn hc_version(said: &str) -> Option<[u32; 3]> {
+    version_numbers(said.trim().strip_prefix("hc ")?)
+}
+
+/// The first core that withdraws a waiting `terminal.send` when whoever sent
+/// it hangs up.
+const WITHDRAWS_FROM: [u32; 3] = [0, 1, 20];
+
+/// [`HcClient::withdraws_on_hang_up`], for a core reached some other way that
+/// says it is of `version`.
+pub fn version_withdraws_on_hang_up(version: &str) -> bool {
+    version_numbers(version).is_some_and(|version| version >= WITHDRAWS_FROM)
+}
+
+/// The numbers of a version: `0.1.22`.
+fn version_numbers(version: &str) -> Option<[u32; 3]> {
+    // Without what can follow the numbers, as in `0.2.0-beta.1`.
+    let numbers = version.split(['-', '+', ' ']).next()?;
+    let numbers: Vec<u32> = numbers.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    numbers.try_into().ok()
+}
+
 /// A herdr-core of a test's own, in a scratch state directory, that is
 /// stopped when this is dropped: when the test ends, and also when it
 /// panics. A core is a daemon, so one that is not stopped outlives the
@@ -634,10 +854,50 @@ impl ScratchCore {
         &self.session
     }
 
+    /// A socket that passes on all that is said to and by this core, but for
+    /// its answers to launches. The terminals are started all the same.
+    pub fn spoiling_launch_answers(&self, how: Spoilt) -> PathBuf {
+        self.spoiling_answers(move |method| (method == "terminal.run").then_some(how))
+    }
+
+    /// A socket that passes on all that is said to and by this core, but for
+    /// the answers `spoils` picks. It is told the method of each call before
+    /// the core is.
+    pub fn spoiling_answers(
+        &self,
+        spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
+    ) -> PathBuf {
+        self.relayed(None, spoils)
+    }
+
+    /// A socket that passes on all that is said to and by this core, which
+    /// says there that it is of `version`.
+    pub fn claiming_version(&self, version: &'static str) -> PathBuf {
+        self.relayed(Some(version), |_| None)
+    }
+
+    fn relayed(
+        &self,
+        version: Option<&'static str>,
+        spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
+    ) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let socket = self.state_home.join(format!("spoilt-{number}.sock"));
+        spoilt::listen(&socket, self.socket(), version, spoils);
+        socket
+    }
+
     /// Stop the core and every terminal in it now; nothing if it is not
     /// running. Dropping this does it again.
     pub fn stop(&self) {
         let _ = self.command().args(["server", "stop"]).output();
+    }
+
+    /// Restart the core, as after an update: its terminals' programs run
+    /// on, and every connection to it drops.
+    pub fn restart(&self) -> bool {
+        self.command().args(["server", "restart"]).output().is_ok_and(|done| done.status.success())
     }
 
     /// Stop the core, then wait (ten seconds at most) for the programs it
@@ -784,10 +1044,58 @@ fn sessions_in(shared: Option<&Path>, state_base: &Path) -> Vec<(String, PathBuf
     found
 }
 
+/// How long finding out what a machine runs may take: PowerShell can take
+/// seconds to start on a busy one.
+const LOOK_WITHIN: Duration = Duration::from_secs(30);
+
+/// Refuses what is not for Windows.
+fn not_on_windows(machine: &str) -> HcError {
+    HcError::Refused {
+        kind: windows::NOT_ON_WINDOWS.to_owned(),
+        message: format!("{machine} runs Windows, where Tempest cannot do this yet"),
+    }
+}
+
+/// What a machine said of itself to [`windows::LOOK_SCRIPT`], `None` if it is
+/// not Windows.
+fn read_look(machine: &str, looked: &ExecOutput) -> Result<Option<WindowsMachine>, HcError> {
+    // Half an answer would be one without Git.
+    if !looked.succeeded() || looked.truncated {
+        return Err(HcError::Refused {
+            kind: windows::NO_ANSWER.to_owned(),
+            message: format!("{machine} did not say what it runs"),
+        });
+    }
+    Ok(windows::parse_look(&String::from_utf8_lossy(&looked.stdout)))
+}
+
+/// Whether a program is not there. Also said of a working directory that is not.
+fn is_not_started<T>(result: &Result<T, HcError>) -> bool {
+    matches!(result, Err(error) if error.kind() == Some("spawn_failed"))
+}
+
+/// How long to wait for `method`, which may take `usual`, on behalf of a caller
+/// who stops waiting at `until`. With no time left it is not to be called.
+fn time_left(until: Option<Instant>, usual: Duration, method: &str) -> Result<Duration, HcError> {
+    let Some(until) = until else {
+        return Ok(usual);
+    };
+    match until.saturating_duration_since(Instant::now()).min(usual) {
+        Duration::ZERO => Err(HcError::Timeout(method.to_owned())),
+        left => Ok(left),
+    }
+}
+
+/// The methods a [`HcClient::posix_only`] connection refuses on a machine that
+/// runs Windows, when they name one (`on`).
+const POSIX_ONLY_METHODS: [&str; 4] = ["machine.exec", "terminal.run", "file.read", "file.write"];
+
 /// A connection to a core. Cheap to clone.
 #[derive(Clone)]
 pub struct HcClient {
     inner: Arc<Inner>,
+    /// See [`HcClient::posix_only`].
+    posix_only: bool,
     /// Closes the connection when the last copy of the client goes. (The
     /// reader thread keeps `inner`, and would otherwise hold the socket
     /// open until the core closed its end.)
@@ -858,6 +1166,7 @@ impl HcClient {
 
         let hangup = Arc::new(Hangup(stream.try_clone().map_err(unavailable)?));
         let inner = Arc::new(Inner {
+            version: reply["result"]["version"].as_str().and_then(version_numbers),
             writer: Mutex::new(stream),
             pending: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
@@ -865,13 +1174,14 @@ impl HcClient {
             events_channel: AtomicU64::new(u64::MAX),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            systems: Mutex::default(),
         });
         let for_reader = inner.clone();
         std::thread::Builder::new()
             .name("hc-reader".into())
             .spawn(move || for_reader.read_loop(reader))
             .map_err(unavailable)?;
-        Ok(HcClient { inner, _hangup: hangup })
+        Ok(HcClient { inner, posix_only: false, _hangup: hangup })
     }
 
     /// Whether the connection is still up.
@@ -879,12 +1189,15 @@ impl HcClient {
         !self.inner.closed.load(Ordering::Acquire)
     }
 
+    /// Send a call and wait `timeout` for its result, but no longer than
+    /// `until`, if that is given. It is not sent once that has passed.
     fn start_call(
         &self,
         method: &str,
         params: Value,
         pending: impl FnOnce(mpsc::Sender<Result<Value, HcError>>) -> Pending,
         timeout: Duration,
+        until: Option<Instant>,
     ) -> Result<Value, HcError> {
         if !self.is_connected() {
             return Err(HcError::Disconnected);
@@ -893,10 +1206,17 @@ impl HcClient {
         let (reply, wait) = mpsc::channel();
         self.inner.pending.lock().insert(id, pending(reply));
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = self.inner.send(&wire::frame(0, DATA, message.to_string().as_bytes())) {
+        let frame = wire::frame(0, DATA, message.to_string().as_bytes());
+        let sent = match until {
+            Some(until) => self.inner.send_before(until, &frame),
+            None => self.inner.send(&frame).map(|()| true),
+        };
+        if !matches!(sent, Ok(true)) {
             self.inner.pending.lock().remove(&id);
-            return Err(error);
+            return Err(sent.err().unwrap_or_else(|| HcError::Timeout(method.to_owned())));
         }
+        let timeout = until
+            .map_or(timeout, |until| until.saturating_duration_since(Instant::now()).min(timeout));
         match wait.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
@@ -919,9 +1239,10 @@ impl HcClient {
         }
     }
 
-    /// Call any API method and wait for its result.
+    /// Call any API method and wait for its result. On a [`Self::posix_only`]
+    /// connection, what it refuses is refused here too.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, HcError> {
-        self.start_call(method, params, Pending::Call, CALL_TIMEOUT)
+        self.call_within(method, params, CALL_TIMEOUT)
     }
 
     /// Call a method that is slow by design, such as `terminal.wait` or a
@@ -932,7 +1253,24 @@ impl HcClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HcError> {
-        self.start_call(method, params, Pending::Call, timeout)
+        let until = if POSIX_ONLY_METHODS.contains(&method) {
+            self.refuse_windows(params.get("on").and_then(Value::as_str), timeout)?
+        } else {
+            None
+        };
+        self.send_call(method, params, timeout, until)
+    }
+
+    /// [`Self::call_within`] without the check for [`Self::posix_only`], for
+    /// what has checked already, or is how a machine is asked what it runs.
+    fn send_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        until: Option<Instant>,
+    ) -> Result<Value, HcError> {
+        self.start_call(method, params, Pending::Call, timeout, until)
     }
 
     fn terminal(value: Value) -> Result<HcTerminal, HcError> {
@@ -940,6 +1278,18 @@ impl HcClient {
             kind: "unreadable".into(),
             message: format!("herdr-core sent a terminal this version cannot read: {error}"),
         })
+    }
+
+    /// The terminals in an answer to `terminal.list`. `Err` if there is no list
+    /// in it: that is not to be taken for nothing running. One that this version
+    /// cannot read is left out.
+    fn terminals(answer: &Value) -> Result<Vec<HcTerminal>, HcError> {
+        // Not of the kind `unreadable`, as for `MachineList::not_said`.
+        let entries = answer["terminals"].as_array().ok_or_else(|| HcError::Refused {
+            kind: "terminals_unreadable".into(),
+            message: "herdr-core did not say which terminals there are".into(),
+        })?;
+        Ok(entries.iter().filter_map(|entry| Self::terminal(entry.clone()).ok()).collect())
     }
 
     /// Start a program in a new terminal and return at once.
@@ -954,6 +1304,7 @@ impl HcClient {
     }
 
     fn run_inner(&self, params: RunParams, ephemeral: bool) -> Result<HcTerminal, HcError> {
+        let until = self.refuse_windows(params.on.as_deref(), CALL_TIMEOUT)?;
         let mut request = json!({
             "argv": params.argv,
             "env": params.env,
@@ -974,7 +1325,7 @@ impl HcClient {
         if let Some(machine) = params.on {
             request["on"] = Value::from(machine);
         }
-        Self::terminal(self.call("terminal.run", request)?)
+        Self::terminal(self.send_call("terminal.run", request, CALL_TIMEOUT, until)?)
     }
 
     /// Live terminals carrying all of `labels`.
@@ -993,10 +1344,7 @@ impl HcClient {
         labels: &BTreeMap<String, String>,
         all: bool,
     ) -> Result<Vec<HcTerminal>, HcError> {
-        let result = self.call("terminal.list", json!({ "labels": labels, "all": all }))?;
-        let terminals =
-            result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
+        Self::terminals(&self.call("terminal.list", json!({ "labels": labels, "all": all }))?)
     }
 
     pub fn get(&self, terminal: &str) -> Result<HcTerminal, HcError> {
@@ -1039,9 +1387,18 @@ impl HcClient {
         self.call_within("terminal.keys", params, timeout).map(drop)
     }
 
+    /// Whether this core withdraws a waiting `terminal.send` when whoever
+    /// sent it hangs up ([`Self::hang_up`]), as it does from 0.1.20. It is
+    /// the running core that is asked, not the `hc` on `PATH`. One whose
+    /// version cannot be told is taken not to.
+    pub fn withdraws_on_hang_up(&self) -> bool {
+        self.inner.version.is_some_and(|version| version >= WITHDRAWS_FROM)
+    }
+
     /// Close the connection now, for every copy of this client. A call
     /// still waiting fails as disconnected, and herdr-core withdraws a
-    /// `terminal.send` that is still waiting for a person's draft to clear.
+    /// `terminal.send` that is still waiting for a person's draft to clear,
+    /// if [`Self::withdraws_on_hang_up`]. An older one types it all the same.
     pub fn hang_up(&self) {
         let _ = self._hangup.0.shutdown(std::net::Shutdown::Both);
     }
@@ -1063,6 +1420,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         Ok(Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) })
@@ -1091,6 +1449,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         let attachment =
@@ -1130,6 +1489,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         let attachment =
@@ -1140,6 +1500,42 @@ impl HcClient {
             .ok_or(HcError::Disconnected)
             .and_then(Self::terminal)?;
         Ok((attachment, bound))
+    }
+
+    /// Watch a terminal as [`HcClient::observe`] does, and be told its size
+    /// ([`AttachSink::resized`]): before the first repaint, and whenever it
+    /// changes, before a whole new repaint at that size. The last of what
+    /// is returned says whether the core, and every core on the way to the
+    /// terminal, does that; one that does not sends neither the sizes nor
+    /// the repaints, and the watcher must follow the size itself.
+    pub fn watch(
+        &self,
+        terminal: &str,
+        history: u32,
+        sink: Box<dyn AttachSink>,
+    ) -> Result<(Attachment, HcTerminal, bool), HcError> {
+        // No size: a watcher has none to impose.
+        let params = json!({
+            "terminal": terminal, "cols": 0, "rows": 0, "history": history,
+            "observe": true, "resize_notifications": true,
+        });
+        let result = self.start_call(
+            "terminal.attach",
+            params,
+            |reply| Pending::Attach(reply, sink),
+            CALL_TIMEOUT,
+            None,
+        )?;
+        let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
+        let attachment =
+            Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) };
+        let told = result["resize_notifications"].as_bool().unwrap_or(false);
+        let bound = result
+            .get("terminal")
+            .cloned()
+            .ok_or(HcError::Disconnected)
+            .and_then(Self::terminal)?;
+        Ok((attachment, bound, told))
     }
 
     /// Hear about every change to terminals carrying all of `labels`.
@@ -1155,6 +1551,7 @@ impl HcClient {
             json!({ "labels": labels }),
             Pending::Subscribe,
             CALL_TIMEOUT,
+            None,
         )?;
         let terminals =
             result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1174,6 +1571,7 @@ impl HcClient {
             json!({ "docs": docs }),
             Pending::Subscribe,
             CALL_TIMEOUT,
+            None,
         )?;
         Ok(())
     }
@@ -1187,10 +1585,11 @@ impl HcClient {
         labels: &BTreeMap<String, String>,
     ) -> Result<(Vec<HcTerminal>, Vec<Machine>), HcError> {
         let result = self.call("terminal.list", json!({ "labels": labels, "all": true }))?;
-        let of = |key: &str| result.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let machines =
+            result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok((
-            of("terminals").into_iter().filter_map(|value| Self::terminal(value).ok()).collect(),
-            of("machines").into_iter().filter_map(|value| Self::machine(value).ok()).collect(),
+            Self::terminals(&result)?,
+            machines.into_iter().filter_map(|value| Self::machine(value).ok()).collect(),
         ))
     }
 
@@ -1202,12 +1601,27 @@ impl HcClient {
     }
 
     /// The other machines this core has been given, and whether each is
-    /// connected. One that is not is listed, not waited for.
+    /// connected. One that is not is listed, not waited for. One that this
+    /// version cannot read, or that has no name, is left out:
+    /// [`Self::machine_list`] tells of those.
     pub fn machines(&self) -> Result<Vec<Machine>, HcError> {
-        let result = self.call("machine.list", json!({}))?;
-        let machines =
-            result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect())
+        Ok(self.machine_list()?.machines)
+    }
+
+    /// [`Self::machines`], for a caller to whom it matters that one is not there.
+    pub fn machine_list(&self) -> Result<MachineList, HcError> {
+        self.machine_list_by(None)
+    }
+
+    /// [`Self::machine_list`], for a caller who stops waiting at `until`.
+    fn machine_list_by(&self, until: Option<Instant>) -> Result<MachineList, HcError> {
+        let answer = self.send_call("machine.list", json!({}), CALL_TIMEOUT, until)?;
+        let list = MachineList::read(&answer)?;
+        self.inner.systems.lock().retain(|name, (id, _)| {
+            let mut machines = list.machines.iter();
+            machines.any(|now| now.name == *name && (now.id == *id || now.id.is_empty()))
+        });
+        Ok(list)
     }
 
     /// Add a machine reached with ssh (`vps`, `me@10.0.0.7:2222`, a Host
@@ -1258,10 +1672,11 @@ impl HcClient {
 
     /// Forget a machine. Its terminals keep running there.
     pub fn remove_machine(&self, name: &str) -> Result<(), HcError> {
+        self.inner.systems.lock().remove(name);
         self.call("machine.rm", json!({ "machine": name })).map(drop)
     }
 
-    /// Run a shell line without a terminal, here or on a machine, and
+    /// Run a POSIX shell line without a terminal, here or on a machine, and
     /// return what it wrote. A failing program is a result, not an error.
     pub fn exec(
         &self,
@@ -1270,20 +1685,52 @@ impl HcClient {
         cwd: Option<&str>,
         timeout: Duration,
     ) -> Result<ExecOutput, HcError> {
-        let mut request = json!({ "line": line, "timeout": timeout.as_secs_f64() });
-        if let Some(machine) = on {
-            request["on"] = Value::from(machine);
+        if on.is_some() {
+            // Given a line, herdr-core would have Windows' `cmd` read it.
+            let argv = ["/bin/sh", "-c", line];
+            return self.exec_argv(on, &argv, cwd, &BTreeMap::new(), None, timeout);
         }
+        let mut request = json!({ "line": line, "timeout": timeout.as_secs_f64() });
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
-        self.finish_exec(request, timeout)
+        self.finish_exec(request, timeout + CALL_TIMEOUT, None)
     }
 
     /// Run a program and its arguments directly (no shell), here or on a
     /// machine, with optional environment overrides and stdin bytes (up to
     /// 8 MB raw). A failing program is a result, not an error.
+    ///
+    /// On a machine that runs Windows, `/bin/sh` and `git` are those of Git for
+    /// Windows; without it they are refused as [`windows::NO_GIT_FOR_WINDOWS`].
     pub fn exec_argv(
+        &self,
+        on: Option<&str>,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, HcError> {
+        // One that has not been asked need not be for `/bin/sh`: that it starts
+        // is the answer. One taken for Windows may be another machine by now.
+        let starting_says = argv.first() == Some(&"/bin/sh")
+            && on.is_none_or(|machine| self.known_windows(machine).is_none());
+        let timeout = if starting_says {
+            timeout
+        } else {
+            time_left(self.refuse_windows(on, timeout)?, timeout, "machine.exec")?
+        };
+        match on {
+            Some(machine) if windows::needs_git_for_windows(argv) => {
+                self.exec_posix(machine, argv, cwd, env, input, timeout)
+            }
+            _ => self.exec_given(on, argv, cwd, env, input, timeout),
+        }
+    }
+
+    /// [`Self::exec_argv`], with exactly the program given.
+    fn exec_given(
         &self,
         on: Option<&str>,
         argv: &[&str],
@@ -1306,12 +1753,194 @@ impl HcClient {
         if let Some(bytes) = input {
             request["input"] = Value::from(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
-        self.finish_exec(request, timeout)
+        self.finish_exec(request, timeout + CALL_TIMEOUT, None)
     }
 
-    fn finish_exec(&self, request: Value, timeout: Duration) -> Result<ExecOutput, HcError> {
+    /// This connection for what has only been written for POSIX systems (much
+    /// of it changes files, and relies on how they are named there): on a
+    /// machine that runs Windows, running a program and reading or writing a
+    /// file are refused as [`windows::NOT_ON_WINDOWS`], whether or not they
+    /// would work there. That holds for [`Self::call`] and [`Self::call_within`]
+    /// too, given `machine.exec`, `terminal.run`, `file.read` or `file.write`.
+    /// A machine is asked what it runs before the first of them, once for all
+    /// copies of the connection, and again when its name leads to another one.
+    /// The time that takes comes out of what the operation was given.
+    pub fn posix_only(&self) -> HcClient {
+        HcClient { posix_only: true, ..self.clone() }
+    }
+
+    /// Refuse what is about to be done on a machine if this connection is
+    /// [`Self::posix_only`] and the machine runs Windows, or does not say.
+    /// Otherwise, when `timeout` is over if finding out was part of it: what is
+    /// to be done must be sent before that. `None` if there was nothing to ask.
+    fn refuse_windows(
+        &self,
+        on: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Option<Instant>, HcError> {
+        let Some(machine) = on.filter(|_| self.posix_only) else {
+            return Ok(None);
+        };
+        let until = Instant::now().checked_add(timeout);
+        // Any connection can give the name to another machine, and herdr-core
+        // tells nobody. It answers this from memory, without the machine. An id
+        // that is not known says nothing of whose answer is remembered.
+        let id = self.machine_id(machine, until)?;
+        let known = match self.inner.systems.lock().get(machine) {
+            Some((of, system)) if *of == id && !id.is_empty() => Some(system.clone()),
+            _ => None,
+        };
+        match known.map_or_else(|| self.ask_system(machine, until), Ok)? {
+            System::Posix => Ok(until),
+            System::Windows(_) => Err(not_on_windows(machine)),
+        }
+    }
+
+    /// What the last look at a machine found, if it runs Windows. Asks
+    /// nothing: known once a script has been run there on this connection.
+    pub fn known_windows(&self, machine: &str) -> Option<WindowsMachine> {
+        match self.inner.systems.lock().get(machine) {
+            Some((_, System::Windows(known))) => Some(known.clone()),
+            _ => None,
+        }
+    }
+
+    /// Take a machine for one that runs Windows, as if it had said so.
+    #[doc(hidden)]
+    pub fn remember_windows(&self, machine: &str, found: WindowsMachine) -> Result<(), HcError> {
+        let id = self.machine_id(machine, None)?;
+        self.inner.systems.lock().insert(machine.to_owned(), (id, System::Windows(found)));
+        Ok(())
+    }
+
+    /// The id of the core a name leads to now, empty if that is not known.
+    fn machine_id(&self, name: &str, until: Option<Instant>) -> Result<String, HcError> {
+        let machines = self.machine_list_by(until)?.machines;
+        let known = machines.into_iter().find(|known| known.name == name);
+        Ok(known.map(|known| known.id).unwrap_or_default())
+    }
+
+    /// A machine that runs Windows, asked if that is not known; `None` for one
+    /// that has a POSIX shell of its own.
+    pub fn windows_machine(&self, machine: &str) -> Result<Option<WindowsMachine>, HcError> {
+        self.windows_machine_by(machine, None)
+    }
+
+    /// [`Self::windows_machine`], for a caller who stops waiting at `until`.
+    fn windows_machine_by(
+        &self,
+        machine: &str,
+        until: Option<Instant>,
+    ) -> Result<Option<WindowsMachine>, HcError> {
+        if let Some(known) = self.known_windows(machine).filter(|known| known.git_root.is_some()) {
+            return Ok(Some(known));
+        }
+        match self.ask_system(machine, until) {
+            Ok(System::Windows(found)) => Ok(Some(found)),
+            Ok(System::Posix) => Ok(None),
+            Err(error) if error.kind() == Some("spawn_failed") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Ask a machine what it runs. For one that has no `/bin/sh` and does not
+    /// say that it is Windows, the error is that its shell cannot be started.
+    /// All of it is over at `until`, if that is given.
+    fn ask_system(&self, machine: &str, until: Option<Instant>) -> Result<System, HcError> {
+        let ask = |argv: &[&str]| {
+            let wait = time_left(until, LOOK_WITHIN + CALL_TIMEOUT, "machine.exec")?;
+            let timeout = wait.min(LOOK_WITHIN).as_secs_f64();
+            self.finish_exec(
+                json!({ "on": machine, "argv": argv, "timeout": timeout }),
+                wait,
+                until,
+            )
+        };
+        let id = self.machine_id(machine, until)?;
+        // A machine that has `/bin/sh` can have PowerShell as well, and one that
+        // reaches into Windows from inside it (WSL) runs Windows' own.
+        let shell = ask(&["/bin/sh", "-c", ":"]).map(|_| System::Posix);
+        let system = if is_not_started(&shell) {
+            let look = windows::powershell_argv(windows::LOOK_SCRIPT);
+            let looked = ask(&look.iter().map(String::as_str).collect::<Vec<_>>());
+            match looked.and_then(|looked| read_look(machine, &looked)) {
+                Ok(Some(found)) => Ok(System::Windows(found)),
+                Err(error) if error.kind() != Some("spawn_failed") => Err(error),
+                _ => shell,
+            }
+        } else {
+            shell
+        };
+        match self.machine_id(machine, until) {
+            Ok(now) if now == id => {}
+            // The name was given to another machine, which has not been asked.
+            Ok(_) => return self.ask_system(machine, until),
+            // What went wrong before it says more.
+            Err(error) => return Err(system.err().unwrap_or(error)),
+        }
+        let system = system?;
+        self.inner.systems.lock().insert(machine.to_owned(), (id, system.clone()));
+        Ok(system)
+    }
+
+    /// Run what [`windows::needs_git_for_windows`] on a machine that may be one.
+    fn exec_posix(
+        &self,
+        machine: &str,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, HcError> {
+        // All that can come of asking is to refuse, for a `posix_only` one. For
+        // others it is how this is to be run, which is worth waiting for.
+        let until = self.posix_only.then(|| Instant::now().checked_add(timeout)).flatten();
+        let on_windows = |windows: &WindowsMachine| {
+            if self.posix_only {
+                return Err(not_on_windows(machine));
+            }
+            let (argv, env) = windows.instead_of(argv, env).ok_or_else(|| HcError::Refused {
+                kind: windows::NO_GIT_FOR_WINDOWS.to_owned(),
+                message: windows::needs_git(machine),
+            })?;
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            self.exec_given(Some(machine), &argv, cwd, &env, input, timeout)
+        };
+        // One without Git may have it by now, which only matters if it is used.
+        let is_enough = |known: &WindowsMachine| known.git_root.is_some() || self.posix_only;
+        if let Some(known) = self.known_windows(machine).filter(is_enough) {
+            let ran = on_windows(&known);
+            if !is_not_started(&ran) {
+                return ran;
+            }
+            // Git may have been moved, or the name lead to another machine by now.
+            self.inner.forget_windows(machine);
+        }
+        let ran = self.exec_given(Some(machine), argv, cwd, env, input, timeout);
+        if !is_not_started(&ran) {
+            if ran.is_ok() {
+                self.inner.forget_windows(machine);
+            }
+            return ran;
+        }
+        match self.windows_machine_by(machine, until) {
+            Ok(Some(windows)) => on_windows(&windows),
+            _ => ran,
+        }
+    }
+
+    /// Send a `machine.exec` and wait for what came of it, as
+    /// [`Self::start_call`] does.
+    fn finish_exec(
+        &self,
+        request: Value,
+        wait: Duration,
+        until: Option<Instant>,
+    ) -> Result<ExecOutput, HcError> {
         use base64::Engine;
-        let result = self.call_within("machine.exec", request, timeout + CALL_TIMEOUT)?;
+        // Unchecked: this is also how a machine is asked what it runs.
+        let result = self.send_call("machine.exec", request, wait, until)?;
         let decode = |field: &str| {
             base64::engine::general_purpose::STANDARD
                 .decode(result[field].as_str().unwrap_or_default())
@@ -1346,6 +1975,7 @@ impl HcClient {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<FileReadOutput, HcError> {
+        let until = self.refuse_windows(on, CALL_TIMEOUT)?;
         let mut request = json!({ "path": path });
         if let Some(machine) = on {
             request["on"] = Value::from(machine);
@@ -1359,7 +1989,7 @@ impl HcClient {
         if let Some(limit) = limit {
             request["limit"] = Value::from(limit);
         }
-        let result = self.call("file.read", request)?;
+        let result = self.send_call("file.read", request, CALL_TIMEOUT, until)?;
         Ok(FileReadOutput {
             text: result["text"].as_str().unwrap_or_default().to_owned(),
             first: result["first"].as_u64().unwrap_or(0) as usize,
@@ -1378,6 +2008,7 @@ impl HcClient {
         data: &[u8],
     ) -> Result<usize, HcError> {
         use base64::Engine;
+        let until = self.refuse_windows(on, CALL_TIMEOUT)?;
         let mut request = json!({
             "path": path,
             "data": base64::engine::general_purpose::STANDARD.encode(data),
@@ -1388,7 +2019,7 @@ impl HcClient {
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
-        let result = self.call("file.write", request)?;
+        let result = self.send_call("file.write", request, CALL_TIMEOUT, until)?;
         Ok(result["bytes"].as_u64().unwrap_or(0) as usize)
     }
 
@@ -1492,6 +2123,130 @@ pub fn find_hc(search_path: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Nothing more can be sent, while what the core said before can still be read:
+    /// a call that finds that out leaves the connection known to have ended.
+    #[test]
+    fn a_connection_that_cannot_be_written_to_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let core = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut hello).unwrap();
+            stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+            stream
+        });
+        let client = HcClient::connect_socket(&socket).unwrap();
+        let _open = core.join().unwrap();
+        assert!(client.is_connected());
+        client.inner.writer.lock().shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(client.machines().unwrap_err(), HcError::Disconnected);
+        assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn an_answer_without_a_list_of_machines_is_not_an_empty_list() {
+        let list = |answer: Value| MachineList::read(&answer);
+        assert_eq!(list(json!({ "machines": [] })), Ok(MachineList::default()));
+        for answer in
+            [json!({}), json!({ "machines": null }), json!({ "machines": {} }), json!(null)]
+        {
+            let error = list(answer.clone()).unwrap_err();
+            assert_eq!(error.to_string(), "herdr-core did not say which hosts are connected");
+            // It is also asked for before something that is then not sent.
+            assert!(!error.may_be_done(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_read_is_told_of_and_keeps_no_other_back() {
+        let read = |unread: Value| {
+            let known = json!({ "name": "box", "target": "me@box", "state": "connected" });
+            MachineList::read(&json!({ "machines": [unread, known] })).unwrap()
+        };
+        let named = |list: &MachineList, name: &str| {
+            list.named(name).map(|found| found.map(|machine| machine.target.clone()))
+        };
+        let list = read(json!({ "name": "vps", "target": "me@vps", "state": null }));
+        assert_eq!(list.unread, [Some("vps".to_owned())]);
+        assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));
+        assert_eq!(named(&list, "gone"), Ok(None));
+        assert!(named(&list, "vps").is_err());
+        // It may be any that is not there.
+        for nameless in [
+            json!({ "target": "me@vps" }),
+            json!({ "name": 7 }),
+            json!({ "name": "", "state": "connected" }),
+            // All of this one can be read, but no machine is called that.
+            json!({ "name": "", "target": "me@vps", "state": "connected" }),
+            json!({ "name": " ", "target": "me@vps", "state": "connected" }),
+            json!({ "name": " \t", "state": "connected" }),
+            json!(null),
+        ] {
+            let list = read(nameless);
+            assert_eq!(list.unread, [None]);
+            assert_eq!(list.machines.len(), 1);
+            assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));
+            assert!(named(&list, "vps").is_err());
+        }
+    }
+
+    #[test]
+    fn a_machine_whose_state_is_not_known_is_not_said_to_be_connected_or_not() {
+        let connection = |state: Value| {
+            let mut machine = json!({ "name": "box", "target": "me@box" });
+            if !state.is_null() {
+                machine["state"] = state;
+            }
+            let list = MachineList::read(&json!({ "machines": [machine] })).unwrap();
+            // It is one of the hosts all the same.
+            assert_eq!(list.unread, []);
+            let machine = &list.machines[0];
+            assert_eq!(machine.is_connected(), machine.connection() == Some(true));
+            machine.connection()
+        };
+        assert_eq!(connection(json!("connected")), Some(true));
+        for state in ["connecting", "needs_login", "unreachable"] {
+            assert_eq!(connection(json!(state)), Some(false), "{state}");
+        }
+        for state in [json!(null), json!(""), json!("resting")] {
+            assert_eq!(connection(state.clone()), None, "{state}");
+        }
+    }
+
+    #[test]
+    fn versions_of_hc_are_compared_as_numbers() {
+        assert_eq!(hc_version("hc 0.1.22\n"), Some([0, 1, 22]));
+        assert_eq!(hc_version("hc 0.2.0-beta.1"), Some([0, 2, 0]));
+        assert!(hc_version("hc 0.1.9") < hc_version("hc 0.1.22"));
+        for unknown in ["", "0.1.22", "hc", "hc 0.1", "hc 0.1.x", "herdr 0.1.22"] {
+            assert_eq!(hc_version(unknown), None, "{unknown:?}");
+        }
+        assert_eq!(version_numbers("0.1.22"), Some([0, 1, 22]), "as a core says it");
+        assert!(version_withdraws_on_hang_up("0.1.20") && version_withdraws_on_hang_up("0.2.0"));
+        for old_or_unknown in ["0.1.19", "0.1.9", "", "new"] {
+            assert!(!version_withdraws_on_hang_up(old_or_unknown), "{old_or_unknown:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_asked_may_be_done_unless_it_was_refused_or_not_sent() {
+        let refused = |kind: &str, message: &str| {
+            HcError::Refused { kind: kind.into(), message: message.into() }.may_be_done()
+        };
+        assert!(HcError::Disconnected.may_be_done());
+        assert!(HcError::Timeout("terminal.run".into()).may_be_done());
+        assert!(!HcError::Unavailable("not installed".into()).may_be_done());
+        assert!(refused("unreadable", "no address"));
+        assert!(!refused("spawn_failed", "cannot start claude"));
+        assert!(!refused("unavailable", "box is unreachable: the connection closed"));
+        assert!(!refused("unavailable", "still connecting to box"));
+        assert!(refused("unavailable", "lost the line to box during the call"));
+        assert!(refused("unavailable", "lost the line during the call: box is not connected"));
+        assert!(refused("unavailable", "in words that are not known"));
+    }
+
     #[test]
     fn a_data_directory_of_its_own_has_terminals_of_its_own() {
         let text = |value: &str| Some(value.to_owned());
@@ -1536,6 +2291,357 @@ mod tests {
         assert_eq!(terminal.reported_state(), Some("blocked"));
         terminal.status_ms = Some(3000);
         assert_eq!(terminal.reported_state(), Some("working"));
+    }
+
+    /// What the machine of a [`StandIn`] is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Posix,
+        /// Has `git`, `python3` and files too: only refusing keeps them unused.
+        Windows,
+        WindowsWithoutGit,
+        /// PowerShell stops before the end of its answer.
+        WindowsCutOff,
+        /// Has neither a `/bin/sh` nor a PowerShell.
+        Neither,
+    }
+
+    /// A core with one machine, `box`, which no Mac can be when it is one that
+    /// runs Windows. Notes all that reaches that machine.
+    struct StandIn {
+        client: HcClient,
+        machine: Arc<Mutex<(&'static str, Kind)>>,
+        /// What takes [`SLOW`] to answer: programs, or methods without one.
+        slow: Arc<Mutex<Vec<&'static str>>>,
+        reached: Arc<Mutex<Vec<Reached>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A program and the seconds it was given, or a method without one.
+    type Reached = (String, Option<f64>);
+
+    const SLOW: Duration = Duration::from_millis(300);
+
+    impl StandIn {
+        fn new(kind: Kind) -> StandIn {
+            let dir = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
+            let socket = dir.path().join("s.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let machine = Arc::new(Mutex::new(("one", kind)));
+            let reached = Arc::new(Mutex::new(Vec::new()));
+            let slow = Arc::new(Mutex::new(Vec::new()));
+            let (its_machine, its_reached) = (machine.clone(), reached.clone());
+            let its_slow = slow.clone();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut String::new()).unwrap();
+                stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+                while let Some(frame) = wire::read_frame(&mut reader) {
+                    let call: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let (id, kind) = *its_machine.lock();
+                    if its_slow.lock().contains(&Self::what(&call)) {
+                        std::thread::sleep(SLOW);
+                    }
+                    let mut reply = Self::answer(id, kind, &call, &mut its_reached.lock());
+                    reply["id"] = call["id"].clone();
+                    let _ = stream.write_all(&wire::frame(0, DATA, reply.to_string().as_bytes()));
+                }
+            });
+            let client = HcClient::connect_socket(&socket).unwrap();
+            StandIn { client, machine, slow, reached, _dir: dir }
+        }
+
+        /// The program a call is to run, or its method.
+        fn what(call: &Value) -> &str {
+            let program = call["params"]["argv"][0].as_str();
+            program.or(call["method"].as_str()).unwrap()
+        }
+
+        fn answer(id: &str, kind: Kind, call: &Value, reached: &mut Vec<Reached>) -> Value {
+            use base64::Engine;
+            let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
+            if method == "machine.list" {
+                let machine = json!({ "name": "box", "target": "box", "id": id });
+                return json!({ "result": { "machines": [machine] } });
+            }
+            assert_eq!(params["on"], "box", "{call}");
+            let program = Self::what(call);
+            reached.push((program.to_owned(), params["timeout"].as_f64()));
+            let is_there = match program {
+                "/bin/sh" => kind == Kind::Posix,
+                "powershell.exe" => !matches!(kind, Kind::Posix | Kind::Neither),
+                _ => true,
+            };
+            if !is_there {
+                let message = format!("cannot start {program}");
+                let data = json!({ "kind": "spawn_failed" });
+                return json!({ "error": { "code": 1, "message": message, "data": data } });
+            }
+            let said = match (program, kind) {
+                ("powershell.exe", Kind::Windows) => {
+                    "TEMPEST_WINDOWS\nAMD64\nC:\\Users\\me\nC:\\Git\n"
+                }
+                ("powershell.exe", Kind::WindowsWithoutGit) => {
+                    "TEMPEST_WINDOWS\nAMD64\nC:\\Users\\me\n\n"
+                }
+                _ => "",
+            };
+            let code = i32::from(kind == Kind::WindowsCutOff);
+            let said = base64::engine::general_purpose::STANDARD.encode(said);
+            json!({ "result": {
+                "code": code, "stdout": said, "text": "", "address": "t1", "state": "live",
+            } })
+        }
+
+        fn reached(&self) -> Vec<String> {
+            std::mem::take(&mut *self.reached.lock()).into_iter().map(|(what, _)| what).collect()
+        }
+
+        /// Once all it was sent so far is done.
+        fn reached_in_the_end(&self) -> Vec<String> {
+            self.client.machines().unwrap();
+            self.reached()
+        }
+    }
+
+    type Attempt = fn(&HcClient) -> Result<(), HcError>;
+
+    fn attempt(client: &HcClient, program: &str) -> Result<(), HcError> {
+        let within = Duration::from_secs(5);
+        client.exec_argv(Some("box"), &[program], None, &BTreeMap::new(), None, within).map(drop)
+    }
+
+    /// All that can be done on a machine, and what of it reaches the machine.
+    const ATTEMPTS: [(&str, Attempt); 12] = [
+        ("/bin/sh", |client| client.exec(Some("box"), ":", None, Duration::from_secs(5)).map(drop)),
+        ("git", |client| attempt(client, "git")),
+        ("env", |client| attempt(client, "env")),
+        ("python3", |client| attempt(client, "python3")),
+        ("file.read", |client| client.file_read(Some("box"), "C:/a", None).map(drop)),
+        ("file.write", |client| client.file_write(Some("box"), "C:/a", None, b"").map(drop)),
+        ("python3", |client| client.run(python_there()).map(drop)),
+        ("python3", |client| client.run_ephemeral(python_there()).map(drop)),
+        // The same, asked for by name.
+        ("python3", |client| client.call("machine.exec", python_on_box()).map(drop)),
+        ("python3", |client| {
+            client.call_within("terminal.run", python_on_box(), Duration::from_secs(5)).map(drop)
+        }),
+        ("file.read", |client| {
+            client.call("file.read", json!({ "on": "box", "path": "C:/a" })).map(drop)
+        }),
+        ("file.write", |client| {
+            let params = json!({ "on": "box", "path": "C:/a", "data": "" });
+            client.call_within("file.write", params, Duration::from_secs(5)).map(drop)
+        }),
+    ];
+
+    fn python_on_box() -> Value {
+        json!({ "on": "box", "argv": ["python3"], "timeout": 5.0 })
+    }
+
+    fn python_there() -> RunParams {
+        RunParams {
+            argv: vec!["python3".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            on: Some("box".into()),
+        }
+    }
+
+    #[test]
+    fn what_is_only_for_posix_systems_never_reaches_a_windows_machine() {
+        // Each as the first thing done there on a connection, and then again.
+        let kinds = [Kind::Windows, Kind::WindowsWithoutGit];
+        for (kind, (name, attempt)) in kinds.iter().flat_map(|kind| ATTEMPTS.map(|a| (*kind, a))) {
+            let core = StandIn::new(kind);
+            let client = core.client.posix_only();
+            let refused = attempt(&client).unwrap_err();
+            assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");
+            assert!(refused.to_string().starts_with("box runs Windows"), "{refused}");
+            let asked = core.reached();
+            assert_eq!(asked.last().unwrap(), "powershell.exe", "{name}");
+            assert!(
+                asked.iter().all(|one| one == "/bin/sh" || one == "powershell.exe"),
+                "{asked:?}"
+            );
+            // It has said so once, to all copies of the connection.
+            for (name, attempt) in ATTEMPTS {
+                let refused = attempt(&core.client.posix_only()).unwrap_err();
+                assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");
+            }
+            assert_eq!(core.reached(), [""; 0], "{name}");
+            // What is for Windows too is not refused.
+            core.client.file_read(Some("box"), "C:/a", None).unwrap();
+            self::attempt(&core.client, "python3").unwrap();
+            assert_eq!(core.reached(), ["file.read", "python3"]);
+        }
+    }
+
+    #[test]
+    fn a_posix_machine_is_asked_what_it_runs_no_more_than_once() {
+        for (first, attempt) in ATTEMPTS {
+            let core = StandIn::new(Kind::Posix);
+            // Nothing is asked for what may run on any machine.
+            attempt(&core.client).unwrap();
+            assert_eq!(core.reached(), [first]);
+            // That a script runs says enough.
+            let client = core.client.posix_only();
+            attempt(&client).unwrap();
+            let asked = core.reached();
+            assert_eq!(asked[asked.len() - 1], first);
+            let expected: &[&str] = if first == "/bin/sh" { &[] } else { &["/bin/sh"] };
+            assert_eq!(asked[..asked.len() - 1], *expected);
+            self::attempt(&client, "git").unwrap();
+            core.reached();
+            for (name, attempt) in ATTEMPTS {
+                attempt(&core.client.posix_only()).unwrap();
+                assert_eq!(core.reached(), [name], "after {first}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_given_to_another_machine_is_not_taken_for_the_one_before() {
+        // Nothing tells this connection that another one gave it away, and a
+        // core that gives no ids does not show it either.
+        let ids = [["one", "two", "three"], [""; 3]];
+        for ([one, two, three], (name, attempt)) in
+            ids.iter().flat_map(|ids| ATTEMPTS.map(|attempt| (*ids, attempt)))
+        {
+            let core = StandIn::new(Kind::Posix);
+            *core.machine.lock() = (one, Kind::Posix);
+            let client = core.client.posix_only();
+            self::attempt(&client, "git").unwrap();
+            core.reached();
+            *core.machine.lock() = (two, Kind::Windows);
+            let refused = attempt(&client).unwrap_err();
+            assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");
+            let asked = core.reached();
+            assert!(
+                asked.iter().all(|one| one == "/bin/sh" || one == "powershell.exe"),
+                "{name}: {asked:?}"
+            );
+            // Nor is a POSIX machine refused for a Windows one before it.
+            *core.machine.lock() = (three, Kind::Posix);
+            attempt(&client).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(core.reached(), ["/bin/sh", name]);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_sent_before_the_deadline_is_not_sent_after_it() {
+        let core = StandIn::new(Kind::Posix);
+        let client = core.client.posix_only();
+        attempt(&client, "git").unwrap();
+        core.reached();
+        core.slow.lock().push("machine.list");
+        let write = std::thread::spawn(move || {
+            let params = json!({ "on": "box", "path": "/a", "data": "" });
+            client.call_within("file.write", params, SLOW * 2)
+        });
+        // Once it has asked which machine this is, and until its time is up,
+        // the connection is taken: it gets that far, and is held up there.
+        std::thread::sleep(SLOW / 2);
+        let taken = core.client.inner.writer.lock();
+        std::thread::sleep(SLOW * 2);
+        // It does not wait for the connection longer than it was given.
+        assert!(write.is_finished());
+        drop(taken);
+        let result = write.join().unwrap();
+        assert_eq!(result, Err(HcError::Timeout("file.write".into())));
+        assert_eq!(core.reached_in_the_end(), [""; 0]);
+        assert!(core.client.inner.pending.lock().is_empty());
+    }
+
+    #[test]
+    fn asking_a_machine_what_it_runs_comes_out_of_the_time_a_caller_gives() {
+        let write = |client: &HcClient, within: Duration| {
+            let params = json!({ "on": "box", "path": "/a", "data": "" });
+            client.call_within("file.write", params, within)
+        };
+        let out_of_time = |result: Result<Value, HcError>| {
+            assert!(matches!(result, Err(HcError::Timeout(_))), "{result:?}");
+        };
+        // What there is no time left for is not done after all.
+        for slow in ["machine.list", "/bin/sh"] {
+            let core = StandIn::new(Kind::Posix);
+            core.slow.lock().push(slow);
+            out_of_time(write(&core.client.posix_only(), SLOW / 3));
+            assert!(!core.reached_in_the_end().contains(&"file.write".to_owned()), "{slow}");
+        }
+        // Each is done in time, but not both.
+        let core = StandIn::new(Kind::Posix);
+        core.slow.lock().extend(["/bin/sh", "file.write"]);
+        out_of_time(write(&core.client.posix_only(), SLOW * 3 / 2));
+        // A plain connection has nothing to ask.
+        write(&core.client, SLOW * 20).unwrap();
+        // A program is given what is left.
+        let core = StandIn::new(Kind::Posix);
+        core.slow.lock().push("/bin/sh");
+        let run = |client: &HcClient, argv: &[&str], within: Duration| {
+            client.exec_argv(Some("box"), argv, None, &BTreeMap::new(), None, within)
+        };
+        run(&core.client.posix_only(), &["git"], SLOW * 20).unwrap();
+        let (program, given) = core.reached.lock().last().cloned().unwrap();
+        assert_eq!(program, "git");
+        assert!(given.unwrap() <= (SLOW * 19).as_secs_f64(), "{given:?}");
+    }
+
+    #[test]
+    fn a_script_waits_to_hear_of_windows_only_where_it_can_run() {
+        let core = StandIn::new(Kind::Windows);
+        core.slow.lock().push("powershell.exe");
+        let script = |client: &HcClient| client.exec(Some("box"), ":", None, SLOW / 3);
+        // It is known by then that it did not start, which is all there is to say.
+        let refused = script(&core.client.posix_only()).unwrap_err();
+        assert_eq!(refused.kind(), Some("spawn_failed"), "{refused}");
+        core.reached_in_the_end();
+        script(&core.client).unwrap();
+        assert_eq!(core.reached().last().unwrap(), "C:/Git/bin/sh.exe");
+    }
+
+    #[test]
+    fn a_machine_that_does_not_say_what_it_runs_is_left_alone_and_asked_again() {
+        for (kind, why) in
+            [(Kind::WindowsCutOff, windows::NO_ANSWER), (Kind::Neither, "spawn_failed")]
+        {
+            let core = StandIn::new(kind);
+            let client = core.client.posix_only();
+            for _ in 0..2 {
+                let refused = attempt(&client, "python3").unwrap_err();
+                assert_eq!(refused.kind(), Some(why), "{refused}");
+                assert_eq!(core.reached(), ["/bin/sh", "powershell.exe"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_at_its_prompt_is_told_from_one_running_something() {
+        let at_prompt = |name: &str, argv: &[&str]| {
+            let argv = argv.iter().map(|arg| arg.to_string()).collect();
+            Foreground { name: name.to_owned(), argv, ..Default::default() }.is_shell_at_prompt()
+        };
+        assert!(at_prompt("zsh", &[]));
+        assert!(at_prompt("zsh", &["-zsh"]));
+        assert!(at_prompt("zsh", &["/bin/zsh", "-l"]));
+        assert!(at_prompt("bash", &["bash", "--login", "-i"]));
+        // What an option takes is not a script.
+        assert!(at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "-i"]));
+        assert!(at_prompt("zsh", &["zsh", "-o", "vi"]));
+        assert!(!at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "build.sh"]));
+        assert!(!at_prompt("fish", &["fish", "--command=make"]));
+        assert!(at_prompt("pwsh", &["pwsh", "-NoLogo"]));
+        assert!(!at_prompt("pwsh", &["pwsh", "-NoLogo", "-c", "-1; Start-Sleep 600"]));
+        assert!(!at_prompt("bash", &["bash", "-eo", "pipefail", "build.sh"]));
+        assert!(!at_prompt("bash", &["/bin/bash", "build.sh"]));
+        assert!(!at_prompt("bash", &["bash", "-e", "./build.sh"]));
+        assert!(!at_prompt("sh", &["sh", "-c", "make"]));
+        assert!(!at_prompt("zsh", &["/bin/zsh", "-lc", "make"]));
+        assert!(!at_prompt("cargo", &["cargo"]));
     }
 
     #[test]

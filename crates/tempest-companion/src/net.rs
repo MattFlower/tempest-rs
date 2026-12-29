@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn nothing_but_loopback_unless_chosen() {
-        let mut settings = Settings { port: 7420, local_network: false, tailscale: false };
+        let mut settings = Settings { port: 7420, ..Settings::default() };
         assert_eq!(addresses(&settings), ["127.0.0.1:7420"]);
         settings.local_network = true;
         assert_eq!(addresses(&settings), ["127.0.0.1:7420", "192.168.1.20:7420", "10.0.0.9:7420"]);
@@ -281,7 +281,8 @@ mod tests {
             interface("veth9a1b2c", [10, 244, 0, 2], false),
             interface("wg0", [10, 8, 0, 2], true),
         ];
-        let settings = Settings { port: 7420, local_network: true, tailscale: true };
+        let settings =
+            Settings { port: 7420, local_network: true, tailscale: true, ..Settings::default() };
         let planned: Vec<String> =
             plan(&settings, &linux_ifaces).iter().map(|t| t.address.to_string()).collect();
         assert_eq!(

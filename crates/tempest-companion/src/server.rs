@@ -30,6 +30,7 @@ use crate::hub::Hub;
 use crate::listen::Conn;
 use crate::once::{Once, Refusal, is_id};
 use crate::screen::exact;
+use crate::stream::{self, Streams};
 
 /// How often a quiet event stream says it is still there.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -43,6 +44,8 @@ pub struct Companion {
     pub hub: Arc<Hub>,
     pub auth: Arc<Auth>,
     pub agents: Arc<Agents>,
+    /// The live terminals phones watch.
+    pub streams: Arc<Streams>,
     /// What phones asked to have typed, so that nothing is typed twice.
     pub asked: Once<Outcome>,
     pub heartbeat: Duration,
@@ -65,8 +68,9 @@ impl IntoResponse for Failure {
 
 /// What `hello` says. The exact version is for those entitled to it: a
 /// caller on this Mac (the app's update check) or one with a session.
-pub fn hello(with_version: bool) -> Hello {
+pub fn hello(with_version: bool, shell_input: Option<bool>) -> Hello {
     Hello {
+        shell_input,
         name: "tempest-companion".into(),
         version: if with_version { env!("CARGO_PKG_VERSION").into() } else { String::new() },
         api_versions: API_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
@@ -93,6 +97,7 @@ pub fn router(companion: Arc<Companion>) -> Router {
         .route("/v1/agents", get(agents))
         .route("/v1/terminals", get(terminals))
         .route("/v1/events", get(events))
+        .route("/v1/terminals/{id}/stream", get(terminal_stream))
         .route("/v1/agents/{id}/screen", get(agent_screen))
         .route("/v1/agents/{id}/history", get(agent_history))
         .route("/v1/agents/{id}/send", post(send_message))
@@ -145,8 +150,10 @@ async fn say_hello(
     Extension(conn): Extension<Conn>,
     headers: HeaderMap,
 ) -> Json<Hello> {
-    let entitled = conn.peer.ip().is_loopback() || companion.auth.authorize(&headers).is_ok();
-    Json(hello(entitled))
+    let session = companion.auth.authorize(&headers).is_ok();
+    // What a phone may type is told to phones, not to whoever asks.
+    let shell_input = session.then(|| companion.agents.shell_input());
+    Json(hello(session || conn.peer.ip().is_loopback(), shell_input))
 }
 
 async fn pair(
@@ -382,6 +389,50 @@ async fn events(
     let Query(resume) = resume.map_err(|rejection| bad_request(rejection.body_text()))?;
     let upgrade = upgrade.map_err(|_| bad_request("/v1/events is a WebSocket".into()))?;
     Ok(upgrade.on_upgrade(move |socket| stream_events(companion, resume, socket, granted, conn)))
+}
+
+/// `?history=…`: lines above the screen to begin with.
+#[derive(Deserialize)]
+struct History {
+    history: Option<u32>,
+}
+
+/// One live terminal: its output to the phone, and what the phone types.
+async fn terminal_stream(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+    Extension(conn): Extension<Conn>,
+    id: Id,
+    query: Result<Query<History>, QueryRejection>,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, Failure> {
+    let id = agent_id(id)?;
+    let Query(query) = query.map_err(|rejection| bad_request(rejection.body_text()))?;
+    let upgrade = upgrade.map_err(|_| bad_request("A terminal's stream is a WebSocket".into()))?;
+    let history = query.history.unwrap_or(0).min(stream::MAX_HISTORY);
+    let slot = companion.streams.slot(&granted.phone_id)?;
+    // Watched before the answer, so that what cannot be is an ordinary
+    // error.
+    let (streams, agents, watched) =
+        (companion.streams.clone(), companion.agents.clone(), id.clone());
+    let opened = tokio::task::spawn_blocking(move || {
+        let watching = streams.watch(&watched, history).map_err(stream::Unwatched::failure)?;
+        Ok::<_, Failure>((watching, agents.would_refuse(&watched)))
+    });
+    let (watching, hint) = opened.await.unwrap_or_else(|_| {
+        Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Something went wrong in the daemon".into(),
+        ))
+    })?;
+    let (streams, agents, heartbeat) =
+        (companion.streams.clone(), companion.agents.clone(), companion.heartbeat);
+    // A phone sends only what it types.
+    let upgrade = upgrade.max_message_size(stream::MAX_TYPED).max_frame_size(stream::MAX_TYPED);
+    Ok(upgrade.on_upgrade(move |socket| {
+        stream::serve(streams, agents, id, socket, granted, conn, heartbeat, watching, hint, slot)
+    }))
 }
 
 /// Tell the phone its session is over, and why the stream stops.

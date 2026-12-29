@@ -1,17 +1,49 @@
-//! Chat History tabs, and tabs of which one is enough.
+//! Chat History tabs, tabs of which one is enough, and the Session panel.
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
-use tempest_core::pane::{PaneTab, default_worktree_tab};
+use tempest_core::hosts;
+use tempest_core::pane::{EditorType, PaneTab, default_omlx_tab, default_worktree_tab};
 use tempest_core::types::PaneTabKind;
 use tempest_history::ProviderId;
 
 use super::AppView;
+use super::pr_watch::lists_only_opened_prs;
 use crate::history_view::{HistoryView, HistoryViewEvent};
 use crate::session_panel::{SessionPanel, SessionPanelEvent, Target};
 use tempest_history::insights::service::{AgentKind, Request};
 
+/// A path in a session's transcript as this app names it: one of a session
+/// on a host is on that host, whatever it says.
+fn session_path(worktree: &str, path: &str) -> Option<String> {
+    match hosts::parse_host_path(worktree) {
+        Some((machine, _)) => hosts::host_path(machine, path),
+        None => Some(path.to_owned()),
+    }
+}
+
 impl AppView {
+    /// The button that shows and hides the Session panel.
+    pub(super) fn session_panel_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let (icon, tooltip) = if self.session_panel_visible {
+            (IconName::PanelRightClose, "Hide Session Panel")
+        } else {
+            (IconName::PanelRightOpen, "Show Session Panel")
+        };
+        let toggle =
+            cx.listener(|this, _, window, cx| this.run_command("session-panel.toggle", window, cx));
+        gpui_kit::div()
+            .debug_selector(move || id.to_owned())
+            .child(Button::new(id).ghost().xsmall().icon(icon).tooltip(tooltip).on_click(toggle))
+    }
+
     /// Show the worktree's tab of this kind, opening one if there is none.
     pub(super) fn show_single_tab(
         &mut self,
@@ -159,7 +191,7 @@ impl AppView {
     }
 
     /// Continue a past session in a new tab of the pane in front.
-    fn resume_session(
+    pub(super) fn resume_session(
         &mut self,
         provider: ProviderId,
         session: String,
@@ -168,8 +200,7 @@ impl AppView {
     ) {
         if self.selected_cloud().is_some() {
             // A tab here only ever shows the cloud session.
-            self.notice =
-                Some("Select a worktree on this Mac to resume this session in.".to_owned());
+            self.notice.set("Select a worktree on this Mac to resume this session in.".to_owned());
             return cx.notify();
         }
         let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
@@ -180,9 +211,16 @@ impl AppView {
             ProviderId::Codex => (PaneTabKind::Codex, "Codex"),
             ProviderId::Pi => (PaneTabKind::Pi, "Pi"),
             ProviderId::Antigravity => (PaneTabKind::Antigravity, "Antigravity"),
+            ProviderId::Vibe => (PaneTabKind::Vibe, "Mistral Vibe"),
         };
-        let mut tab = PaneTab::new(kind, label);
-        tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
+        let use_omlx = kind.supports_omlx() && self.core.read(cx).is_omlx_session(kind, &session);
+        let mut tab = if use_omlx {
+            default_omlx_tab(kind)
+        } else {
+            let mut tab = PaneTab::new(kind, label);
+            tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
+            tab
+        };
         tab.session_id = Some(session);
         tab.resume = true;
         self.add_tab(&pane_id, tab, window, cx);
@@ -196,6 +234,7 @@ impl AppView {
             PaneTabKind::Codex => Some(AgentKind::Codex),
             PaneTabKind::Pi => Some(AgentKind::Pi),
             PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
+            PaneTabKind::Vibe => Some(AgentKind::Vibe),
             _ => None,
         };
         let (path, browser_urls, chosen_tab) = {
@@ -231,6 +270,7 @@ impl AppView {
                 agent_kind: tab.and_then(|tab| agent_kind(tab.kind)),
                 session_id: tab.and_then(|tab| tab.session_id.clone()),
             },
+            on_host: hosts::is_host_path(&path),
             label: match tab {
                 Some(tab) => tab.label.clone(),
                 None => path.rsplit('/').next().unwrap_or(&path).to_owned(),
@@ -267,9 +307,15 @@ impl AppView {
     /// Make the Session panel when it is first shown, and keep it on the
     /// agent in front.
     pub(super) fn sync_session_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Not for a folder on a host or a cloud session: what the panel reads is on this machine.
-        // Nor while PR Review or the Worktree Manager covers it.
-        if !self.session_panel_visible || self.is_window_covered() || self.selected_is_elsewhere() {
+        // Not for a cloud session, which has no folder to read it in, nor while PR Review
+        // or the Worktree Manager covers it.
+        if !self.session_panel_visible
+            || self.is_window_covered()
+            || self.selected_cloud().is_some()
+        {
+            if let Some(panel) = &self.session_panel {
+                panel.update(cx, |panel, _| panel.hide());
+            }
             return;
         }
         self.refresh_pr_detail(cx);
@@ -287,18 +333,16 @@ impl AppView {
                     window,
                     |this, _, event: &SessionPanelEvent, window, cx| match event {
                         SessionPanelEvent::OpenChangedFile { path, request } => {
-                            this.open_changed_file(&path.clone(), request.clone(), window, cx)
+                            if let Some(path) = session_path(&request.workspace_path, path) {
+                                this.open_changed_file(&path, request.clone(), window, cx)
+                            }
                         }
                         SessionPanelEvent::OpenPlanFile(path) => {
-                            this.open_file(&path.clone(), None, None, window, cx)
+                            this.open_plan_of_session(path, None, window, cx)
                         }
-                        SessionPanelEvent::OpenPlanInEditor(path) => this.open_file(
-                            &path.clone(),
-                            None,
-                            Some(tempest_core::pane::EditorType::BuiltIn),
-                            window,
-                            cx,
-                        ),
+                        SessionPanelEvent::OpenPlanInEditor(path) => {
+                            this.open_plan_of_session(path, Some(EditorType::BuiltIn), window, cx)
+                        }
                         SessionPanelEvent::OpenUrl(url) => {
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
@@ -318,13 +362,17 @@ impl AppView {
                             this.set_pr_draft(&url.clone(), *draft, window, cx)
                         }
                         SessionPanelEvent::Dismiss(url) => this.dismiss_pr(&url.clone(), cx),
-                        SessionPanelEvent::Listed { worktree_path, urls } => {
+                        SessionPanelEvent::Listed { worktree_path, agent, urls } => {
                             let origin_agent = (this.selected.as_deref()
                                 == Some(worktree_path.as_str()))
                             .then(|| this.session_panel_agent_terminal(cx))
                             .flatten();
                             this.core.update(cx, |core, cx| {
-                                if core.record_panel_prs(
+                                // Others only mention them: shown, but not a reason
+                                // to send this agent what is said of them.
+                                if !agent.is_some_and(lists_only_opened_prs) {
+                                    core.note_mentioned_prs(urls, cx);
+                                } else if core.record_panel_prs(
                                     worktree_path,
                                     urls,
                                     origin_agent.as_deref(),
@@ -349,7 +397,26 @@ impl AppView {
                 panel
             }
         };
-        panel.update(cx, |panel, cx| panel.set_target(target, cx));
+        let host = target
+            .as_ref()
+            .and_then(|target| self.core.read(cx).panel_host(&target.request.workspace_path));
+        panel.update(cx, |panel, cx| {
+            panel.set_host(host);
+            panel.set_target(target, cx)
+        });
+    }
+
+    fn open_plan_of_session(
+        &mut self,
+        path: &str,
+        editor: Option<EditorType>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.selected.clone().unwrap_or_default();
+        if let Some(path) = session_path(&worktree, path) {
+            self.open_file(&path, None, editor, window, cx);
+        }
     }
 }
 
@@ -361,7 +428,6 @@ mod tests {
     use serde_json::json;
     use tempest_core::agents::claude_project_dir_name;
     use tempest_core::line_changes::BaselineSource;
-    use tempest_core::pane::EditorType;
     use tempest_history::insights::service::Service;
 
     #[gpui_kit::test]
@@ -974,5 +1040,118 @@ mod tests {
                 "unexpected notice: {notice}"
             );
         });
+    }
+
+    /// The panel for a folder on an SSH host: what the session there did, the
+    /// folder's branch and changes, and files that open there and not here.
+    #[gpui_kit::test]
+    fn session_panel_reads_a_session_on_a_host_and_opens_its_files_there(cx: &mut TestAppContext) {
+        use crate::app_view::test_support::git;
+        use crate::host_fs::test_support::ScratchHost;
+        use gpui_kit::Modifiers;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("session-panel") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let project = home.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        std::fs::write(project.join("a.txt"), "one\n").unwrap();
+        git(&project, &["add", "."]);
+        git(&project, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+        git(&project, &["checkout", "-qb", "feature"]);
+        std::fs::write(project.join("a.txt"), "two\nthree\n").unwrap();
+        let project = project.to_string_lossy().into_owned();
+
+        let session_id = "cccccccc-1111-2222-3333-dddddddddddd";
+        let transcripts = home.join(".claude/projects").join(claude_project_dir_name(&project));
+        std::fs::create_dir_all(&transcripts).unwrap();
+        let transcript = transcripts.join(format!("{session_id}.jsonl"));
+        let edit = json!({"type": "assistant", "timestamp": "2026-12-01T10:00:00Z", "cwd": project,
+            "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {
+                "file_path": format!("{project}/a.txt"),
+                "old_string": "one", "new_string": "two\nthree"}}]}});
+        let started = json!({"type": "user", "cwd": project, "message": {"content": "go"}});
+        std::fs::write(&transcript, format!("{started}\n{edit}\n")).unwrap();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.host_folders.add(&host.machine, &project).unwrap()
+            });
+            app.select_worktree(&worktree, window, cx);
+            // Behind the shell tab, so that no real `claude` is started.
+            app.core.update(cx, |core, _| {
+                let tree = core.trees.get(&worktree).unwrap().clone();
+                let pane_id = tree.all_panes()[0].id.clone();
+                let tree = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.session_id = Some(session_id.to_owned());
+                    pane.tabs.push(tab);
+                    pane
+                });
+                core.trees.insert(worktree.clone(), tree);
+            });
+            app.session_panel_visible = false;
+            cx.notify();
+            worktree
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("host-toolbar-session-panel").expect("button").center();
+        cx.simulate_click(button, Modifiers::default());
+
+        eventually(cx, "the panel lists the file the session changed", |cx| {
+            cx.debug_bounds("panel-section-Files-summary").is_some()
+        });
+        assert!(cx.debug_bounds("session-panel").is_some());
+        assert!(cx.debug_bounds("panel-host-error").is_none());
+        let panel = view.read_with(cx, |app, _| app.session_panel.clone().unwrap());
+        let (branch, diff) = panel.read_with(cx, |panel, _| {
+            let work = panel.host_work().expect("the folder's branch was read");
+            (work.branch.clone(), work.diff.unwrap())
+        });
+        assert_eq!(branch.as_deref(), Some("feature"));
+        assert_eq!((diff.additions, diff.deletions, diff.files_changed), (2, 1, 1));
+
+        let heading = cx.debug_bounds("panel-section-Files").unwrap().center();
+        cx.simulate_click(heading, Modifiers::default());
+        cx.run_until_parked();
+        let row: &'static str = Box::leak(
+            format!("session-file:Some(Claude):{session_id}:{project}/a.txt").into_boxed_str(),
+        );
+        let row = cx.debug_bounds(row).expect("the changed file is listed").center();
+        cx.simulate_click(row, Modifiers::default());
+        let opened = format!("{worktree}/a.txt");
+        eventually(cx, "the file opens there, against how the session found it", |cx| {
+            view.read_with(cx, |app, cx| {
+                let tab = app.current_tree(cx).and_then(|(_, tree)| {
+                    tree.all_panes()
+                        .into_iter()
+                        .flat_map(|pane| &pane.tabs)
+                        .find(|tab| tab.editor_file_path.as_deref() == Some(opened.as_str()))
+                        .map(|tab| tab.id.clone())
+                });
+                tab.and_then(|id| app.core.read(cx).editors.get(&id)).is_some_and(|editor| {
+                    let editor = editor.read(cx);
+                    editor.baseline_source() == Some(BaselineSource::SessionStart)
+                        && editor.change_summary() == (2, 1)
+                })
+            })
+        });
+    }
+
+    #[test]
+    fn a_path_a_host_names_is_on_that_host() {
+        let of = |worktree: &str, path: &str| super::session_path(worktree, path);
+        assert_eq!(of("ssh://box/srv/app", "/etc/hosts").as_deref(), Some("ssh://box/etc/hosts"));
+        assert_eq!(of("ssh://box/srv/app", "ssh://other/etc/hosts"), None);
+        assert_eq!(of("/repo", "/repo/a").as_deref(), Some("/repo/a"));
     }
 }

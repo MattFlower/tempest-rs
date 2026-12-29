@@ -2,6 +2,9 @@
 //! issue, issue search), the token endpoint (code exchange with PKCE, and
 //! refresh with rotation, as Linear does) and revocation. Built with the
 //! `test-support` feature.
+//!
+//! [`FakeLinear::start_ptrack`] stands in for a ptrack server instead: the
+//! same API, with ptrack's viewer, addresses, permissions and refusals.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -40,6 +43,9 @@ struct State {
     competing_claims: HashMap<String, (String, String)>,
     /// Accepted API keys.
     api_keys: Vec<String>,
+    /// What a ptrack key may do (`read`, `issues:create`); one not here may
+    /// do everything.
+    key_scopes: HashMap<String, Vec<String>>,
     access_token: String,
     refresh_token: String,
     /// Scope granted by OAuth token responses (default `"read,write"`).
@@ -66,6 +72,17 @@ struct State {
     comments_repeat_cursor: bool,
     /// Ignore `$first` on comment reads and return all comments on one final page.
     comments_ignore_limit: bool,
+    /// Make further pages of labels (`labels(...)`) fail with this error
+    /// message, once this many more have been answered.
+    labels_page_error: Option<(usize, String)>,
+    /// The `pageInfo` of every page of labels, whatever is on it; null leaves
+    /// it out.
+    labels_page_info: Option<Value>,
+    /// Files by path (`/images/1`, `/files/1`), for who is signed in or has
+    /// their address signed (`?signature=ok`).
+    files: HashMap<String, Vec<u8>>,
+    /// What to do before the next request whose body has this text is answered.
+    before_answer: Vec<(String, Box<dyn FnOnce() + Send>)>,
     requests: Vec<Recorded>,
 }
 
@@ -128,7 +145,37 @@ pub fn issue_json(identifier: &str, title: &str, description: &str, branch: &str
     })
 }
 
+/// An issue as a ptrack server returns it. ptrack guesses its address from
+/// the request, here wrongly, so tests see that Tempest makes its own.
+pub fn ptrack_issue_json(identifier: &str, title: &str, description: &str, branch: &str) -> Value {
+    let mut issue = issue_json(identifier, title, description, branch);
+    issue["url"] = json!(format!("https://guessed.example/issue/{identifier}"));
+    issue
+}
+
 impl FakeLinear {
+    /// A stand-in ptrack server. Give it issues of [`ptrack_issue_json`].
+    pub fn start_ptrack() -> Self {
+        let fake = Self::start();
+        fake.state.lock().unwrap().viewer = json!({
+            "id": "user-1", "name": "Matt", "email": "",
+            "organization": { "name": "ptrack", "urlKey": "ptrack" }
+        });
+        fake
+    }
+
+    /// Its address, as a person would enter it for a ptrack server.
+    pub fn address(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Accept this ptrack key, which may do only what `scopes` say.
+    pub fn accept_ptrack_key(&self, key: &str, scopes: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        state.api_keys.push(key.to_owned());
+        state.key_scopes.insert(key.to_owned(), scopes.iter().map(|s| (*s).to_owned()).collect());
+    }
+
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Linear");
         let port = listener.local_addr().unwrap().port();
@@ -159,6 +206,13 @@ impl FakeLinear {
         Self { endpoints: Endpoints::at(&format!("http://127.0.0.1:{port}")), state, stop, port }
     }
 
+    /// Run `action` once, before the next request whose body has `text` is
+    /// answered: for something that happens while a client waits. It must not
+    /// call this fake.
+    pub fn before_answering(&self, text: &str, action: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().before_answer.push((text.to_owned(), Box::new(action)));
+    }
+
     /// Answer `issue` and list it in searches.
     pub fn add_issue(&self, issue: Value) {
         let mut state = self.state.lock().unwrap();
@@ -169,6 +223,12 @@ impl FakeLinear {
                 .or_insert_with(|| default_team_states(team_key));
         }
         state.issues.push(issue);
+    }
+
+    /// Keep a file: ptrack's images are at `/images/ID`, and Linear's files
+    /// under `/files/` ([`Endpoints::files`]).
+    pub fn add_file(&self, path: &str, data: &[u8]) {
+        self.state.lock().unwrap().files.insert(path.to_owned(), data.to_vec());
     }
 
     /// Add a comment to an issue identified by its identifier (`TEM-9`) or ID.
@@ -205,6 +265,19 @@ impl FakeLinear {
     /// Force comment reads to ignore `$first` and return all comments in one final page.
     pub fn set_comments_ignore_limit(&self, ignore: bool) {
         self.state.lock().unwrap().comments_ignore_limit = ignore;
+    }
+
+    /// Force further pages of an issue's labels to fail with `message`, after
+    /// answering `answered` more (or clear with `None`).
+    pub fn set_labels_page_error(&self, error: Option<(usize, &str)>) {
+        self.state.lock().unwrap().labels_page_error =
+            error.map(|(answered, message)| (answered, message.to_owned()));
+    }
+
+    /// Give every page of labels this `pageInfo`, whatever is on it. Null
+    /// leaves it out.
+    pub fn set_labels_page_info(&self, page_info: Value) {
+        self.state.lock().unwrap().labels_page_info = Some(page_info);
     }
 
     /// Replace the workflow states for `team_key`.
@@ -419,6 +492,30 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
         authorization: authorization.clone(),
         body: body.clone(),
     });
+    while let Some(at) =
+        state.before_answer.iter().position(|(text, _)| body.contains(text.as_str()))
+    {
+        let (_, action) = state.before_answer.remove(at);
+        action();
+    }
+    let (file, query) = path.split_once('?').unwrap_or((&path, ""));
+    if file.starts_with("/images/") || file.starts_with("/files/") {
+        let allowed = query == "signature=ok" || is_authorized(&state, authorization.as_deref());
+        let (status, data) = match state.files.get(file) {
+            _ if !allowed => (401, b"{}".to_vec()),
+            Some(data) => (200, data.clone()),
+            None => (404, b"{}".to_vec()),
+        };
+        drop(state);
+        let mut stream = stream;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        let _ = stream.write_all(&data);
+        return;
+    }
     let (status, reply) = match path.as_str() {
         "/graphql" => graphql(&mut state, authorization.as_deref(), &body),
         "/oauth/token" => token(&mut state, &body),
@@ -442,13 +539,16 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
     );
 }
 
-fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, Value) {
-    let authorized = match authorization {
+fn is_authorized(state: &State, authorization: Option<&str>) -> bool {
+    match authorization {
         Some(value) if value.starts_with("Bearer ") => value[7..] == state.access_token,
         Some(value) => state.api_keys.iter().any(|key| key == value),
         None => false,
-    };
-    if !authorized {
+    }
+}
+
+fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, Value) {
+    if !is_authorized(state, authorization) {
         return (
             401,
             json!({ "errors": [{ "message": "Authentication required, not authenticated",
@@ -459,6 +559,22 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
     let query = request["query"].as_str().unwrap_or_default();
     if query.contains("viewer") {
         return (200, json!({ "data": { "viewer": state.viewer } }));
+    }
+    let (scope, permission) = if query.trim_start().starts_with("mutation") {
+        ("issues:create", "Create and update issues")
+    } else {
+        ("read", "Read")
+    };
+    if let Some(scopes) = authorization.and_then(|key| state.key_scopes.get(key))
+        && !scopes.iter().any(|own| own == scope)
+    {
+        let message = format!(
+            "This API key isn't allowed to do that. It needs the permission \"{permission}\"."
+        );
+        return (
+            200,
+            json!({ "data": null, "errors": [{ "message": message, "extensions": { "code": "FORBIDDEN" } }] }),
+        );
     }
     if query.contains("attachmentCreate(") {
         let is_oauth = authorization.is_some_and(|v| v.starts_with("Bearer "));
@@ -586,7 +702,7 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
             );
         };
         state.issues[issue_idx]["state"] = new_state;
-        let updated = state.issues[issue_idx].clone();
+        let updated = with_label_page(state, &request, &state.issues[issue_idx]);
         return (200, json!({ "data": { "issueUpdate": { "success": true, "issue": updated } } }));
     }
     if query.contains("workflowStates(") {
@@ -660,6 +776,14 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
             } } }),
         );
     }
+    if query.contains("labels(")
+        && let Some((answered, error)) = &mut state.labels_page_error
+    {
+        if *answered == 0 {
+            return (200, json!({ "errors": [{ "message": error }] }));
+        }
+        *answered -= 1;
+    }
     if query.contains("issue(id") {
         let wanted = request["variables"]["id"].as_str().unwrap_or_default().to_ascii_uppercase();
         return match state.issues.iter().find(|i| {
@@ -667,7 +791,7 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
                 || i["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted))
         }) {
             Some(issue) => {
-                let mut issue = issue.clone();
+                let mut issue = with_label_page(state, &request, issue);
                 if query.contains("states(") {
                     let team_key = issue["team"]["key"].as_str().unwrap_or("TEM").to_owned();
                     let states = state
@@ -738,7 +862,7 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
             .issues
             .iter()
             .filter(|issue| matches_filter(issue, filter, viewer_name))
-            .cloned()
+            .map(|issue| with_label_page(state, &request, issue))
             .collect();
         let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
         let start: usize =
@@ -754,6 +878,32 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
         );
     }
     (200, json!({ "errors": [{ "message": "unknown query" }] }))
+}
+
+/// `issue` with the labels `request` gets: a page of them, the first 50 unless
+/// it says otherwise, and whether there are more only if it asks.
+fn with_label_page(state: &State, request: &Value, issue: &Value) -> Value {
+    let mut issue = issue.clone();
+    let query = request["query"].as_str().unwrap_or_default();
+    let (first, after) = if query.contains("labels(") {
+        (request["variables"]["first"].as_u64(), request["variables"]["after"].as_str())
+    } else {
+        (None, None)
+    };
+    let all = issue["labels"]["nodes"].as_array().cloned().unwrap_or_default();
+    let start = after.and_then(|a| a.parse().ok()).unwrap_or(0).min(all.len());
+    let end = (start + first.unwrap_or(50) as usize).min(all.len());
+    issue["labels"] = json!({ "nodes": all[start..end] });
+    if query.contains("nodes { name } pageInfo") {
+        let more = end < all.len();
+        let page_info = state.labels_page_info.clone().unwrap_or_else(
+            || json!({ "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }),
+        );
+        if !page_info.is_null() {
+            issue["labels"]["pageInfo"] = page_info;
+        }
+    }
+    issue
 }
 
 fn matches_filter(issue: &Value, filter: &Value, viewer_name: &str) -> bool {
@@ -875,10 +1025,9 @@ fn token(state: &mut State, body: &str) -> (u16, Value) {
         _ => false,
     };
     if !granted {
-        return (
-            400,
-            json!({ "error": "invalid_grant", "error_description": "grant is not valid" }),
-        );
+        // With everything that was sent, as a server might.
+        let description = format!("grant is not valid: {body}");
+        return (400, json!({ "error": "invalid_grant", "error_description": description }));
     }
     state.refreshes += u32::from(field("grant_type") == "refresh_token");
     let n = state.refreshes + 1;

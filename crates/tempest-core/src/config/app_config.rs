@@ -11,7 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::{Paths, home_dir, read_json, to_pretty_json, write_atomic};
+use super::{IssueTracker, Paths, home_dir, read_json, to_pretty_json, write_atomic};
 use crate::types::PaneTabKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -104,6 +104,169 @@ impl ChangeReviewMode {
             Self::WhenAsked => "When asked",
             Self::Always => "Before every pull request",
         }
+    }
+}
+
+/// Default loopback endpoint for Change Review's local oMLX backend.
+pub const DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT: &str = "http://127.0.0.1:8989";
+/// Default model ID for Change Review's local oMLX backend.
+pub const DEFAULT_CHANGE_REVIEW_OMLX_MODEL: &str = "Qwen4-35B-A3B-8bit";
+
+/// Which backend executes Change Review's empirically replaceable stages
+/// (`Stage::Check` and `Stage::Harm`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeReviewBackend {
+    /// Existing paid frontier pipeline across all stages (default).
+    #[default]
+    Paid,
+    /// Hybrid pipeline: local oMLX (`Qwen4-35B-A3B-8bit`) for `Stage::Check`
+    /// and `Stage::Harm`; Discovery, `Stage::Pair`, `Stage::Reading`, and
+    /// `second-opinion` remain on paid frontier models.
+    LocalOmlx,
+}
+
+impl ChangeReviewBackend {
+    pub const ALL: [ChangeReviewBackend; 2] = [Self::Paid, Self::LocalOmlx];
+
+    /// As written in `config.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Paid => "paid",
+            Self::LocalOmlx => "localOmlx",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|backend| backend.key() == key)
+    }
+
+    /// Accepts config keys as well as CLI-friendly aliases (`paid`,
+    /// `localOmlx`, `local-omlx`, `local_omlx`, `local`, `omlx`).
+    pub fn from_cli_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "paid" | "frontier" => Some(Self::Paid),
+            "localomlx" | "local-omlx" | "local_omlx" | "local" | "omlx" => Some(Self::LocalOmlx),
+            _ => None,
+        }
+    }
+
+    /// As Settings names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paid => "Paid frontier (default)",
+            Self::LocalOmlx => "Local oMLX (Qwen4 hybrid)",
+        }
+    }
+}
+
+/// Validate and normalize a loopback HTTP endpoint URL (e.g. `http://127.0.0.1:8989`).
+/// Refuses non-`http://` schemes, non-loopback hosts, userinfo, paths, queries,
+/// fragments, and port 0 so local review traffic never leaves loopback.
+pub fn normalize_loopback_http_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let authority = rest.trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_str, tail) = after_open.split_once(']')?;
+        let addr: std::net::Ipv6Addr = ipv6_str.parse().ok()?;
+        if !addr.is_loopback() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p: u16 = tail.strip_prefix(':')?.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        let (host_str, port) = match authority.split_once(':') {
+            Some((h, p_str)) => {
+                let p: u16 = p_str.parse().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        let host = if host_str.eq_ignore_ascii_case("localhost") {
+            "localhost".to_owned()
+        } else {
+            let addr: std::net::Ipv4Addr = host_str.parse().ok()?;
+            if !addr.is_loopback() {
+                return None;
+            }
+            addr.to_string()
+        };
+        (host, port)
+    };
+    Some(match port {
+        Some(p) => format!("http://{host}:{p}"),
+        None => format!("http://{host}"),
+    })
+}
+
+/// Configuration for Change Review's local oMLX backend (`changeReviewLocalOmlx` in `config.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeReviewLocalOmlxConfig {
+    /// Loopback oMLX server base URL (default: `http://127.0.0.1:8989`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Model ID served by oMLX (default: `Qwen4-35B-A3B-8bit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional API key override for the local oMLX endpoint. When unset,
+    /// Tempest checks `OMLX_API_KEY` and `~/.omlx/settings.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl ChangeReviewLocalOmlxConfig {
+    pub fn normalized(self) -> Option<Self> {
+        let raw_endpoint_present = self.endpoint.as_deref().is_some_and(|e| !e.trim().is_empty());
+        let endpoint = self.endpoint.as_deref().and_then(normalize_loopback_http_endpoint);
+        let endpoint_invalid = raw_endpoint_present && endpoint.is_none();
+        let model = self
+            .model
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control));
+        let api_key = if endpoint_invalid {
+            // Never retain an API key paired with a rejected endpoint so it
+            // cannot be misrouted to the default loopback port.
+            None
+        } else {
+            self.api_key
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
+        };
+        let cleaned = Self { endpoint, model, api_key };
+        (cleaned.endpoint.is_some() || cleaned.model.is_some() || cleaned.api_key.is_some())
+            .then_some(cleaned)
     }
 }
 
@@ -206,6 +369,63 @@ pub enum BrowserOriginPolicy {
     Localhost,
     /// Any `http:` or `https:` origin (opt-in; never unlocks dangerous schemes or `file:`).
     Any,
+}
+
+/// Settings for launching coding agents through oMLX (`omlx` in `config.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmlxConfig {
+    /// Optional oMLX server host (passed as `--host`). Unset uses oMLX's settings (`127.0.0.1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Optional oMLX server port (passed as `--port`). Unset uses oMLX's settings (`8000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional default model (passed as `--model` when no per-launch model is given).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl OmlxConfig {
+    pub fn normalized(self) -> Option<Self> {
+        let host = self.host.map(|h| h.trim().to_owned()).filter(|h| {
+            !h.is_empty()
+                && !h.starts_with('-')
+                && !h.chars().any(|c| c.is_whitespace() || c.is_control())
+        });
+        let port = self.port.filter(|p| *p > 0);
+        let model = self
+            .model
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control));
+        let cleaned = Self { host, port, model };
+        (cleaned.host.is_some() || cleaned.port.is_some() || cleaned.model.is_some())
+            .then_some(cleaned)
+    }
+}
+
+/// Agents' use of Mac apps (`computerUse` in `config.json`). Not in tempest2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseConfig {
+    /// Off unless `true`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// The user pressed Stop, and has not let agents go on since. Kept,
+    /// because agents outlive a restart of Tempest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<ApprovedApp>,
+}
+
+/// A Mac app the user lets agents use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ApprovedApp {
+    /// Its bundle identifier.
+    pub id: String,
+    /// What to call it.
+    pub name: String,
 }
 
 /// Settings for agent-driven browser panes (`browserAutomation` in `config.json`).
@@ -348,6 +568,25 @@ impl ResolvedPerformanceLoggingConfig {
 }
 
 impl AppConfig {
+    /// Instructions for every ticket picked up from `tracker`, in any repository.
+    pub fn auto_pickup_instructions(&self, tracker: IssueTracker) -> Option<&str> {
+        match tracker {
+            IssueTracker::Linear => self.linear_auto_pickup_instructions.as_deref(),
+            IssueTracker::Ptrack => self.ptrack_auto_pickup_instructions.as_deref(),
+        }
+    }
+
+    pub fn set_auto_pickup_instructions(
+        &mut self,
+        tracker: IssueTracker,
+        instructions: Option<String>,
+    ) {
+        match tracker {
+            IssueTracker::Linear => self.linear_auto_pickup_instructions = instructions,
+            IssueTracker::Ptrack => self.ptrack_auto_pickup_instructions = instructions,
+        }
+    }
+
     /// Toggle `performanceLogging.enabled`, writing the same block shape as tempest2.
     pub fn set_performance_logging_enabled(&mut self, enabled: bool) {
         let resolved = PerformanceLoggingConfig::resolve(self.performance_logging.as_ref());
@@ -402,6 +641,61 @@ impl AppConfig {
     /// Toggle opt-in PR Review and Change Review statistics gathering.
     pub fn set_review_telemetry_enabled(&mut self, enabled: bool) {
         self.review_telemetry = Some(ReviewTelemetryConfig { enabled: Some(enabled) });
+    }
+
+    /// Whether the opt-in Change Review second-opinion shadow trial is enabled.
+    /// Off unless explicitly turned on (`changeReviewSecondOpinion: true`).
+    pub fn change_review_second_opinion_enabled(&self) -> bool {
+        self.change_review_second_opinion == Some(true)
+    }
+
+    /// Toggle the opt-in Change Review second-opinion shadow trial.
+    pub fn set_change_review_second_opinion_enabled(&mut self, enabled: bool) {
+        self.change_review_second_opinion = Some(enabled);
+    }
+
+    /// Which backend executes Change Review's replaceable stages (`Stage::Check`
+    /// and `Stage::Harm`). Defaults to [`ChangeReviewBackend::Paid`].
+    pub fn change_review_backend(&self) -> ChangeReviewBackend {
+        self.change_review_backend.unwrap_or_default()
+    }
+
+    /// Switch Change Review between paid frontier and local oMLX hybrid backends.
+    pub fn set_change_review_backend(&mut self, backend: ChangeReviewBackend) {
+        self.change_review_backend = Some(backend);
+    }
+
+    /// True when `config.json` specified a non-empty `changeReviewLocalOmlx.endpoint`
+    /// that failed loopback validation. In that case local oMLX refuses to fall
+    /// back to default port 8989 so neither review data nor credentials are
+    /// misrouted to another service.
+    pub fn change_review_local_omlx_endpoint_invalid(&self) -> bool {
+        self.change_review_local_omlx_endpoint_invalid
+    }
+
+    /// Resolved loopback endpoint URL for Change Review's local oMLX backend.
+    pub fn change_review_local_omlx_endpoint(&self) -> String {
+        self.change_review_local_omlx
+            .as_ref()
+            .and_then(|c| c.endpoint.as_deref())
+            .and_then(normalize_loopback_http_endpoint)
+            .unwrap_or_else(|| DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT.to_owned())
+    }
+
+    /// Resolved model ID for Change Review's local oMLX backend.
+    pub fn change_review_local_omlx_model(&self) -> String {
+        self.change_review_local_omlx
+            .as_ref()
+            .and_then(|c| c.model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control))
+            .map(str::to_owned)
+            .unwrap_or_else(|| DEFAULT_CHANGE_REVIEW_OMLX_MODEL.to_owned())
+    }
+
+    /// Resolved PR Auto-Review configuration with defaults applied.
+    pub fn pr_auto_review_config(&self) -> PrAutoReviewConfig {
+        self.pr_auto_review.clone().unwrap_or_default()
     }
 }
 
@@ -479,6 +773,200 @@ impl NotificationsConfig {
     }
 }
 
+/// Default cooldown period (minutes) before a PR is automatically reviewed.
+pub const DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES: u32 = 10;
+/// Default maximum number of automatic reviews per PR.
+pub const DEFAULT_MAX_AUTO_REVIEWS: u32 = 1;
+/// Default maximum number of concurrent PR reviews running at the same time.
+pub const DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS: u32 = 1;
+
+/// Which repositories PR Auto-Review applies to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoReviewRepoPolicy {
+    /// Turned off entirely.
+    #[default]
+    Off,
+    /// Apply to all repositories unless listed in `block_list`.
+    AllExceptBlocked,
+    /// Apply to no repositories unless listed in `allow_list`.
+    AllowListOnly,
+}
+
+impl AutoReviewRepoPolicy {
+    pub const ALL: [Self; 3] = [Self::AllExceptBlocked, Self::AllowListOnly, Self::Off];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AllExceptBlocked => "allExceptBlocked",
+            Self::AllowListOnly => "allowListOnly",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllExceptBlocked => "All repositories (except block list)",
+            Self::AllowListOnly => "Only repositories on allow list",
+            Self::Off => "Turn off entirely",
+        }
+    }
+}
+
+fn auto_review_repo_key(slug: &str) -> Option<String> {
+    let (owner, repo) = slug.trim().split_once('/')?;
+    let mut owner_chars = owner.chars();
+    let owner_ok = owner_chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && owner_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let repo_ok = !repo.is_empty()
+        && repo != "."
+        && repo != ".."
+        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (owner_ok && repo_ok).then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+/// User configuration for PR Auto-Review, persisted under `prAutoReview` in `config.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrAutoReviewConfig {
+    /// Global master toggle shown on the top toolbar next to Notifications.
+    /// `Some(false)` disables all automatic reviews regardless of `policy`.
+    /// `None` or `Some(true)` defers to `policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub globally_enabled: Option<bool>,
+    /// Repository inclusion policy.
+    #[serde(default)]
+    pub policy: AutoReviewRepoPolicy,
+    /// Repositories (`owner/repo`) excluded when `policy == AllExceptBlocked`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_list: Vec<String>,
+    /// Repositories (`owner/repo`) included when `policy == AllowListOnly`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_list: Vec<String>,
+    /// Minimum minutes to wait after PR creation / readiness / push before auto-reviewing.
+    /// Defaults to [`DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES`] (10 minutes); users may
+    /// intentionally lower this in Settings or `config.json` down to 1 minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_minutes: Option<u32>,
+    /// Maximum automatic reviews per PR. Defaults to [`DEFAULT_MAX_AUTO_REVIEWS`] (1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auto_reviews: Option<u32>,
+    /// Maximum number of Tempest PR reviews allowed to run concurrently.
+    /// Defaults to [`DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS`] (1); extra reviews queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_reviews: Option<u32>,
+}
+
+impl PrAutoReviewConfig {
+    /// Whether the global master switch is enabled (not toggled off on the toolbar).
+    pub fn is_globally_enabled(&self) -> bool {
+        self.globally_enabled != Some(false)
+    }
+
+    /// Whether automatic reviews will actively run for at least some repositories.
+    pub fn is_active(&self) -> bool {
+        self.is_globally_enabled() && self.policy != AutoReviewRepoPolicy::Off
+    }
+
+    pub fn effective_cooldown_minutes(&self) -> u32 {
+        self.cooldown_minutes.unwrap_or(DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES).clamp(1, 24 * 60)
+    }
+
+    pub fn effective_cooldown_ms(&self) -> u64 {
+        u64::from(self.effective_cooldown_minutes()) * 60_000
+    }
+
+    pub fn effective_max_auto_reviews(&self) -> u32 {
+        self.max_auto_reviews.unwrap_or(DEFAULT_MAX_AUTO_REVIEWS).clamp(1, 50)
+    }
+
+    pub fn effective_max_concurrent_reviews(&self) -> usize {
+        self.max_concurrent_reviews.unwrap_or(DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS).clamp(1, 10)
+            as usize
+    }
+
+    /// Whether `slug` is a valid GitHub `owner/repo` accepted by auto-review policies
+    /// (supports repositories like `acme/.github`).
+    pub fn is_valid_repo_slug(slug: &str) -> bool {
+        auto_review_repo_key(slug).is_some()
+    }
+
+    /// Whether `owner/repo` is permitted by the configured repository policy
+    /// (independent of the global master toggle).
+    pub fn policy_allows_repo(&self, owner: &str, repo: &str) -> bool {
+        let Some(key) = auto_review_repo_key(&format!("{owner}/{repo}")) else {
+            return false;
+        };
+        match self.policy {
+            AutoReviewRepoPolicy::Off => false,
+            AutoReviewRepoPolicy::AllExceptBlocked => !self
+                .block_list
+                .iter()
+                .any(|s| auto_review_repo_key(s).as_deref() == Some(key.as_str())),
+            AutoReviewRepoPolicy::AllowListOnly => self
+                .allow_list
+                .iter()
+                .any(|s| auto_review_repo_key(s).as_deref() == Some(key.as_str())),
+        }
+    }
+
+    /// Whether `owner/repo` is allowed when BOTH the global toggle and repo policy are checked.
+    pub fn allows_repo(&self, owner: &str, repo: &str) -> bool {
+        self.is_globally_enabled() && self.policy_allows_repo(owner, repo)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.globally_enabled.is_none()
+            && self.policy == AutoReviewRepoPolicy::Off
+            && self.block_list.is_empty()
+            && self.allow_list.is_empty()
+            && self.cooldown_minutes.is_none()
+            && self.max_auto_reviews.is_none()
+            && self.max_concurrent_reviews.is_none()
+    }
+
+    /// Deduplicate and validate repo slugs, clamp numeric limits, and return
+    /// `None` when everything is at defaults so `config.json` stays tidy.
+    pub fn normalized(mut self) -> Option<Self> {
+        let dedup_repos = |list: Vec<String>| {
+            let mut out: Vec<String> = Vec::new();
+            for slug in list {
+                let trimmed = slug.trim();
+                if let Some(key) = auto_review_repo_key(trimmed)
+                    && !out
+                        .iter()
+                        .any(|seen| auto_review_repo_key(seen).as_deref() == Some(key.as_str()))
+                {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            out
+        };
+        self.block_list = dedup_repos(self.block_list);
+        self.allow_list = dedup_repos(self.allow_list);
+        if self.globally_enabled == Some(true) {
+            self.globally_enabled = None;
+        }
+        self.cooldown_minutes = self.cooldown_minutes.map(|m| m.clamp(1, 24 * 60));
+        if self.cooldown_minutes == Some(DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES) {
+            self.cooldown_minutes = None;
+        }
+        self.max_auto_reviews = self.max_auto_reviews.map(|n| n.clamp(1, 50));
+        if self.max_auto_reviews == Some(DEFAULT_MAX_AUTO_REVIEWS) {
+            self.max_auto_reviews = None;
+        }
+        self.max_concurrent_reviews = self.max_concurrent_reviews.map(|n| n.clamp(1, 10));
+        if self.max_concurrent_reviews == Some(DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS) {
+            self.max_concurrent_reviews = None;
+        }
+        (!self.is_empty()).then_some(self)
+    }
+}
+
 /// What a pull request is watched for from the start, before anyone
 /// chooses for it in the Session panel. Not in tempest2.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -534,6 +1022,12 @@ pub struct AppConfig {
     /// Path to the Antigravity CLI (`agy`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_path: Option<String>,
+    /// Path to the Mistral Vibe CLI (`vibe`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_path: Option<String>,
+    /// Path to `omlx-cli` (or `omlx`). Left empty, Tempest checks `PATH` and `/Applications/oMLX.app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omlx_path: Option<String>,
     pub claude_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_args: Option<Vec<String>>,
@@ -541,6 +1035,14 @@ pub struct AppConfig {
     pub codex_args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_args: Option<Vec<String>>,
+    /// Extra arguments passed to `omlx-cli launch <tool>` before `--`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omlx_args: Option<Vec<String>>,
+    /// Optional server host, port, and default model for oMLX launches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omlx: Option<OmlxConfig>,
     /// Names of environment variables passed to each agent at launch. The
     /// values live in the Keychain.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -551,6 +1053,8 @@ pub struct AppConfig {
     pub codex_env_var_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_env_var_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_env_var_names: Option<Vec<String>>,
     /// Terminal editor for "open in editor", e.g. `nvim`. Defaults to `nvim`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
@@ -566,6 +1070,8 @@ pub struct AppConfig {
     pub mcp_tools: Option<McpToolConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_automation: Option<BrowserAutomationConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<ComputerUseConfig>,
     /// Command id → keystroke ("cmd+shift+p", or a chord "cmd+k cmd+s").
     /// `None` unbinds the command's default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -610,8 +1116,12 @@ pub struct AppConfig {
     /// PR Triage setup: area of responsibility, extra criteria, containment limits, and agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_triage: Option<crate::pr::triage::PrTriageConfig>,
+    /// PR Auto-Review settings: global toggle, repository allow/block policy,
+    /// cooldown period, and automatic review limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_auto_review: Option<PrAutoReviewConfig>,
     /// Global cap on concurrently active (not idle) agents when starting a
-    /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
+    /// multi-agent fan-out run or picking up a ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_agents: Option<usize>,
     /// Turn off copying gitignored files matched by `.worktreeinclude` into
@@ -629,14 +1139,39 @@ pub struct AppConfig {
     /// when asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_review: Option<ChangeReviewMode>,
+    /// Opt-in shadow trial that independently asks `gpt-6.1-terra` (medium)
+    /// about eligible focused Follow-ups in newly added files and logs only
+    /// local metrics without altering the review report. Off unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review_second_opinion: Option<bool>,
+    /// Backend for Change Review's empirically replaceable stages (`Stage::Check`
+    /// and `Stage::Harm`). Unset means paid frontier (`paid`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review_backend: Option<ChangeReviewBackend>,
+    /// Optional loopback endpoint, model ID, and API key override for Change
+    /// Review's local oMLX backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review_local_omlx: Option<ChangeReviewLocalOmlxConfig>,
+    /// In-memory flag set when `config.json` contained a non-empty invalid
+    /// `changeReviewLocalOmlx.endpoint`, preventing silent fallback to port 8989.
+    #[serde(skip)]
+    pub change_review_local_omlx_endpoint_invalid: bool,
     /// When this Mac counts as too busy for a new worktree, which then
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<crate::placement::PlacementConfig>,
+    /// Whether automatic ticket pickup is switched off for every repository,
+    /// from Linear and ptrack alike, whatever their own settings say. On
+    /// unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_pickup_disabled: Option<bool>,
     /// Additional custom instructions appended to the initial agent prompt for
     /// automatically picked-up Linear tickets across all repositories.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linear_auto_pickup_instructions: Option<String>,
+    /// The same for tickets picked up from ptrack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptrack_auto_pickup_instructions: Option<String>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -653,20 +1188,27 @@ impl Default for AppConfig {
             pi_path: None,
             codex_path: None,
             antigravity_path: None,
+            vibe_path: None,
+            omlx_path: None,
             claude_args: vec!["--dangerously-skip-permissions".to_owned()],
             pi_args: None,
             codex_args: None,
             antigravity_args: None,
+            vibe_args: None,
+            omlx_args: None,
+            omlx: None,
             claude_env_var_names: None,
             pi_env_var_names: None,
             codex_env_var_names: None,
             antigravity_env_var_names: None,
+            vibe_env_var_names: None,
             editor: None,
             default_pane_kind: Some(PaneTabKind::Claude),
             monaco_vim_mode: None,
             theme: None,
             mcp_tools: None,
             browser_automation: None,
+            computer_use: None,
             keybindings: None,
             lsp_disabled: None,
             subscription_quotas_disabled: None,
@@ -682,13 +1224,20 @@ impl Default for AppConfig {
             pr_review_ignored_repos: None,
             pr_review_recent_only: None,
             pr_triage: None,
+            pr_auto_review: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             worktree_order: None,
             pr_defaults: None,
             change_review: None,
+            change_review_second_opinion: None,
+            change_review_backend: None,
+            change_review_local_omlx: None,
+            change_review_local_omlx_endpoint_invalid: false,
             placement: None,
+            auto_pickup_disabled: None,
             linear_auto_pickup_instructions: None,
+            ptrack_auto_pickup_instructions: None,
             unknown: Map::new(),
         }
     }
@@ -715,20 +1264,27 @@ const KNOWN_KEYS: &[&str] = &[
     "piPath",
     "codexPath",
     "antigravityPath",
+    "vibePath",
+    "omlxPath",
     "claudeArgs",
     "piArgs",
     "codexArgs",
     "antigravityArgs",
+    "vibeArgs",
+    "omlxArgs",
+    "omlx",
     "claudeEnvVarNames",
     "piEnvVarNames",
     "codexEnvVarNames",
     "antigravityEnvVarNames",
+    "vibeEnvVarNames",
     "editor",
     "defaultPaneKind",
     "monacoVimMode",
     "theme",
     "mcpTools",
     "browserAutomation",
+    "computerUse",
     "keybindings",
     "lspDisabled",
     "subscriptionQuotasDisabled",
@@ -744,13 +1300,19 @@ const KNOWN_KEYS: &[&str] = &[
     "prReviewIgnoredRepos",
     "prReviewRecentOnly",
     "prTriage",
+    "prAutoReview",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "worktreeOrder",
     "prDefaults",
     "changeReview",
+    "changeReviewSecondOpinion",
+    "changeReviewBackend",
+    "changeReviewLocalOmlx",
     "placement",
+    "autoPickupDisabled",
     "linearAutoPickupInstructions",
+    "ptrackAutoPickupInstructions",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -794,6 +1356,22 @@ fn normalize_mcp_tools(raw: &Map<String, Value>) -> Option<McpToolConfig> {
     })
 }
 
+fn normalize_omlx(raw: &Map<String, Value>) -> Option<OmlxConfig> {
+    let port = raw.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+    OmlxConfig { host: string(raw, "host"), port, model: string(raw, "model") }.normalized()
+}
+
+fn normalize_change_review_local_omlx(
+    raw: &Map<String, Value>,
+) -> Option<ChangeReviewLocalOmlxConfig> {
+    ChangeReviewLocalOmlxConfig {
+        endpoint: string(raw, "endpoint"),
+        model: string(raw, "model"),
+        api_key: string(raw, "apiKey"),
+    }
+    .normalized()
+}
+
 fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutomationConfig> {
     let origin_policy = match raw.get("originPolicy").and_then(Value::as_str) {
         Some("localhost") => Some(BrowserOriginPolicy::Localhost),
@@ -819,6 +1397,23 @@ fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutom
         overlay_color,
         overlay_animations: boolean(raw, "overlayAnimations"),
         eval_on_remote_origins: boolean(raw, "evalOnRemoteOrigins"),
+    })
+}
+
+fn normalize_computer_use(raw: &Map<String, Value>) -> Option<ComputerUseConfig> {
+    let mut apps: Vec<ApprovedApp> = Vec::new();
+    for app in raw.get("apps").and_then(Value::as_array).into_iter().flatten() {
+        let Some(app) = app.as_object() else { continue };
+        let Some(id) = non_empty_string(app, "id") else { continue };
+        if !apps.iter().any(|known| known.id.eq_ignore_ascii_case(&id)) {
+            let name = non_empty_string(app, "name").unwrap_or_else(|| id.clone());
+            apps.push(ApprovedApp { id, name });
+        }
+    }
+    unless_empty(ComputerUseConfig {
+        enabled: boolean(raw, "enabled") == Some(true),
+        stopped: boolean(raw, "stopped") == Some(true),
+        apps,
     })
 }
 
@@ -953,13 +1548,19 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pi_path = string(raw, "piPath");
     config.codex_path = string(raw, "codexPath");
     config.antigravity_path = string(raw, "antigravityPath");
+    config.vibe_path = string(raw, "vibePath");
+    config.omlx_path = string(raw, "omlxPath");
     config.pi_args = string_array(raw, "piArgs");
     config.codex_args = string_array(raw, "codexArgs");
     config.antigravity_args = string_array(raw, "antigravityArgs");
+    config.vibe_args = string_array(raw, "vibeArgs");
+    config.omlx_args = string_array(raw, "omlxArgs");
+    config.omlx = section(raw, "omlx").and_then(normalize_omlx);
     config.claude_env_var_names = string_array(raw, "claudeEnvVarNames");
     config.pi_env_var_names = string_array(raw, "piEnvVarNames");
     config.codex_env_var_names = string_array(raw, "codexEnvVarNames");
     config.antigravity_env_var_names = string_array(raw, "antigravityEnvVarNames");
+    config.vibe_env_var_names = string_array(raw, "vibeEnvVarNames");
     config.editor = string(raw, "editor");
 
     let pane_kind = raw
@@ -979,6 +1580,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.mcp_tools = section(raw, "mcpTools").and_then(normalize_mcp_tools);
     config.browser_automation =
         section(raw, "browserAutomation").and_then(normalize_browser_automation);
+    config.computer_use = section(raw, "computerUse").and_then(normalize_computer_use);
     config.keybindings = section(raw, "keybindings").map(normalize_keybindings);
     config.lsp_disabled = boolean(raw, "lspDisabled");
     config.subscription_quotas_disabled = boolean(raw, "subscriptionQuotasDisabled");
@@ -1016,6 +1618,10 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
             serde_json::from_value::<crate::pr::triage::PrTriageConfig>(value.clone()).ok()
         })
         .and_then(crate::pr::triage::PrTriageConfig::normalized);
+    config.pr_auto_review = raw
+        .get("prAutoReview")
+        .and_then(|value| serde_json::from_value::<PrAutoReviewConfig>(value.clone()).ok())
+        .and_then(PrAutoReviewConfig::normalized);
     config.max_concurrent_agents = raw
         .get("maxConcurrentAgents")
         .and_then(Value::as_u64)
@@ -1027,9 +1633,26 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
     config.change_review =
         raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
+    config.change_review_second_opinion = boolean(raw, "changeReviewSecondOpinion");
+    config.change_review_backend = raw
+        .get("changeReviewBackend")
+        .and_then(Value::as_str)
+        .and_then(ChangeReviewBackend::from_key);
+    let raw_local_omlx = section(raw, "changeReviewLocalOmlx");
+    config.change_review_local_omlx_endpoint_invalid =
+        raw_local_omlx.and_then(|obj| obj.get("endpoint")).is_some_and(|val| match val.as_str() {
+            Some(s) if s.trim().is_empty() => false,
+            Some(s) => normalize_loopback_http_endpoint(s).is_none(),
+            None => !val.is_null(),
+        });
+    config.change_review_local_omlx = raw_local_omlx.and_then(normalize_change_review_local_omlx);
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
+    config.auto_pickup_disabled = boolean(raw, "autoPickupDisabled");
     config.linear_auto_pickup_instructions = string(raw, "linearAutoPickupInstructions")
+        .as_deref()
+        .and_then(crate::issue::sanitize_instructions);
+    config.ptrack_auto_pickup_instructions = string(raw, "ptrackAutoPickupInstructions")
         .as_deref()
         .and_then(crate::issue::sanitize_instructions);
 
@@ -1414,6 +2037,124 @@ mod tests {
     }
 
     #[test]
+    fn change_review_second_opinion_is_off_by_default_and_round_trips() {
+        let mut config = AppConfig::default();
+        assert!(!config.change_review_second_opinion_enabled());
+        assert_eq!(config.change_review_second_opinion, None);
+
+        config.set_change_review_second_opinion_enabled(true);
+        assert!(config.change_review_second_opinion_enabled());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["changeReviewSecondOpinion"], json!(true));
+        let reloaded = normalize_config(&saved);
+        assert!(reloaded.change_review_second_opinion_enabled());
+
+        config.set_change_review_second_opinion_enabled(false);
+        assert!(!config.change_review_second_opinion_enabled());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["changeReviewSecondOpinion"], json!(false));
+        assert!(!normalize_config(&saved).change_review_second_opinion_enabled());
+
+        let malformed = normalize_config(&json!({ "changeReviewSecondOpinion": "yes" }));
+        assert_eq!(malformed.change_review_second_opinion, None);
+        assert!(!malformed.change_review_second_opinion_enabled());
+    }
+
+    #[test]
+    fn change_review_backend_defaults_to_paid_and_round_trips() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.change_review_backend(), ChangeReviewBackend::Paid);
+        assert_eq!(config.change_review_backend, None);
+        assert_eq!(config.change_review_local_omlx_endpoint(), DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT);
+        assert_eq!(config.change_review_local_omlx_model(), DEFAULT_CHANGE_REVIEW_OMLX_MODEL);
+
+        config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+        config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+            endpoint: Some("http://127.0.0.1:9001/".into()),
+            model: Some(" Qwen4-35B-A3B-8bit ".into()),
+            api_key: Some("secret-key".into()),
+        }
+        .normalized();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["changeReviewBackend"], json!("localOmlx"));
+        assert_eq!(
+            saved["changeReviewLocalOmlx"],
+            json!({
+                "endpoint": "http://127.0.0.1:9001",
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "secret-key",
+            })
+        );
+        let reloaded = normalize_config(&saved);
+        assert_eq!(reloaded.change_review_backend(), ChangeReviewBackend::LocalOmlx);
+        assert_eq!(reloaded.change_review_local_omlx_endpoint(), "http://127.0.0.1:9001");
+        assert_eq!(reloaded.change_review_local_omlx_model(), "Qwen4-35B-A3B-8bit");
+        assert!(!reloaded.unknown.contains_key("changeReviewBackend"));
+        assert!(!reloaded.unknown.contains_key("changeReviewLocalOmlx"));
+
+        // Toggling back to Paid persists cleanly.
+        config.set_change_review_backend(ChangeReviewBackend::Paid);
+        let saved_paid = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved_paid["changeReviewBackend"], json!("paid"));
+        assert_eq!(
+            normalize_config(&saved_paid).change_review_backend(),
+            ChangeReviewBackend::Paid
+        );
+
+        // Non-loopback, https, path, userinfo, and invalid values are rejected.
+        assert_eq!(
+            normalize_loopback_http_endpoint("http://localhost:8989/").as_deref(),
+            Some("http://localhost:8989")
+        );
+        assert_eq!(
+            normalize_loopback_http_endpoint("http://[::1]:8989").as_deref(),
+            Some("http://[::1]:8989")
+        );
+        for bad in [
+            "",
+            "abcdefé",
+            "http://é",
+            "https://127.0.0.1:8989",
+            "http://example.com:8989",
+            "http://192.168.1.5:8989",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8989/v1",
+            "http://user:pass@127.0.0.1:8989",
+            "http://127.0.0.1:8989?x=1",
+            "http://127.0.0.1:8989#frag",
+        ] {
+            assert_eq!(normalize_loopback_http_endpoint(bad), None, "should reject {bad:?}");
+        }
+        let invalid = normalize_config(&json!({
+            "changeReviewBackend": "magic",
+            "changeReviewLocalOmlx": {
+                "endpoint": "https://evil.example:8989",
+                "model": "-bad-flag",
+                "apiKey": "line1\nline2",
+            }
+        }));
+        assert_eq!(invalid.change_review_backend, None);
+        assert_eq!(invalid.change_review_local_omlx, None);
+        assert!(invalid.change_review_local_omlx_endpoint_invalid());
+
+        // An invalid endpoint with a valid key must drop the key and mark the
+        // endpoint invalid so the key is never misrouted to default port 8989.
+        let misrouted = normalize_config(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:9001/v1",
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-for-9001",
+            }
+        }));
+        assert!(misrouted.change_review_local_omlx_endpoint_invalid());
+        assert_eq!(
+            misrouted.change_review_local_omlx.as_ref().and_then(|c| c.api_key.as_deref()),
+            None
+        );
+    }
+
+    #[test]
     fn pr_defaults_are_read_and_written_back() {
         let raw = json!({ "prDefaults": {
             "autoFix": true, "mergeWhenReady": false, "autoArchive": "yes",
@@ -1505,6 +2246,22 @@ mod tests {
         assert!(McpToolConfig::any_enabled(Some(&one_unset)));
         let browser_only = McpToolConfig { browser_control: Some(true), ..all_off };
         assert!(McpToolConfig::any_enabled(Some(&browser_only)));
+    }
+
+    #[test]
+    fn computer_use_is_off_unless_the_settings_plainly_say_otherwise() {
+        let read = |raw: Value| normalize_config(&json!({ "computerUse": raw })).computer_use;
+        assert_eq!(read(json!({ "enabled": "yes", "apps": "all" })), None);
+        let raw = json!({
+            "enabled": true,
+            "stopped": true,
+            "apps": [{ "id": "a.b", "name": "B" }, { "id": "A.b" }, { "id": "" }, 7, { "id": "c.d" }],
+        });
+        let config = read(raw).unwrap();
+        assert!(config.enabled && config.stopped);
+        let app = |id: &str, name: &str| ApprovedApp { id: id.into(), name: name.into() };
+        assert_eq!(config.apps, [app("a.b", "B"), app("c.d", "c.d")]);
+        assert_eq!(read(serde_json::to_value(&config).unwrap()), Some(config));
     }
 
     #[test]
@@ -1606,6 +2363,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_pickup_is_on_until_switched_off_and_that_is_kept() {
+        assert_eq!(AppConfig::default().auto_pickup_disabled, None);
+        assert_eq!(
+            normalize_config(&json!({ "autoPickupDisabled": "yes" })).auto_pickup_disabled,
+            None
+        );
+        let off = normalize_config(&json!({ "autoPickupDisabled": true }));
+        assert_eq!(off.auto_pickup_disabled, Some(true));
+        assert_eq!(off.on_disk()["autoPickupDisabled"], json!(true));
+        assert!(AppConfig::default().on_disk().get("autoPickupDisabled").is_none());
+    }
+
+    #[test]
     fn linear_auto_pickup_instructions_round_trip_and_trim_empty() {
         assert_eq!(normalize_config(&json!({})).linear_auto_pickup_instructions, None);
         assert_eq!(
@@ -1656,5 +2426,75 @@ mod tests {
             AppConfig::load(&paths).linear_auto_pickup_instructions.as_deref(),
             Some("Run tempest review before committing.")
         );
+
+        // ptrack's are its own.
+        let mut config = AppConfig::load(&paths);
+        assert_eq!(config.auto_pickup_instructions(IssueTracker::Ptrack), None);
+        config.set_auto_pickup_instructions(IssueTracker::Ptrack, Some("Use my server.".into()));
+        config.save(&paths).unwrap();
+        let config = AppConfig::load(&paths);
+        assert_eq!(config.auto_pickup_instructions(IssueTracker::Ptrack), Some("Use my server."));
+        assert_eq!(
+            config.auto_pickup_instructions(IssueTracker::Linear),
+            Some("Run tempest review before committing.")
+        );
+    }
+
+    #[test]
+    fn omlx_settings_round_trip_and_drop_invalid_values() {
+        assert_eq!(normalize_config(&json!({})).omlx, None);
+        assert_eq!(
+            normalize_config(&json!({
+                "omlx": { "host": "   ", "port": 0, "model": "-flag" }
+            }))
+            .omlx,
+            None
+        );
+        assert_eq!(
+            normalize_config(&json!({
+                "omlx": { "host": "bad host", "port": 70000, "model": "qwen3.5" }
+            }))
+            .omlx,
+            Some(OmlxConfig { host: None, port: None, model: Some("qwen3.5".into()) })
+        );
+        assert_eq!(
+            normalize_config(&json!({
+                "omlx": { "host": "local\u{0000}host" }
+            }))
+            .omlx,
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let config = AppConfig {
+            omlx_path: Some("/Applications/oMLX.app/Contents/MacOS/omlx-cli".into()),
+            omlx_args: Some(vec!["--cross-session".into()]),
+            omlx: Some(OmlxConfig {
+                host: Some("127.0.0.1".into()),
+                port: Some(8080),
+                model: Some("mlx-community/Qwen3-Coder".into()),
+            }),
+            ..AppConfig::default()
+        };
+        config.save(&paths).unwrap();
+        let on_disk = read_json(&paths.config_file()).unwrap();
+        assert_eq!(on_disk["omlxPath"], "/Applications/oMLX.app/Contents/MacOS/omlx-cli");
+        assert_eq!(on_disk["omlxArgs"], json!(["--cross-session"]));
+        assert_eq!(
+            on_disk["omlx"],
+            json!({
+                "host": "127.0.0.1",
+                "port": 8080,
+                "model": "mlx-community/Qwen3-Coder",
+            })
+        );
+        let reloaded = AppConfig::load(&paths);
+        assert_eq!(reloaded.omlx_path, config.omlx_path);
+        assert_eq!(reloaded.omlx_args, config.omlx_args);
+        assert_eq!(reloaded.omlx, config.omlx);
+        assert!(!reloaded.unknown.contains_key("omlx"));
+        assert!(!reloaded.unknown.contains_key("omlxPath"));
+        assert!(!reloaded.unknown.contains_key("omlxArgs"));
     }
 }

@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempest_hook::{
-    SnapshotLookup, carries_details, is_foreign_antigravity_conversation, labels_for, osc_7501,
-    payload_is_explicit_subagent, payload_session_id, report_for_event, terminal_snapshot_from_rpc,
+    SnapshotLookup, carries_details, is_foreign_antigravity_conversation, is_vibe_subagent,
+    labels_for, osc_7501, payload_has_vibe_parent, payload_is_explicit_subagent,
+    payload_session_id, report_for_event, terminal_snapshot_from_rpc,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -79,9 +80,31 @@ fn run() -> Option<()> {
         let _ = std::io::stdout().flush();
     }
 
+    // Read up to 4 MiB so large Vibe stop payloads still parse cleanly rather
+    // than truncating mid-JSON and dropping `parent_session_id`.
+    const MAX_HOOK_STDIN: u64 = 4 * 1024 * 1024;
     let mut input = String::new();
-    let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
-    let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let _ = std::io::stdin().take(MAX_HOOK_STDIN).read_to_string(&mut input);
+    let parsed = serde_json::from_str::<Value>(&input);
+    let payload: Value = match parsed {
+        Ok(value) => value,
+        // For Vibe, fail closed if a non-empty payload was truncated or
+        // unparseable so an oversized child subagent hook cannot slip past
+        // `parent_session_id` filtering and mark the parent terminal done.
+        Err(_) if agent == "vibe" && !input.trim().is_empty() => return Some(()),
+        Err(_) => Value::Null,
+    };
+
+    if agent == "vibe" {
+        let needs_lookup = !payload_is_explicit_subagent(&payload)
+            && payload_has_vibe_parent(&payload)
+            && !(event_type == "session_start"
+                && payload.get("source").and_then(Value::as_str) == Some("fork"));
+        let lookup = if needs_lookup { terminal_snapshot() } else { SnapshotLookup::NotHosted };
+        if is_vibe_subagent(&event_type, &agent, &payload, &lookup) {
+            return Some(());
+        }
+    }
 
     if agent == "antigravity" {
         let lookup =

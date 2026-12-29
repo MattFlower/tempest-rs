@@ -19,35 +19,59 @@
 mod architecture;
 pub mod decide;
 pub mod eval;
+pub mod eval_capture;
+pub mod eval_repairs;
 pub mod follow_ups;
+pub mod local_omlx;
 pub mod page;
 pub mod progress;
 pub mod prompt;
 pub mod replay;
+mod rereview;
 pub mod scope;
+pub mod second_opinion;
 pub mod settings;
 pub mod snapshot;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::config::{Paths, write_atomic_private_under};
+use crate::config::{AppConfig, ChangeReviewBackend, Paths, home_dir, write_atomic_private_under};
 use crate::pr::understanding::{
-    AgentContext, AgentInvocation, ReviewAgentKind, extract_json_object, lenient_enum,
-    lenient_usize, loose_key, strip_nulls,
+    AgentContext, AgentInvocation, CommandRunner, ReviewAgentKind, extract_json_object,
+    lenient_enum, lenient_usize, loose_key, strip_nulls,
 };
+pub use crate::review_stats::ReviewSource;
 use crate::review_stats::{
-    self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewSource,
-    ReviewTelemetryEvent,
+    self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewTelemetryEvent,
 };
+pub use decide::standalone_harm_why;
+pub use eval_capture::{CapturedPair, CapturedPairSide, EvalCaptureConfig, EvalPairCapture};
+pub use page::{asked_about, round_text};
+pub use replay::{HarmInputRecord, HarmStageRecord};
+
+/// Run a single headless checker/drafting prompt with Change Review's pinned
+/// check-stage model and effort.
+pub fn run_check_prompt(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    cwd: &Path,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    settings::run(context, agent, settings::Stage::Check, cwd, prompt, timeout)
+}
 use decide::{Assessed, Sources, assess, pair_by_text};
 use scope::ChangeScope;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
+/// Error message returned when a review is cancelled mid-flight.
+pub const CANCELLED_ERROR: &str = "Review cancelled.";
 /// MCP prompt name (exposed as `/tempest:change-review` in clients that mount
 /// MCP prompts as `/server:prompt`).
 pub const PROMPT_NAME: &str = "change-review";
@@ -56,7 +80,7 @@ pub const COMMAND_NAME: &str = "tempest:change-review";
 /// Short description shown in agent slash-command pickers and `prompts/list`.
 pub const COMMAND_DESCRIPTION: &str = "Run Tempest Change Review on the current worktree";
 /// How to run a review and what to do with its report, whenever one is run.
-pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, or the rules had withheld it as not this change's and the check says it is, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
+pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, or the rules had withheld it as not this change's and the check says it is, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left. The second time is a re-review, and is started the same way: it looks for new findings only in what you edited since the first, and says of each earlier finding whether it is resolved or still present. A finding it counts as resolved needs nothing further. One still present is to be fixed as before when it is under Fix, and stays the user's to decide when it is under Ask first. One carried forward because its file was not edited, or because the check could not tell: if you have already dealt with it, tell the user so and change nothing more for it. Do not ask for a review of the whole change again (`full`, or `tempest review --full`) unless the user does: it raises new small findings all over the change, and fixing those is how a change grows.";
 
 /// Maximum characters forwarded from a `/tempest:change-review` argument,
 /// matching the reviewer prompt cap in [`prompt`].
@@ -204,6 +228,17 @@ lenient_enum! {
 }
 
 lenient_enum! {
+    /// In a re-review, whether the problem came with the edit since the
+    /// last review, or the code as it was reviewed had it already.
+    pub enum Since {
+        Edit => "edit" | "caused",
+        ThereBefore => "there_before" | "there before" | "before",
+        Unasked => "unasked",
+    }
+    default Unasked
+}
+
+lenient_enum! {
     /// What is written down about the behaviour a finding objects to:
     /// that it is meant (`stated`), nothing, or that it should be as the
     /// finding wants.
@@ -236,6 +271,116 @@ lenient_enum! {
     default Unrated
 }
 
+lenient_enum! {
+    /// How an earlier review's finding stands now that the change has been
+    /// edited. `unchanged` is never the checker's answer: it is what a
+    /// finding is when the edit did not touch its file, and nobody was asked.
+    pub enum Standing {
+        Resolved => "resolved" | "fixed",
+        StillPresent => "still_present" | "present" | "still_open",
+        CannotTell => "cannot_tell" | "unsure" | "unclear",
+        Unchanged => "unchanged",
+    }
+    default CannotTell
+}
+
+/// A finding an earlier review made, carried into a re-review as something
+/// still owed an answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Carried {
+    /// The review it is carried from, and its id there.
+    pub review: String,
+    pub id: String,
+    /// How many reviews in a row have carried it.
+    pub rounds: u32,
+    pub standing: Standing,
+    /// What the checker traced, when it was asked.
+    #[serde(deserialize_with = "lenient_text")]
+    pub why: String,
+    /// For `resolved`: the code that now prevents it, and where.
+    #[serde(deserialize_with = "lenient_text")]
+    pub quote: String,
+    #[serde(deserialize_with = "lenient_text")]
+    pub source: String,
+}
+
+/// What kind of review a report is of, and for a re-review what the round
+/// did: how much the fix changed, and what became of the earlier findings.
+/// Round over round, this is how much fixing grows a change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Round {
+    /// 1 for a review of the whole change, one more for each re-review after it.
+    pub number: u32,
+    /// Why the whole change was reviewed. `None` for a re-review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_because: Option<String>,
+    /// The review this one follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// What was edited since that review.
+    pub fix_files: usize,
+    pub fix_additions: usize,
+    pub fix_deletions: usize,
+    /// Of that review's findings under Fix and Ask first.
+    pub resolved: usize,
+    pub still_open: usize,
+    /// Findings under Fix and Ask first that this review made itself.
+    pub new_findings: usize,
+}
+
+impl Round {
+    pub fn is_rereview(&self) -> bool {
+        self.full_because.is_none()
+    }
+}
+
+/// Whether `source` labels the review request rather than a file path whose
+/// name happens to begin with `request` (such as `request-policy.md:1`).
+/// Bare `request` and request-prefixed labels (`request (paragraph 2)`,
+/// `request: ...`, `request, ...`) are reserved for the owner's review request
+/// without falling back to a repository file on miss; cite a root file named
+/// `request` explicitly with a relative path such as `./request:12`.
+pub(super) fn is_request_source(source: &str) -> bool {
+    let lower = source.trim().trim_matches('`').trim().to_ascii_lowercase();
+    lower == "request"
+        || lower.strip_prefix("request").is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | ':' | ','))
+        })
+}
+
+/// Informational provenance for a checker's intent quotation or
+/// alternative-reading passage. Never alters tier placement, Fix eligibility,
+/// or verification semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CitationProvenance {
+    /// Found in the request passed to the review.
+    Request,
+    /// Found in the base revision (at the cited path, its pre-rename path, or
+    /// lines removed in the diff) and still present in the reviewed version.
+    Base,
+    /// Found in the base revision (or removed diff lines) and no longer present
+    /// in the reviewed version at the cited path.
+    BaseRemoved,
+    /// Found only in the reviewed version at the cited path (not at that path
+    /// in base; may be new, moved, or reworded — not an authorship claim).
+    ReviewedOnly,
+    /// Matched only across combined diff rows (for example a removed line and
+    /// its replacement), not found intact in base or the reviewed file alone.
+    DiffSpan,
+    /// Found in the reviewed worktree or diff, but the base revision (or the
+    /// full reviewed file) could not be compared.
+    BaseUnavailable,
+    /// The cited source could not be inspected inside this worktree (external
+    /// path, missing or unreadable file, or missing request).
+    Unavailable,
+    /// The cited source was inspected inside this worktree (or the request),
+    /// and the quotation was not found there.
+    Unverified,
+}
+
 /// What the checker made of a finding.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -251,6 +396,9 @@ pub struct Check {
     pub source: String,
     /// The quotation is where the checker says it is.
     pub quote_found: bool,
+    /// Informational provenance of the intent quotation, when checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_provenance: Option<CitationProvenance>,
     #[serde(deserialize_with = "lenient_text")]
     pub why: String,
     /// Asked only of what would otherwise be fixed.
@@ -263,12 +411,95 @@ pub struct Check {
     #[serde(deserialize_with = "lenient_text")]
     pub passage_source: String,
     pub passage_found: bool,
+    /// Informational provenance of the alternative-reading passage, when checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage_provenance: Option<CitationProvenance>,
     #[serde(deserialize_with = "lenient_text")]
     pub other_reading: String,
+    /// Asked only in a re-review. When the problem was there before the
+    /// edit: the code as it was reviewed that shows it, where it is, and
+    /// whether it was found there in the state that was reviewed.
+    #[serde(alias = "since_review")]
+    pub since_review: Since,
+    #[serde(alias = "reviewed_quote", deserialize_with = "lenient_text")]
+    pub reviewed_quote: String,
+    #[serde(alias = "reviewed_source", deserialize_with = "lenient_text")]
+    pub reviewed_source: String,
+    pub reviewed_found: bool,
     /// Asked only of what is headed for Ask first, with the reason.
     pub harm: Harm,
     #[serde(deserialize_with = "lenient_text")]
     pub harm_why: String,
+}
+
+/// Build a loopback oMLX client from Tempest config, refusing to silently fall
+/// back to default port 8989 when `config.json` specified an invalid endpoint.
+fn local_omlx_client_from_config(
+    config: &AppConfig,
+) -> Result<local_omlx::LocalOmlxClient, String> {
+    if config.change_review_local_omlx_endpoint_invalid() {
+        return Err(
+            "configured local oMLX endpoint is invalid (must be a loopback http:// URL with no path or credentials); refusing to contact default port 8989"
+                .to_owned(),
+        );
+    }
+    let endpoint = config.change_review_local_omlx_endpoint();
+    let model = config.change_review_local_omlx_model();
+    let configured_key = config.change_review_local_omlx.as_ref().and_then(|c| c.api_key.clone());
+    let api_key = local_omlx::resolve_api_key(
+        configured_key.as_deref(),
+        std::env::var("OMLX_API_KEY").ok().as_deref(),
+        &home_dir(),
+    );
+    local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)
+}
+
+/// Strip `base/`, `head/`, or `reviewed/` prefixes that local snapshot tools
+/// print in their output headers so downstream citation verifiers look up real
+/// repository paths (while leaving `request` labels untouched).
+fn normalize_local_source_citation(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_request_source(trimmed) {
+        return trimmed.to_owned();
+    }
+    let stripped = trimmed
+        .strip_prefix("reviewed/")
+        .or_else(|| trimmed.strip_prefix("head/"))
+        .or_else(|| trimmed.strip_prefix("base/"))
+        .unwrap_or(trimmed);
+    stripped.to_owned()
+}
+
+fn check_from_local_answer(ans: local_omlx::LocalCheckAnswer) -> Check {
+    Check {
+        holds: match ans.holds.as_str() {
+            "yes" => Holds::Yes,
+            "no" => Holds::No,
+            _ => Holds::Unsure,
+        },
+        cause: match ans.cause.as_str() {
+            "change" => Cause::Change,
+            "new_path" => Cause::NewPath,
+            "before" => Cause::Before,
+            _ => Cause::Unclear,
+        },
+        intent: match ans.intent.as_str() {
+            "stated" => Intent::Stated,
+            "required_otherwise" => Intent::RequiredOtherwise,
+            _ => Intent::None,
+        },
+        quote: ans.quote,
+        source: normalize_local_source_citation(&ans.source),
+        why: ans.why,
+        since_review: match ans.since_review.as_deref() {
+            Some("edit") => Since::Edit,
+            Some("there_before") => Since::ThereBefore,
+            _ => Since::Unasked,
+        },
+        reviewed_quote: ans.reviewed_quote,
+        reviewed_source: normalize_local_source_citation(&ans.reviewed_source),
+        ..Default::default()
+    }
 }
 
 /// How bad one finding is if left, as the checker answers it.
@@ -321,6 +552,20 @@ fn parse_readings(raw: &str) -> Result<Vec<ReadingAnswer>, String> {
         .filter(Value::is_array)
         .ok_or_else(|| "The checker's reply has no list of findings.".to_owned())?;
     serde_json::from_value(answers).map_err(|e| format!("The check does not match the schema: {e}"))
+}
+
+/// Run a reviewer and read its reply. What went wrong is saved in the report
+/// and shown, so it is without the reviewer's keys, whoever words it.
+fn run_reviewer<T>(
+    runner: &dyn CommandRunner,
+    invocation: &AgentInvocation,
+    worktree: &Path,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    runner
+        .run(invocation, worktree, REVIEW_TIMEOUT)
+        .and_then(|printed| parse(&printed))
+        .map_err(|error| invocation.without_keys(&error))
 }
 
 /// Run the checker on each prompt at once, and read each reply.
@@ -416,10 +661,17 @@ pub enum WithheldAs {
     BesideChange,
     /// A follow-up the user has already said what to do about.
     AlreadyDecided,
+    /// In a re-review: not tied to a line written since the earlier review,
+    /// which covered the rest.
+    OutsideFix,
+    /// In a re-review: an earlier review's finding that the code no longer
+    /// shows, by the checker's reading and the code it quotes.
+    Resolved,
 }
 
 impl WithheldAs {
-    pub const ALL: [WithheldAs; 7] = [
+    pub const ALL: [WithheldAs; 9] = [
+        Self::Resolved,
         Self::Unconfirmed,
         Self::BesideChange,
         Self::Minor,
@@ -427,6 +679,7 @@ impl WithheldAs {
         Self::PreExisting,
         Self::OutOfScope,
         Self::AlreadyDecided,
+        Self::OutsideFix,
     ];
 
     /// As a count is worded: "3 minor", "1 not tied to the change".
@@ -439,6 +692,8 @@ impl WithheldAs {
             Self::Unconfirmed => "not confirmed",
             Self::BesideChange => "from one reviewer, beside the change",
             Self::AlreadyDecided => "already decided as follow-ups",
+            Self::OutsideFix => "not about what changed since the last review",
+            Self::Resolved => "resolved since the last review",
         }
     }
 }
@@ -643,6 +898,17 @@ fn choose_checker(context: &AgentContext<'_>, reviewers: &[ReviewAgentKind; 2]) 
     }
 }
 
+/// What a report says when `other` checked in place of `checker`, which had
+/// `reviewed`, or tried to, or was asked to check only.
+fn checked_instead(other: ReviewAgentKind, checker: ReviewAgentKind, reviewed: bool) -> String {
+    format!(
+        "{} checked the findings, because {} did not {}.",
+        other.display_name(),
+        checker.display_name(),
+        if reviewed { "finish its review" } else { "answer" }
+    )
+}
+
 /// The pairs a pairing reply names, as indices: `{"a":"A1","b":"B2"}` is `(0, 1)`.
 fn parse_pairs(raw: &str) -> Result<Vec<(usize, usize)>, String> {
     let json = extract_json_object(raw)?;
@@ -707,6 +973,9 @@ pub struct Finding {
     /// What the checker made of it, when it was checked.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub check: Option<Check>,
+    /// In a re-review: that an earlier review made it, and how it stands.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub carried: Option<Carried>,
 }
 
 /// How one reviewer's run went.
@@ -726,6 +995,38 @@ pub struct ReviewerRun {
     /// How hard it was told to think.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub effort: Option<String>,
+}
+
+/// Which backend and model executed a Change Review stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageExecution {
+    /// `"paid"` or `"local_omlx"`.
+    pub backend: String,
+    /// Agent or server name (e.g. `"Claude"`, `"Codex"`, `"oMLX"`).
+    pub provider: String,
+    /// Model ID used, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    /// Reasoning effort used, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub effort: Option<String>,
+    /// Loopback endpoint URL for local backends (never includes credentials).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub endpoint: Option<String>,
+    /// Set when local oMLX was configured but fell back to paid models.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// Per-stage backend/model provenance recorded in [`ReviewReport`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageProvenance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<StageExecution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harm: Option<StageExecution>,
 }
 
 /// A finished review.
@@ -753,12 +1054,29 @@ pub struct ReviewReport {
     /// Who checked the findings, when anything was checked.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub checker: Option<String>,
+    /// Which backend and model executed `Stage::Check` and `Stage::Harm`.
+    /// Older reports omit it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stages: Option<StageProvenance>,
     /// What the change was requested to do, when supplied.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub request: Option<String>,
     /// How the review was invoked (`mcp`, `cli`, `app`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub invoked_by: Option<String>,
+    /// The tracked files as they were when reviewed, uncommitted work
+    /// included, as a git tree: what a later review measures the fix from.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reviewed_tree: Option<String>,
+    /// Whether the whole change was reviewed or only what was edited since
+    /// an earlier review, and what that round did. Older reports have none.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub round: Option<Round>,
+    /// Recorded harm-ranking stage inputs (identifiers, batch membership and
+    /// answer status only; no source text), for exact offline evaluation replay.
+    /// Older reports omit it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub harm_stage: Option<HarmStageRecord>,
     /// To fix first, then to ask about, then what is withheld.
     pub findings: Vec<Finding>,
     /// What a reader should know about how far the review reached.
@@ -783,7 +1101,7 @@ impl ReviewReport {
 }
 
 /// What to review and how.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ReviewRequest<'a> {
     /// What the change is measured against. Trunk when `None`.
     pub base: Option<&'a str>,
@@ -799,6 +1117,47 @@ pub struct ReviewRequest<'a> {
     pub invoked_by: Option<&'a str>,
     /// Where the review was started from (CLI, MCP, app), for opt-in statistics.
     pub source: ReviewSource,
+    /// Review the whole change even when an earlier review of it is saved.
+    pub full: bool,
+    /// Explicit earlier report to re-review against instead of looking up the
+    /// latest saved report for `worktree` (used by PR Auto-Review, which runs
+    /// inside an ephemeral detached worktree).
+    pub previous_report: Option<&'a ReviewReport>,
+    /// Optional cancellation flag checked between stages.
+    pub cancel: Option<&'a AtomicBool>,
+    /// When `true`, skip writing the report, snapshot, and in-progress file
+    /// under `change-reviews/` (used by PR Auto-Review, which stores its own
+    /// reports under `pr-auto-reviews/`).
+    pub skip_report_save: bool,
+    /// Optional callback invoked with a short human-readable stage label as
+    /// the review advances.
+    pub on_stage: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    /// Opt-in, dev-only capture of accepted reviewer pairs into an isolated
+    /// evaluation directory. Disabled by default (`None`); never enabled by
+    /// live review entry points.
+    pub eval_capture: Option<EvalCaptureConfig>,
+    /// Optional per-run override for the Change Review backend (`None` reads
+    /// `context.config.change_review_backend()`).
+    pub backend_override: Option<ChangeReviewBackend>,
+}
+
+impl std::fmt::Debug for ReviewRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewRequest")
+            .field("base", &self.base)
+            .field("request", &self.request)
+            .field("reviewers", &self.reviewers)
+            .field("id", &self.id)
+            .field("invoked_by", &self.invoked_by)
+            .field("source", &self.source)
+            .field("full", &self.full)
+            .field("has_previous_report", &self.previous_report.is_some())
+            .field("has_cancel", &self.cancel.is_some())
+            .field("skip_report_save", &self.skip_report_save)
+            .field("has_eval_capture", &self.eval_capture.is_some())
+            .field("backend_override", &self.backend_override)
+            .finish()
+    }
 }
 
 /// Two reviewers: the ones named, else Claude and Codex if both are
@@ -815,7 +1174,7 @@ fn choose_reviewers(
     let pool = if named.is_empty() {
         ReviewAgentKind::available_agents(context.config, context.resolver)
             .into_iter()
-            .filter(|agent| *agent != ReviewAgentKind::Antigravity)
+            .filter(|agent| !matches!(agent, ReviewAgentKind::Antigravity | ReviewAgentKind::Vibe))
             .collect()
     } else {
         named.to_vec()
@@ -851,13 +1210,26 @@ pub fn save_report(paths: &Paths, report: &ReviewReport) -> Result<(), String> {
         .map_err(|e| format!("The review could not be saved: {e}"))
 }
 
+/// Strip any peer finding-ID references from saved harm explanations on load
+/// without rewriting files on disk or altering tier/harm decisions.
+pub(super) fn sanitize_report_harm_why(report: &mut ReviewReport) {
+    for finding in &mut report.findings {
+        if let Some(check) = &mut finding.check {
+            check.harm_why = decide::standalone_harm_why(&check.harm_why);
+        }
+    }
+}
+
 pub fn load_report(paths: &Paths, id: &str) -> Result<ReviewReport, String> {
     if !valid_id(id) {
         return Err(format!("'{id}' is not a review's id."));
     }
     let bytes = std::fs::read(reviews_dir(paths).join(format!("{id}.json")))
         .map_err(|_| format!("There is no review {id}."))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("Review {id} could not be read: {e}"))
+    let mut report: ReviewReport = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Review {id} could not be read: {e}"))?;
+    sanitize_report_harm_why(&mut report);
+    Ok(report)
 }
 
 /// A new report's id. One process can start several in a millisecond.
@@ -905,6 +1277,23 @@ fn run_review_inner(
     started: Instant,
     telemetry_enabled: bool,
 ) -> Result<ReviewReport, String> {
+    let check_cancelled = || -> Result<(), String> {
+        if request.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            Err(CANCELLED_ERROR.to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let report_stage = |label: &str| {
+        if let Some(cb) = request.on_stage {
+            cb(label);
+        }
+    };
+    check_cancelled()?;
+    if let Some(capture) = &request.eval_capture {
+        capture.validate(paths.root(), worktree, request.full)?;
+    }
+    report_stage("Preparing diff");
     let review_id = request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned);
     let invoked_by = request.invoked_by.or(match request.source {
         ReviewSource::Cli => Some("cli"),
@@ -917,10 +1306,20 @@ fn run_review_inner(
         .resolve("git", context.config.git_path.as_deref())
         .map_err(|e| format!("git is not available: {e}"))?;
     let tracker_root = scope::repo_root(worktree, &git).unwrap_or_else(|| worktree.to_path_buf());
-    let tracker =
-        progress::ProgressTracker::start(paths, review_id.clone(), &tracker_root, invoked_by);
+    let tracker = (!request.skip_report_save).then(|| {
+        progress::ProgressTracker::start(paths, review_id.clone(), &tracker_root, invoked_by)
+    });
+    let update_tracker = |f: &dyn Fn(&mut progress::ReviewProgress)| {
+        if let Some(t) = &tracker {
+            t.update(f);
+        }
+    };
 
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
+    if let Some(capture) = &request.eval_capture {
+        capture.validate(paths.root(), &scope.worktree, request.full)?;
+    }
+    check_cancelled()?;
     let arch_violations = crate::arch::check::review_diff(
         &scope.worktree,
         &scope.base,
@@ -928,12 +1327,46 @@ fn run_review_inner(
         &git,
     )
     .map_err(|e| format!("Architecture check failed: {e}"))?;
-    let mut review_snapshot = snapshot::capture_initial_snapshot(&review_id, &scope);
+    let mut review_snapshot =
+        (!request.skip_report_save).then(|| snapshot::capture_initial_snapshot(&review_id, &scope));
+    // What this review is of, for the next one to measure the fix from.
+    let reviewed_tree = scope::reviewed_tree(&scope.worktree, &git);
+    // A change reviewed before is reviewed again only where it was edited
+    // since (`rereview`); otherwise the report says why all of it was.
+    let had_prior_review_for_base =
+        request.previous_report.is_some_and(|prior| prior.base == scope.base)
+            || page::latest_report(paths, &scope.worktree.to_string_lossy())
+                .is_some_and(|prior| prior.base == scope.base);
+    let (earlier, full_because) =
+        match rereview::earlier(paths, &scope, &git, request.full, request.previous_report) {
+            Ok(earlier) => (Some(earlier), None),
+            Err(why) => (None, Some(why)),
+        };
+    let fix = earlier.as_ref().map(|earlier| &earlier.fix);
+    // With nothing edited since, there is nothing to review again.
+    let idle = fix.is_some_and(|fix| fix.files.is_empty());
+    let mut owed = earlier.as_ref().map(|earlier| rereview::obligations(paths, earlier));
+    // A re-review is of the same change, for the same request.
+    let inherited = earlier.as_ref().and_then(|earlier| earlier.report.request.clone());
+    let request = &ReviewRequest {
+        request: request.request.filter(|text| !text.trim().is_empty()).or(inherited.as_deref()),
+        ..request.clone()
+    };
     let agents = choose_reviewers(context, &request.reviewers)?;
     let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
     let request_truncated =
         request.request.is_some_and(|text| text.trim().chars().count() > prompt::MAX_REQUEST_CHARS);
-    let prompt = prompt::review_prompt(&scope, request.request);
+    // What the earlier review found and this one still shows: reviewers of
+    // the edit are told, so as not to report it again in other words.
+    let known: Vec<&Finding> = owed
+        .iter()
+        .flat_map(|owed| owed.asked.iter().chain(&owed.kept))
+        .filter(|finding| finding.tier != Tier::Withheld)
+        .collect();
+    let prompt = match fix {
+        Some(fix) => prompt::rereview_prompt(&scope, fix, request.request, &known),
+        None => prompt::review_prompt(&scope, request.request),
+    };
     // The repository's root, wherever in it the review was asked for.
     let worktree: &Path = &scope.worktree;
 
@@ -954,10 +1387,27 @@ fn run_review_inner(
     // only tries to get past the filters the change adds and to find an
     // output that skips one. Measured, general review misses those and
     // this finds most of them; Claude asked the same found none.
-    let focused_for = agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex);
-    let focused_prompt = focused_for.map(|_| prompt::focused_prompt(&scope));
+    let focused_for =
+        agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex).filter(|_| !idle);
+    let focused_prompt = focused_for.map(|_| match fix {
+        Some(fix) => prompt::focused_fix_prompt(&scope, fix, &known),
+        None => prompt::focused_prompt(&scope),
+    });
+    // How the earlier findings stand is asked of the checker while the
+    // reviewers run: neither needs the other's answer.
+    let mut checker_agent = choose_checker(context, &agents);
+    let standing_prompts: Vec<String> = match (fix, &owed) {
+        (Some(fix), Some(owed)) => owed
+            .asked
+            .chunks(CHECK_BATCH)
+            .map(|batch| {
+                prompt::standing_prompt(&scope, fix, &batch.iter().collect::<Vec<&Finding>>())
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let focused_task_index = focused_prompt.as_ref().map(|_| names.len());
-    tracker.update(|p| {
+    update_tracker(&|p| {
         p.worktree = worktree.to_string_lossy().into_owned();
         p.base_name = Some(scope.base_name.clone());
         p.files_changed = scope.files.len();
@@ -981,33 +1431,51 @@ fn run_review_inner(
                 error: None,
             });
         }
-        p.detail = Some(format!(
-            "{} files (+{} −{}) against {}",
-            scope.files.len(),
-            scope.additions(),
-            scope.deletions(),
-            scope.base_name,
-        ));
+        p.detail = Some(match (&earlier, fix) {
+            (Some(earlier), Some(fix)) => format!(
+                "Re-review: {} files (+{} −{}) edited since review {}",
+                fix.files.len(),
+                fix.additions(),
+                fix.deletions(),
+                earlier.report.id,
+            ),
+            _ => format!(
+                "{} files (+{} −{}) against {}",
+                scope.files.len(),
+                scope.additions(),
+                scope.deletions(),
+                scope.base_name,
+            ),
+        });
     });
 
-    let tracker_ref = &tracker;
+    check_cancelled()?;
+    report_stage(&format!("Reviewing ({})", names.join(" & ")));
+    let tracker_ref = tracker.as_ref();
     let reviewers_started = Instant::now();
-    let (replies, focused): (Vec<(Result<RawReview, String>, u64)>, _) =
+    let (replies, focused, mut standings): (Vec<(Result<RawReview, String>, u64)>, _, _) =
         std::thread::scope(|threads| {
+            let standing_prompts = &standing_prompts;
+            let standings = threads.spawn(move || {
+                ask_checker(
+                    context,
+                    checker_agent,
+                    settings::Stage::Check,
+                    worktree,
+                    standing_prompts,
+                    rereview::parse_standings,
+                    &|| {},
+                )
+            });
             let focused = focused_prompt.as_deref().map(|prompt| {
                 threads.spawn(move || {
                     let t0 = Instant::now();
-                    let result = settings::run(
-                        context,
-                        ReviewAgentKind::Codex,
-                        settings::Stage::Review,
-                        worktree,
-                        prompt,
-                        REVIEW_TIMEOUT,
-                    )
-                    .and_then(|printed| parse_focused(&printed));
-                    if let Some(idx) = focused_task_index {
-                        tracker_ref.update(|p| {
+                    let stage = settings::Stage::Review;
+                    let result =
+                        settings::invocation(context, ReviewAgentKind::Codex, stage, prompt)
+                            .and_then(|inv| run_reviewer(runner, &inv, worktree, parse_focused));
+                    if let (Some(idx), Some(t)) = (focused_task_index, tracker_ref) {
+                        t.update(|p| {
                             if let Some(task) = p.reviewers.get_mut(idx) {
                                 match &result {
                                     Ok(found) => {
@@ -1031,25 +1499,30 @@ fn run_review_inner(
                 .map(|(idx, invocation)| {
                     threads.spawn(move || {
                         let t0 = Instant::now();
-                        let result = invocation
-                            .as_ref()
-                            .map_err(Clone::clone)
-                            .and_then(|inv| runner.run(inv, worktree, REVIEW_TIMEOUT))
-                            .and_then(|printed| parse_review(&printed));
-                        tracker_ref.update(|p| {
-                            if let Some(task) = p.reviewers.get_mut(idx) {
-                                match &result {
-                                    Ok(review) => {
-                                        task.state = progress::TaskState::Done;
-                                        task.reported = review.findings.len();
-                                    }
-                                    Err(err) => {
-                                        task.state = progress::TaskState::Failed;
-                                        task.error = Some(err.clone());
+                        let result = if idle {
+                            Ok(RawReview::default())
+                        } else {
+                            invocation
+                                .as_ref()
+                                .map_err(Clone::clone)
+                                .and_then(|inv| run_reviewer(runner, inv, worktree, parse_review))
+                        };
+                        if let Some(t) = tracker_ref {
+                            t.update(|p| {
+                                if let Some(task) = p.reviewers.get_mut(idx) {
+                                    match &result {
+                                        Ok(review) => {
+                                            task.state = progress::TaskState::Done;
+                                            task.reported = review.findings.len();
+                                        }
+                                        Err(err) => {
+                                            task.state = progress::TaskState::Failed;
+                                            task.error = Some(err.clone());
+                                        }
                                     }
                                 }
-                            }
-                        });
+                            });
+                        }
                         (result, t0.elapsed().as_millis() as u64)
                     })
                 })
@@ -1065,9 +1538,11 @@ fn run_review_inner(
             let focused = focused.map(|thread| {
                 thread.join().unwrap_or_else(|_| (Err("The focused pass panicked.".to_owned()), 0))
             });
-            (replies, focused)
+            let standings = standings.join().unwrap_or_default();
+            (replies, focused, standings)
         });
     let reviewers_duration_ms = reviewers_started.elapsed().as_millis() as u64;
+    check_cancelled()?;
 
     if let [(Err(first), _), (Err(second), _)] = replies.as_slice() {
         return Err(if first == second {
@@ -1078,6 +1553,44 @@ fn run_review_inner(
     }
 
     let mut notes = Vec::new();
+    // An agent that could not finish its own review (one that is installed but
+    // not signed in, as on an SSH host) is not relied on for the rest of it:
+    // everything found would be reported unchecked.
+    let mut asked_first = agents[0];
+    let mut other_checker_because = None;
+    let finished = |agent: ReviewAgentKind| {
+        agents.iter().zip(&replies).filter(|(kind, _)| **kind == agent).any(|(_, r)| r.0.is_ok())
+    };
+    let stand_in = agents.iter().copied().find(|agent| finished(*agent));
+    // Who said how the earlier findings stand, which may be the first choice
+    // still when another does the rest.
+    let mut standings_by = checker_agent;
+    if let Some(other) = stand_in {
+        if !finished(asked_first) {
+            asked_first = other;
+        }
+        let no_standing = !standings.is_empty() && standings.iter().all(Result::is_err);
+        // One that was not asked to review is known to be out of reach only
+        // when it answers nothing.
+        let reviewed = agents.contains(&checker_agent);
+        if if reviewed { !finished(checker_agent) } else { no_standing } {
+            other_checker_because = Some(checked_instead(other, checker_agent, reviewed));
+            checker_agent = other;
+            if no_standing {
+                standings_by = other;
+                standings = ask_checker(
+                    context,
+                    checker_agent,
+                    settings::Stage::Check,
+                    worktree,
+                    &standing_prompts,
+                    rereview::parse_standings,
+                    &|| {},
+                );
+                check_cancelled()?;
+            }
+        }
+    }
     if request_truncated {
         notes.push(format!(
             "The request is longer than the reviewers are shown: they saw its first {} characters.",
@@ -1151,11 +1664,12 @@ fn run_review_inner(
         ));
         (pair_by_text(&raw[0], &raw[1]), "text_fallback_cap")
     } else {
-        tracker.update(|p| {
+        update_tracker(&|p| {
             p.stage = progress::ReviewStage::Pairing;
             p.findings_so_far = raw[0].len() + raw[1].len();
             p.detail = Some(format!("Comparing {} and {} findings", raw[0].len(), raw[1].len()));
         });
+        report_stage("Comparing reviewer findings");
         let asked = settings::run(
             context,
             agents[0],
@@ -1180,14 +1694,46 @@ fn run_review_inner(
         if pairing_mode == "skipped" { 0 } else { pairing_started.elapsed().as_millis() as u64 };
     let pairs_found = pairs.len();
 
-    let mut sources = Sources::new(&scope);
+    // In a re-review a finding must be tied to the edit, as in a whole
+    // review it must be tied to the change.
+    let mut sources = Sources::new(fix.unwrap_or(&scope));
     let mut assessed: Vec<Vec<Assessed>> = Vec::new();
     for (reviewer, findings) in raw.into_iter().enumerate() {
         assessed.push(
-            findings.into_iter().map(|f| assess(&mut sources, f, reviewer, has_request)).collect(),
+            findings
+                .into_iter()
+                .map(|f| {
+                    let mut assessed = assess(&mut sources, f, reviewer, has_request);
+                    if fix.is_some() {
+                        decide::outside_fix(&mut assessed);
+                    }
+                    assessed
+                })
+                .collect(),
         );
     }
-    let mut findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
+    // How the earlier findings stand, by the checker's answers.
+    let mut standings_answered = false;
+    if let Some(owed) = &mut owed {
+        let unanswered = rereview::settle(&mut owed.asked, standings, &mut sources);
+        standings_answered = unanswered < owed.asked.len();
+        if unanswered > 0 {
+            notes.push(format!(
+                "{} from the earlier review {} not checked again, because that step did not finish for {}: {} carried forward as still open. Check each against the code before changing anything for it.",
+                if unanswered == 1 { "One finding".to_owned() } else { format!("{unanswered} findings") },
+                if unanswered == 1 { "was" } else { "were" },
+                if unanswered == 1 { "it" } else { "them" },
+                if unanswered == 1 { "it is" } else { "they are" },
+            ));
+        }
+    }
+    // What the checker quotes may be anywhere in the change.
+    let mut sources = Sources::new(&scope);
+    let (mut findings, accepted_pair_tracks) = if request.eval_capture.is_some() {
+        decide::decide_tracking(&assessed[0], &assessed[1], &pairs, &names)
+    } else {
+        (decide::decide(&assessed[0], &assessed[1], &pairs, &names), Vec::new())
+    };
 
     let mut deterministic: Vec<_> = arch_violations
         .into_iter()
@@ -1210,7 +1756,7 @@ fn run_review_inner(
         .take(MAX_PAIRED.saturating_sub(to_check.len()))
         .collect();
     let may_be_old: Vec<&Finding> = to_check.iter().chain(&to_follow).copied().collect();
-    let decided = already_decided(context, paths, worktree, agents[0], &may_be_old);
+    let decided = already_decided(context, paths, worktree, asked_first, &may_be_old);
     // What the user has dealt with is checked last, if there is room, so
     // that it does not keep something new from being offered.
     to_follow.sort_by_key(|finding| decided.contains(&finding.id));
@@ -1218,47 +1764,224 @@ fn run_review_inner(
     let asked_about: Vec<&Finding> = to_check.iter().chain(&to_follow).copied().collect();
     let mut checks: HashMap<String, Check> = HashMap::new();
     let mut checker = None;
+    let mut stage_check_exec: Option<StageExecution> = None;
+    let mut stage_harm_exec: Option<StageExecution> = None;
     let mut check_duration_ms = 0u64;
     let mut check_batches = 0usize;
     let mut check_batch_failures = 0usize;
+    let mut final_check_batch_failures = 0usize;
     let mut reading_duration_ms = 0u64;
     let mut reading_checked_count = 0usize;
+    let mut reading_answered_count = 0usize;
     let mut reading_batch_failures = 0usize;
     let mut harm_duration_ms = 0u64;
+    let mut harm_inputs: Vec<(String, usize)> = Vec::new();
+    let mut harm_answered_keys: HashSet<String> = HashSet::new();
+    let mut harm_failed_batches: Vec<usize> = Vec::new();
+    let effective_backend =
+        request.backend_override.unwrap_or_else(|| context.config.change_review_backend());
     if !asked_about.is_empty() {
-        let agent = choose_checker(context, &agents);
-        let batches: Vec<&[&Finding]> =
-            to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
-        let prompts: Vec<String> = batches
-            .iter()
-            .map(|batch| prompt::check_prompt(&scope, request.request, batch))
-            .collect();
-        tracker.update(|p| {
-            p.stage = progress::ReviewStage::Checking;
-            p.findings_so_far = asked_about.len();
-            p.check_total = prompts.len();
-            p.check_completed = 0;
-            p.detail = Some(format!(
-                "{} verifying {} candidate {}",
-                agent.display_name(),
+        check_cancelled()?;
+        let mut agent = checker_agent;
+        let verifying = |who: &str| {
+            format!(
+                "{who} verifying {} candidate {}",
                 asked_about.len(),
                 if asked_about.len() == 1 { "finding" } else { "findings" }
-            ));
+            )
+        };
+        let batches: Vec<&[&Finding]> =
+            to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
+
+        // Preflight local oMLX when enabled; if unreachable or the configured
+        // model cannot be served, fall back cleanly to paid frontier models
+        // with an explicit note in `review.notes`.
+        let mut local_client: Option<local_omlx::LocalOmlxClient> = None;
+        let mut local_fallback_reason: Option<String> = None;
+        if effective_backend == ChangeReviewBackend::LocalOmlx {
+            match local_omlx_client_from_config(context.config)
+                .and_then(|client| client.preflight().map(|()| client))
+            {
+                Ok(client) => local_client = Some(client),
+                Err(reason) => {
+                    notes.push(format!(
+                        "Local oMLX ({} at {}) was unavailable ({reason}); fell back to paid frontier models for Stage::Check and Stage::Harm.",
+                        context.config.change_review_local_omlx_model(),
+                        context.config.change_review_local_omlx_endpoint(),
+                    ));
+                    local_fallback_reason = Some(reason);
+                }
+            }
+        }
+
+        let paid_prompts = || -> Vec<String> {
+            batches
+                .iter()
+                .map(|batch| prompt::check_prompt(&scope, fix, request.request, batch))
+                .collect()
+        };
+
+        let check_label = match &local_client {
+            Some(client) => format!("oMLX ({})", client.model()),
+            None => agent.display_name().to_owned(),
+        };
+        update_tracker(&|p| {
+            p.stage = progress::ReviewStage::Checking;
+            p.findings_so_far = asked_about.len();
+            p.check_total = batches.len();
+            p.check_completed = 0;
+            p.detail = Some(verifying(&check_label));
         });
-        check_batches = prompts.len();
+        report_stage(&format!(
+            "Verifying {} candidate {}",
+            asked_about.len(),
+            if asked_about.len() == 1 { "finding" } else { "findings" }
+        ));
+        check_batches = batches.len();
         let check_started = Instant::now();
-        let bump_check = || tracker.update(|p| p.check_completed += 1);
-        let answers = ask_checker(
-            context,
-            agent,
-            settings::Stage::Check,
-            worktree,
-            &prompts,
-            parse_checks,
-            &bump_check,
-        );
+        let bump_check = || {
+            if let Some(t) = &tracker {
+                t.update(|p| p.check_completed += 1);
+            }
+        };
+
+        let mut used_local_check = false;
+        let mut answers: Vec<Result<HashMap<String, Check>, String>> = Vec::new();
+        if let Some(client) = local_client.as_ref() {
+            // Sequential execution (concurrency = 1) to avoid unified-memory
+            // contention and maximize Splash KV cache reuse.
+            let mut local_answers = Vec::with_capacity(batches.len());
+            let reviewed_tree_ref = fix.and_then(|f| f.since.as_deref());
+            let tools_res = local_omlx::LocalSnapshotTools::new(
+                &scope.worktree,
+                &scope.base,
+                reviewed_tree_ref,
+                &git,
+            );
+            for batch in &batches {
+                check_cancelled()?;
+                let res = match &tools_res {
+                    Ok(tools_exec) => {
+                        let expected_keys: Vec<String> =
+                            batch.iter().map(|f| f.id.clone()).collect();
+                        let context_bundle = prompt::local_check_context_bundle(
+                            &scope,
+                            fix,
+                            &git,
+                            |rel, start, end| {
+                                tools_exec
+                                    .read_file(
+                                        local_omlx::SnapshotSide::Head,
+                                        rel,
+                                        start,
+                                        Some(end),
+                                    )
+                                    .ok()
+                            },
+                            batch,
+                        );
+                        let initial_prompt = prompt::local_route_check_prompt(
+                            &scope,
+                            fix,
+                            request.request,
+                            batch,
+                            &context_bundle,
+                        );
+                        client
+                            .run_check_batch(
+                                tools_exec,
+                                &initial_prompt,
+                                &expected_keys,
+                                fix.is_some(),
+                            )
+                            .map(|map| {
+                                map.into_iter()
+                                    .map(|(k, ans)| (k, check_from_local_answer(ans)))
+                                    .collect()
+                            })
+                    }
+                    Err(err) => Err(err.clone()),
+                };
+                bump_check();
+                local_answers.push(res);
+            }
+            if local_answers.iter().all(Result::is_err) {
+                let first_err = local_answers
+                    .iter()
+                    .find_map(|r| r.as_ref().err())
+                    .cloned()
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                notes.push(format!(
+                    "Local oMLX ({} at {}) failed during Stage::Check ({first_err}); fell back to paid frontier models for Stage::Check and Stage::Harm.",
+                    client.model(),
+                    client.endpoint(),
+                ));
+                local_fallback_reason = Some(first_err);
+                local_client = None;
+                check_batches += batches.len();
+                check_batch_failures += local_answers.len();
+                update_tracker(&|p| {
+                    p.check_completed = 0;
+                    p.detail = Some(verifying(agent.display_name()));
+                });
+            } else {
+                used_local_check = true;
+                answers = local_answers;
+            }
+        }
+
+        if !used_local_check {
+            let prompts = paid_prompts();
+            let ask = |agent| {
+                let stage = settings::Stage::Check;
+                ask_checker(context, agent, stage, worktree, &prompts, parse_checks, &bump_check)
+            };
+            answers = ask(agent);
+            // A checker that did not review (only another agent was named) may
+            // turn out only here not to be signed in.
+            if let Some(other) = stand_in
+                && !agents.contains(&agent)
+                && answers.iter().all(Result::is_err)
+            {
+                check_cancelled()?;
+                other_checker_because = Some(checked_instead(other, agent, false));
+                (agent, checker_agent) = (other, other);
+                update_tracker(&|p| {
+                    p.check_completed = 0;
+                    p.detail = Some(verifying(agent.display_name()));
+                });
+                // Both attempts count: the time taken is that of both.
+                check_batches += prompts.len();
+                check_batch_failures += answers.len();
+                answers = ask(agent);
+            }
+        }
         check_duration_ms = check_started.elapsed().as_millis() as u64;
-        check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
+        final_check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
+        check_batch_failures += final_check_batch_failures;
+
+        if used_local_check {
+            if let Some(client) = local_client.as_ref() {
+                stage_check_exec = Some(StageExecution {
+                    backend: "local_omlx".to_owned(),
+                    provider: "oMLX".to_owned(),
+                    model: Some(client.model().to_owned()),
+                    effort: Some(local_omlx::CHECK_REASONING_EFFORT.to_owned()),
+                    endpoint: Some(client.endpoint().to_owned()),
+                    fallback_reason: None,
+                });
+            }
+        } else {
+            let run_settings = settings::for_agent(agent, settings::Stage::Check);
+            stage_check_exec = Some(StageExecution {
+                backend: "paid".to_owned(),
+                provider: agent.display_name().to_owned(),
+                model: run_settings.model,
+                effort: run_settings.effort,
+                endpoint: None,
+                fallback_reason: local_fallback_reason.clone(),
+            });
+        }
         // What may be a follow-up is offered only once checked: say so when
         // that check did not finish, rather than let the report look complete.
         if answers.iter().skip(to_check.chunks(CHECK_BATCH).len()).any(|a| a.is_err()) {
@@ -1275,28 +1998,75 @@ fn run_review_inner(
             // slip, and must not replace that run's.
             let Some(finding) = batch.iter().find(|f| f.id == id) else { continue };
             let is_arch = finding.architecture;
-            check.quote_found = check.intent != Intent::None
-                && if is_arch {
-                    architecture::verified(worktree, &check.source, &check.quote, request.request)
+            if check.intent != Intent::None {
+                let (found, provenance) = if is_arch {
+                    let found = architecture::verified(
+                        worktree,
+                        &check.source,
+                        &check.quote,
+                        request.request,
+                    );
+                    let provenance = sources.provenance_for_verified(
+                        Some(&git),
+                        &check.source,
+                        &check.quote,
+                        request.request,
+                        found,
+                    );
+                    (found, provenance)
                 } else {
-                    sources.has_quote(&check.source, &check.quote, request.request)
+                    sources.verify_citation(
+                        Some(&git),
+                        &check.source,
+                        &check.quote,
+                        request.request,
+                    )
                 };
+                check.quote_found = found;
+                check.quote_provenance = Some(provenance);
+            } else {
+                check.quote_found = false;
+                check.quote_provenance = None;
+            }
             if is_arch {
                 architecture::pin(&mut check);
+            }
+            // The checker's word that a problem is older than the edit
+            // counts only with the reviewed code that shows it.
+            check.reviewed_found = check.since_review == Since::ThereBefore
+                && !is_arch
+                && fix.is_some_and(|fix| {
+                    rereview::was_reviewed(fix, &git, &check.reviewed_source, &check.reviewed_quote)
+                });
+            if fix.is_none() {
+                check.since_review = Since::Unasked;
             }
             // Only the later questions may say how the request reads, or
             // how bad it would be to leave.
             check.reading = Reading::One;
+            check.passage.clear();
+            check.passage_source.clear();
+            check.passage_found = false;
+            check.passage_provenance = None;
+            check.other_reading.clear();
             check.harm = Harm::Unrated;
             check.harm_why.clear();
             checks.insert(id, check);
         }
         if !checks.is_empty() {
-            checker = Some(agent.display_name().to_owned());
+            checker = Some(if used_local_check {
+                local_client
+                    .as_ref()
+                    .map(|c| format!("oMLX ({})", c.model()))
+                    .unwrap_or_else(|| "oMLX".to_owned())
+            } else {
+                agent.display_name().to_owned()
+            });
         }
 
         // What would be fixed is asked one thing more: whether it is a
         // defect only under one reading of what was asked for.
+        // Always runs on paid frontier models (Stage::Reading).
         let to_read: Vec<&Finding> = to_check
             .iter()
             .copied()
@@ -1307,8 +2077,9 @@ fn run_review_inner(
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::reading_prompt(&scope, request.request, batch))
             .collect();
+        check_cancelled()?;
         if !prompts.is_empty() {
-            tracker.update(|p| {
+            update_tracker(&|p| {
                 p.stage = progress::ReviewStage::CheckingReading;
                 p.check_total = prompts.len();
                 p.check_completed = 0;
@@ -1318,9 +2089,10 @@ fn run_review_inner(
                     if to_read.len() == 1 { "finding" } else { "findings" }
                 ));
             });
+            report_stage("Checking findings against PR intent");
         }
         let reading_started = Instant::now();
-        let answers = ask_checker(
+        let mut answers = ask_checker(
             context,
             agent,
             settings::Stage::Reading,
@@ -1329,6 +2101,27 @@ fn run_review_inner(
             parse_readings,
             &bump_check,
         );
+        if used_local_check
+            && !prompts.is_empty()
+            && let Some(other) = stand_in
+            && !agents.contains(&agent)
+            && answers.iter().all(Result::is_err)
+        {
+            check_cancelled()?;
+            (agent, checker_agent) = (other, other);
+            update_tracker(&|p| {
+                p.check_completed = 0;
+            });
+            answers = ask_checker(
+                context,
+                agent,
+                settings::Stage::Reading,
+                worktree,
+                &prompts,
+                parse_readings,
+                &bump_check,
+            );
+        }
         if !prompts.is_empty() {
             reading_duration_ms = reading_started.elapsed().as_millis() as u64;
         }
@@ -1337,6 +2130,7 @@ fn run_review_inner(
         let answered = to_read.chunks(CHECK_BATCH).zip(answers).flat_map(|(batch, answers)| {
             answers.into_iter().flatten().map(move |answer| (batch, answer))
         });
+        let mut reading_answered_ids: HashSet<String> = HashSet::new();
         for (batch, answer) in answered {
             // Only about a finding that run was asked about: another run's
             // must not replace that run's answer.
@@ -1347,22 +2141,50 @@ fn run_review_inner(
             let Some(check) = checks.get_mut(&finding.id) else {
                 continue;
             };
+            reading_answered_ids.insert(finding.id.clone());
             check.reading = answer.reading;
             if answer.reading == Reading::Open {
                 let is_arch = finding.architecture;
-                check.passage_found = if is_arch {
-                    architecture::verified(worktree, &answer.source, &answer.quote, request.request)
+                let (found, provenance) = if is_arch {
+                    let found = architecture::verified(
+                        worktree,
+                        &answer.source,
+                        &answer.quote,
+                        request.request,
+                    );
+                    let provenance = sources.provenance_for_verified(
+                        Some(&git),
+                        &answer.source,
+                        &answer.quote,
+                        request.request,
+                        found,
+                    );
+                    (found, provenance)
                 } else {
-                    sources.has_quote(&answer.source, &answer.quote, request.request)
+                    sources.verify_citation(
+                        Some(&git),
+                        &answer.source,
+                        &answer.quote,
+                        request.request,
+                    )
                 };
+                check.passage_found = found;
+                check.passage_provenance = Some(provenance);
                 if is_arch {
                     architecture::pin(check);
                 }
                 check.passage = answer.quote;
                 check.passage_source = answer.source;
                 check.other_reading = answer.other_reading;
+            } else {
+                check.passage.clear();
+                check.passage_source.clear();
+                check.passage_found = false;
+                check.passage_provenance = None;
+                check.other_reading.clear();
             }
         }
+        reading_answered_count = reading_answered_ids.len();
         if unread > 0 {
             notes.push(
                 "Some findings under Fix were not checked for resting on one reading of the request, because that step did not finish. If a fix seems to go beyond what was asked for, ask before making it."
@@ -1382,12 +2204,21 @@ fn run_review_inner(
                 Some((*finding, check.why.as_str()))
             })
             .collect();
-        let prompts: Vec<String> =
-            to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
-        if !prompts.is_empty() {
-            tracker.update(|p| {
+        let weigh_chunks: Vec<&[(&Finding, &str)]> = to_weigh.chunks(CHECK_BATCH).collect();
+        let weigh_batches: Vec<Vec<String>> = weigh_chunks
+            .iter()
+            .map(|batch| batch.iter().map(|(finding, _)| finding.id.clone()).collect())
+            .collect();
+        harm_inputs = to_weigh
+            .iter()
+            .enumerate()
+            .map(|(index, (finding, _))| (finding.id.clone(), index / CHECK_BATCH))
+            .collect();
+        check_cancelled()?;
+        if !weigh_chunks.is_empty() {
+            update_tracker(&|p| {
                 p.stage = progress::ReviewStage::WeighingHarm;
-                p.check_total = prompts.len();
+                p.check_total = weigh_chunks.len();
                 p.check_completed = 0;
                 p.detail = Some(format!(
                     "Ordering {} {} for you to decide",
@@ -1395,29 +2226,160 @@ fn run_review_inner(
                     if to_weigh.len() == 1 { "finding" } else { "findings" }
                 ));
             });
+            report_stage("Ordering findings");
         }
         let harm_started = Instant::now();
-        let answers = ask_checker(
-            context,
-            agent,
-            settings::Stage::Harm,
-            worktree,
-            &prompts,
-            parse_harms,
-            &bump_check,
-        );
-        if !prompts.is_empty() {
+        let mut used_local_harm = false;
+        let mut harm_fallback_reason = local_fallback_reason.clone();
+        let mut answers: Vec<Result<Vec<HarmAnswer>, String>> = Vec::new();
+        if !weigh_chunks.is_empty() {
+            if let Some(client) = local_client.as_ref() {
+                // Sequential execution (concurrency = 1).
+                let mut local_answers = Vec::with_capacity(weigh_chunks.len());
+                for batch in &weigh_chunks {
+                    check_cancelled()?;
+                    let expected_keys: Vec<String> =
+                        batch.iter().map(|(f, _)| f.id.clone()).collect();
+                    let prompt_text = prompt::harm_prompt(&scope, batch);
+                    let res = client.run_harm_batch(&prompt_text, &expected_keys).map(|items| {
+                        items
+                            .into_iter()
+                            .map(|item| HarmAnswer {
+                                key: item.key,
+                                harm: match item.harm.as_str() {
+                                    "serious" => Harm::Serious,
+                                    "limited" => Harm::Limited,
+                                    _ => Harm::Unrated,
+                                },
+                                because: item.because,
+                            })
+                            .collect()
+                    });
+                    bump_check();
+                    local_answers.push(res);
+                }
+                if local_answers.iter().all(Result::is_err) {
+                    let first_err = local_answers
+                        .iter()
+                        .find_map(|r| r.as_ref().err())
+                        .cloned()
+                        .unwrap_or_else(|| "unknown error".to_owned());
+                    notes.push(format!(
+                        "Local oMLX ({} at {}) failed during Stage::Harm ({first_err}); fell back to paid frontier model for Stage::Harm.",
+                        client.model(),
+                        client.endpoint(),
+                    ));
+                    harm_fallback_reason = Some(first_err);
+                    update_tracker(&|p| {
+                        p.check_completed = 0;
+                    });
+                } else {
+                    used_local_harm = true;
+                    answers = local_answers;
+                }
+            }
+            if !used_local_harm {
+                let prompts: Vec<String> =
+                    weigh_chunks.iter().map(|batch| prompt::harm_prompt(&scope, batch)).collect();
+                answers = ask_checker(
+                    context,
+                    agent,
+                    settings::Stage::Harm,
+                    worktree,
+                    &prompts,
+                    parse_harms,
+                    &bump_check,
+                );
+            }
             harm_duration_ms = harm_started.elapsed().as_millis() as u64;
+            if used_local_harm {
+                if let Some(client) = local_client.as_ref() {
+                    stage_harm_exec = Some(StageExecution {
+                        backend: "local_omlx".to_owned(),
+                        provider: "oMLX".to_owned(),
+                        model: Some(client.model().to_owned()),
+                        effort: Some(local_omlx::HARM_REASONING_EFFORT.to_owned()),
+                        endpoint: Some(client.endpoint().to_owned()),
+                        fallback_reason: None,
+                    });
+                }
+            } else {
+                let run_settings = settings::for_agent(agent, settings::Stage::Harm);
+                stage_harm_exec = Some(StageExecution {
+                    backend: "paid".to_owned(),
+                    provider: agent.display_name().to_owned(),
+                    model: run_settings.model,
+                    effort: run_settings.effort,
+                    endpoint: None,
+                    fallback_reason: harm_fallback_reason,
+                });
+            }
         }
-        for answer in answers.into_iter().flatten().flatten() {
-            if let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) {
-                check.harm = answer.harm;
-                check.harm_why = answer.because;
+        for (batch_idx, (batch, batch_result)) in weigh_batches.iter().zip(answers).enumerate() {
+            match batch_result {
+                Ok(batch_answers) => {
+                    for answer in batch_answers {
+                        let Some(finding_id) =
+                            batch.iter().find(|id| id.eq_ignore_ascii_case(answer.key.trim()))
+                        else {
+                            continue;
+                        };
+                        if let Some(check) = checks.get_mut(finding_id) {
+                            harm_answered_keys.insert(finding_id.trim().to_uppercase());
+                            check.harm = answer.harm;
+                            check.harm_why = decide::standalone_harm_why(&answer.because);
+                        }
+                    }
+                }
+                Err(_) => harm_failed_batches.push(batch_idx),
             }
         }
     }
+    let asked_about_count = asked_about.len();
     let checked_count = checks.len();
-    let unchecked = decide::settle(&mut findings, checks, &decided);
+    let mut tracked_ids: Vec<Option<String>> =
+        findings.iter().map(|finding| Some(finding.id.clone())).collect();
+    let unchecked = decide::settle_tracking(&mut findings, &mut tracked_ids, checks, &decided);
+    // What the earlier review found joins what this one did.
+    let round = match (&earlier, owed) {
+        (Some(earlier), Some(owed)) => {
+            if standings_answered && checker.is_none() {
+                checker = Some(standings_by.display_name().to_owned());
+            }
+            rereview::carry_architecture(&earlier.report, &mut findings);
+            findings.extend(owed.asked);
+            findings.extend(owed.kept);
+            tracked_ids.resize(findings.len(), None);
+            decide::in_order_tracking(&mut findings, &mut tracked_ids);
+            let previous = &earlier.report.id;
+            notes.push(if idle {
+                format!(
+                    "Nothing has been edited since review {previous}, so nothing was reviewed again: what it found is carried forward as it was. `tempest review --full` reviews the whole change again."
+                )
+            } else {
+                format!(
+                    "This is a re-review: only what was edited since review {previous} was looked at for new findings, and that review's findings were checked again where the edit touched their file. `tempest review --full` reviews the whole change again."
+                )
+            });
+            rereview::round(earlier, &findings)
+        }
+        _ => Round {
+            number: 1,
+            full_because,
+            new_findings: findings
+                .iter()
+                .filter(|finding| matches!(finding.tier, Tier::Fix | Tier::Ask))
+                .count(),
+            ..Default::default()
+        },
+    };
+    if checker.as_deref() == Some(checker_agent.display_name()) {
+        notes.extend(other_checker_because);
+    }
+    if idle {
+        runs.clear();
+        reviewer_stats.clear();
+    }
     if unchecked > 0 {
         notes.push(format!(
             "{} under Fix {} not checked against the code, because that step did not finish for {}. Check that each is right, comes from this change and is not something done on purpose before fixing it.",
@@ -1438,19 +2400,38 @@ fn run_review_inner(
         ));
     }
 
-    tracker.update(|p| {
+    check_cancelled()?;
+    update_tracker(&|p| {
         p.stage = progress::ReviewStage::Saving;
         p.detail = Some("Saving review report and file snapshots".to_owned());
     });
-
-    snapshot::augment_snapshot_for_findings(worktree, &findings, &mut review_snapshot);
-    let _ = snapshot::save_snapshot(paths, &review_snapshot);
 
     let saved_request = request
         .request
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(|text| text.chars().take(prompt::MAX_REQUEST_CHARS).collect::<String>());
+
+    let pre_to_final: HashMap<String, String> = findings
+        .iter()
+        .zip(tracked_ids)
+        .filter_map(|(finding, pre_id)| Some((pre_id?, finding.id.clone())))
+        .collect();
+    let harm_stage = Some(HarmStageRecord {
+        inputs: harm_inputs
+            .into_iter()
+            .map(|(input_key, batch)| {
+                let finding_id = pre_to_final.get(&input_key).cloned().unwrap_or_default();
+                let answered = harm_answered_keys.contains(&input_key.trim().to_uppercase());
+                HarmInputRecord { input_key, finding_id, batch, answered }
+            })
+            .collect(),
+        batch_size: Some(CHECK_BATCH),
+        failed_batches: harm_failed_batches,
+    });
+
+    let stages = (stage_check_exec.is_some() || stage_harm_exec.is_some())
+        .then_some(StageProvenance { check: stage_check_exec, harm: stage_harm_exec });
 
     let report = ReviewReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1467,13 +2448,116 @@ fn run_review_inner(
         reviewers: runs,
         focused,
         checker,
+        stages,
         request: saved_request,
         invoked_by: invoked_by.map(str::to_owned),
+        reviewed_tree,
+        round: Some(round),
+        harm_stage,
         findings,
         notes,
     };
-    save_report(paths, &report)?;
-    drop(tracker);
+
+    let eval_capture_payload = if let Some(capture_cfg) = &request.eval_capture {
+        if earlier.is_some() {
+            return Err("evaluation pair capture is not allowed during re-reviews".to_owned());
+        }
+        let tier_str = |tier: Tier| match tier {
+            Tier::Fix => "fix",
+            Tier::Ask => "ask",
+            Tier::FollowUp => "follow_up",
+            Tier::Withheld => "withheld",
+        };
+        let severity_str = |severity: Severity| match severity {
+            Severity::Nit => "nit",
+            Severity::Minor => "minor",
+            Severity::Major => "major",
+            Severity::Blocker => "blocker",
+        };
+        let side_from = |item: &Assessed, slot: usize| eval_capture::CapturedPairSide {
+            reviewer: item.reviewer,
+            agent: names.get(item.reviewer).cloned().unwrap_or_default(),
+            slot,
+            grounded: item.grounded,
+            shown: item.withheld.is_none(),
+            severity: severity_str(item.severity).to_owned(),
+            focused: item.raw.focused,
+            file: item.file.clone().unwrap_or_else(|| item.raw.file.trim().to_owned()),
+            line: item.raw.line,
+            title: item.raw.title.trim().to_owned(),
+            failure_scenario: item.raw.failure_scenario.trim().to_owned(),
+        };
+        let final_by_id: HashMap<&str, Tier> =
+            report.findings.iter().map(|f| (f.id.as_str(), f.tier)).collect();
+        let accepted_pairs = accepted_pair_tracks
+            .into_iter()
+            .filter_map(|track| {
+                let left = assessed[0].get(track.slot_a)?;
+                let right = assessed[1].get(track.slot_b)?;
+                let finding_id = pre_to_final.get(&track.pre_sort_id)?.clone();
+                let final_tier = tier_str(*final_by_id.get(finding_id.as_str())?).to_owned();
+                Some(eval_capture::CapturedPair {
+                    slot_a: track.slot_a,
+                    slot_b: track.slot_b,
+                    lead_reviewer: track.lead_reviewer,
+                    lead_agent: names.get(track.lead_reviewer).cloned().unwrap_or_default(),
+                    pre_sort_id: track.pre_sort_id,
+                    finding_id,
+                    final_tier,
+                    side_a: side_from(left, track.slot_a),
+                    side_b: side_from(right, track.slot_b),
+                })
+            })
+            .collect();
+        let capture = eval_capture::EvalPairCapture {
+            schema_version: eval_capture::PAIR_CAPTURE_SCHEMA_VERSION,
+            case_id: capture_cfg.case_id.clone(),
+            repeat: capture_cfg.repeat,
+            split: capture_cfg.split.clone(),
+            report_id: report.id.clone(),
+            base: report.base.clone(),
+            head: report.head.clone(),
+            reviewers: [names[0].clone(), names[1].clone()],
+            pairing_mode: pairing_mode.to_owned(),
+            reviewer_finding_counts: [assessed[0].len(), assessed[1].len()],
+            accepted_pairs,
+        };
+        let (file_name, bytes) =
+            capture_cfg.serialize_capture(paths.root(), &scope.worktree, request.full, &capture)?;
+        Some((capture_cfg, capture, file_name, bytes))
+    } else {
+        None
+    };
+
+    if let Some(review_snapshot) = &mut review_snapshot {
+        snapshot::augment_snapshot_for_findings(worktree, &report.findings, review_snapshot);
+        if let Some((_, capture, _, _)) = &eval_capture_payload {
+            snapshot::augment_snapshot_for_eval_capture_with_git(
+                &scope.worktree,
+                &git,
+                report.reviewed_tree.as_deref(),
+                capture,
+                review_snapshot,
+            )?;
+            snapshot::save_snapshot(paths, review_snapshot)?;
+        } else {
+            let _ = snapshot::save_snapshot(paths, review_snapshot);
+        }
+    }
+
+    if !request.skip_report_save {
+        save_report(paths, &report)?;
+    }
+
+    if let Some((capture_cfg, _, file_name, bytes)) = eval_capture_payload {
+        write_atomic_private_under(
+            &capture_cfg.eval_dir,
+            &[eval_capture::CAPTURES_SUBDIR],
+            &file_name,
+            &bytes,
+        )
+        .map_err(|error| format!("failed to write evaluation pair capture: {}", error.kind()))?;
+    }
 
     if telemetry_enabled {
         let mut withheld_by_reason = BTreeMap::new();
@@ -1649,7 +2733,346 @@ fn run_review_inner(
         let _ = review_stats::append_telemetry(paths, &event);
     }
 
+    // Opt-in shadow second opinion: runs after normal settlement and saving on
+    // complete first reviews only (excluding re-reviews, `--full` / fallback
+    // re-runs of an already-reviewed change on the same base, and partial
+    // check/reading runs), taking `&report` immutably so it can never alter
+    // visible reports, ordering, saved decisions or agent instructions.
+    let is_complete_first_review = earlier.is_none()
+        && !had_prior_review_for_base
+        && !report.reviewers.iter().any(|run| run.error.is_some())
+        && !report.focused.as_ref().is_some_and(|run| run.error.is_some())
+        && pairing_mode != "text_fallback_error"
+        && final_check_batch_failures == 0
+        && checked_count == asked_about_count
+        && unchecked == 0
+        && reading_batch_failures == 0
+        && reading_answered_count == reading_checked_count;
+    if context.config.change_review_second_opinion_enabled() && is_complete_first_review {
+        run_second_opinion_shadow(context, paths, &scope, &git, request.request, &report);
+    }
+
+    drop(tracker);
     Ok(report)
+}
+
+/// Eligibility rule matching `tools/screen.py` (`route`): focused Follow-up in
+/// a newly added tracked file (with rename detection), `holds=yes`,
+/// `cause=before`, and `intent!=stated`, excluding carried findings and
+/// architecture checks. Must run after `decide::settle`, which moves prior
+/// owner decisions to `Tier::Withheld` (`AlreadyDecided`).
+pub fn second_opinion_is_eligible(finding: &Finding, added_files: &HashSet<&str>) -> bool {
+    if finding.architecture || finding.carried.is_some() {
+        return false;
+    }
+    if finding.tier != Tier::FollowUp || !finding.focused {
+        return false;
+    }
+    if !added_files.contains(finding.file.as_str()) {
+        return false;
+    }
+    let Some(check) = &finding.check else {
+        return false;
+    };
+    check.holds == Holds::Yes && check.cause == Cause::Before && check.intent != Intent::Stated
+}
+
+/// Select eligible Follow-up candidates in report order, bounded by normal
+/// checker limits.
+pub fn second_opinion_eligible_candidates<'a>(
+    findings: &'a [Finding],
+    added_files: &HashSet<&str>,
+) -> Vec<&'a Finding> {
+    findings
+        .iter()
+        .filter(|finding| second_opinion_is_eligible(finding, added_files))
+        .take(MAX_CHECKED)
+        .collect()
+}
+
+fn snapshot_is_fresh(scope: &ChangeScope, git: &Path, reviewed_tree: Option<&str>) -> bool {
+    let Some(expected_tree) = reviewed_tree else {
+        return false;
+    };
+    let Ok(head_out) = scope::git(&scope.worktree, git, &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    if head_out.trim() != scope.head {
+        return false;
+    }
+    scope::reviewed_tree(&scope.worktree, git).as_deref() == Some(expected_tree)
+}
+
+fn stale_second_opinion_record(
+    report: &ReviewReport,
+    candidates: &[&Finding],
+    batches_attempted: usize,
+    batches_failed: usize,
+    elapsed_ms: u64,
+) -> second_opinion::SecondOpinionReviewRecord {
+    second_opinion::SecondOpinionReviewRecord {
+        schema_version: second_opinion::SCHEMA_VERSION,
+        review_id: report.id.clone(),
+        ts_ms: crate::time::now_ms(),
+        agent: second_opinion::SECOND_OPINION_AGENT_NAME.to_owned(),
+        model: second_opinion::SECOND_OPINION_MODEL.to_owned(),
+        effort: second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+        eligible_count: candidates.len(),
+        batches_attempted,
+        batches_failed,
+        elapsed_ms,
+        status: second_opinion::ReviewOutcome::StaleSnapshot,
+        failure_kind: Some(second_opinion::FailureKind::StaleSnapshot),
+        candidates: candidates
+            .iter()
+            .map(|finding| second_opinion::CandidateRecord {
+                finding_id: finding.id.clone(),
+                status: second_opinion::CandidateStatus::Failed,
+                holds: None,
+                cause: None,
+                intent: None,
+                raw_tier: None,
+                proposed_action: None,
+                failure_kind: Some(second_opinion::FailureKind::StaleSnapshot),
+                elapsed_ms: 0,
+            })
+            .collect(),
+    }
+}
+
+fn saved_owner_actions_for_review(
+    paths: &Paths,
+    report: &ReviewReport,
+) -> Vec<(String, second_opinion::OwnerAction)> {
+    let repo = follow_ups::repository(report);
+    follow_ups::decisions(paths, &repo)
+        .into_iter()
+        .filter(|decision| decision.review == report.id)
+        .map(|decision| (decision.finding, follow_ups::owner_action(decision.action)))
+        .collect()
+}
+
+/// Run the shadow second opinion on a complete first review and append its
+/// metadata record to `change-review-second-opinion.jsonl`.
+///
+/// Takes `&ReviewReport` immutably and swallows all I/O and model errors so it
+/// can never alter or fail a Change Review.
+fn run_second_opinion_shadow(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    scope: &ChangeScope,
+    git: &Path,
+    request_text: Option<&str>,
+    report: &ReviewReport,
+) {
+    let log_path = paths.change_review_second_opinion_file();
+    let added = scope.added_files();
+    let candidates = second_opinion_eligible_candidates(&report.findings, &added);
+
+    if !snapshot_is_fresh(scope, git, report.reviewed_tree.as_deref()) {
+        let record = stale_second_opinion_record(report, &candidates, 0, 0, 0);
+        second_opinion::append_review_and_reconcile(&log_path, record, || {
+            saved_owner_actions_for_review(paths, report)
+        });
+        return;
+    }
+
+    if candidates.is_empty() {
+        let record = second_opinion::SecondOpinionReviewRecord {
+            schema_version: second_opinion::SCHEMA_VERSION,
+            review_id: report.id.clone(),
+            ts_ms: crate::time::now_ms(),
+            agent: second_opinion::SECOND_OPINION_AGENT_NAME.to_owned(),
+            model: second_opinion::SECOND_OPINION_MODEL.to_owned(),
+            effort: second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+            eligible_count: 0,
+            batches_attempted: 0,
+            batches_failed: 0,
+            elapsed_ms: 0,
+            status: second_opinion::ReviewOutcome::Empty,
+            failure_kind: None,
+            candidates: Vec::new(),
+        };
+        let _ = second_opinion::append_event_to(
+            &log_path,
+            &second_opinion::SecondOpinionEvent::Review(record),
+        );
+        return;
+    }
+
+    let batches: Vec<&[&Finding]> = candidates.chunks(CHECK_BATCH).collect();
+    let prompts: Vec<String> = batches
+        .iter()
+        .map(|batch| prompt::route_check_prompt(scope, request_text, batch))
+        .collect();
+    let batches_attempted = prompts.len();
+
+    let started = Instant::now();
+    let batch_results: Vec<(Result<String, second_opinion::FailureKind>, u64)> =
+        std::thread::scope(|threads| {
+            let running: Vec<_> = prompts
+                .iter()
+                .map(|prompt_text| {
+                    threads.spawn(move || {
+                        let t0 = Instant::now();
+                        let out = settings::second_opinion_invocation(context, prompt_text)
+                            .and_then(|inv| {
+                                context.runner.run(&inv, &scope.worktree, CHECK_TIMEOUT)
+                            })
+                            .map_err(|err| second_opinion::classify_failure(&err));
+                        (out, t0.elapsed().as_millis() as u64)
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|thread| thread.join().unwrap_or((Err(second_opinion::FailureKind::Error), 0)))
+                .collect()
+        });
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    if !snapshot_is_fresh(scope, git, report.reviewed_tree.as_deref()) {
+        let batches_failed = batch_results.iter().filter(|(res, _)| res.is_err()).count();
+        let record = stale_second_opinion_record(
+            report,
+            &candidates,
+            batches_attempted,
+            batches_failed,
+            elapsed_ms,
+        );
+        second_opinion::append_review_and_reconcile(&log_path, record, || {
+            saved_owner_actions_for_review(paths, report)
+        });
+        return;
+    }
+
+    let mut sources = Sources::new(scope);
+    let mut batches_failed = 0usize;
+    let mut candidate_records = Vec::with_capacity(candidates.len());
+
+    for (batch, (reply, batch_ms)) in batches.iter().zip(batch_results) {
+        let batch_ids: HashSet<String> =
+            batch.iter().map(|finding| finding.id.trim().to_uppercase()).collect();
+        let parsed = match reply {
+            Ok(printed) => match second_opinion::parse_batch_answers(&printed, &batch_ids) {
+                Ok(map) => Ok(map),
+                Err(kind) => {
+                    batches_failed += 1;
+                    Err(kind)
+                }
+            },
+            Err(kind) => {
+                batches_failed += 1;
+                Err(kind)
+            }
+        };
+
+        match parsed {
+            Err(kind) => {
+                for finding in *batch {
+                    candidate_records.push(second_opinion::CandidateRecord {
+                        finding_id: finding.id.clone(),
+                        status: second_opinion::CandidateStatus::Failed,
+                        holds: None,
+                        cause: None,
+                        intent: None,
+                        raw_tier: None,
+                        proposed_action: None,
+                        failure_kind: Some(kind),
+                        elapsed_ms: batch_ms,
+                    });
+                }
+            }
+            Ok(mut answers) => {
+                for finding in *batch {
+                    let key = finding.id.trim().to_uppercase();
+                    match answers.remove(&key) {
+                        None => candidate_records.push(second_opinion::CandidateRecord {
+                            finding_id: finding.id.clone(),
+                            status: second_opinion::CandidateStatus::Failed,
+                            holds: None,
+                            cause: None,
+                            intent: None,
+                            raw_tier: None,
+                            proposed_action: None,
+                            failure_kind: Some(second_opinion::FailureKind::MissingAnswer),
+                            elapsed_ms: batch_ms,
+                        }),
+                        Some(Err(kind)) => {
+                            candidate_records.push(second_opinion::CandidateRecord {
+                                finding_id: finding.id.clone(),
+                                status: second_opinion::CandidateStatus::Failed,
+                                holds: None,
+                                cause: None,
+                                intent: None,
+                                raw_tier: None,
+                                proposed_action: None,
+                                failure_kind: Some(kind),
+                                elapsed_ms: batch_ms,
+                            })
+                        }
+                        Some(Ok(answer)) => {
+                            let quote_found = answer.intent != second_opinion::IntentVerdict::None
+                                && sources.has_quote(&answer.source, &answer.quote, request_text);
+                            let (raw_tier, proposed_action) = second_opinion::classify_verdict(
+                                answer.holds,
+                                answer.cause,
+                                answer.intent,
+                                quote_found,
+                            );
+                            candidate_records.push(second_opinion::CandidateRecord {
+                                finding_id: finding.id.clone(),
+                                status: second_opinion::CandidateStatus::Answered,
+                                holds: Some(answer.holds),
+                                cause: Some(answer.cause),
+                                intent: Some(answer.intent),
+                                raw_tier,
+                                proposed_action: Some(proposed_action),
+                                failure_kind: None,
+                                elapsed_ms: batch_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let answered = candidate_records
+        .iter()
+        .filter(|candidate| candidate.status == second_opinion::CandidateStatus::Answered)
+        .count();
+    let first_failure = candidate_records.iter().find_map(|candidate| candidate.failure_kind);
+    let status = if answered == candidate_records.len() {
+        second_opinion::ReviewOutcome::Completed
+    } else if answered > 0 {
+        second_opinion::ReviewOutcome::Partial
+    } else {
+        second_opinion::ReviewOutcome::Failed
+    };
+
+    let record = second_opinion::SecondOpinionReviewRecord {
+        schema_version: second_opinion::SCHEMA_VERSION,
+        review_id: report.id.clone(),
+        ts_ms: crate::time::now_ms(),
+        agent: second_opinion::SECOND_OPINION_AGENT_NAME.to_owned(),
+        model: second_opinion::SECOND_OPINION_MODEL.to_owned(),
+        effort: second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+        eligible_count: candidates.len(),
+        batches_attempted,
+        batches_failed,
+        elapsed_ms,
+        status,
+        failure_kind: if status == second_opinion::ReviewOutcome::Completed {
+            None
+        } else {
+            first_failure
+        },
+        candidates: candidate_records,
+    };
+    second_opinion::append_review_and_reconcile(&log_path, record, || {
+        saved_owner_actions_for_review(paths, report)
+    });
 }
 
 #[cfg(test)]

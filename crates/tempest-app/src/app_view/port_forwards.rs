@@ -295,7 +295,7 @@ impl AppCore {
     ) -> String {
         self.remote_browser_grants.retain(|_, g| g.terminal_id != terminal_id);
         let (grant_id, secret_hex) = generate_remote_browser_token();
-        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
+        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity" | "vibe");
         let agent_label = if !tab_label.trim().is_empty() {
             tab_label
         } else {
@@ -385,7 +385,8 @@ impl AppCore {
         if !machine_info.is_connected() {
             let detail = machine_info
                 .why
-                .clone()
+                .as_deref()
+                .map(tempest_core::hosts::shown_reason)
                 .unwrap_or_else(|| format!("host state is {}", machine_info.state));
             let err = if machine_info.state == "needs_login" {
                 ForwardError::AuthRequired { host: machine, detail }
@@ -2309,13 +2310,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(worktree) = self.selected.clone() else {
-            self.notice =
-                Some("Select a host worktree to forward a port from its SSH host.".to_owned());
+            self.notice
+                .set("Select a host worktree to forward a port from its SSH host.".to_owned());
             cx.notify();
             return;
         };
         let Some((machine, _)) = hosts::parse_host_path(&worktree) else {
-            self.notice = Some(
+            self.notice.set(
                 "Port forwarding is only for SSH host worktrees. Local worktrees already reach this Mac's localhost directly."
                     .to_owned(),
             );

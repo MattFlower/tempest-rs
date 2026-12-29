@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::api::{
     AgentHistory, AgentList, AgentScreen, ChallengeReply, ErrorReply, Event, Hello, InputReply,
     InterruptRequest, KeyRequest, PairReply, PairRequest, PairingCode, SeenReply, SeenRequest,
-    SendRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
+    SendRequest, SessionReply, SessionRequest, StreamMessage, TerminalList, WorktreeList,
 };
 
 /// The whole `/v1` API: each request and reply type in `$defs`, and which
@@ -35,6 +35,7 @@ pub fn v1() -> Value {
     generator.subschema_for::<InputReply>();
     generator.subschema_for::<SeenRequest>();
     generator.subschema_for::<SeenReply>();
+    generator.subschema_for::<StreamMessage>();
     let defs: Map<String, Value> = generator.take_definitions(true).into_iter().collect();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -49,6 +50,13 @@ pub fn v1() -> Value {
                 "websocket": true,
                 "message": "#/$defs/Event",
                 "query": { "epoch": "string", "since": "integer" },
+                "auth": true,
+            },
+            "GET /v1/terminals/{id}/stream": {
+                "websocket": true,
+                "message": "#/$defs/StreamMessage",
+                "binary": "from the daemon, the terminal's output; from the phone, bytes to type",
+                "query": { "history": "integer" },
                 "auth": true,
             },
             "GET /v1/agents/{id}/screen": {

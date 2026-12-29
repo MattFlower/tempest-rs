@@ -5,7 +5,10 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Tier, progress};
+use super::{
+    Cause, Check, CitationProvenance, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport,
+    StageExecution, Standing, Tier, WithheldAs, progress,
+};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -66,12 +69,69 @@ fn finding(page: &mut String, finding: &Finding) {
 /// The line that says leaving a finding the user decides would be serious.
 pub fn serious_if_left(check: &Check) -> Option<String> {
     (check.harm == Harm::Serious).then(|| {
-        format!("Serious if left: {}", check.harm_why.trim()).trim_end_matches(": ").to_owned()
+        let why = super::standalone_harm_why(&check.harm_why);
+        if why.is_empty() {
+            "Serious if left".to_owned()
+        } else {
+            format!("Serious if left: {why}")
+        }
     })
+}
+
+/// For a finding an earlier review made: where it comes from and how it
+/// stands now.
+pub fn carried_text(finding: &Finding) -> Option<String> {
+    let carried = finding.carried.as_ref()?;
+    let from = format!("{} of review {}", carried.id, carried.review);
+    let why = carried.why.trim();
+    let text = match carried.standing {
+        Standing::Resolved => format!("Resolved since the last review ({from}): {why}"),
+        Standing::StillPresent => format!("Still present after the fix ({from}): {why}"),
+        Standing::CannotTell => format!(
+            "Carried from the last review ({from}); whether it is resolved could not be told: {why}"
+        ),
+        Standing::Unchanged if matches!(finding.tier, Tier::Fix | Tier::Ask) => format!(
+            "Carried from the last review ({from}): {} has not been edited since, so it was not checked again.",
+            without_line_breaks(&finding.file)
+        ),
+        Standing::Unchanged => format!("Carried from the last review ({from})."),
+    };
+    let text = text.trim_end_matches(": ");
+    Some(if text.ends_with(['.', '!', '?']) { text.to_owned() } else { format!("{text}.") })
+}
+
+/// What kind of review a report is of, in a sentence: a re-review with what
+/// the round did, or the whole change and why.
+pub fn round_text(report: &ReviewReport) -> Option<String> {
+    let round = report.round.as_ref()?;
+    if let Some(because) = &round.full_because {
+        return Some(format!("The whole change was reviewed: {because}."));
+    }
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    Some(format!(
+        "Re-review (round {}) of what was edited since review {}: {}, +{} -{}. Of that review's findings, {} resolved and {} still open. {}.",
+        round.number,
+        round.previous.as_deref().unwrap_or("?"),
+        count(round.fix_files, "file", "files"),
+        round.fix_additions,
+        round.fix_deletions,
+        round.resolved,
+        round.still_open,
+        count(round.new_findings, "new finding", "new findings"),
+    ))
 }
 
 /// Who found it and what the check made of it, in a sentence or two.
 pub fn found_by(finding: &Finding, by: &str) -> String {
+    let found = found_by_alone(finding, by);
+    match carried_text(finding) {
+        Some(carried) => format!("{carried} {found}"),
+        None => found,
+    }
+}
+
+fn found_by_alone(finding: &Finding, by: &str) -> String {
     match (&finding.check, finding.tier) {
         (Some(check), Tier::Fix | Tier::Ask | Tier::FollowUp) if !check.why.trim().is_empty() => {
             format!("Found by {by}. Checked: {}", check.why.trim())
@@ -92,8 +152,9 @@ pub fn asked_about(check: &Check) -> (&str, bool) {
     }
 }
 
-/// Where what the checker quotes is written, and whether it was found
-/// there; for an open reading, the reading under which the code is right.
+/// Where what the checker quotes is written, whether it was found there,
+/// and its informational provenance when recorded; for an open reading, the
+/// reading under which the code is right.
 pub fn written_at(check: &Check) -> String {
     let (quote, open) = asked_about(check);
     if quote.is_empty() && check.cause == Cause::NewPath {
@@ -102,16 +163,48 @@ pub fn written_at(check: &Check) -> String {
     if quote.is_empty() && check.intent != Intent::Stated && check.reading == super::Reading::One {
         return "The rules had withheld it as not this change's, but the check says this change caused it.".to_owned();
     }
-    let (source, found) = if open {
-        (check.passage_source.trim(), check.passage_found)
+    let (source, found, provenance) = if open {
+        (check.passage_source.trim(), check.passage_found, check.passage_provenance)
     } else {
-        (check.source.trim(), check.quote_found)
+        (check.source.trim(), check.quote_found, check.quote_provenance)
     };
     let place = if source.is_empty() { "somewhere" } else { source };
-    let written = if found {
-        format!("Written in {place}.")
-    } else {
-        format!("Said to be written in {place}; the quotation was not found there, so check it.")
+    let written = match (found, provenance) {
+        (true, Some(CitationProvenance::Request)) => {
+            if super::is_request_source(place) {
+                format!("Written in {place}.")
+            } else {
+                format!("Written in the request ({place}).")
+            }
+        }
+        (true, Some(CitationProvenance::Base)) => {
+            format!("Written in {place} (already present at base).")
+        }
+        (true, Some(CitationProvenance::BaseRemoved)) => {
+            format!("Written in {place} (present at base; removed in the reviewed version).")
+        }
+        (true, Some(CitationProvenance::ReviewedOnly)) => {
+            format!("Written in {place} (only found in the reviewed version at this path).")
+        }
+        (true, Some(CitationProvenance::DiffSpan)) => {
+            format!(
+                "Matched across diff lines in {place} (not found intact in base or the reviewed file alone)."
+            )
+        }
+        (true, Some(CitationProvenance::BaseUnavailable)) => {
+            format!("Written in {place} (could not compare with base).")
+        }
+        (true, _) => format!("Written in {place}."),
+        (false, Some(CitationProvenance::Unavailable)) => {
+            format!(
+                "Said to be written in {place}; that source was unavailable here, so it could not be checked."
+            )
+        }
+        (false, _) => {
+            format!(
+                "Said to be written in {place}; the quotation was not found there, so check it."
+            )
+        }
     };
     if open && !check.other_reading.trim().is_empty() {
         format!("{written} Read another way, the code is right: {}", check.other_reading.trim())
@@ -122,6 +215,9 @@ pub fn written_at(check: &Check) -> String {
 
 /// The reviewers by name, and the focused pass when it ran.
 pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
+    if reviewers.is_empty() {
+        return "none ran".to_owned();
+    }
     let named = reviewers.join(", ");
     match &report.focused {
         Some(run) if run.error.is_none() => {
@@ -167,6 +263,31 @@ pub const ASK: &str = "Each of these holds, but something written says the behav
 
 pub const FOLLOW_UPS: &str = "Each of these holds, and this change did not cause it, so none needs to hold up a pull request. For each, choose a new session, a ticket, a fix here, or nothing; what you choose is remembered, and it is not raised again.";
 
+/// Human-readable summary of which backend/model executed `Stage::Check` and
+/// `Stage::Harm`, when recorded in the report.
+pub fn stages_text(report: &ReviewReport) -> Option<String> {
+    let stages = report.stages.as_ref()?;
+    let describe = |exec: &StageExecution| {
+        let model = exec.model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
+        let backend = if exec.backend == "local_omlx" {
+            "local oMLX"
+        } else if exec.fallback_reason.is_some() {
+            "paid fallback"
+        } else {
+            "paid"
+        };
+        format!("{}{model} [{backend}]", exec.provider)
+    };
+    let mut parts = Vec::new();
+    if let Some(check) = &stages.check {
+        parts.push(format!("Check: {}", describe(check)));
+    }
+    if let Some(harm) = &stages.harm {
+        parts.push(format!("Harm: {}", describe(harm)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {
     let short = |sha: &str| sha.chars().take(8).collect::<String>();
@@ -187,6 +308,12 @@ pub fn report_markdown(report: &ReviewReport) -> String {
         short(&report.base),
         reviewers_line(report, &reviewers),
     );
+    if let Some(stages) = stages_text(report) {
+        let _ = writeln!(page, "{}.\n", inline(&stages));
+    }
+    if let Some(round) = round_text(report) {
+        let _ = writeln!(page, "{}\n", inline(&round));
+    }
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
     if fix.is_empty() && ask.is_empty() {
@@ -205,6 +332,27 @@ pub fn report_markdown(report: &ReviewReport) -> String {
     if !follow_ups.is_empty() {
         let _ = writeln!(page, "## Follow-ups ({})\n\n{FOLLOW_UPS}\n", follow_ups.len());
         follow_ups.iter().for_each(|found| finding(&mut page, found));
+    }
+    // Named, for the reader to see what the fix settled. They need nothing done.
+    let resolved: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.withheld_as == Some(WithheldAs::Resolved))
+        .collect();
+    if !resolved.is_empty() {
+        let _ = writeln!(page, "## Resolved since the last review ({})\n", resolved.len());
+        for found in &resolved {
+            let why = found.carried.as_ref().map_or("", |carried| carried.why.trim());
+            let _ = writeln!(
+                page,
+                "- {} (`{}`){}{}",
+                inline(&found.title),
+                without_line_breaks(&found.file).replace('`', "'"),
+                if why.is_empty() { "" } else { ": " },
+                inline(why),
+            );
+        }
+        page.push('\n');
     }
     let counts = report.withheld_counts();
     if !counts.is_empty() {

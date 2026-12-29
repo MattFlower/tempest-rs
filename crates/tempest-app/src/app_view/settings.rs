@@ -15,9 +15,13 @@ use gpui_kit::{Anchor, AnyElement, App, Context, MouseButton, SharedString, Weak
 use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{
-    AppConfig, ChangeReviewMode, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS,
-    DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig,
+    AppConfig, AutoReviewRepoPolicy, ChangeReviewBackend, ChangeReviewMode,
+    DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES, DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT,
+    DEFAULT_CHANGE_REVIEW_OMLX_MODEL, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS,
+    DEFAULT_MAX_AUTO_REVIEWS, DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS,
+    IssueTracker, MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig,
     PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
+    normalize_loopback_http_endpoint,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -34,11 +38,12 @@ type Set<T> = fn(&mut AppConfig, T);
 
 /// What new worktrees can open with, as the settings file names them
 /// and as they are shown.
-const PANE_KINDS: [(PaneTabKind, &str, &str); 8] = [
+const PANE_KINDS: [(PaneTabKind, &str, &str); 9] = [
     (PaneTabKind::Claude, "claude", "Claude"),
     (PaneTabKind::Pi, "pi", "Pi"),
     (PaneTabKind::Codex, "codex", "Codex"),
     (PaneTabKind::Antigravity, "antigravity", "Antigravity"),
+    (PaneTabKind::Vibe, "vibe", "Mistral Vibe"),
     (PaneTabKind::Shell, "shell", "Shell"),
     (PaneTabKind::Browser, "browser", "Browser"),
     (PaneTabKind::HistoryViewer, "history", "Chat History"),
@@ -59,11 +64,31 @@ impl AppCore {
         let perf_was = self.config.performance_logging.clone();
         let review_telemetry_was = self.config.review_telemetry.clone();
         let browser_auto_was = self.config.browser_automation.clone();
+        let computer_use_was = self.config.computer_use.clone();
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         let notifications_was = self.config.notifications.clone();
+        let pr_auto_review_was = self.config.pr_auto_review.clone();
+        let auto_pickup_was = self.config.auto_pickup_disabled;
+        let omlx_path_was = self.config.omlx_path.clone();
         change(&mut self.config);
+        if omlx_path_was != self.config.omlx_path {
+            self.refresh_omlx_availability(cx);
+        }
         if notifications_was != self.config.notifications {
             self.apply_notifications_config(cx);
+        }
+        if pr_auto_review_was != self.config.pr_auto_review {
+            self.pr_auto_review.eligibility.clear();
+            if self.config.pr_auto_review_config().is_active() {
+                self.pr_auto_review.poll_due_now = true;
+            } else {
+                self.pr_auto_review.last_poll_error = None;
+            }
+            self.pump_pr_auto_review_queue(cx);
+            self.sync_pr_auto_review_to_views(cx);
+        }
+        if auto_pickup_was != self.config.auto_pickup_disabled {
+            self.sync_auto_pickup_pauses(cx);
         }
         if worktree_order_was != self.config.worktree_order.unwrap_or_default()
             && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual
@@ -81,6 +106,9 @@ impl AppCore {
                     }
                 }
             });
+        }
+        if computer_use_was != self.config.computer_use {
+            self.computer_use_changed(cx);
         }
         if browser_auto_was != self.config.browser_automation {
             let next = self.config.browser_automation.clone();
@@ -168,7 +196,7 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 this.saving_config = false;
                 if let Err(error) = saved {
-                    this.notice = Some(format!("Could not save the settings: {error}"));
+                    this.notice.set(format!("Could not save the settings: {error}"));
                     cx.notify();
                 }
                 if std::mem::take(&mut this.config_changed_while_saving) {
@@ -246,7 +274,7 @@ impl AppView {
                     if this.core.read(cx).live {
                         cx.reveal_path(&files.json_path);
                     }
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Exported {} redacted review event(s) to {} and {}.",
                         files.event_count,
                         files.json_path.display(),
@@ -255,7 +283,7 @@ impl AppView {
                     cx.notify();
                 }
                 Err(error) => {
-                    this.notice = Some(format!("Could not export review statistics: {error}"));
+                    this.notice.set(format!("Could not export review statistics: {error}"));
                     cx.notify();
                 }
             });
@@ -273,8 +301,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(summary));
-                this.notice =
-                    Some("Copied redacted review statistics summary to clipboard.".into());
+                this.notice.set("Copied redacted review statistics summary to clipboard.".into());
                 cx.notify();
             });
         })
@@ -290,7 +317,7 @@ impl AppView {
                 .spawn(async move { review_stats::clear_telemetry(&paths) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.notice = Some(match cleared {
+                this.notice.set(match cleared {
                     Ok(true) => "Cleared local review statistics.".into(),
                     Ok(false) => "No local review statistics to clear.".into(),
                     Err(error) => format!("Could not clear review statistics: {error}"),
@@ -311,7 +338,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
-        let page_ix = page_index_for(page);
+        let page_ix = page_index_for(page)
+            .filter(|ix| *ix != COMPUTER_USE_PAGE || self.core.read(cx).computer.available);
         if !self.settings_open {
             let existing = {
                 let core = self.core.read(cx);
@@ -365,7 +393,7 @@ impl AppView {
         if !self.settings_open {
             return;
         }
-        self.save_linear_instructions(cx);
+        self.save_pickup_instructions(cx);
         self.settings_open = false;
         let handle = self.window_handle;
         self.core.update(cx, |core, _| {
@@ -584,14 +612,16 @@ const SOUNDS: &[(&str, &str)] = &[
 ];
 
 /// The agents that can be given extra arguments, by their programs' names.
-const ARGUMENT_PROGRAMS: [&str; 4] = ["claude", "codex", "pi", "agy"];
+const ARGUMENT_PROGRAMS: [&str; 6] = ["claude", "codex", "pi", "agy", "vibe", "omlx"];
 
 fn arguments_of(config: &AppConfig, program: &str) -> Vec<String> {
     match program {
         "claude" => config.claude_args.clone(),
         "codex" => config.codex_args.clone().unwrap_or_default(),
         "pi" => config.pi_args.clone().unwrap_or_default(),
-        _ => config.antigravity_args.clone().unwrap_or_default(),
+        "agy" => config.antigravity_args.clone().unwrap_or_default(),
+        "vibe" => config.vibe_args.clone().unwrap_or_default(),
+        _ => config.omlx_args.clone().unwrap_or_default(),
     }
 }
 
@@ -601,46 +631,155 @@ fn set_arguments(config: &mut AppConfig, program: &str, arguments: Vec<String>) 
         "claude" => config.claude_args = arguments,
         "codex" => config.codex_args = kept,
         "pi" => config.pi_args = kept,
-        _ => config.antigravity_args = kept,
+        "agy" => config.antigravity_args = kept,
+        "vibe" => config.vibe_args = kept,
+        _ => config.omlx_args = kept,
     }
 }
 
-/// Where each agent's extra arguments are typed.
-pub(super) struct ArgumentInputs(Vec<(&'static str, Entity<InputState>)>);
+/// Notice prefix used when rejecting an invalid Local oMLX endpoint in Settings.
+const LOCAL_OMLX_ENDPOINT_NOTICE_PREFIX: &str = "Local oMLX endpoint not saved:";
+
+/// Where each agent's extra arguments (and validated text settings that must
+/// not snap back mid-typing) are typed.
+pub(super) struct ArgumentInputs {
+    programs: Vec<(&'static str, Entity<InputState>)>,
+    local_omlx_endpoint: Entity<InputState>,
+}
 
 impl ArgumentInputs {
     pub(super) fn new(config: &AppConfig, window: &mut Window, cx: &mut Context<AppView>) -> Self {
-        Self(
-            ARGUMENT_PROGRAMS
-                .into_iter()
-                .map(|program| {
-                    let shown = joined_arguments(&arguments_of(config, program));
-                    let input = cx.new(|cx| {
-                        let mut input = InputState::new(window, cx).placeholder("none");
-                        input.set_value(shown, window, cx);
-                        input
-                    });
-                    // Kept as they are typed.
-                    cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            let arguments = split_arguments(&input.read(cx).value());
-                            if arguments != arguments_of(&this.core.read(cx).config, program) {
-                                this.change_config(
-                                    |config| set_arguments(config, program, arguments),
-                                    cx,
-                                );
-                            }
+        let programs = ARGUMENT_PROGRAMS
+            .into_iter()
+            .map(|program| {
+                let shown = joined_arguments(&arguments_of(config, program));
+                let input = cx.new(|cx| {
+                    let mut input = InputState::new(window, cx).placeholder("none");
+                    input.set_value(shown, window, cx);
+                    input
+                });
+                // Kept as they are typed.
+                cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let arguments = split_arguments(&input.read(cx).value());
+                        if arguments != arguments_of(&this.core.read(cx).config, program) {
+                            this.change_config(
+                                |config| set_arguments(config, program, arguments),
+                                cx,
+                            );
                         }
-                    })
-                    .detach();
-                    (program, input)
+                    }
                 })
-                .collect(),
-        )
+                .detach();
+                (program, input)
+            })
+            .collect();
+
+        let shown_endpoint = config
+            .change_review_local_omlx
+            .as_ref()
+            .and_then(|c| c.endpoint.clone())
+            .unwrap_or_default();
+        let local_omlx_endpoint = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT);
+            input.set_value(shown_endpoint, window, cx);
+            input
+        });
+        cx.subscribe(&local_omlx_endpoint, move |this, input, event: &InputEvent, cx| {
+            let raw = input.read(cx).value();
+            let trimmed = raw.trim();
+            let clear_endpoint_notice = |this: &mut AppView| {
+                if this
+                    .notice
+                    .current()
+                    .is_some_and(|(msg, _)| msg.starts_with(LOCAL_OMLX_ENDPOINT_NOTICE_PREFIX))
+                {
+                    this.notice.clear();
+                }
+            };
+            match event {
+                InputEvent::Change => {
+                    if trimmed.is_empty() {
+                        clear_endpoint_notice(this);
+                        let has_endpoint = this
+                            .core
+                            .read(cx)
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .is_some_and(|c| c.endpoint.is_some())
+                            || this.core.read(cx).config.change_review_local_omlx_endpoint_invalid;
+                        if has_endpoint {
+                            this.change_config(
+                                |config| {
+                                    let mut local = config
+                                        .change_review_local_omlx
+                                        .clone()
+                                        .unwrap_or_default();
+                                    local.endpoint = None;
+                                    config.change_review_local_omlx_endpoint_invalid = false;
+                                    config.change_review_local_omlx = local.normalized();
+                                },
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    } else if let Some(normalized) = normalize_loopback_http_endpoint(trimmed) {
+                        clear_endpoint_notice(this);
+                        let current = this
+                            .core
+                            .read(cx)
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.endpoint.as_deref());
+                        if current != Some(normalized.as_str())
+                            || this.core.read(cx).config.change_review_local_omlx_endpoint_invalid
+                        {
+                            this.change_config(
+                                |config| {
+                                    let mut local = config
+                                        .change_review_local_omlx
+                                        .clone()
+                                        .unwrap_or_default();
+                                    local.endpoint = Some(normalized);
+                                    config.change_review_local_omlx_endpoint_invalid = false;
+                                    config.change_review_local_omlx = local.normalized();
+                                },
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    if !trimmed.is_empty() && normalize_loopback_http_endpoint(trimmed).is_none() {
+                        this.notice.set(format!(
+                            "{LOCAL_OMLX_ENDPOINT_NOTICE_PREFIX} enter a loopback http:// URL with no path or credentials (for example {DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT})."
+                        ));
+                        cx.notify();
+                    } else {
+                        clear_endpoint_notice(this);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+        })
+        .detach();
+
+        Self { programs, local_omlx_endpoint }
     }
 
     pub(super) fn of(&self, program: &str) -> Option<Entity<InputState>> {
-        self.0.iter().find(|(name, _)| *name == program).map(|(_, input)| input.clone())
+        self.programs.iter().find(|(name, _)| *name == program).map(|(_, input)| input.clone())
+    }
+
+    pub(super) fn local_omlx_endpoint(&self) -> Entity<InputState> {
+        self.local_omlx_endpoint.clone()
     }
 }
 
@@ -758,6 +897,263 @@ fn set_pr_default(
     if *defaults == PrDefaultsConfig::default() {
         config.pr_defaults = None;
     }
+}
+
+struct WatchedPrRow {
+    url: String,
+    pr_ref: String,
+    title: Option<String>,
+    worktree_path: Option<String>,
+    worktree_name: Option<String>,
+    worktree_listed: bool,
+    agent_id: Option<String>,
+    auto_fix: bool,
+    merge_when_ready: bool,
+    auto_archive: bool,
+    trouble: Option<String>,
+}
+
+fn watched_pull_requests_group(view: &WeakEntity<AppView>, app: &AppCore) -> SettingGroup {
+    let mut rows: Vec<WatchedPrRow> = app
+        .pr_watch
+        .prs
+        .iter()
+        .filter(|(_, watch)| watch.is_active())
+        .map(|(url, watch)| {
+            let pr_ref = super::pr_watch::pr_ref_label(url);
+            let title = app
+                .pr_statuses
+                .get(url)
+                .and_then(|(_, detail)| detail.as_ref())
+                .map(|detail| detail.title.clone())
+                .filter(|t| !t.trim().is_empty());
+            let worktree_path = watch.worktree_path.clone().or_else(|| app.pr_worktree_path(url));
+            let worktree_listed =
+                worktree_path.as_deref().is_some_and(|path| app.is_listed_worktree(path));
+            let worktree_name =
+                worktree_path.as_deref().and_then(|path| app.worktree_display_name(path));
+            let trouble = app.pr_work.fix_trouble.get(url).cloned();
+            WatchedPrRow {
+                url: url.clone(),
+                pr_ref,
+                title,
+                worktree_path,
+                worktree_name,
+                worktree_listed,
+                agent_id: watch.agent_id.clone(),
+                auto_fix: watch.auto_fix,
+                merge_when_ready: watch.merge_when_ready,
+                auto_archive: watch.auto_archive,
+                trouble,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.trouble.is_some().cmp(&a.trouble.is_some()).then_with(|| a.url.cmp(&b.url))
+    });
+
+    let view = view.clone();
+    SettingGroup::new()
+        .title("Watched pull requests")
+        .description(
+            "Pull requests Tempest is currently watching across all worktrees. Turn off Auto-fix or stop watching any pull request here, including ones whose worktree or agent is gone.",
+        )
+        .item(
+            SettingItem::render(move |_, _, _| {
+                if rows.is_empty() {
+                    return div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .text_color(theme::subtext())
+                        .child("No pull requests are currently being watched.")
+                        .into_any_element();
+                }
+                let mut list = div().w_full().flex().flex_col().gap_2();
+                for (ix, row) in rows.iter().enumerate() {
+                    let mut flags: Vec<&str> = Vec::new();
+                    if row.auto_fix {
+                        flags.push("Auto-fix");
+                    }
+                    if row.merge_when_ready {
+                        flags.push("Merge when ready");
+                    }
+                    if row.auto_archive {
+                        flags.push("Auto-archive");
+                    }
+                    let mut meta = flags.join(" · ");
+                    if let Some(name) = &row.worktree_name {
+                        meta.push_str(&format!(" · {name}"));
+                    } else if row.worktree_path.is_some() && !row.worktree_listed {
+                        meta.push_str(" · worktree no longer in Tempest");
+                    } else if row.auto_fix {
+                        meta.push_str(" · worktree not open in Tempest");
+                    }
+
+                    let mut header = div().flex().items_baseline().gap_1p5().min_w_0().child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(row.pr_ref.clone()),
+                    );
+                    if let Some(title) = &row.title {
+                        header = header.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::subtext())
+                                .child(title.clone()),
+                        );
+                    }
+
+                    let mut info = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(header)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::subtext())
+                                .child(meta),
+                        );
+                    if let Some(trouble) = &row.trouble {
+                        info = info.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::red())
+                                .child(trouble.clone()),
+                        );
+                    }
+
+                    let mut controls = div().flex_none().flex().items_center().gap_1p5();
+                    if row.worktree_listed
+                        && let Some(wt) = row.worktree_path.clone()
+                    {
+                        let view = view.clone();
+                        let agent = row.agent_id.clone();
+                        let btn = div().child(
+                            Button::new(SharedString::from(format!(
+                                "watched-pr-go-worktree-{ix}"
+                            )))
+                            .outline()
+                            .xsmall()
+                            .label("Go to Worktree")
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.focus_pr_watch_target(
+                                        &wt,
+                                        agent.as_deref(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        );
+                        #[cfg(test)]
+                        let btn =
+                            btn.debug_selector(move || format!("watched-pr-go-worktree-{ix}"));
+                        controls = controls.child(btn);
+                    } else if super::pr_watch::has_pr_reference(&row.url) {
+                        let view = view.clone();
+                        let url = row.url.clone();
+                        let btn = div().child(
+                            Button::new(SharedString::from(format!("watched-pr-view-{ix}")))
+                                .outline()
+                                .xsmall()
+                                .label("View PR")
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.view_pr_changes(&url, window, cx);
+                                    });
+                                }),
+                        );
+                        #[cfg(test)]
+                        let btn = btn.debug_selector(move || format!("watched-pr-view-{ix}"));
+                        controls = controls.child(btn);
+                    }
+
+                    let has_other_options = row.merge_when_ready || row.auto_archive;
+                    if row.auto_fix {
+                        let view = view.clone();
+                        let url = row.url.clone();
+                        let button = Button::new(SharedString::from(format!(
+                            "watched-pr-autofix-off-{ix}"
+                        )))
+                        .xsmall()
+                        .label("Turn off Auto-fix")
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.core.update(cx, |core, cx| {
+                                    core.disable_pr_auto_fix(&url, cx);
+                                });
+                            });
+                        });
+                        let button = if has_other_options { button.outline() } else { button.danger() };
+                        let btn = div().child(button);
+                        #[cfg(test)]
+                        let btn =
+                            btn.debug_selector(move || format!("watched-pr-autofix-off-{ix}"));
+                        controls = controls.child(btn);
+                    }
+                    if has_other_options {
+                        let view = view.clone();
+                        let url = row.url.clone();
+                        let label = if row.auto_fix { "Stop all" } else { "Stop watching" };
+                        let btn = div().child(
+                            Button::new(SharedString::from(format!("watched-pr-stop-{ix}")))
+                                .danger()
+                                .xsmall()
+                                .label(label)
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.core.update(cx, |core, cx| {
+                                            core.stop_watching_pr(&url, cx);
+                                        });
+                                    });
+                                }),
+                        );
+                        #[cfg(test)]
+                        let btn = btn.debug_selector(move || format!("watched-pr-stop-{ix}"));
+                        controls = controls.child(btn);
+                    }
+
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if row.trouble.is_some() {
+                                theme::red()
+                            } else {
+                                theme::surface1()
+                            })
+                            .bg(theme::surface0())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(info)
+                            .child(controls),
+                    );
+                }
+                list.into_any_element()
+            })
+            .keywords([
+                "pr",
+                "pull request",
+                "auto-fix",
+                "autofix",
+                "auto-merge",
+                "auto-archive",
+                "watch",
+                "watched",
+            ]),
+        )
 }
 
 fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
@@ -1151,7 +1547,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
             SettingGroup::new()
                 .title("Change Review")
                 .description(
-                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. Invoke `/tempest:change-review` in Claude Code, Antigravity, or Pi (or write `tempest:change-review` in Codex) to run one from an agent session; `tempest review` runs one from a terminal whatever is chosen here.",
+                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. Invoke `/tempest:change-review` in Claude Code, Antigravity, Pi, or Mistral Vibe (or write `tempest:change-review` in Codex) to run one from an agent session; `tempest review` runs one from a terminal whatever is chosen here.",
                 )
                 .item(
                     SettingItem::new(
@@ -1167,6 +1563,86 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     )
                     .description(
                         "Off: agents are not offered it. When asked: agents run it when you ask for one. Before every pull request: agents are told to run it, and fix what it finds, before opening one. Applies to agents started from now on.",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
+                        "Verification & harm backend",
+                        choice(
+                            view,
+                            &ChangeReviewBackend::ALL
+                                .map(|backend| (backend.key(), backend.label())),
+                            |config| config.change_review_backend().key().into(),
+                            |config, key| {
+                                if let Some(backend) = ChangeReviewBackend::from_key(&key) {
+                                    config.set_change_review_backend(backend);
+                                }
+                            },
+                        ),
+                    )
+                    .description(
+                        "Paid frontier (default): runs every stage on existing paid models. Local oMLX (Qwen4 hybrid): shifts Stage::Check and Stage::Harm to local oMLX (~49% lower Claude spend) while keeping Discovery, Pairing, Reading, and second-opinion on paid models. Measured trade-off: local Stage::Check sends more debatable judgement calls into provisional Fix (70/104 vs. Opus 39–44/104) before paid Stage::Reading filters them. Falls back to paid models with a report note if oMLX is unavailable. Takes effect immediately without restarting.",
+                    ),
+                )
+                .item(
+                    SettingItem::new("Local oMLX endpoint", {
+                        let view = view.clone();
+                        SettingField::render(move |_, _, cx| {
+                            let input = view.upgrade().and_then(|app| {
+                                Some(app.read(cx).argument_inputs.as_ref()?.local_omlx_endpoint())
+                            });
+                            let Some(input) = input else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w(px(260.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::surface1())
+                                .child(Input::new(&input).appearance(false))
+                                .into_any_element()
+                        })
+                    })
+                    .description(format!(
+                        "Loopback http:// URL with no path or credentials (leave empty for {DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT})."
+                    )),
+                )
+                .item(
+                    SettingItem::new(
+                        "Local oMLX model",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .change_review_local_omlx
+                                    .as_ref()
+                                    .and_then(|c| c.model.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut local =
+                                    config.change_review_local_omlx.clone().unwrap_or_default();
+                                local.model = kept(value);
+                                config.change_review_local_omlx = local.normalized();
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Model ID served by oMLX for Stage::Check and Stage::Harm (leave empty for {DEFAULT_CHANGE_REVIEW_OMLX_MODEL})."
+                    )),
+                )
+                .item(
+                    SettingItem::new(
+                        "Second-opinion shadow trial for follow-ups",
+                        switch(
+                            view,
+                            AppConfig::change_review_second_opinion_enabled,
+                            AppConfig::set_change_review_second_opinion_enabled,
+                        ),
+                    )
+                    .description(
+                        "Opt-in shadow trial (off by default). After a complete first review settles, independently asks gpt-6.1-terra (medium) about eligible focused Follow-ups in newly added files and records only local metadata in change-review-second-opinion.jsonl without changing the report or agent instructions.",
                     ),
                 ),
         );
@@ -1265,6 +1741,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     .description("Archive the worktree it was opened from once it is merged or closed."),
                 ),
         )
+        .group(watched_pull_requests_group(view, app))
         .group(
             SettingGroup::new()
                 .title("PR Triage")
@@ -1327,6 +1804,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                                 ("claude", "Claude"),
                                 ("codex", "Codex"),
                                 ("antigravity", "Antigravity"),
+                                ("vibe", "Mistral Vibe"),
                             ],
                             |config| {
                                 config
@@ -1344,6 +1822,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                                     "claude" => Some(ReviewAgentKind::Claude),
                                     "codex" => Some(ReviewAgentKind::Codex),
                                     "antigravity" => Some(ReviewAgentKind::Antigravity),
+                                    "vibe" => Some(ReviewAgentKind::Vibe),
                                     _ => None,
                                 };
                                 config.pr_triage = triage.normalized();
@@ -1389,6 +1868,87 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     "Asks Claude, Codex and Antigravity how much of each plan is used, every five minutes.",
                 ),
             ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("oMLX (local models)")
+                .description(
+                    "Launch Claude, Codex, Pi, or Mistral Vibe through omlx-cli to use locally hosted models. Leave fields empty to use oMLX's own settings and interactive model picker.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Default model",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .omlx
+                                    .as_ref()
+                                    .and_then(|o| o.model.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut omlx = config.omlx.clone().unwrap_or_default();
+                                omlx.model = kept(value);
+                                config.omlx = omlx.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional model id passed via --model when none is specified."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Server host",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .omlx
+                                    .as_ref()
+                                    .and_then(|o| o.host.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut omlx = config.omlx.clone().unwrap_or_default();
+                                omlx.host = kept(value);
+                                config.omlx = omlx.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional oMLX server host passed via --host (default: from oMLX settings)."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Server port",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .omlx
+                                    .as_ref()
+                                    .and_then(|o| o.port)
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut omlx = config.omlx.clone().unwrap_or_default();
+                                let trimmed = value.trim();
+                                if trimmed.is_empty() {
+                                    omlx.port = None;
+                                } else if let Ok(port) = trimmed.parse::<u16>()
+                                    && port > 0
+                                {
+                                    omlx.port = Some(port);
+                                }
+                                config.omlx = omlx.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional oMLX server port passed via --port (default: from oMLX settings)."),
+                ),
         );
 
     let path = |title: &'static str, get: Get<SharedString>, set: Set<SharedString>| {
@@ -1446,10 +2006,23 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     "agy",
                     |c| shown(&c.antigravity_path),
                     |c, v| c.antigravity_path = kept(v),
+                ))
+                .item(path("vibe", |c| shown(&c.vibe_path), |c, v| c.vibe_path = kept(v))),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Local models")
+                .description(
+                    "Left empty, Tempest checks your PATH and /Applications/oMLX.app/Contents/MacOS/omlx-cli.",
+                )
+                .item(path(
+                    "omlx-cli",
+                    |c| shown(&c.omlx_path),
+                    |c, v| c.omlx_path = kept(v),
                 )),
         );
 
-    vec![
+    let mut pages = vec![
         general,
         editor,
         notifications_page,
@@ -1461,16 +2034,470 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         diagnostics_page(view, app),
         super::phone::phone_page(view),
         super::linear::linear_page(view),
+        super::ptrack::ptrack_page(view)
+            .group(super::linear::auto_pickup_group(view, IssueTracker::Ptrack)),
         super::claude_cloud::claude_cloud_page(view),
-    ]
+        pr_auto_review_page(view, app),
+    ];
+    if app.computer.available {
+        pages.push(super::computer::computer_use_page(view));
+    }
+    pages
 }
+
+impl AppCore {
+    pub(super) fn with_env_keychain_secrets<T>(f: impl FnOnce(Option<&dyn SecretStore>) -> T) -> T {
+        let keychain = MacKeychain::from_env().ok();
+        let secrets = keychain.as_ref().map(|k| k as &dyn SecretStore);
+        f(secrets)
+    }
+}
+
+pub(super) fn new_pr_auto_review_inputs(
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> super::pr_auto_review::PrAutoReviewSettingsInputs {
+    let block_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
+    let allow_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
+    cx.subscribe_in(&block_input, window, |this, _, event: &InputEvent, window, cx| {
+        if let InputEvent::PressEnter { .. } = event {
+            this.add_auto_review_repo_entry(false, window, cx);
+        }
+    })
+    .detach();
+    cx.subscribe_in(&allow_input, window, |this, _, event: &InputEvent, window, cx| {
+        if let InputEvent::PressEnter { .. } = event {
+            this.add_auto_review_repo_entry(true, window, cx);
+        }
+    })
+    .detach();
+    super::pr_auto_review::PrAutoReviewSettingsInputs { block_input, allow_input, error: None }
+}
+
+impl AppView {
+    pub(super) fn add_auto_review_repo_entry(
+        &mut self,
+        allow_list: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = self.pr_auto_review_inputs.as_mut() else {
+            return;
+        };
+        let input =
+            if allow_list { inputs.allow_input.clone() } else { inputs.block_input.clone() };
+        let raw = input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        if !tempest_core::config::PrAutoReviewConfig::is_valid_repo_slug(&raw) {
+            inputs.error =
+                Some(format!("'{raw}' is not a valid GitHub repository (use owner/repo)."));
+            cx.notify();
+            return;
+        }
+        inputs.error = None;
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        self.add_auto_review_repo_slug(allow_list, raw, cx);
+    }
+
+    pub(super) fn add_auto_review_repo_slug(
+        &mut self,
+        allow_list: bool,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_config(
+            move |config| {
+                let mut auto = config.pr_auto_review_config();
+                if allow_list {
+                    auto.allow_list.push(slug);
+                } else {
+                    auto.block_list.push(slug);
+                }
+                config.pr_auto_review = auto.normalized();
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn remove_auto_review_repo_slug(
+        &mut self,
+        allow_list: bool,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_config(
+            move |config| {
+                let mut auto = config.pr_auto_review_config();
+                let list = if allow_list { &mut auto.allow_list } else { &mut auto.block_list };
+                list.retain(|entry| !entry.eq_ignore_ascii_case(&slug));
+                config.pr_auto_review = auto.normalized();
+            },
+            cx,
+        );
+    }
+}
+
+fn pr_auto_review_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
+    let cfg = app.config.pr_auto_review_config();
+    let in_progress_count = app.in_progress_auto_review_count();
+    let last_poll_error = app.pr_auto_review.last_poll_error.clone();
+    let active_labels: Vec<String> = app
+        .pr_auto_review
+        .in_progress
+        .iter()
+        .map(|((o, r, n), run)| format!("{o}/{r}#{n} — {}", run.info.stage))
+        .collect();
+
+    let (reader_global, writer_global) = (view.clone(), view.clone());
+    let global_switch = SettingField::switch(
+        move |cx| {
+            reader_global
+                .upgrade()
+                .map(|app| {
+                    app.read(cx).core.read(cx).config.pr_auto_review_config().is_globally_enabled()
+                })
+                .unwrap_or(true)
+        },
+        move |on, cx| {
+            let Some(app) = writer_global.upgrade() else {
+                return;
+            };
+            // Route through the window prompt when turning off with reviews in progress.
+            let window = app.read(cx).window_handle;
+            let app_entity = app.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    app_entity.update(cx, |this, cx| {
+                        this.set_pr_auto_review_global_with_prompt(on, window, cx);
+                    });
+                });
+            });
+        },
+    );
+
+    let (reader_policy, writer_policy) = (view.clone(), view.clone());
+    let policy_dropdown = SettingField::dropdown(
+        AutoReviewRepoPolicy::ALL
+            .iter()
+            .map(|p| (SharedString::from(p.key()), SharedString::from(p.label())))
+            .collect(),
+        move |cx| {
+            reader_policy
+                .upgrade()
+                .map(|app| {
+                    SharedString::from(
+                        app.read(cx).core.read(cx).config.pr_auto_review_config().policy.key(),
+                    )
+                })
+                .unwrap_or_else(|| SharedString::from(AutoReviewRepoPolicy::Off.key()))
+        },
+        move |key: SharedString, cx| {
+            if let Some(app) = writer_policy.upgrade()
+                && let Some(policy) = AutoReviewRepoPolicy::from_key(key.as_ref())
+            {
+                app.update(cx, |this, cx| {
+                    this.change_config(
+                        move |config| {
+                            let mut auto = config.pr_auto_review_config();
+                            auto.policy = policy;
+                            config.pr_auto_review = auto.normalized();
+                        },
+                        cx,
+                    );
+                });
+            }
+        },
+    );
+
+    let cooldown_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 1440.0, step: 1.0 },
+        |config| f64::from(config.pr_auto_review_config().effective_cooldown_minutes()),
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.cooldown_minutes = Some((val.round() as u32).clamp(1, 1440));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
+    let max_runs_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 50.0, step: 1.0 },
+        |config| f64::from(config.pr_auto_review_config().effective_max_auto_reviews()),
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.max_auto_reviews = Some((val.round() as u32).clamp(1, 50));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
+    let max_concurrent_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 10.0, step: 1.0 },
+        |config| config.pr_auto_review_config().effective_max_concurrent_reviews() as f64,
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.max_concurrent_reviews = Some((val.round() as u32).clamp(1, 10));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
+    let global_group = SettingGroup::new()
+        .title("Global control")
+        .description(
+            "Automatically run Tempest reviews on open pull requests assigned directly to you (not team review requests). Comments are always drafted for your approval before anything is posted to GitHub.",
+        )
+        .item(
+            SettingItem::new("Enable PR Auto-Review globally", global_switch).description(
+                "Mirrors the toolbar icon next to Notifications. When off, disables all automatic reviews regardless of the repository policy below.",
+            ),
+        )
+        .item(SettingItem::render({
+            let view = view.clone();
+            move |_, _, _cx| {
+                let (status_text, status_color) = if in_progress_count > 0 {
+                    (
+                        format!(
+                            "{in_progress_count} {} in progress: {}",
+                            if in_progress_count == 1 { "review" } else { "reviews" },
+                            active_labels.join(", ")
+                        ),
+                        theme::green(),
+                    )
+                } else if !cfg.is_globally_enabled() {
+                    ("Disabled globally from the toolbar.".to_owned(), theme::overlay())
+                } else if cfg.policy == AutoReviewRepoPolicy::Off {
+                    ("Turned off in repository policy.".to_owned(), theme::overlay())
+                } else if let Some(err) = &last_poll_error {
+                    (format!("Polling failed: {err}"), theme::red())
+                } else {
+                    ("Active and watching pull requests assigned to you.".to_owned(), theme::blue())
+                };
+                let cancel_view = view.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(12.))
+                            .text_color(status_color)
+                            .child(Icon::new(IconName::Bot).with_size(px(13.)))
+                            .child(status_text),
+                    )
+                    .when(in_progress_count > 0, |row| {
+                        row.child(
+                            Button::new("settings-auto-review-cancel-all")
+                                .danger()
+                                .xsmall()
+                                .label("Cancel All")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = cancel_view.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.core.update(cx, |core, cx| {
+                                                core.cancel_all_pr_auto_reviews(true, cx);
+                                            });
+                                        });
+                                    }
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }));
+
+    let repo_policy_group = SettingGroup::new()
+        .title("Repository policy")
+        .description("Choose which GitHub repositories are eligible for automatic reviews.")
+        .item(
+            SettingItem::new("Apply auto-reviews to", policy_dropdown).description(
+                "All repositories except block list, only repositories on allow list, or turned off entirely.",
+            ),
+        )
+        .item(render_repo_list_setting(
+            view,
+            false,
+            "Block list",
+            "Repositories excluded when applying to all repositories (owner/repo).",
+        ))
+        .item(render_repo_list_setting(
+            view,
+            true,
+            "Allow list",
+            "Repositories included when applying only to the allow list (owner/repo).",
+        ));
+
+    let guardrails_group = SettingGroup::new()
+        .title("Timing & guardrails")
+        .description(
+            "Draft pull requests are always ignored automatically. Automatic reviews also wait until CI checks finish and skip pull requests with merge conflicts or changes requested by another human reviewer.",
+        )
+        .item(
+            SettingItem::new("Cooldown period (minutes)", cooldown_field).description(format!(
+                "Wait at least this many minutes after creation, readiness, assignment, or a push before automatically reviewing. Default: {DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES} minutes (may be lowered down to 1 minute)."
+            )),
+        )
+        .item(
+            SettingItem::new("Automatic reviews per PR", max_runs_field).description(format!(
+                "Maximum number of automatic reviews per pull request. Default: {DEFAULT_MAX_AUTO_REVIEWS}. You can always run a manual Fresh Review or Re-review from the Auto-Review tab."
+            )),
+        )
+        .item(
+            SettingItem::new("Max concurrent reviews", max_concurrent_field)
+                .description(format!(
+                    "Maximum number of Tempest PR reviews allowed to run at the same time. Additional reviews wait in a queue. Default: {DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS}."
+                ))
+                .keywords([
+                    "prAutoReview",
+                    "maxConcurrentReviews",
+                    "concurrency",
+                    "throttle",
+                    "parallel",
+                ]),
+        );
+
+    SettingPage::new("PR Auto-Review")
+        .icon(Icon::new(IconName::Bot))
+        .description("Automatic Tempest reviews for pull requests assigned to you.")
+        .group(global_group)
+        .group(repo_policy_group)
+        .group(guardrails_group)
+}
+
+fn render_repo_list_setting(
+    view: &WeakEntity<AppView>,
+    allow_list: bool,
+    title: &'static str,
+    description: &'static str,
+) -> SettingItem {
+    let view = view.clone();
+    SettingItem::render(move |_, _, cx| {
+        let Some(app) = view.upgrade() else {
+            return div().into_any_element();
+        };
+        let (list, input_opt, error) = {
+            let app_ref = app.read(cx);
+            let cfg = app_ref.core.read(cx).config.pr_auto_review_config();
+            let list = if allow_list { cfg.allow_list } else { cfg.block_list };
+            let input_opt = app_ref
+                .pr_auto_review_inputs
+                .as_ref()
+                .map(|i| if allow_list { i.allow_input.clone() } else { i.block_input.clone() });
+            let error = app_ref.pr_auto_review_inputs.as_ref().and_then(|i| i.error.clone());
+            (list, input_opt, error)
+        };
+        let kind = if allow_list { "allow" } else { "block" };
+        let add_view = view.clone();
+
+        let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
+        if list.is_empty() {
+            chips = chips.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::overlay())
+                    .child("No repositories listed."),
+            );
+        } else {
+            for slug in &list {
+                let rm_view = view.clone();
+                let slug_rm = slug.clone();
+                chips = chips.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme::surface0())
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.5))
+                        .text_color(theme::text())
+                        .child(slug.clone())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("auto-review-rm-{kind}-{slug}")))
+                                .cursor_pointer()
+                                .text_color(theme::overlay())
+                                .hover(|s| s.text_color(theme::red()))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = rm_view.upgrade() {
+                                        let slug_rm = slug_rm.clone();
+                                        app.update(cx, |this, cx| {
+                                            this.remove_auto_review_repo_slug(
+                                                allow_list, slug_rm, cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .child(Icon::new(IconName::X).with_size(px(11.))),
+                        ),
+                );
+            }
+        }
+
+        let mut col = div().w_full().flex().flex_col().gap_1p5().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_size(px(13.)).text_color(theme::text()).child(title))
+                .child(div().text_size(px(11.5)).text_color(theme::subtext()).child(description)),
+        );
+        if let Some(input) = input_opt {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .child(Input::new(&input).appearance(false)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("auto-review-add-{kind}")))
+                            .debug_selector(move || format!("auto-review-add-{kind}"))
+                            .small()
+                            .outline()
+                            .label("Add")
+                            .on_click(move |_, window, cx| {
+                                if let Some(app) = add_view.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.add_auto_review_repo_entry(allow_list, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+        if let Some(err) = error {
+            col = col.child(div().text_size(px(11.)).text_color(theme::red()).child(err));
+        }
+        col.child(chips).into_any_element()
+    })
+}
+
+/// The last page, since only a build with the driver has it.
+pub(super) const COMPUTER_USE_PAGE: usize = 14;
 
 /// Map `TEMPEST_SETTINGS_PAGE` (page name or 0-based index) to its page
 /// index in [`pages`], for smoke runs.
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 12).then_some(index);
+        return (index < COMPUTER_USE_PAGE).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -1484,7 +2511,10 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "diagnostics" => Some(8),
         "phone" => Some(9),
         "linear" => Some(10),
-        "claude-cloud" | "claude cloud" | "cloud" => Some(11),
+        "ptrack" => Some(11),
+        "claude-cloud" | "claude cloud" | "cloud" => Some(12),
+        "pr-auto-review" | "pr auto-review" | "auto-review" | "autoreview" => Some(13),
+        "computer-use" | "computer use" => Some(COMPUTER_USE_PAGE),
         _ => None,
     }
 }
@@ -2099,11 +3129,12 @@ pub(super) enum EnvAgent {
     Pi,
     Codex,
     Antigravity,
+    Vibe,
 }
 
 impl EnvAgent {
-    const ALL: [EnvAgent; 4] =
-        [EnvAgent::Claude, EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity];
+    const ALL: [EnvAgent; 5] =
+        [EnvAgent::Claude, EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity, EnvAgent::Vibe];
 
     fn title(self) -> &'static str {
         match self {
@@ -2111,6 +3142,7 @@ impl EnvAgent {
             EnvAgent::Pi => "Pi",
             EnvAgent::Codex => "Codex",
             EnvAgent::Antigravity => "Antigravity",
+            EnvAgent::Vibe => "Mistral Vibe",
         }
     }
 
@@ -2120,6 +3152,7 @@ impl EnvAgent {
             EnvAgent::Pi => &config.pi_env_var_names,
             EnvAgent::Codex => &config.codex_env_var_names,
             EnvAgent::Antigravity => &config.antigravity_env_var_names,
+            EnvAgent::Vibe => &config.vibe_env_var_names,
         }
     }
 
@@ -2129,6 +3162,7 @@ impl EnvAgent {
             EnvAgent::Pi => &mut config.pi_env_var_names,
             EnvAgent::Codex => &mut config.codex_env_var_names,
             EnvAgent::Antigravity => &mut config.antigravity_env_var_names,
+            EnvAgent::Vibe => &mut config.vibe_env_var_names,
         }
     }
 }
@@ -2171,15 +3205,15 @@ impl AppView {
         let value = value_input.read(cx).value().to_string();
         if !tempest_core::secrets::is_valid_env_var_name(&name) {
             self.core.update(cx, |core, cx| {
-                core.notice =
-                    Some(format!("“{name}” is not a name an environment variable can have."));
+                core.notice
+                    .set(format!("“{name}” is not a name an environment variable can have."));
                 cx.notify();
             });
             return;
         }
         if value.is_empty() {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(format!("{name} needs a value."));
+                core.notice.set(format!("{name} needs a value."));
                 cx.notify();
             });
             return;
@@ -2218,7 +3252,7 @@ impl AppView {
                 let Err(error) = kept else {
                     return;
                 };
-                core.notice = Some(format!(
+                core.notice.set(format!(
                     "Could not keep {name} in the {}: {error}",
                     tempest_core::secrets::KEYCHAIN_NAME
                 ));
@@ -2271,7 +3305,7 @@ impl AppView {
             cx.spawn(async move |_this, cx| {
                 if let Ok(Err(error)) = forgotten.await {
                     core.update(cx, |core, cx| {
-                        core.notice = Some(format!(
+                        core.notice.set(format!(
                             "The {} kept the value: {error}",
                             tempest_core::secrets::KEYCHAIN_NAME
                         ));
@@ -2841,7 +3875,7 @@ mod tests {
     #[gpui_kit::test]
     fn change_review_is_chosen_on_the_agents_page(cx: &mut TestAppContext) {
         use gpui_kit::component::setting::SelectIndex;
-        use tempest_core::config::ChangeReviewMode;
+        use tempest_core::config::{ChangeReviewBackend, ChangeReviewMode};
 
         let (scratch, view, cx) = app_on_repo(cx);
         let config_path = scratch.config.join("config.json");
@@ -2865,18 +3899,56 @@ mod tests {
         // Unset, it is "when asked"; a choice is saved under its key.
         view.read_with(cx, |app, cx| {
             assert_eq!(app.core.read(cx).config.change_review, None);
+            assert!(!app.core.read(cx).config.change_review_second_opinion_enabled());
+            assert_eq!(app.core.read(cx).config.change_review_backend(), ChangeReviewBackend::Paid);
         });
         view.update(cx, |app, cx| {
             app.change_config(
-                |config| config.change_review = ChangeReviewMode::from_key("off"),
+                |config| {
+                    config.change_review = ChangeReviewMode::from_key("off");
+                    config.set_change_review_second_opinion_enabled(true);
+                    config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+                    config.change_review_local_omlx =
+                        tempest_core::config::ChangeReviewLocalOmlxConfig {
+                            endpoint: Some("http://127.0.0.1:9123".into()),
+                            model: Some("Qwen4-35B-A3B-8bit".into()),
+                            api_key: None,
+                        }
+                        .normalized();
+                },
                 cx,
             );
         });
-        eventually(cx, "changeReview saved to config.json", |_| {
+        eventually(
+            cx,
+            "changeReview, backend, and second-opinion toggle saved to config.json",
+            |_| {
+                std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|disk| {
+                        disk["changeReview"] == "off"
+                            && disk["changeReviewSecondOpinion"] == true
+                            && disk["changeReviewBackend"] == "localOmlx"
+                            && disk["changeReviewLocalOmlx"]["endpoint"] == "http://127.0.0.1:9123"
+                            && disk["changeReviewLocalOmlx"]["model"] == "Qwen4-35B-A3B-8bit"
+                    })
+            },
+        );
+        // Toggle back to Paid without restarting.
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    config.set_change_review_backend(ChangeReviewBackend::Paid);
+                },
+                cx,
+            );
+        });
+        eventually(cx, "changeReviewBackend reverted to paid in config.json", |_| {
             std::fs::read_to_string(&config_path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .is_some_and(|disk| disk["changeReview"] == "off")
+                .is_some_and(|disk| disk["changeReviewBackend"] == "paid")
         });
     }
 
@@ -3006,5 +4078,67 @@ mod tests {
         eventually(cx, "variable value deleted from scratch Keychain service", |_| {
             keychain.get(var) == Ok(None)
         });
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_auto_review_toggle_sits_next_to_notifications_and_opens_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, px};
+        use tempest_core::config::{AutoReviewRepoPolicy, PrAutoReviewConfig};
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        core.update(cx, |core, cx| {
+            core.change_config(
+                |c| {
+                    c.pr_auto_review = PrAutoReviewConfig {
+                        policy: AutoReviewRepoPolicy::AllExceptBlocked,
+                        ..Default::default()
+                    }
+                    .normalized();
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let auto_bounds =
+            cx.debug_bounds("title-pr-auto-review").expect("auto-review toggle is drawn");
+        let notif_bounds =
+            cx.debug_bounds("title-notifications").expect("notifications toggle is drawn");
+        assert!(auto_bounds.origin.y < px(34.), "auto-review toggle sits in title bar");
+        assert!(
+            auto_bounds.right() <= notif_bounds.left() + px(2.),
+            "auto-review toggle sits immediately left of notifications toggle"
+        );
+
+        assert!(core.read_with(cx, |core, _| core.config.pr_auto_review_config().is_active()));
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            !core
+                .read_with(cx, |core, _| core.config.pr_auto_review_config().is_globally_enabled())
+        );
+        assert!(!core.read_with(cx, |core, _| {
+            core.config.pr_auto_review_config().allows_repo("acme", "web")
+        }));
+
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.config.pr_auto_review_config().is_active()));
+
+        let expected_page = super::page_index_for("pr-auto-review").expect("settings page");
+        cx.simulate_mouse_down(auto_bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(auto_bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.settings_open));
+        let settings_state =
+            view.read_with(cx, |app, _| app.settings_state.clone().expect("settings state"));
+        assert_eq!(
+            settings_state.read_with(cx, |state, _| state.selected_index().page_ix),
+            expected_page
+        );
     }
 }

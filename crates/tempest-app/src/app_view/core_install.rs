@@ -79,7 +79,7 @@ impl AppView {
     /// herdr-core…" in the command palette makes it at any time.
     pub(super) fn offer_core_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.core.read(cx).core_install_declined {
-            self.notice = Some(
+            self.notice.set(
                 "herdr-core (hc) is not installed, so terminals and agents end when Tempest quits and SSH hosts are not available. “Install herdr-core…” in the command palette installs it."
                     .to_owned(),
             );
@@ -95,7 +95,7 @@ impl AppView {
             (core.host.is_some(), core.core_install.clone())
         };
         if running {
-            self.notice = Some("herdr-core is installed and running.".to_owned());
+            self.notice.set("herdr-core is installed and running.".to_owned());
             cx.notify();
             return;
         }
@@ -104,18 +104,18 @@ impl AppView {
                 return;
             }
             CoreInstallState::Installing => {
-                self.notice = None;
+                self.notice.clear();
                 self.core.update(cx, |core, cx| {
-                    core.notice = Some("Installing herdr-core…".to_owned());
+                    core.notice.set("Installing herdr-core…".to_owned());
                     cx.notify();
                 });
                 cx.notify();
                 return;
             }
             CoreInstallState::InstalledAwaitingRestart => {
-                self.notice = None;
+                self.notice.clear();
                 self.core.update(cx, |core, cx| {
-                    core.notice = Some(INSTALLED_NOTICE.to_owned());
+                    core.notice.set(INSTALLED_NOTICE.to_owned());
                     cx.notify();
                 });
                 cx.notify();
@@ -141,7 +141,7 @@ impl AppView {
         );
         // Clear any local notice in this window so the shared progress/result
         // notice on AppCore is visible here as well as in other windows.
-        self.notice = None;
+        self.notice.clear();
         cx.notify();
         self.core.update(cx, |_, cx| {
             Self::spawn_core_install_response(cx, prompt_id, answer);
@@ -164,7 +164,7 @@ impl AppView {
                             return false;
                         }
                         core.core_install = CoreInstallState::Installing;
-                        core.notice = Some("Installing herdr-core…".to_owned());
+                        core.notice.set("Installing herdr-core…".to_owned());
                         cx.notify();
                         true
                     })
@@ -181,11 +181,11 @@ impl AppView {
                             core.core_install = CoreInstallState::InstalledAwaitingRestart;
                             core.core_install_declined = false;
                             core.save_layout(cx);
-                            core.notice = Some(INSTALLED_NOTICE.to_owned());
+                            core.notice.set(INSTALLED_NOTICE.to_owned());
                         }
                         Err(error) => {
                             core.core_install = CoreInstallState::Idle;
-                            core.notice = Some(format!("herdr-core was not installed: {error}"));
+                            core.notice.set(format!("herdr-core was not installed: {error}"));
                         }
                     }
                     cx.notify();
@@ -350,9 +350,9 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
-        assert_eq!(view2.read_with(cx, |app, _| app.notice.clone()), None);
+        assert_eq!(view2.read_with(cx, |app, _| app.notice.clone_text()), None);
         assert_eq!(
-            core.read_with(cx, |core, _| core.notice.clone()).as_deref(),
+            core.read_with(cx, |core, _| core.notice.clone_text()).as_deref(),
             Some("Installing herdr-core…")
         );
 
@@ -360,7 +360,7 @@ mod tests {
         // instead of prompting or re-running the installer.
         core.update(cx, |core, cx| {
             core.core_install = CoreInstallState::InstalledAwaitingRestart;
-            core.notice = None;
+            core.notice.clear();
             cx.notify();
         });
         let _ = cx.update_window(handle2, |_, window, cx| {
@@ -369,7 +369,7 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
         assert_eq!(
-            core.read_with(cx, |core, _| core.notice.clone()).as_deref(),
+            core.read_with(cx, |core, _| core.notice.clone_text()).as_deref(),
             Some(INSTALLED_NOTICE)
         );
     }

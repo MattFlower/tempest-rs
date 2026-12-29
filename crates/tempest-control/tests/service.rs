@@ -2,17 +2,22 @@
 //! shell script that reports its status the way an agent's hooks would.
 //! Skipped when `hc` is not installed.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{
-    ActivityLabel, AgentKind, ControlError, CreateWorktreeParams, Delivery, ExitCode,
-    LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
+    ActivityLabel, AgentKind, BusyTab, ControlError, CreateWorktreeParams, Delivery, ExitCode,
+    FanOutParams, LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
+};
+use tempest_core::archive_request::{
+    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
 };
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, ScratchCore, find_hc};
+use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc};
 
 /// Reads lines as prompts. Each is a short turn; one containing "ask"
 /// stops at a permission prompt until it is answered.
@@ -35,6 +40,10 @@ while IFS= read -r line; do
   status idle
 done
 "#;
+
+/// Takes what is typed and never says what it is doing, as an agent without
+/// hooks.
+const SILENT_AGENT: &str = "#!/bin/sh\nexec cat\n";
 
 struct Scratch {
     socket: PathBuf,
@@ -67,6 +76,8 @@ impl Scratch {
         let config = serde_json::json!({
             "worktreeRoot": worktree_root,
             "claudePath": agent, "codexPath": agent, "claudeArgs": [], "codexArgs": [],
+            // Its real path, by which git lists what is in it.
+            "worktreeRoot": dir.path().canonicalize().unwrap().join("worktrees"),
         });
         std::fs::write(data.join("config.json"), config.to_string()).unwrap();
         let repo = dir.path().join("repo");
@@ -101,6 +112,10 @@ impl Scratch {
     /// A caller: an agent tab when `agent_id` is given, else a plain shell
     /// in the repository.
     fn control(&self, agent_id: Option<&str>) -> Control {
+        self.control_through(&self.socket, agent_id)
+    }
+
+    fn control_through(&self, socket: &Path, agent_id: Option<&str>) -> Control {
         let caller = Caller {
             agent_id: agent_id.map(str::to_owned),
             worktree_path: None,
@@ -108,7 +123,7 @@ impl Scratch {
             hc_terminal: None,
             host: None,
         };
-        let client = HcClient::connect_socket(&self.socket).unwrap();
+        let client = HcClient::connect_socket(socket).unwrap();
         let mut control = Control::new(client, Paths::new(self.dir.path().join("data")), caller);
         control.wait_slice = Duration::from_secs(2);
         control.poll = Duration::from_millis(15);
@@ -316,6 +331,7 @@ fn what_cannot_be_observed_is_refused_up_front() {
 
     let mut shell = scratch.control(None);
     // Launched without the hook helper: nothing will report its turns.
+    std::fs::write(scratch.dir.path().join("fake-agent"), SILENT_AGENT).unwrap();
     let agent = launch(&mut shell, AgentKind::Claude, None);
     let refused = shell.wait(&agent, WaitTarget::Idle, LONG).unwrap();
     assert_eq!(
@@ -520,6 +536,14 @@ fn a_paste_is_bracketed_and_not_submitted() {
     assert_eq!(code(shell.paste(&pastes, " \n ").unwrap_err()), "bad_request");
 }
 
+/// Codex passes on only what it is told to, and is told by name.
+#[test]
+fn codex_on_a_host_passes_its_browser_token_to_tempest() {
+    let name = tempest_core::browser::protocol::BROWSER_TOKEN_ENV;
+    let toml = tempest_core::agents::codex_host_mcp_server_toml(Path::new("/t"), []);
+    assert!(toml.contains(&format!("\"{name}\"")), "{toml}");
+}
+
 #[test]
 fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_ops() {
     use tempest_control::service::HostContext;
@@ -707,6 +731,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         codex: None,
         pi: None,
         antigravity: None,
+        vibe: None,
     });
     // Put fake_claude_bin into the host helper bin dir via mcp_binary so
     // `prepend_path` resolves our harmless fake `claude` before anything else.
@@ -1577,7 +1602,7 @@ exit 1
         });
     let auth = tempest_linear::Auth::new(std::sync::Arc::new(store), linear.endpoints.clone());
     let mut ctrl = scratch.control(None);
-    ctrl.set_linear_provider(tempest_linear::LinearIssueProvider::new(
+    ctrl.set_issue_provider(tempest_linear::LinearIssueProvider::new(
         tempest_linear::LinearClient::new(auth),
     ));
     let linear_created = ctrl
@@ -1595,6 +1620,56 @@ exit 1
     assert_eq!(linked.label(), "TEM-9");
     assert_eq!(linked.source, tempest_core::issue::IssueSource::Linear);
     assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
+
+    // 3b. ptrack has a TEM-9 of its own. Named, or alone once the repository
+    //     chose ptrack, that is the one, and only it moves.
+    let ptrack = tempest_linear::fake::FakeLinear::start_ptrack();
+    ptrack.accept_ptrack_key("ptk_test", &["read", "issues:create"]);
+    ptrack.add_issue(tempest_linear::fake::ptrack_issue_json(
+        "TEM-9",
+        "Another issue",
+        "From ptrack.",
+        "matt/tem-9-another",
+    ));
+    ptrack.add_issue(tempest_linear::fake::ptrack_issue_json("TEM-10", "One more", "", ""));
+    let client = tempest_linear::LinearClient::new(tempest_linear::Auth::ptrack(
+        std::sync::Arc::new(tempest_linear::credentials::MemoryStore::default()),
+    ));
+    client.connect_ptrack(&ptrack.address(), "ptk_test").unwrap();
+    ctrl.set_issue_provider(tempest_linear::LinearIssueProvider::new(client));
+    linear.set_issue_state("TEM-9", "Todo");
+    let ptrack_created = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("ptrack:TEM-9".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ptrack_created.worktree.name, "tem-9-another-issue");
+    let linked = ptrack_created.issue.as_ref().expect("ptrack issue linked");
+    assert_eq!(linked.source, tempest_core::issue::IssueSource::Ptrack);
+    assert_eq!(linked.url, format!("{}/issue/TEM-9", ptrack.address()));
+    assert_eq!(ptrack.issue_state("TEM-9").as_deref(), Some("In Progress"));
+    assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("Todo"));
+
+    let repo_path = ctrl.manager().repos()[0].path.clone();
+    let mut settings = ctrl.manager().repo_settings(&repo_path);
+    settings.issue_tracker = Some(tempest_core::config::IssueTracker::Ptrack);
+    settings.ptrack = Some(tempest_core::config::LinearRepoConfig {
+        in_progress_status: Some("In Review".into()),
+        ..Default::default()
+    });
+    ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
+    let alone = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("tem-10".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(alone.issue.unwrap().source, tempest_core::issue::IssueSource::Ptrack);
+    assert_eq!(ptrack.issue_state("TEM-10").as_deref(), Some("In Review"));
+    settings.issue_tracker = None;
+    settings.ptrack = None;
+    ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
 
     // 4. Create from Linear issue TEM-39 through Claude JSON mode (no API key
     //    or OAuth token): fetches the issue and moves it to In Progress via Claude.
@@ -1669,7 +1744,7 @@ exit 1
         std::sync::Arc::new(claude_store),
         tempest_linear::Endpoints::at("http://127.0.0.1:9"),
     );
-    ctrl.set_linear_provider(tempest_linear::LinearIssueProvider::new(
+    ctrl.set_issue_provider(tempest_linear::LinearIssueProvider::new(
         tempest_linear::LinearClient::with_claude_runner(claude_auth, claude_runner),
     ));
     let claude_created = ctrl
@@ -1689,6 +1764,81 @@ exit 1
         moved_via_claude.load(std::sync::atomic::Ordering::SeqCst),
         "TEM-39 should be moved to In Progress via Claude"
     );
+}
+
+#[test]
+fn an_agent_started_on_an_issue_gets_its_images() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let given = scratch.dir.path().join("given");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+        given.display()
+    );
+    scratch.use_agent("claude", &script);
+    let ptrack = tempest_linear::fake::FakeLinear::start_ptrack();
+    ptrack.accept_ptrack_key("ptk_test", &["read", "issues:create"]);
+    for (id, body) in [("PTR-1", "![image.png](/images/10cd)"), ("PTR-2", "![b](/images/10cd)")] {
+        ptrack.add_issue(tempest_linear::fake::ptrack_issue_json(id, "Multi-Select", body, ""));
+    }
+    ptrack.add_file("/images/10cd", b"\x89PNG\r\n\x1a\n");
+    let client = tempest_linear::LinearClient::new(tempest_linear::Auth::ptrack(
+        std::sync::Arc::new(tempest_linear::credentials::MemoryStore::default()),
+    ));
+    client.connect_ptrack(&ptrack.address(), "ptk_test").unwrap();
+    let mut control = scratch.control(None);
+    control.set_issue_provider(tempest_linear::LinearIssueProvider::new(client));
+    let created = control
+        .create_worktree(CreateWorktreeParams {
+            from_issue: Some("ptrack:PTR-1".into()),
+            agent: Some(AgentKind::Claude),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.warnings, Vec::<String>::new());
+    let image = format!("{}/.tempest/issue-images/image-1.png", created.worktree.path);
+    assert!(Path::new(&image).is_file());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !given.exists() {
+        assert!(Instant::now() < deadline, "the agent was not started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let given = std::fs::read_to_string(&given).unwrap();
+    assert!(given.contains(&format!("- @{image} (image.png")), "{given}");
+
+    // Without an agent to look at them, none are fetched.
+    let asked = |ptrack: &tempest_linear::fake::FakeLinear| {
+        ptrack.requests().iter().filter(|request| request.path.starts_with("/images/")).count()
+    };
+    assert_eq!(asked(&ptrack), 1);
+    let alone = control
+        .create_worktree(CreateWorktreeParams {
+            from_issue: Some("ptrack:PTR-2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!Path::new(&alone.worktree.path).join(".tempest").exists());
+    assert_eq!(asked(&ptrack), 1);
+
+    // Vibe looks only at what is attached, which is not all of these.
+    scratch.use_agent("vibe", "#!/bin/sh\nexec sleep 60\n");
+    let body: String = (1..10).map(|n| format!("![{n}](/images/2{n})\n")).collect();
+    ptrack.add_issue(tempest_linear::fake::ptrack_issue_json("PTR-3", "Many", &body, ""));
+    for n in 1..10 {
+        ptrack.add_file(&format!("/images/2{n}"), b"\x89PNG\r\n\x1a\n");
+    }
+    let vibe = control
+        .create_worktree(CreateWorktreeParams {
+            from_issue: Some("ptrack:PTR-3".into()),
+            agent: Some(AgentKind::Vibe),
+            ..Default::default()
+        })
+        .unwrap();
+    let told = vibe.warnings.join("\n");
+    assert!(told.contains("The agent did not get 1 image of ptrack issue PTR-3"), "{told}");
+    assert!(told.contains("Mistral Vibe is given at most 8 images"), "{told}");
 }
 
 #[test]
@@ -3867,4 +4017,475 @@ fn launch_and_create_worktree_persist_notify_on_complete_label() {
         find_term(&wt_agent.id).labels.get(labels::NOTIFY_ON_COMPLETE).map(String::as_str),
         Some("0")
     );
+}
+
+#[test]
+fn create_worktree_omlx_prevalidates_before_creating_checkout() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // Point `omlxPath` at a non-existent binary BEFORE constructing `Control`
+    // so `WorktreeManager::load` reads the override (rather than a cached config)
+    // even on machines where oMLX is installed.
+    let paths = Paths::new(scratch.dir.path().join("data"));
+    let mut cfg = tempest_core::config::AppConfig::load(&paths);
+    cfg.omlx_path = Some("/nonexistent/omlx-cli-missing".into());
+    cfg.save(&paths).unwrap();
+
+    let mut control = scratch.control(None);
+    let wt_before = control.worktrees(None).unwrap();
+
+    let err = control
+        .create_worktree(CreateWorktreeParams {
+            name: "should-not-exist".into(),
+            agent: Some(AgentKind::Claude),
+            omlx: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "command_build_failed");
+    assert_eq!(
+        control.worktrees(None).unwrap().len(),
+        wt_before.len(),
+        "failed oMLX pre-validation must not leave a worktree checkout behind"
+    );
+
+    // Invalid model name is also rejected before creating a checkout.
+    let err = control
+        .create_worktree(CreateWorktreeParams {
+            name: "bad-model-wt".into(),
+            agent: Some(AgentKind::Claude),
+            omlx: true,
+            model: Some("-bad-flag".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "bad_request");
+    assert_eq!(
+        control.worktrees(None).unwrap().len(),
+        wt_before.len(),
+        "invalid oMLX model must not leave a worktree checkout behind"
+    );
+}
+
+/// The worktree is made and its agent then cannot be started: whoever asked is
+/// told that nothing runs there, and where the worktree is all the same.
+#[test]
+fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let paths = Paths::new(scratch.dir.path().join("data"));
+    let mut config = tempest_core::config::AppConfig::load(&paths);
+    config.claude_path = Some("/nonexistent/claude".into());
+    config.save(&paths).unwrap();
+
+    let made = scratch
+        .control(None)
+        .create_worktree(CreateWorktreeParams {
+            name: "one".into(),
+            agent: Some(AgentKind::Claude),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(Path::new(&made.worktree.path).is_dir());
+    assert!(made.agent.is_none());
+    let reason = made.launch_error.expect("why there is no agent");
+    assert!(reason.contains("claude"), "{reason}");
+
+    // The command line prints both, and still exits with an error.
+    let run = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input: &[u8] = b"";
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut input };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    let path_of = |name: &str| {
+        let listed = scratch.control(None).worktrees(None).unwrap();
+        listed.into_iter().find(|worktree| worktree.name == name).expect(name).path
+    };
+    let (exit, out, err) = run("worktree create two --agent claude");
+    let path = path_of("two");
+    assert_eq!(exit, 1, "{out}");
+    assert!(out.contains(&format!("  path: {path}\n")) && !out.contains("rror"), "{out}");
+    let told_so = format!("Error: The worktree was created at {path}, but the agent could not be");
+    assert!(err.starts_with(&told_so) && err.contains(&reason), "{err}");
+
+    let told = |answer: &serde_json::Value, name: &str| {
+        let path = path_of(name);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["code"], "agent_launch_failed");
+        assert_eq!(answer["exitCode"], 1);
+        assert_eq!(answer["launchError"], reason.as_str());
+        assert_eq!(answer["worktree"]["path"], path.as_str());
+        assert_eq!(answer["workspace"], answer["worktree"], "also under its old name");
+        assert!(answer.get("agent").is_none(), "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(error.contains(&path) && error.contains(&reason), "{error}");
+    };
+    let (exit, out, err) = run("worktree create three --agent claude --json");
+    assert_eq!((exit, err.as_str()), (1, ""), "{out}");
+    told(&serde_json::from_str(&out).unwrap(), "three");
+
+    // So does the MCP tool, whose answer is an error too.
+    let mut connect = || Ok(scratch.control(None));
+    let mut server = tempest_control::mcp::Server {
+        config: None,
+        pages: &scratch.dir.path().join("pages"),
+        host_machine: None,
+        browser: None,
+        reviews: None,
+        connect: &mut connect,
+    };
+    let mut call = |arguments: serde_json::Value| {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "create_worktree", "arguments": arguments },
+        });
+        let result = server.handle(&request).unwrap()["result"].take();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (result["isError"] == true, serde_json::from_str::<serde_json::Value>(text).unwrap())
+    };
+    let (failed, answer) = call(serde_json::json!({ "name": "four", "agent": "claude" }));
+    assert!(failed, "{answer}");
+    told(&answer, "four");
+
+    // With no agent asked for there is nothing to fail.
+    let (failed, answer) = call(serde_json::json!({ "name": "five" }));
+    assert!(!failed, "{answer}");
+    assert!(answer.get("ok").is_none() && answer.get("launchError").is_none(), "{answer}");
+    let (exit, _, err) = run("worktree create six");
+    assert_eq!((exit, err.as_str()), (0, ""));
+}
+
+/// herdr-core starts the agent, but its answer is lost or makes no sense:
+/// whoever asked is told that it may be running, and as which agent.
+#[test]
+fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let running = || -> Vec<String> {
+        let agents = scratch.control(None).agents(None, true).unwrap();
+        agents.into_iter().map(|agent| agent.id).collect()
+    };
+    let through = |socket: &Path| {
+        let client = HcClient::connect_socket(socket).unwrap();
+        let caller = Caller { cwd: scratch.repo(), ..Default::default() };
+        Control::new(client, Paths::new(scratch.dir.path().join("data")), caller)
+    };
+
+    // A fan-out run keeps it with the contestant.
+    let mut control = through(&scratch._core.spoiling_launch_answers(Spoilt::Unreadable));
+    let spec = |agent| tempest_core::fan_out::ContestantSpec::new(agent, None, None);
+    let run = control
+        .fan_out(FanOutParams {
+            prompt: "go".into(),
+            contestants: vec![spec(AgentKind::Claude), spec(AgentKind::Codex)],
+            ..Default::default()
+        })
+        .unwrap();
+    let now = running();
+    assert_eq!(now.len(), 2);
+    for contestant in &run.contestants {
+        let error = contestant.launch_error.as_deref().unwrap();
+        assert!(now.iter().any(|agent| error.contains(&format!("look for {agent} "))), "{error}");
+    }
+    // One that ends early gives no run, so its error has it. Something is in the
+    // way of the second worktree.
+    let worktrees = Path::new(&run.contestants[0].worktree_path).parent().unwrap();
+    std::fs::create_dir_all(worktrees.join("cut-codex/taken")).unwrap();
+    let error = control
+        .fan_out(FanOutParams {
+            prompt: "go".into(),
+            name: Some("cut".into()),
+            contestants: vec![spec(AgentKind::Claude), spec(AgentKind::Codex)],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "workspace_create_failed");
+    assert!(error.agent_may_be_running && error.message.contains("\ncut-claude: "), "{error}");
+    let started: Vec<String> = running().into_iter().filter(|id| !now.contains(id)).collect();
+    assert_eq!(started.len(), 1);
+    assert!(error.message.contains(&format!("look for {} ", started[0])), "{error}");
+
+    for (number, how) in [Spoilt::Lost, Spoilt::Unreadable].into_iter().enumerate() {
+        let socket = scratch._core.spoiling_launch_answers(how);
+        let run = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err, mut stdin) = (Vec::new(), Vec::new(), &b""[..]);
+            let mut io =
+                tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut stdin };
+            let mut connect = || Ok(through(&socket));
+            let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        // The agent an error says to look for, which is there.
+        let named = |error: &str| {
+            assert!(error.contains("The agent may be running all the same"), "{error}");
+            let id = error.split("look for ").nth(1).unwrap().split(' ').next().unwrap();
+            assert!(running().iter().any(|agent| agent == id), "{error}");
+        };
+
+        let (exit, out, err) = run("agent launch claude");
+        assert_eq!((exit, out.as_str()), (1, ""));
+        named(&err);
+        let (exit, out, _) = run("agent launch claude --json");
+        let answer: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((exit, &answer["agentMayBeRunning"]), (1, &true.into()), "{answer}");
+        named(answer["error"].as_str().unwrap());
+
+        let (exit, out, err) = run(&format!("worktree create text-{number} --agent claude"));
+        assert_eq!(exit, 1);
+        assert!(out.contains("  path: ") && !out.contains("rror"), "{out}");
+        assert!(err.contains("it is not known whether the agent started in it"), "{err}");
+        named(&err);
+        let line = format!("worktree create json-{number} --agent claude --json");
+        let answer: serde_json::Value = serde_json::from_str(&run(&line).1).unwrap();
+        assert_eq!(answer["code"], "agent_launch_failed");
+        assert_eq!(answer["agentMayBeRunning"], true);
+        named(answer["launchError"].as_str().unwrap());
+    }
+}
+
+/// Answers requests to archive a worktree in the app's place, one with each
+/// of `verdicts`, and says what was asked.
+fn stand_in_app(
+    scratch: &Scratch,
+    address: &str,
+    verdicts: Vec<ArchiveVerdict>,
+) -> std::thread::JoinHandle<Vec<ArchiveRequest>> {
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let address = address.to_owned();
+    std::thread::spawn(move || {
+        let mut seen: Vec<ArchiveRequest> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for verdict in verdicts {
+            let request = loop {
+                assert!(Instant::now() < deadline, "no request came");
+                let labels = client.get(&address).unwrap().labels;
+                let request = labels.get(tempest_hc::labels::ARCHIVE);
+                let request = request.and_then(|label| from_label::<ArchiveRequest>(label));
+                if let Some(request) =
+                    request.filter(|request| seen.iter().all(|old| old.id != request.id))
+                {
+                    break request;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            seen.push(request);
+            let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
+            let answer = BTreeMap::from([(tempest_hc::labels::ARCHIVE_ANSWER.to_owned(), answer)]);
+            client.label(&address, &answer).unwrap();
+        }
+        seen
+    })
+}
+
+/// An answer still on the terminal tells the app that nobody read it, so it
+/// counts nothing in it as told.
+#[test]
+fn an_answer_to_an_archive_request_stays_until_it_is_read() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let verdict = ArchiveVerdict::Unconfirmed {
+        busy_tabs: Vec::new(),
+        more_busy_tabs: 0,
+        uncommitted_changes: true,
+        changes_unknown: None,
+        submodule_commits: false,
+    };
+    let answered = || {
+        let labels = scratch.client.get(&address).unwrap().labels;
+        labels.contains_key(tempest_hc::labels::ARCHIVE_ANSWER)
+    };
+
+    // herdr-core is lost while waiting for the app.
+    let losing =
+        scratch._core.spoiling_answers(|method| (method == "terminal.get").then_some(Spoilt::Lost));
+    let app = stand_in_app(&scratch, &address, vec![verdict.clone(), verdict.clone()]);
+    let lost =
+        scratch.control_through(&losing, Some(&agent)).archive_worktree(false, false).unwrap_err();
+    assert_ne!(lost.code, "app_not_answering");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !answered() {
+        assert!(Instant::now() < deadline, "nobody read it, so it is there to stay");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The next one is read, and taken off.
+    assert!(!scratch.control(Some(&agent)).archive_worktree(false, false).unwrap().archiving);
+    app.join().unwrap();
+    assert!(!answered());
+
+    // The app answers after the last look for it: just before the look that
+    // finds what to take back.
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let (looks, there) = (Mutex::new(0), address.clone());
+    let late = scratch._core.spoiling_answers(move |method| {
+        if method == "terminal.get" {
+            let mut looks = looks.lock().unwrap();
+            *looks += 1;
+            if *looks == 2 {
+                let request = client.get(&there).unwrap().labels;
+                let request = from_label::<ArchiveRequest>(&request[tempest_hc::labels::ARCHIVE]);
+                let answer = ArchiveAnswer { id: request.unwrap().id, verdict: verdict.clone() };
+                let name = tempest_hc::labels::ARCHIVE_ANSWER.to_owned();
+                client.label(&there, &BTreeMap::from([(name, to_label(&answer))])).unwrap();
+            }
+        }
+        None
+    });
+    let mut inside = scratch.control_through(&late, Some(&agent));
+    inside.app_wait = Duration::ZERO;
+    assert_eq!(code(inside.archive_worktree(false, false).unwrap_err()), "app_not_answering");
+    assert!(answered(), "nobody read it");
+    let labels = scratch.client.get(&address).unwrap().labels;
+    assert!(!labels.contains_key(tempest_hc::labels::ARCHIVE), "the request is taken back");
+}
+
+#[test]
+fn an_agent_asks_the_app_to_archive_its_worktree() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let labels = || scratch.client.get(&address).unwrap().labels;
+    let asked_nothing = || {
+        let labels = labels();
+        !labels.contains_key(tempest_hc::labels::ARCHIVE)
+            && !labels.contains_key(tempest_hc::labels::ARCHIVE_ANSWER)
+    };
+
+    // Not from a terminal that is none of Tempest's.
+    assert_eq!(code(shell.archive_worktree(false, false).unwrap_err()), "not_in_a_tab");
+    assert!(asked_nothing());
+
+    // With the app closed nobody answers. The request is taken back, so that
+    // the app does not find it when it is opened.
+    let mut inside = scratch.control(Some(&agent));
+    inside.app_wait = Duration::from_millis(50);
+    assert_eq!(code(inside.archive_worktree(true, true).unwrap_err()), "app_not_answering");
+    assert!(asked_nothing());
+
+    inside.app_wait = Duration::from_secs(30);
+    let busy = BusyTab::new("Codex", Some("agent-2".into()), "working");
+    let app = stand_in_app(
+        &scratch,
+        &address,
+        vec![
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![busy.clone()],
+                more_busy_tabs: 2,
+                uncommitted_changes: true,
+                changes_unknown: None,
+                submodule_commits: false,
+            },
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![busy.clone()],
+                more_busy_tabs: 0,
+                uncommitted_changes: false,
+                changes_unknown: None,
+                submodule_commits: false,
+            },
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![busy.clone()],
+                more_busy_tabs: 0,
+                uncommitted_changes: true,
+                changes_unknown: Some("fatal: bad index".into()),
+                submodule_commits: false,
+            },
+            ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
+            ArchiveVerdict::Archiving,
+        ],
+    );
+    let both = inside.archive_worktree(false, false).unwrap();
+    assert!(!both.archiving && both.uncommitted_changes);
+    assert_eq!(both.busy_tabs, [busy]);
+    assert!(both.note.contains("2 more are not listed"), "{}", both.note);
+    assert!(both.note.contains("confirm_busy=true and discard_changes=true"), "{}", both.note);
+    assert!(both.note.contains("within 5 minutes"), "{}", both.note);
+    assert!(!both.note.contains("did not count"), "{}", both.note);
+    assert!(asked_nothing());
+    // Only what is still in the way is asked about, but what was confirmed
+    // has to be given again.
+    let one = inside.archive_worktree(false, true).unwrap();
+    assert!(!one.archiving && !one.uncommitted_changes);
+    assert!(!one.note.contains("not committed"), "{}", one.note);
+    assert!(one.note.contains("confirm_busy=true and discard_changes=true"), "{}", one.note);
+    // A confirmation of what it had not been told of is said not to count.
+    let early = inside.archive_worktree(true, true).unwrap();
+    assert!(!early.archiving && early.uncommitted_changes);
+    assert!(early.note.contains("confirm_busy did not count for them"), "{}", early.note);
+    assert!(early.note.contains("could not be told (fatal: bad index)"), "{}", early.note);
+    assert!(early.note.contains("discard_changes did not count"), "{}", early.note);
+
+    let refused = inside.archive_worktree(true, false).unwrap_err();
+    assert_eq!(refused.code, "cannot_archive");
+    assert_eq!(refused.message, "Nothing was archived: it is the repository's own folder.");
+
+    assert!(inside.archive_worktree(true, true).unwrap().archiving);
+    let flags: Vec<_> = app
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(|request| (request.confirm_busy, request.discard_changes))
+        .collect();
+    assert_eq!(flags, [(false, false), (false, true), (true, true), (true, false), (true, true)]);
+
+    // Its own terminal ending is an answer too: that is how archiving ends.
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let ending = address.clone();
+    let killer = std::thread::spawn(move || {
+        while !client.get(&ending).unwrap().labels.contains_key(tempest_hc::labels::ARCHIVE) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.kill(&ending).unwrap();
+    });
+    assert!(inside.archive_worktree(true, true).unwrap().archiving);
+    killer.join().unwrap();
+
+    // One that gives up leaves alone what another call has asked since.
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let mut inside = scratch.control(Some(&agent));
+    inside.app_wait = Duration::from_millis(500);
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let theirs = to_label(&ArchiveRequest::new(true, true, 1));
+    let (theirs_too, there) = (theirs.clone(), address.clone());
+    let other = std::thread::spawn(move || {
+        while !client.get(&there).unwrap().labels.contains_key(tempest_hc::labels::ARCHIVE) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let label = BTreeMap::from([(tempest_hc::labels::ARCHIVE.to_owned(), theirs_too)]);
+        client.label(&there, &label).unwrap();
+    });
+    assert_eq!(code(inside.archive_worktree(false, false).unwrap_err()), "app_not_answering");
+    other.join().unwrap();
+    let left = scratch.client.get(&address).unwrap().labels;
+    assert_eq!(left.get(tempest_hc::labels::ARCHIVE), Some(&theirs));
+
+    // Folders on a host are not worktrees of this Mac's.
+    let caller = Caller {
+        worktree_path: Some("ssh://box/home/me/app".into()),
+        hc_terminal: Some(address),
+        ..Default::default()
+    };
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let mut far = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
+    assert_eq!(code(far.archive_worktree(true, true).unwrap_err()), "unsupported_on_host");
 }

@@ -1420,6 +1420,10 @@ mod tests {
     /// A terminal view on a program that repeats what it is sent. It is
     /// returned once the program is ready: sent sooner, text would be
     /// echoed by the terminal itself, or reach the program in pieces.
+    ///
+    /// The "ready" it waits for is printed before `program` starts. One that
+    /// sets something up first has to print a word of its own, not "ready",
+    /// for the test to wait for.
     fn terminal_running<'a>(program: &str, cx: &'a mut TestAppContext) -> Running<'a> {
         cx.executor().allow_parking();
         let windows = ClosesWindows::new(cx);
@@ -1937,9 +1941,11 @@ mod tests {
     #[gpui_kit::test]
     fn send_control_c_action_emits_prompt_answered_and_sends_interrupt(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // `-isig`: otherwise the line discipline would turn Ctrl+C into an
+        // interrupt, and `cat -v` would never show it.
         let (terminal, view, cx, _windows) =
-            terminal_running("stty -isig; printf 'ready\\n'; cat -v", cx);
-        wait_for(&terminal, cx, "ready");
+            terminal_running("stty -isig; printf 'isig-off\\n'; cat -v", cx);
+        wait_for(&terminal, cx, "isig-off");
         let answered = Rc::new(StdCell::new(false));
         let flag = answered.clone();
         cx.update(|_, cx| {

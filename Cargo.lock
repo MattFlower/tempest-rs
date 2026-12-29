@@ -7879,6 +7879,7 @@ dependencies = [
  "tree-sitter-typescript",
  "unicode-segmentation",
  "unicode-width",
+ "ureq",
  "uuid",
 ]
 

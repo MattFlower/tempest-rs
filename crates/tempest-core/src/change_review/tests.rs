@@ -956,6 +956,7 @@ fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff(
         reviewers: Vec::new(),
         focused: None,
         checker: None,
+        stages: None,
         request: None,
         invoked_by: None,
         reviewed_tree: None,
@@ -2102,6 +2103,7 @@ mod second_opinion_tests {
             reviewers: Vec::new(),
             focused: None,
             checker: None,
+            stages: None,
             request: None,
             invoked_by: None,
             reviewed_tree: None,
@@ -2621,6 +2623,7 @@ mod second_opinion_tests {
             reviewers: Vec::new(),
             focused: None,
             checker: Some("Claude".to_owned()),
+            stages: None,
             request: None,
             invoked_by: None,
             reviewed_tree: tree,
@@ -4239,4 +4242,433 @@ fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
     assert!(!pre_snap.files.contains_key("filtered.cfg"));
     assert!(!pre_snap.files.contains_key("link_to_ok.rs"));
     assert!(!pre_snap.files.contains_key("deleted_in_reviewed_tree.rs"));
+}
+
+#[test]
+fn local_omlx_hybrid_routes_check_and_harm_sequentially_and_keeps_paid_stages_intact() {
+    use crate::config::{ChangeReviewBackend, ChangeReviewLocalOmlxConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex};
+
+    let repo = repository();
+    let mut agents = Agents::new();
+
+    // 10 findings (> CHECK_BATCH = 8) so Stage::Check spans 2 batches and proves
+    // sequential execution (concurrency = 1).
+    let claude_findings: Vec<Value> = (0..10)
+        .map(|i| finding(&format!("Defect {i}"), 20, "wrong_result", "normal_use"))
+        .collect();
+    let codex_findings = vec![finding("Defect 0", 20, "wrong_result", "normal_use")];
+
+    agents.install(
+        "claude",
+        &json!({ "summary": "Claude reviewed.", "findings": claude_findings }),
+        &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }),
+        0,
+    );
+    agents.install(
+        "codex",
+        &json!({ "summary": "Codex reviewed.", "findings": codex_findings }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    // Paid check/harm replies intentionally distinct so we can prove whether paid or local ran.
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": (1..=10).map(|i| json!({
+                "key": format!("F{i}"), "holds": "yes", "cause": "change", "intent": "none",
+                "quote": "", "source": "", "hand_off": "fix", "why": "PAID_CHECK_SENTINEL"
+            })).collect::<Vec<_>>()
+        }),
+    );
+    agents.readings(
+        "claude",
+        &json!({
+            "findings": (1..=10).map(|i| json!({
+                "key": format!("F{i}"), "reading": "one", "quote": "", "source": "",
+                "other_reading": "", "why": "PAID_READING_SENTINEL"
+            })).collect::<Vec<_>>()
+        }),
+    );
+    agents.harms(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F2", "harm": "limited", "reach": "unusual",
+                "because": "PAID_HARM_SENTINEL"
+            }]
+        }),
+    );
+    agents.focused("codex", &json!({ "filters": [], "outputs": [], "findings": [] }));
+
+    // Fake local oMLX server that serves /v1/models/status and /v1/chat/completions,
+    // tracks concurrent requests, exercises a Stage::Check tool turn + post-tool user
+    // synthesis turn, and serves Stage::Harm directly with reasoning_effort="off".
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let request_log: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let in_flight_bg = in_flight.clone();
+    let max_in_flight_bg = max_in_flight.clone();
+    let log_bg = request_log.clone();
+    let stop_bg = stop.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_bg.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let current = in_flight_bg.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            max_in_flight_bg.fetch_max(current, AtomicOrdering::SeqCst);
+
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("").to_owned();
+            let req_body = header_end
+                .and_then(|end| serde_json::from_slice::<Value>(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+            log_bg.lock().unwrap().push((first_line.clone(), req_body.clone()));
+
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({
+                    "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }]
+                })
+                .to_string()
+            } else if req_body.get("tools").is_some() {
+                // Stage::Check tool turn: request one tool call on turn 1, then stop on turn 2.
+                let msgs = req_body["messages"].as_array().unwrap();
+                if msgs.len() == 1 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_read_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"base/src/lib.rs\",\"start_line\":19,\"end_line\":21}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Finished inspecting base and head."
+                            }
+                        }]
+                    })
+                    .to_string()
+                }
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                let keys =
+                    req_body["response_format"]["json_schema"]["schema"]["properties"]["findings"]
+                        ["items"]["properties"]["key"]["enum"]
+                        .as_array()
+                        .unwrap();
+                let entries: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        let key = k.as_str().unwrap();
+                        let cause = if key == "F2" { "new_path" } else { "change" };
+                        let hand_off = if key == "F2" { "ask" } else { "fix" };
+                        json!({
+                            "key": key,
+                            "holds": "yes",
+                            "cause": cause,
+                            "intent": "none",
+                            "quote": "",
+                            "source": "",
+                            "hand_off": hand_off,
+                            "why": "LOCAL_OMLX_CHECK_SENTINEL"
+                        })
+                    })
+                    .collect();
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({ "findings": entries }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                // Stage::Harm direct call.
+                let keys =
+                    req_body["response_format"]["json_schema"]["schema"]["properties"]["findings"]
+                        ["items"]["properties"]["key"]["enum"]
+                        .as_array()
+                        .unwrap();
+                let entries: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        json!({
+                            "key": k.as_str().unwrap(),
+                            "harm": "serious",
+                            "reach": "ordinary",
+                            "because": "LOCAL_OMLX_HARM_SENTINEL"
+                        })
+                    })
+                    .collect();
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({ "findings": entries }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            in_flight_bg.fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+    });
+
+    let endpoint = format!("http://{addr}");
+    agents.config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(endpoint.clone()),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+        api_key: None,
+    }
+    .normalized();
+
+    let report = agents
+        .review(repo.path(), &ReviewRequest { request: Some("Keep line 20"), ..Default::default() })
+        .unwrap();
+
+    // Paid Discovery, Focused pass, Stage::Pair, and Stage::Reading all ran on paid agents.
+    assert!(!agents.read("claude.prompt").is_empty(), "Discovery Claude must run");
+    assert!(!agents.read("codex.prompt").is_empty(), "Discovery Codex must run");
+    assert!(!agents.read("codex.focused-prompt").is_empty(), "Focused pass must run on Codex");
+    assert!(!agents.read("claude.pairing-prompt").is_empty(), "Stage::Pair must stay paid");
+    assert!(!agents.read("claude.reading-prompt").is_empty(), "Stage::Reading must stay paid");
+    // Stage::Check did NOT hit paid Claude!
+    assert!(agents.read("claude.check-prompt").is_empty(), "Stage::Check must run on local oMLX");
+
+    // Local oMLX executed Stage::Check (2 batches sequentially) and Stage::Harm.
+    assert_eq!(max_in_flight.load(AtomicOrdering::SeqCst), 1, "local stages must run sequentially");
+    assert_eq!(report.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+    let stages = report.stages.as_ref().expect("stages provenance must be recorded");
+    let check_stage = stages.check.as_ref().expect("check stage provenance");
+    assert_eq!(check_stage.backend, "local_omlx");
+    assert_eq!(check_stage.provider, "oMLX");
+    assert_eq!(check_stage.model.as_deref(), Some("Qwen4-35B-A3B-8bit"));
+    assert_eq!(check_stage.effort.as_deref(), Some("low"));
+    assert_eq!(check_stage.endpoint.as_deref(), Some(endpoint.as_str()));
+    assert_eq!(check_stage.fallback_reason, None);
+
+    let harm_stage = stages.harm.as_ref().expect("harm stage provenance");
+    assert_eq!(harm_stage.backend, "local_omlx");
+    assert_eq!(harm_stage.provider, "oMLX");
+    assert_eq!(harm_stage.model.as_deref(), Some("Qwen4-35B-A3B-8bit"));
+    assert_eq!(harm_stage.effort.as_deref(), Some("off"));
+
+    // Findings carry local check and local harm answers (not paid sentinels).
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| { f.check.as_ref().is_some_and(|c| c.why == "LOCAL_OMLX_CHECK_SENTINEL") })
+    );
+    let ask_finding = report.in_tier(Tier::Ask).next().expect("F2 new_path goes to Ask");
+    assert_eq!(ask_finding.check.as_ref().unwrap().harm, Harm::Serious);
+    assert_eq!(ask_finding.check.as_ref().unwrap().harm_why, "LOCAL_OMLX_HARM_SENTINEL");
+
+    // Inspect local HTTP traffic: preflight + 2 check batches (tool, stop, synth) + 1 harm call.
+    let local_calls_before_paid = {
+        let log = request_log.lock().unwrap();
+        assert!(log[0].0.starts_with("GET /v1/models/status"));
+        let harm_calls: Vec<&Value> = log
+            .iter()
+            .filter(|(_, body)| {
+                body["response_format"]["json_schema"]["name"] == "change_review_harm"
+            })
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(harm_calls.len(), 1);
+        assert_eq!(harm_calls[0]["reasoning_effort"], "off");
+        assert_eq!(harm_calls[0]["temperature"], 0.0);
+        assert!(harm_calls[0].get("tools").is_none());
+        log.len()
+    };
+
+    // Switching back to Paid restores exact paid pipeline with zero local oMLX calls.
+    agents.config.set_change_review_backend(ChangeReviewBackend::Paid);
+    let paid_report = agents
+        .review(repo.path(), &ReviewRequest { request: Some("Keep line 20"), ..Default::default() })
+        .unwrap();
+    assert_eq!(
+        request_log.lock().unwrap().len(),
+        local_calls_before_paid,
+        "switching back to Paid must make zero oMLX requests"
+    );
+    assert!(!agents.read("claude.check-prompt").is_empty(), "Paid Stage::Check must run");
+    assert_eq!(paid_report.checker.as_deref(), Some("Claude"));
+    let paid_stages = paid_report.stages.as_ref().unwrap();
+    assert_eq!(paid_stages.check.as_ref().unwrap().backend, "paid");
+    assert_eq!(paid_stages.check.as_ref().unwrap().fallback_reason, None);
+    assert!(paid_report.notes.iter().all(|n| !n.contains("oMLX")));
+
+    stop.store(true, AtomicOrdering::Relaxed);
+    let _ = server_handle.join();
+}
+
+#[test]
+fn local_omlx_preflight_unavailable_or_missing_model_falls_back_cleanly_to_paid() {
+    use crate::config::{ChangeReviewBackend, ChangeReviewLocalOmlxConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let repo = repository();
+    let mut agents = Agents::new();
+    agents.install(
+        "claude",
+        &json!({ "summary": "Claude reviewed.", "findings": [finding("Bug A", 20, "wrong_result", "normal_use")] }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none",
+                "quote": "", "source": "", "hand_off": "ask", "why": "Checked by paid fallback."
+            }]
+        }),
+    );
+    agents.harms(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F1", "harm": "serious", "reach": "ordinary",
+                "because": "Paid fallback harm."
+            }]
+        }),
+    );
+
+    // Case 1: Port closed (oMLX unreachable).
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    agents.config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(format!("http://127.0.0.1:{closed_port}")),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+        api_key: None,
+    }
+    .normalized();
+
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    // Findings were NOT dropped: paid fallback checked and ordered them.
+    assert_eq!(report.in_tier(Tier::Ask).count(), 1);
+    assert_eq!(report.checker.as_deref(), Some("Claude"));
+    assert!(
+        report.notes.iter().any(|n| n.contains("Local oMLX") && n.contains("fell back to paid")),
+        "expected visible fallback note: {:?}",
+        report.notes
+    );
+    let stages = report.stages.as_ref().unwrap();
+    assert_eq!(stages.check.as_ref().unwrap().backend, "paid");
+    assert!(stages.check.as_ref().unwrap().fallback_reason.is_some());
+    assert_eq!(stages.harm.as_ref().unwrap().backend, "paid");
+    assert!(stages.harm.as_ref().unwrap().fallback_reason.is_some());
+
+    // Case 2: Server reachable, but configured model is missing from /v1/models/status.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"models":[{"id":"other-model","status":"loaded"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(format!("http://{addr}")),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+        api_key: None,
+    }
+    .normalized();
+
+    let missing_model_report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    let _ = handle.join();
+    assert_eq!(missing_model_report.in_tier(Tier::Ask).count(), 1);
+    assert!(
+        missing_model_report
+            .notes
+            .iter()
+            .any(|n| n.contains("Qwen4-35B-A3B-8bit") && n.contains("fell back to paid")),
+        "expected missing-model fallback note: {:?}",
+        missing_model_report.notes
+    );
+    assert!(
+        missing_model_report
+            .stages
+            .as_ref()
+            .unwrap()
+            .check
+            .as_ref()
+            .unwrap()
+            .fallback_reason
+            .is_some()
+    );
 }

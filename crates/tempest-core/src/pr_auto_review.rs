@@ -2527,6 +2527,7 @@ pub fn run_pr_auto_review(
         skip_report_save: true,
         on_stage: Some(on_stage),
         eval_capture: None,
+        backend_override: None,
     };
     let report =
         change_review::run_review(agent_context, paths, checkout.worktree_path(), &review_req)?;
@@ -3313,6 +3314,7 @@ mod tests {
             reviewers: Vec::new(),
             focused: None,
             checker: Some("Claude".to_owned()),
+            stages: None,
             request: None,
             invoked_by: Some("pr-auto-review".to_owned()),
             reviewed_tree: None,

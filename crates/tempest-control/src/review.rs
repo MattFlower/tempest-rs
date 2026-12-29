@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tempest_core::change_review::follow_ups::{self, Action};
 use tempest_core::change_review::{self, Consequence, Harm, ReviewReport, ReviewRequest, Tier};
-use tempest_core::config::{AppConfig, ChangeReviewMode, IssueTracker, PathResolver, Paths};
+use tempest_core::config::{
+    AppConfig, ChangeReviewBackend, ChangeReviewMode, IssueTracker, PathResolver, Paths,
+};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
 use tempest_core::review_stats::ReviewSource;
 use tempest_core::secrets::{SecretError, SecretStore};
@@ -47,6 +49,8 @@ pub struct Ask {
     /// Review the whole change, even when an earlier review of it is saved
     /// and this one would otherwise look only at what was edited since.
     pub full: bool,
+    /// Optional per-run override for the Change Review backend.
+    pub backend: Option<ChangeReviewBackend>,
 }
 
 /// Run a review with the agents installed here, as the user's settings and
@@ -93,6 +97,7 @@ fn run_with(
         invoked_by: None,
         source: ask.source,
         full: ask.full,
+        backend_override: ask.backend,
         ..Default::default()
     };
     change_review::run_review(&context, paths, &ask.worktree, &request)
@@ -631,6 +636,7 @@ impl Reviews {
                 Some(Value::Bool(full)) => *full,
                 Some(_) => return Err(invalid("full must be true or false")),
             },
+            backend: None,
         };
         let outcome: Outcome = Arc::default();
         let (runner, reported) = (self.runner.clone(), outcome.clone());
@@ -1042,6 +1048,7 @@ mod tests {
                 id: None,
                 source: ReviewSource::Mcp,
                 full: true,
+                backend: None,
             };
             let report = run_with(&paths, &ask, &config, &PathResolver::default(), &keys).unwrap();
             let error = report.reviewers[0].error.as_deref().unwrap();

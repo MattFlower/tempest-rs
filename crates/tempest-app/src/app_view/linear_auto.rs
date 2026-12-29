@@ -8478,8 +8478,8 @@ mod tests {
         };
         keep_from_saying_what_it_runs(&home);
         let (_fake, repo) = connect(&view, cx);
-        // The hosts, where herdr-core's first and second answer to which there are
-        // are these, and how often it was asked.
+        // The hosts, where herdr-core's first answer to which there are is the first
+        // of these and every later one the second, and how often it was asked.
         let hosts_told = |answers: [Option<Spoilt>; 2],
                           mac: &((String, String), HostOs),
                           cx: &mut gpui_kit::VisualTestContext| {
@@ -8489,12 +8489,13 @@ mod tests {
                 let is_list = method == "machine.list";
                 is_list
                     .then(|| counted.fetch_add(1, Ordering::Relaxed))
-                    .and_then(|before| answers.get(before).copied().flatten())
+                    .and_then(|before| answers[before.min(1)])
             });
             let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
             let hosts = view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
                     core.host_folders.set_takes_work("box", true);
+                    core.host_folders.set_takes_work("far", true);
                     core.host_folders.set_takes_work("mac", true);
                     let runner: RunnerOn = Box::new(|machine| panic!("{machine} is not asked"));
                     TicketHosts::new(TicketHostsParts {
@@ -8531,6 +8532,12 @@ mod tests {
         const BOX_UNREACHABLE: Spoilt = Spoilt::Replaced(
             r#"{"machines":[{"name":"box","target":"me@box","state":"unreachable"}]}"#,
         );
+        const BOX_LISTED_TWICE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"box","target":"me@box","state":"connected"}
+            ]}"#,
+        );
         const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
         const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
         const MAC_AND_BOX_UNREAD: Spoilt = Spoilt::Replaced(
@@ -8539,12 +8546,39 @@ mod tests {
                 {"name":"box"}
             ]}"#,
         );
+        // One of the two is connected, and then the other.
+        const BOX_NOT_FAR: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"connected"},
+                {"name":"far","target":"me@far","state":"unreachable"}
+            ]}"#,
+        );
+        const FAR_NOT_BOX: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"far","target":"me@far","state":"connected"}
+            ]}"#,
+        );
+        const MAC: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"connected"}]}"#,
+        );
+        const MAC_STATELESS: Spoilt =
+            Spoilt::Replaced(r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1"}]}"#);
+        const MAC_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"mac"}]}"#);
+        // The name leads to another machine.
+        const MAC_REPLACED: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m2","state":"connected"}]}"#,
+        );
+        const MAC_UNREACHABLE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"unreachable"}]}"#,
+        );
         let not_said = "herdr-core did not say which hosts are connected";
         let none_will_do = "no connected Linux host takes new worktrees (Settings → SSH Hosts)";
         let no_system = "box did not say which operating system it runs";
+        let mac_no_system = "mac did not say which operating system it runs";
         let mac = (("me@mac".to_owned(), "m1".to_owned()), HostOs::MacOs);
-        // Asked for once to see which hosts there are, and again to see which
-        // machine the name of each leads to.
+        // Asked for to see which hosts there are, and again once one of them was
+        // asked what it runs: what is said last counts.
         for (answers, why) in [
             ([Some(Spoilt::Lost), None], not_said),
             ([None, Some(Spoilt::Lost)], not_said),
@@ -8567,18 +8601,45 @@ mod tests {
             // It is said that this one is not connected.
             ([Some(BOX_UNREACHABLE), None], none_will_do),
             ([Some(NOBODY), None], none_will_do),
-            // The second answer is read as the first is. The host is asked what it
-            // runs only if it is still said to be connected.
+            // The second answer is read as the first is. That the host did not say
+            // what it runs only matters if it is still said to be connected.
             ([None, None], no_system),
             ([None, Some(BOX_STATELESS)], not_said),
             ([None, Some(BOX_IN_A_NEW_STATE)], not_said),
             ([None, Some(BOX_UNREACHABLE)], none_will_do),
             ([None, Some(NOBODY)], none_will_do),
+            ([Some(BOX_LISTED_TWICE); 2], no_system),
+            // One that connected meanwhile is asked too.
+            (
+                [Some(BOX_NOT_FAR), Some(FAR_NOT_BOX)],
+                "far did not say which operating system it runs",
+            ),
+            // One that is known not to run Linux is not the one it waits for.
+            ([Some(MAC), Some(MAC_STATELESS)], none_will_do),
+            // Another machine of that name may be, and is asked if it is connected.
+            ([Some(MAC), Some(MAC_REPLACED)], mac_no_system),
+            ([Some(MAC), Some(MAC_UNREAD)], not_said),
         ] {
             let (hosts, asked) = hosts_told(answers, &mac, cx);
             asked.store(0, Ordering::Relaxed);
             let waits = hosts.place(&[HostOs::Linux]).err();
             assert_eq!(waits.as_deref(), Some(why), "{answers:?}");
+        }
+        // One that would do is not used, or asked for anything more, once it is not
+        // said to be connected any more.
+        let linux = (mac.0.clone(), HostOs::Linux);
+        for (then, why) in [
+            (MAC_UNREACHABLE, none_will_do),
+            (NOBODY, none_will_do),
+            (MAC_STATELESS, not_said),
+            (MAC_UNREAD, not_said),
+            (MAC_REPLACED, mac_no_system),
+            (Spoilt::Lost, not_said),
+        ] {
+            let (hosts, asked) = hosts_told([Some(MAC), Some(then)], &linux, cx);
+            asked.store(0, Ordering::Relaxed);
+            let waits = hosts.place(&[HostOs::Linux]).err();
+            assert_eq!(waits.as_deref(), Some(why), "{then:?}");
         }
 
         // Nor is a host taken for removed, and an agent that waits to be started
@@ -8600,6 +8661,76 @@ mod tests {
             let removed = "there is no SSH host called box any more".to_owned();
             assert_eq!(found.ok(), is_removed.then_some(Some(removed)), "{answer:?}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_goes_to_a_host_that_connected_while_it_was_being_placed(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tempest_control::placement::HcRunner;
+        use tempest_hc::Spoilt;
+
+        use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, _home)) = linux_host("cw", &scratch, &view, cx) else {
+            return;
+        };
+        let _vps = host.add_machine("vps");
+        let (_fake, repo) = connect(&view, cx);
+        let machines = host.client.machines().unwrap();
+        let linux = |machine: &tempest_hc::Machine| {
+            let identity = (machine.target.clone(), machine.id.clone());
+            (machine.name.clone(), (identity, HostOs::Linux))
+        };
+        let systems: std::collections::HashMap<_, _> = machines.iter().map(linux).collect();
+        let only_connected = |name: &str| {
+            let told = machines.iter().map(|machine| {
+                let state = if machine.name == name { "connected" } else { "unreachable" };
+                let (name, target, id) = (&machine.name, &machine.target, &machine.id);
+                json!({ "name": name, "target": target, "id": id, "state": state })
+            });
+            let answer = json!({ "machines": told.collect::<Vec<_>>() });
+            Spoilt::Replaced(answer.to_string().leak())
+        };
+        // `box` is connected when herdr-core is first asked, and `vps` from then on.
+        let answers = [only_connected("box"), only_connected("vps")];
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let socket = host.local_core.spoiling_answers(move |method| {
+            let is_list = method == "machine.list";
+            is_list.then(|| answers[counted.fetch_add(1, Ordering::Relaxed).min(1)])
+        });
+        let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+        let runs_on = client.clone();
+        let runner: RunnerOn = Box::new(move |machine| {
+            Box::new(HcRunner { client: runs_on.clone(), machine: machine.to_owned() })
+        });
+        let hosts = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.host_folders.set_takes_work("vps", true);
+                TicketHosts::new(TicketHostsParts {
+                    core: Some((client, runner)),
+                    manager: core.manager.clone().unwrap(),
+                    paths: core.paths.clone(),
+                    config: core.config.placement.clone().unwrap_or_default(),
+                    folders: core.host_folders.clone(),
+                    allowed: Default::default(),
+                    repo: repo.clone(),
+                    agent: AgentKind::Claude,
+                    systems,
+                    own: Vec::new(),
+                    made_clones: core.made_clones.clone(),
+                })
+            })
+        });
+        asked.store(0, Ordering::Relaxed);
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let issue = ticket("TEM-1", "me/task");
+        let made = make_on_linux(&hosts, place, &issue).unwrap_or_else(|why| panic!("{why}"));
+        assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
     }
 
     #[gpui_kit::test]

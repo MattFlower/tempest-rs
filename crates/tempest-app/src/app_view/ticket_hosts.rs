@@ -326,18 +326,6 @@ impl TicketHosts {
         Ok(client.machine_list()?.named(name)?.map(identity_of))
     }
 
-    /// The machine a host's name leads to now, if that is connected; `Err` says
-    /// why this is not known. Such a host is not to be asked anything, as it may
-    /// be out of reach (as in [`candidates_in`]).
-    fn connected(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, &'static str> {
-        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-        let Some(machine) = listed.named(name).map_err(|_| HOSTS_NOT_LISTED)? else {
-            return Ok(None);
-        };
-        let is_connected = machine.connection().ok_or(HOSTS_NOT_LISTED)?;
-        Ok(is_connected.then(|| identity_of(machine)))
-    }
-
     /// Count worktrees with a launch on record as kept, each given with whether
     /// it is the repository's. An earlier run can have ended before it listed
     /// them, and agents may be at work there.
@@ -569,27 +557,40 @@ impl TicketHosts {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
         let fit = |machine: &str| !self.unfit.borrow().contains(machine);
+        let which = |machine: &Machine| (machine.name.clone(), identity_of(machine));
+        // What each machine asked said that it runs. Its name can lead to another
+        // one by the next answer, which is then asked as well.
+        let mut said: HashMap<(String, Identity), Result<Option<HostOs>, String>> = HashMap::new();
+        // A host can take a while to say it, and others can connect or be lost
+        // meanwhile. So herdr-core is asked again after each, until there is none
+        // left to ask: what it says last counts.
+        let (last, more) = loop {
+            let mut listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
+            // It does not matter whether one that runs something else is connected.
+            listed.machines.retain(|machine| match said.get(&which(machine)) {
+                Some(Ok(os)) => os.is_some_and(|os| asked.contains(&os)),
+                _ => true,
+            });
+            let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
+            // A name listed twice is not that of a host twice.
+            let is_one = |it: &Machine| it.is_connected() && connected.contains(&it.name);
+            listed.machines.retain(is_one);
+            let mut machines = listed.machines.iter();
+            let Some(next) = machines.find(|machine| !said.contains_key(&which(machine))) else {
+                break (listed.machines, more);
+            };
+            said.insert(which(next), self.system_of(client, &next.name, &identity_of(next)));
+        };
+        let not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
         let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
         // Any of these may be the one the ticket needs.
         let mut did_not_say = Vec::new();
-        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-        let (candidates, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
-        let mut not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
-        for machine in candidates {
-            let now = match self.connected(client, &machine) {
-                Ok(Some(now)) => now,
-                Ok(None) => continue,
-                Err(why) => {
-                    not_listed = Some(why.to_owned());
-                    continue;
+        for machine in last {
+            match said.get(&which(&machine)) {
+                Some(Ok(Some(os))) => {
+                    able.insert(machine.name.clone(), (identity_of(&machine), *os));
                 }
-            };
-            match self.system_of(client, &machine, &now) {
-                Ok(Some(os)) if asked.contains(&os) => {
-                    able.insert(machine, (now, os));
-                }
-                Ok(_) => {}
-                Err(_) => did_not_say.push(machine),
+                _ => did_not_say.push(machine.name),
             }
         }
         let mut why_not = None;

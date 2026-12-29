@@ -3908,6 +3908,12 @@ impl AppCore {
             None => self.tree_from_running_terminals(path).unwrap_or_else(|| {
                 new_worktree_tree(if tempest_core::cloud_worktrees::is_cloud_path(path) {
                     Some(tempest_core::types::PaneTabKind::Claude)
+                } else if self.has_unstarted_pending_launch(path) {
+                    // A pending automatic pickup launch is still waiting to
+                    // start this ticket's agent with its prompt; open a shell
+                    // so opening the worktree does not start an unprompted
+                    // agent that would be mistaken for the ticket's.
+                    None
                 } else {
                     self.config.default_pane_kind
                 })
@@ -3935,20 +3941,22 @@ impl AppCore {
         };
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let (changes, repos, issue_links, pr_checkouts) = cx
+            let (changes, repos, on_record, issue_links, pr_checkouts) = cx
                 .background_executor()
                 .spawn(async move {
                     let (changes, repos) = {
                         let mut manager = manager.lock();
                         (manager.check_for_worktree_changes(), manager.repos())
                     };
+                    let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                     let links = IssueLinksOnDisk::read(&paths);
                     let pr_checkouts =
                         tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
-                    (changes, repos, links, pr_checkouts)
+                    (changes, repos, on_record, links, pr_checkouts)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.show_launches_on_record(on_record, cx);
                 this.apply_colocated(&repos);
                 let mut changed = !changes.is_empty();
                 let had_changes = changed;

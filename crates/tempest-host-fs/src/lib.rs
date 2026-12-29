@@ -34,7 +34,7 @@ use tempest_core::hosts::{
 };
 use tempest_core::scripts::{self, BuildFiles};
 use tempest_core::vcs::git_changes::{
-    ChangeType, GitHost, HunkActionRequest, HunkActionResult, RestorePatchSpec,
+    ChangeType, GitChanges, GitHost, HunkActionRequest, HunkActionResult, RestorePatchSpec,
     parse_status_z_bytes,
 };
 use tempest_core::vcs::git_patch::{
@@ -1408,6 +1408,18 @@ impl HostFs {
                 }))
             }
         }
+    }
+
+    /// Run a `/bin/sh` script that only reads, and give all it printed.
+    pub fn run_script(&self, script: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = self.exec_sh(script, args, None).map_err(|e| hc_error(&self.machine, e))?;
+        if out.timed_out {
+            return Err(format!("{} took too long to answer.", self.machine));
+        }
+        if !out.succeeded() || out.truncated {
+            return Err(format!("{} could not read it.", self.machine));
+        }
+        Ok(out.stdout)
     }
 
     /// Read a regular file strictly inside `remote_worktree` on the host using
@@ -3827,6 +3839,32 @@ impl RemoteGit {
     }
 }
 
+impl RemoteGit {
+    /// The branch checked out (none when `HEAD` is detached) and what the
+    /// folder has changed since the trunk: as the sidebar counts it for a
+    /// worktree here, but for what a `.gitattributes` says is generated. The
+    /// changes are none when they could not be counted.
+    pub fn branch_and_changes(&self) -> Result<(Option<String>, Option<vcs::DiffStats>), String> {
+        let head = self
+            .run_git(&["symbolic-ref", "--short", "-q", "HEAD"])
+            .map_err(|error| error.to_string())?;
+        let branch =
+            Some(head.stdout.trim().to_owned()).filter(|b| head.code == 0 && !b.is_empty());
+        let changes = || {
+            let (base, _) = GitChanges::on_host(self).trunk_merge_base().ok()?;
+            let args =
+                ["diff", "--numstat", "-z", "--no-ext-diff", "--submodule=short", "-M", &base];
+            let (code, raw, _) = self.run_git_raw_bounded(&args, MAX_REMOTE_BYTES as u64).ok()?;
+            (code == 0).then(|| {
+                vcs::diff_filter::parse_numstat_z(&raw, |path| {
+                    !vcs::diff_filter::is_excluded_from_diff_stats(path)
+                })
+            })
+        };
+        Ok((branch, changes()))
+    }
+}
+
 impl GitHost for RemoteGit {
     fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
         self.run_git_inner(args, None)
@@ -4718,7 +4756,7 @@ pub mod test_support {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
-    use tempest_core::vcs::git_changes::{ChangeType, GitChanges};
+    use tempest_core::vcs::git_changes::ChangeType;
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();

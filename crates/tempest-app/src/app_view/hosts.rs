@@ -2,7 +2,7 @@
 //! on them that the user works in, and the terminals, agents, files and Git
 //! views that run there. A folder on a host is a worktree whose path is
 //! `ssh://<machine>/<path there>` (`tempest_core::hosts`); local-only features
-//! (scripts, pull requests, Find in Files, the Session panel) are refused there.
+//! (`LOCAL_ONLY`) are refused there.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -143,10 +143,9 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 13] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 13] = [
+const LOCAL_ONLY: [&str; 12] = [
     "change-review.run",
     "change-review.show-last",
-    "session-panel.toggle",
     // Checks the pull request out into a new worktree on this Mac.
     "pr.review",
     "replace-in-files",
@@ -2235,7 +2234,8 @@ impl AppView {
                 &view,
                 &path,
                 scripts_repo,
-            ));
+            ))
+            .child(self.session_panel_button("host-toolbar-session-panel", cx));
         Some(
             div()
                 .h(px(30.))

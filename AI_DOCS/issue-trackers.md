@@ -376,14 +376,28 @@ in `call_claude`, and what the token endpoint says about a sign-in it refused in
 `oauth::read_tokens`, which is told what was sent.
 
 What Tempest saved itself before answers were cleaned (a worktree's
-`LinkedIssue`, whose identifier came from one) may still hold the key. Text that
-names an issue from a saved link goes through `LinearClient::without_secret`,
-which takes out the key kept now, without refreshing it: `finish_issue` and
-`update_issue_state_to_done` do, for the workspace in the link's address too. If
-the sign-in cannot be read (a locked Keychain), or there is none any more, it
-leaves nothing but an identifier alone, such as `TEM-9`. A worktree can be named after such an
-identifier, in small letters and cut off, so `finish_issue` leaves its name out
-if a piece of the key is in it (`is_secret_in_name`), or if that cannot be told.
+`LinkedIssue`, whose identifier came from one, or a waiting launch in
+`linear-pending-launches.json`, whose `issueLabel`, `issueTitle`, `prompt`,
+`prepareWarning`, `imagesWarning` and `imagesOf` did) may still hold the key.
+Text that names an issue from a saved link or a saved launch goes through
+`LinearClient::without_secret` (or `without_secret_folded` for warnings already
+folded with `one_line`), which takes out the key kept now—as written,
+lowercase, and uppercase—without refreshing it: `finish_issue`,
+`update_issue_state_to_done`, `fetch_with_warning` (for both saved and
+connected ptrack addresses) and automatic pickup's messages and resumed prompts
+for saved launches (`PendingLinearLaunch::failed`, `shown_error`,
+`shown_prompt`, `shown_prepare_warning`, `get_images_again`,
+`list_started_launches` and `RecoveredLaunch`) do, using the record's own
+tracker and before uppercasing or `one_line`, and for the workspace in a link's
+address too. Waiting launches saved after answers are cleaned record
+`answersCleaned: true`; older launches without it leave only a bare identifier
+(`TEM-9`) for `issueLabel` and hide legacy titles and warnings even after a key
+rotation or switch to Claude. If the sign-in cannot be read (a locked
+Keychain), or there is none any more, `without_secret` leaves nothing but an
+identifier alone, such as `TEM-9`. A worktree can be named after such an
+identifier, in small letters and cut off, so `finish_issue` and
+`PendingLinearLaunch::shown_error` leave its name/path out if a piece of the
+key is in it (`is_secret_in_name`), or if that cannot be told.
 
 A secret can come back broken up: with a color code in it, over two lines, or
 with other line endings. `redact.rs` looks for it with any of that in the middle.

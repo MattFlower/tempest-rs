@@ -2191,7 +2191,114 @@ pub struct AgentContext<'a> {
     pub runner: &'a dyn CommandRunner,
 }
 
+#[cfg(test)]
+pub(crate) struct StaticSecretStore {
+    name: &'static str,
+    value: std::sync::Mutex<Option<String>>,
+    persistent: bool,
+    fail_get: bool,
+}
+
+#[cfg(test)]
+impl StaticSecretStore {
+    pub(crate) fn new(name: &'static str, value: &str) -> Self {
+        Self {
+            name,
+            value: std::sync::Mutex::new(Some(value.to_owned())),
+            persistent: true,
+            fail_get: false,
+        }
+    }
+
+    pub(crate) fn empty(name: &'static str) -> Self {
+        Self { name, value: std::sync::Mutex::new(None), persistent: true, fail_get: false }
+    }
+
+    pub(crate) fn ephemeral_noop(name: &'static str) -> Self {
+        Self { name, value: std::sync::Mutex::new(None), persistent: false, fail_get: false }
+    }
+
+    pub(crate) fn failing_get(name: &'static str, existing: &str) -> Self {
+        Self {
+            name,
+            value: std::sync::Mutex::new(Some(existing.to_owned())),
+            persistent: true,
+            fail_get: true,
+        }
+    }
+
+    pub(crate) fn stored(&self) -> Option<String> {
+        self.value.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl SecretStore for StaticSecretStore {
+    fn set(&self, name: &str, val: &str) -> Result<(), crate::secrets::SecretError> {
+        if self.persistent && name == self.name {
+            *self.value.lock().unwrap() = Some(val.to_owned());
+        }
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+        if self.fail_get && name == self.name {
+            return Err(crate::secrets::SecretError::Keychain {
+                action: "read",
+                name: name.to_owned(),
+                detail: "simulated transient keychain read error".to_owned(),
+            });
+        }
+        Ok(if name == self.name { self.value.lock().unwrap().clone() } else { None })
+    }
+
+    fn delete(&self, name: &str) -> Result<(), crate::secrets::SecretError> {
+        if self.persistent && name == self.name {
+            *self.value.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+}
+
 impl AgentContext<'_> {
+    /// Resolve `OMLX_API_KEY` from the secret store, migrating a legacy
+    /// plaintext `changeReviewLocalOmlx.apiKey` when the store is persistent
+    /// and holds no existing entry. Returns `(resolved_key, safe_to_scrub_config)`:
+    ///
+    /// - Propagates lookup errors without overwriting Keychain or selecting
+    ///   the stale legacy key (F10).
+    /// - Scrubs `config.json` when Keychain already holds a key (F2/F5), or
+    ///   when a persistent write succeeds and reads back identically (F4).
+    pub(crate) fn resolve_and_migrate_omlx_api_key(
+        &self,
+        legacy_key: Option<&str>,
+    ) -> (Option<String>, bool) {
+        let legacy =
+            legacy_key.map(str::trim).filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
+        let Some(store) = self.secrets else {
+            return (legacy.map(str::to_owned), false);
+        };
+        match store.get("OMLX_API_KEY") {
+            Err(_) => (None, false),
+            Ok(Some(existing)) => (Some(existing), legacy.is_some() && store.is_persistent()),
+            Ok(None) => {
+                let Some(key) = legacy else {
+                    return (None, false);
+                };
+                if !store.is_persistent() {
+                    return (Some(key.to_owned()), false);
+                }
+                let persisted = store.set("OMLX_API_KEY", key).is_ok()
+                    && store.get("OMLX_API_KEY").ok().flatten().as_deref() == Some(key);
+                (Some(key.to_owned()), persisted)
+            }
+        }
+    }
+
     pub(crate) fn run(
         &self,
         agent: ReviewAgentKind,

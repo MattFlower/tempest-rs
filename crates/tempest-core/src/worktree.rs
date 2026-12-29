@@ -26,7 +26,7 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
+use crate::redact::{without_secrets_in_output, without_secrets_in_path};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, SubmoduleWork, Tool, VcsError,
@@ -208,7 +208,7 @@ impl PrCheckoutStore {
 fn origin_name(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
     let names = git.output(&["remote"], Path::new(repo_path)).map_err(|error| error.to_string())?;
     if names.code != 0 {
-        return Err(format!("git remote failed: {}", without_sign_ins(names.stderr.trim())));
+        return Err(format!("git remote failed: {}", names.stderr.trim()));
     }
     let names: Vec<&str> =
         names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
@@ -232,7 +232,7 @@ pub fn read_origin_url(git: &Tool, repo_path: &str) -> Result<Option<String>, St
         .map_err(|error| error.to_string())?;
     // 1 is for one that is not set.
     if !matches!(url.code, 0 | 1) {
-        return Err(format!("git config failed: {}", without_sign_ins(url.stderr.trim())));
+        return Err(format!("git config failed: {}", url.stderr.trim()));
     }
     let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
     Ok(url.filter(|url| !url.is_empty()))
@@ -1401,9 +1401,61 @@ impl WorktreeManager {
     }
 
     pub fn save_config(&mut self, config: AppConfig) -> std::io::Result<()> {
-        config.save(&self.paths)?;
-        self.config = config;
+        let baseline = crate::config::ChangeReviewBackendBaseline::from_config(&self.config);
+        self.save_config_with_baseline(config, &baseline)
+    }
+
+    /// Save `config` atomically under `config.json.lock`, preserving external
+    /// CLI changes to `changeReviewBackend`, `changeReviewLocalOmlx.endpoint`,
+    /// and `changeReviewLocalOmlx.model` independently whenever each field
+    /// matches `baseline` (the caller's last-synced UI snapshot) (F11/F17/F18).
+    pub fn save_config_with_baseline(
+        &mut self,
+        mut config: AppConfig,
+        baseline: &crate::config::ChangeReviewBackendBaseline,
+    ) -> std::io::Result<()> {
+        let (merged, ()) = AppConfig::update_locked(&self.paths, |disk| {
+            if config.change_review_backend == baseline.backend {
+                config.change_review_backend = disk.change_review_backend;
+            }
+            let cur_ep = config.change_review_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+            let base_ep = baseline.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+            let cur_model = config.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+            let base_model = baseline.local_omlx.as_ref().and_then(|c| c.model.clone());
+
+            let mut merged_local = config.change_review_local_omlx.clone().unwrap_or_default();
+            if cur_ep == base_ep
+                && config.change_review_local_omlx_endpoint_invalid == baseline.endpoint_invalid
+                && config.change_review_local_omlx_raw_invalid_endpoint
+                    == baseline.raw_invalid_endpoint
+            {
+                merged_local.endpoint =
+                    disk.change_review_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                config.change_review_local_omlx_endpoint_invalid =
+                    disk.change_review_local_omlx_endpoint_invalid;
+                config.change_review_local_omlx_raw_invalid_endpoint =
+                    disk.change_review_local_omlx_raw_invalid_endpoint.clone();
+            }
+            if cur_model == base_model {
+                merged_local.model =
+                    disk.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+            }
+            config.change_review_local_omlx = merged_local.normalized();
+            *disk = config.clone();
+            Ok::<_, std::io::Error>((true, ()))
+        })?;
+        self.config = merged;
         Ok(())
+    }
+
+    /// Read the current Change Review backend settings from `config.json`
+    /// without mutating `self.config`, so an in-flight unrelated save carrying
+    /// an older UI snapshot cannot mistake the refresh for a user edit back to
+    /// the old backend (F3).
+    pub fn read_change_review_backend_from_disk(
+        &self,
+    ) -> crate::config::ChangeReviewBackendBaseline {
+        crate::config::ChangeReviewBackendBaseline::from_config(&AppConfig::load(&self.paths))
     }
 
     // --- Repositories ---
@@ -5179,6 +5231,46 @@ mod tests {
             manager.refresh_worktrees(&repo.id);
             assert_eq!(manager.repos().last().unwrap().can_have_host_worktrees(), !colocated);
         }
+    }
+
+    #[test]
+    fn archive_and_create_worktree_errors_hide_git_sign_ins() {
+        let fixture = Fixture::new();
+        let repo_dir = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_dir.to_str().unwrap()).unwrap();
+        let wt = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+
+        // An archive script sets `core.bare` to an address with a sign-in;
+        // the next Git command fails naming that value, and the error shown
+        // to the user must hide the sign-in.
+        manager
+            .save_repo_settings(
+                &repo.path,
+                &RepoSettings {
+                    archive_script: "git config core.bare 'https://build:s3cret@forge.test/repo'"
+                        .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let archive_err =
+            manager.archive_worktree_checked(&wt.worktree.id, None, false, None).unwrap_err();
+        assert!(
+            !archive_err.0.contains("s3cret"),
+            "archive error leaked password: {}",
+            archive_err.0
+        );
+        assert!(archive_err.0.contains("https://…@forge.test/repo"), "{}", archive_err.0);
+
+        // `create_worktree_at` (used by fan-out) also hides the sign-in when
+        // `git worktree add` fails with the broken config value.
+        let base_commit = "1111111111111111111111111111111111111111";
+        let create_err = manager
+            .create_worktree_at(&repo.id, "contestant-1", "contestant-1", base_commit)
+            .unwrap_err();
+        assert!(!create_err.0.contains("s3cret"), "create_worktree_at leaked: {}", create_err.0);
+        assert!(create_err.0.contains("https://…@forge.test/repo"), "{}", create_err.0);
     }
 
     #[cfg(unix)]

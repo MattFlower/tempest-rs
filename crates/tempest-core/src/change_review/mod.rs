@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::config::{AppConfig, ChangeReviewBackend, Paths, home_dir, write_atomic_private_under};
+use crate::config::{ChangeReviewBackend, Paths, home_dir, write_atomic_private_under};
 use crate::pr::understanding::{
     AgentContext, AgentInvocation, CommandRunner, ReviewAgentKind, extract_json_object,
     lenient_enum, lenient_usize, loose_key, strip_nulls,
@@ -432,11 +432,16 @@ pub struct Check {
     pub harm_why: String,
 }
 
-/// Build a loopback oMLX client from Tempest config, refusing to silently fall
-/// back to default port 8989 when `config.json` specified an invalid endpoint.
+/// Build a loopback oMLX client from Tempest config and Keychain/env/oMLX
+/// config, refusing to silently fall back to default port 8989 when
+/// `config.json` specified an invalid endpoint. Migrates any legacy plaintext
+/// `changeReviewLocalOmlx.apiKey` into Keychain and scrubs `config.json` (F9),
+/// and uses a shared per-user lock directory across Tempest profiles (F14).
 fn local_omlx_client_from_config(
-    config: &AppConfig,
+    context: &AgentContext<'_>,
+    paths: &Paths,
 ) -> Result<local_omlx::LocalOmlxClient, String> {
+    let config = context.config;
     if config.change_review_local_omlx_endpoint_invalid() {
         return Err(
             "configured local oMLX endpoint is invalid (must be a loopback http:// URL with no path or credentials); refusing to contact default port 8989"
@@ -445,13 +450,38 @@ fn local_omlx_client_from_config(
     }
     let endpoint = config.change_review_local_omlx_endpoint();
     let model = config.change_review_local_omlx_model();
-    let configured_key = config.change_review_local_omlx.as_ref().and_then(|c| c.api_key.clone());
+    let (keychain_key, safe_to_scrub) = context.resolve_and_migrate_omlx_api_key(
+        config.legacy_change_review_local_omlx_api_key.as_deref(),
+    );
+    if safe_to_scrub && paths.config_file().is_file() {
+        let _ = crate::config::AppConfig::update_locked(paths, |fresh| {
+            // Only rewrite config.json if the freshly loaded file under the
+            // lock still contains a legacy apiKey (never overwrite a damaged
+            // or already-scrubbed file with defaults, F6).
+            Ok::<_, std::io::Error>((fresh.legacy_change_review_local_omlx_api_key.is_some(), ()))
+        });
+    }
     let api_key = local_omlx::resolve_api_key(
-        configured_key.as_deref(),
+        keychain_key.as_deref(),
         std::env::var("OMLX_API_KEY").ok().as_deref(),
         &home_dir(),
     );
-    local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)
+    let shared_lock_dir = home_dir().join(".cache/tempest/omlx-locks");
+    Ok(local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)?.with_lock_dir(shared_lock_dir))
+}
+
+fn standing_from_local_answer(ans: local_omlx::LocalStandingAnswer) -> rereview::StandingAnswer {
+    rereview::StandingAnswer {
+        key: ans.key,
+        standing: match ans.standing.as_str() {
+            "resolved" => Standing::Resolved,
+            "still_present" => Standing::StillPresent,
+            _ => Standing::CannotTell,
+        },
+        quote: ans.quote,
+        source: normalize_local_source_citation(&ans.source),
+        why: ans.why,
+    }
 }
 
 /// Strip `base/`, `head/`, or `reviewed/` prefixes that local snapshot tools
@@ -1024,6 +1054,8 @@ pub struct StageExecution {
 #[serde(rename_all = "camelCase", default)]
 pub struct StageProvenance {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub standing: Option<StageExecution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<StageExecution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harm: Option<StageExecution>,
@@ -1396,6 +1428,12 @@ fn run_review_inner(
     // How the earlier findings stand is asked of the checker while the
     // reviewers run: neither needs the other's answer.
     let mut checker_agent = choose_checker(context, &agents);
+    let effective_backend =
+        request.backend_override.unwrap_or_else(|| context.config.change_review_backend());
+    let mut notes = Vec::new();
+    let mut local_client: Option<local_omlx::LocalOmlxClient> = None;
+    let mut local_preflight_done = false;
+    let mut local_fallback_reason: Option<String> = None;
     let standing_prompts: Vec<String> = match (fix, &owed) {
         (Some(fix), Some(owed)) => owed
             .asked
@@ -1406,6 +1444,63 @@ fn run_review_inner(
             .collect(),
         _ => Vec::new(),
     };
+    if !standing_prompts.is_empty() && effective_backend == ChangeReviewBackend::LocalOmlx {
+        local_preflight_done = true;
+        match local_omlx_client_from_config(context, paths)
+            .and_then(|client| client.preflight().map(|()| client))
+        {
+            Ok(client) => local_client = Some(client),
+            Err(reason) => {
+                notes.push(format!(
+                    "Local oMLX ({} at {}) was unavailable ({reason}); fell back to paid frontier models for standing checks, Stage::Check, and Stage::Harm.",
+                    context.config.change_review_local_omlx_model(),
+                    context.config.change_review_local_omlx_endpoint(),
+                ));
+                local_fallback_reason = Some(reason);
+            }
+        }
+    }
+    let local_standing_setup = if !standing_prompts.is_empty()
+        && let (Some(client), Some(fix_scope), Some(owed_ref)) =
+            (local_client.as_ref(), fix, owed.as_ref())
+    {
+        let tools_res = local_omlx::LocalSnapshotTools::new(
+            &scope.worktree,
+            &scope.base,
+            fix_scope.since.as_deref(),
+            &git,
+        );
+        let jobs: Vec<(Vec<String>, String)> = owed_ref
+            .asked
+            .chunks(CHECK_BATCH)
+            .map(|batch| {
+                let refs: Vec<&Finding> = batch.iter().collect();
+                let expected_keys: Vec<String> = refs.iter().map(|f| f.id.clone()).collect();
+                let context_bundle = match &tools_res {
+                    Ok(tools_exec) => prompt::local_check_context_bundle(
+                        &scope,
+                        Some(fix_scope),
+                        &git,
+                        |rel| tools_exec.is_clean_filtered(rel),
+                        |rel, start, end| {
+                            tools_exec
+                                .read_file(local_omlx::SnapshotSide::Head, rel, start, Some(end))
+                                .ok()
+                        },
+                        &refs,
+                    ),
+                    Err(_) => String::new(),
+                };
+                let initial_prompt =
+                    prompt::local_standing_prompt(&scope, fix_scope, &refs, &context_bundle);
+                (expected_keys, initial_prompt)
+            })
+            .collect();
+        Some((client.clone(), tools_res, jobs))
+    } else {
+        None
+    };
+    let standing_ran_local = local_standing_setup.is_some();
     let focused_task_index = focused_prompt.as_ref().map(|_| names.len());
     update_tracker(&|p| {
         p.worktree = worktree.to_string_lossy().into_owned();
@@ -1456,16 +1551,45 @@ fn run_review_inner(
     let (replies, focused, mut standings): (Vec<(Result<RawReview, String>, u64)>, _, _) =
         std::thread::scope(|threads| {
             let standing_prompts = &standing_prompts;
+            let local_standing_setup = &local_standing_setup;
+            let cancel_flag = request.cancel;
             let standings = threads.spawn(move || {
-                ask_checker(
-                    context,
-                    checker_agent,
-                    settings::Stage::Check,
-                    worktree,
-                    standing_prompts,
-                    rereview::parse_standings,
-                    &|| {},
-                )
+                if let Some((client, tools_res, jobs)) = local_standing_setup {
+                    // Sequential execution (concurrency = 1) on local oMLX while
+                    // paid cloud Discovery reviewers run in parallel.
+                    let mut out = Vec::with_capacity(jobs.len());
+                    for (expected_keys, initial_prompt) in jobs {
+                        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            out.push(Err(CANCELLED_ERROR.to_owned()));
+                            continue;
+                        }
+                        let res = match tools_res {
+                            Ok(tools_exec) => client
+                                .run_standing_batch(
+                                    tools_exec,
+                                    initial_prompt,
+                                    expected_keys,
+                                    cancel_flag,
+                                )
+                                .map(|items| {
+                                    items.into_iter().map(standing_from_local_answer).collect()
+                                }),
+                            Err(err) => Err(err.clone()),
+                        };
+                        out.push(res);
+                    }
+                    out
+                } else {
+                    ask_checker(
+                        context,
+                        checker_agent,
+                        settings::Stage::Check,
+                        worktree,
+                        standing_prompts,
+                        rereview::parse_standings,
+                        &|| {},
+                    )
+                }
             });
             let focused = focused_prompt.as_deref().map(|prompt| {
                 threads.spawn(move || {
@@ -1552,7 +1676,6 @@ fn run_review_inner(
         });
     }
 
-    let mut notes = Vec::new();
     // An agent that could not finish its own review (one that is installed but
     // not signed in, as on an SSH host) is not relied on for the rest of it:
     // everything found would be reported unchecked.
@@ -1569,14 +1692,15 @@ fn run_review_inner(
         if !finished(asked_first) {
             asked_first = other;
         }
-        let no_standing = !standings.is_empty() && standings.iter().all(Result::is_err);
+        let no_paid_standing =
+            !standing_ran_local && !standings.is_empty() && standings.iter().all(Result::is_err);
         // One that was not asked to review is known to be out of reach only
         // when it answers nothing.
         let reviewed = agents.contains(&checker_agent);
-        if if reviewed { !finished(checker_agent) } else { no_standing } {
+        if if reviewed { !finished(checker_agent) } else { no_paid_standing } {
             other_checker_because = Some(checked_instead(other, checker_agent, reviewed));
             checker_agent = other;
-            if no_standing {
+            if no_paid_standing {
                 standings_by = other;
                 standings = ask_checker(
                     context,
@@ -1589,6 +1713,175 @@ fn run_review_inner(
                 );
                 check_cancelled()?;
             }
+        }
+    }
+    let mut stage_standing_exec: Option<StageExecution> = None;
+    let mut standings_checker_label: Option<String> = None;
+    if !standing_prompts.is_empty() {
+        if standing_ran_local {
+            let local_model = local_client
+                .as_ref()
+                .map(|c| c.model().to_owned())
+                .unwrap_or_else(|| context.config.change_review_local_omlx_model());
+            let local_endpoint = local_client
+                .as_ref()
+                .map(|c| c.endpoint().to_owned())
+                .unwrap_or_else(|| context.config.change_review_local_omlx_endpoint());
+            let failed_indices: Vec<usize> = standings
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| r.is_err().then_some(idx))
+                .collect();
+            if failed_indices.len() == standings.len() {
+                check_cancelled()?;
+                let first_err = standings
+                    .iter()
+                    .find_map(|r| r.as_ref().err())
+                    .cloned()
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                notes.push(format!(
+                    "Local oMLX ({local_model} at {local_endpoint}) failed during re-review standing checks ({first_err}); fell back to paid frontier models for standing checks, Stage::Check, and Stage::Harm.",
+                ));
+                local_fallback_reason = Some(first_err.clone());
+                local_client = None;
+                standings_by = checker_agent;
+                standings = ask_checker(
+                    context,
+                    checker_agent,
+                    settings::Stage::Check,
+                    worktree,
+                    &standing_prompts,
+                    rereview::parse_standings,
+                    &|| {},
+                );
+                if let Some(other) = stand_in
+                    && !agents.contains(&checker_agent)
+                    && standings.iter().all(Result::is_err)
+                {
+                    check_cancelled()?;
+                    other_checker_because = Some(checked_instead(other, checker_agent, false));
+                    checker_agent = other;
+                    standings_by = other;
+                    standings = ask_checker(
+                        context,
+                        checker_agent,
+                        settings::Stage::Check,
+                        worktree,
+                        &standing_prompts,
+                        rereview::parse_standings,
+                        &|| {},
+                    );
+                }
+                check_cancelled()?;
+                let run_settings = settings::for_agent(standings_by, settings::Stage::Check);
+                stage_standing_exec = Some(StageExecution {
+                    backend: "paid".to_owned(),
+                    provider: standings_by.display_name().to_owned(),
+                    model: run_settings.model,
+                    effort: run_settings.effort,
+                    endpoint: None,
+                    fallback_reason: Some(first_err),
+                });
+                standings_checker_label = Some(standings_by.display_name().to_owned());
+            } else if !failed_indices.is_empty() {
+                check_cancelled()?;
+                let first_err = failed_indices
+                    .iter()
+                    .find_map(|&idx| standings[idx].as_ref().err())
+                    .cloned()
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                let retry_prompts: Vec<String> =
+                    failed_indices.iter().map(|&idx| standing_prompts[idx].clone()).collect();
+                let mut retried = ask_checker(
+                    context,
+                    checker_agent,
+                    settings::Stage::Check,
+                    worktree,
+                    &retry_prompts,
+                    rereview::parse_standings,
+                    &|| {},
+                );
+                if let Some(other) = stand_in
+                    && !agents.contains(&checker_agent)
+                    && retried.iter().all(Result::is_err)
+                {
+                    check_cancelled()?;
+                    other_checker_because = Some(checked_instead(other, checker_agent, false));
+                    checker_agent = other;
+                    retried = ask_checker(
+                        context,
+                        checker_agent,
+                        settings::Stage::Check,
+                        worktree,
+                        &retry_prompts,
+                        rereview::parse_standings,
+                        &|| {},
+                    );
+                }
+                check_cancelled()?;
+                let paid_answered = failed_indices.iter().zip(&retried).any(|(&idx, res)| {
+                    let Some(batch_findings) =
+                        owed.as_ref().and_then(|o| o.asked.chunks(CHECK_BATCH).nth(idx))
+                    else {
+                        return false;
+                    };
+                    res.as_ref().is_ok_and(|items| {
+                        items.iter().any(|ans| {
+                            batch_findings
+                                .iter()
+                                .any(|f| ans.key.trim().eq_ignore_ascii_case(&f.id))
+                        })
+                    })
+                });
+                for (&idx, res) in failed_indices.iter().zip(retried) {
+                    standings[idx] = res;
+                }
+                notes.push(format!(
+                    "Local oMLX ({local_model} at {local_endpoint}) failed on {} of {} standing check batch(es) ({first_err}); retried those batch(es) on paid frontier model ({}).",
+                    failed_indices.len(),
+                    standings.len(),
+                    checker_agent.display_name(),
+                ));
+                stage_standing_exec = Some(StageExecution {
+                    backend: "local_omlx".to_owned(),
+                    provider: "oMLX".to_owned(),
+                    model: Some(local_model.clone()),
+                    effort: Some(local_omlx::CHECK_REASONING_EFFORT.to_owned()),
+                    endpoint: Some(local_endpoint),
+                    fallback_reason: Some(format!(
+                        "{} of {} batches retried on paid ({}): {first_err}",
+                        failed_indices.len(),
+                        standings.len(),
+                        checker_agent.display_name()
+                    )),
+                });
+                standings_checker_label = Some(if paid_answered {
+                    format!("oMLX ({local_model}) + {}", checker_agent.display_name())
+                } else {
+                    format!("oMLX ({local_model})")
+                });
+            } else {
+                stage_standing_exec = Some(StageExecution {
+                    backend: "local_omlx".to_owned(),
+                    provider: "oMLX".to_owned(),
+                    model: Some(local_model.clone()),
+                    effort: Some(local_omlx::CHECK_REASONING_EFFORT.to_owned()),
+                    endpoint: Some(local_endpoint),
+                    fallback_reason: None,
+                });
+                standings_checker_label = Some(format!("oMLX ({local_model})"));
+            }
+        } else {
+            let run_settings = settings::for_agent(standings_by, settings::Stage::Check);
+            stage_standing_exec = Some(StageExecution {
+                backend: "paid".to_owned(),
+                provider: standings_by.display_name().to_owned(),
+                model: run_settings.model,
+                effort: run_settings.effort,
+                endpoint: None,
+                fallback_reason: local_fallback_reason.clone(),
+            });
+            standings_checker_label = Some(standings_by.display_name().to_owned());
         }
     }
     if request_truncated {
@@ -1778,8 +2071,6 @@ fn run_review_inner(
     let mut harm_inputs: Vec<(String, usize)> = Vec::new();
     let mut harm_answered_keys: HashSet<String> = HashSet::new();
     let mut harm_failed_batches: Vec<usize> = Vec::new();
-    let effective_backend =
-        request.backend_override.unwrap_or_else(|| context.config.change_review_backend());
     if !asked_about.is_empty() {
         check_cancelled()?;
         let mut agent = checker_agent;
@@ -1793,13 +2084,12 @@ fn run_review_inner(
         let batches: Vec<&[&Finding]> =
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
 
-        // Preflight local oMLX when enabled; if unreachable or the configured
-        // model cannot be served, fall back cleanly to paid frontier models
-        // with an explicit note in `review.notes`.
-        let mut local_client: Option<local_omlx::LocalOmlxClient> = None;
-        let mut local_fallback_reason: Option<String> = None;
-        if effective_backend == ChangeReviewBackend::LocalOmlx {
-            match local_omlx_client_from_config(context.config)
+        // Preflight local oMLX when enabled (unless already preflighted for
+        // standing checks); if unreachable or the configured model cannot be
+        // served, fall back cleanly to paid frontier models with an explicit
+        // note in `review.notes`.
+        if effective_backend == ChangeReviewBackend::LocalOmlx && !local_preflight_done {
+            match local_omlx_client_from_config(context, paths)
                 .and_then(|client| client.preflight().map(|()| client))
             {
                 Ok(client) => local_client = Some(client),
@@ -1846,6 +2136,8 @@ fn run_review_inner(
         };
 
         let mut used_local_check = false;
+        let mut check_partial_fallback_reason: Option<String> = None;
+        let mut check_paid_retry_batches: HashSet<usize> = HashSet::new();
         let mut answers: Vec<Result<HashMap<String, Check>, String>> = Vec::new();
         if let Some(client) = local_client.as_ref() {
             // Sequential execution (concurrency = 1) to avoid unified-memory
@@ -1868,6 +2160,7 @@ fn run_review_inner(
                             &scope,
                             fix,
                             &git,
+                            |rel| tools_exec.is_clean_filtered(rel),
                             |rel, start, end| {
                                 tools_exec
                                     .read_file(
@@ -1893,6 +2186,7 @@ fn run_review_inner(
                                 &initial_prompt,
                                 &expected_keys,
                                 fix.is_some(),
+                                request.cancel,
                             )
                             .map(|map| {
                                 map.into_iter()
@@ -1902,10 +2196,17 @@ fn run_review_inner(
                     }
                     Err(err) => Err(err.clone()),
                 };
+                check_cancelled()?;
                 bump_check();
                 local_answers.push(res);
             }
-            if local_answers.iter().all(Result::is_err) {
+            let failed_indices: Vec<usize> = local_answers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| r.is_err().then_some(idx))
+                .collect();
+            if failed_indices.len() == local_answers.len() {
+                check_cancelled()?;
                 let first_err = local_answers
                     .iter()
                     .find_map(|r| r.as_ref().err())
@@ -1921,16 +2222,97 @@ fn run_review_inner(
                 check_batches += batches.len();
                 check_batch_failures += local_answers.len();
                 update_tracker(&|p| {
+                    p.check_total = batches.len();
                     p.check_completed = 0;
                     p.detail = Some(verifying(agent.display_name()));
                 });
             } else {
+                if !failed_indices.is_empty() {
+                    check_cancelled()?;
+                    let first_err = failed_indices
+                        .iter()
+                        .find_map(|&idx| local_answers[idx].as_ref().err())
+                        .cloned()
+                        .unwrap_or_else(|| "unknown error".to_owned());
+                    let retry_prompts: Vec<String> = failed_indices
+                        .iter()
+                        .map(|&idx| {
+                            prompt::check_prompt(&scope, fix, request.request, batches[idx])
+                        })
+                        .collect();
+                    let retry_detail = |who: &str| {
+                        format!(
+                            "{who} retrying {} failed verification {}",
+                            retry_prompts.len(),
+                            if retry_prompts.len() == 1 { "batch" } else { "batches" }
+                        )
+                    };
+                    update_tracker(&|p| {
+                        p.check_total = retry_prompts.len();
+                        p.check_completed = 0;
+                        p.detail = Some(retry_detail(agent.display_name()));
+                    });
+                    check_batches += retry_prompts.len();
+                    check_batch_failures += failed_indices.len();
+                    let mut retried = ask_checker(
+                        context,
+                        agent,
+                        settings::Stage::Check,
+                        worktree,
+                        &retry_prompts,
+                        parse_checks,
+                        &bump_check,
+                    );
+                    if let Some(other) = stand_in
+                        && !agents.contains(&agent)
+                        && retried.iter().all(Result::is_err)
+                    {
+                        check_cancelled()?;
+                        other_checker_because = Some(checked_instead(other, agent, false));
+                        (agent, checker_agent) = (other, other);
+                        update_tracker(&|p| {
+                            p.check_total = retry_prompts.len();
+                            p.check_completed = 0;
+                            p.detail = Some(retry_detail(agent.display_name()));
+                        });
+                        check_batches += retry_prompts.len();
+                        check_batch_failures += retried.len();
+                        retried = ask_checker(
+                            context,
+                            agent,
+                            settings::Stage::Check,
+                            worktree,
+                            &retry_prompts,
+                            parse_checks,
+                            &bump_check,
+                        );
+                    }
+                    for (&idx, res) in failed_indices.iter().zip(retried) {
+                        check_paid_retry_batches.insert(idx);
+                        local_answers[idx] = res;
+                    }
+                    notes.push(format!(
+                        "Local oMLX ({} at {}) failed on {} of {} Stage::Check batch(es) ({first_err}); retried those batch(es) on paid frontier model ({}).",
+                        client.model(),
+                        client.endpoint(),
+                        failed_indices.len(),
+                        local_answers.len(),
+                        agent.display_name(),
+                    ));
+                    check_partial_fallback_reason = Some(format!(
+                        "{} of {} batches retried on paid ({}): {first_err}",
+                        failed_indices.len(),
+                        local_answers.len(),
+                        agent.display_name(),
+                    ));
+                }
                 used_local_check = true;
                 answers = local_answers;
             }
         }
 
         if !used_local_check {
+            check_cancelled()?;
             let prompts = paid_prompts();
             let ask = |agent| {
                 let stage = settings::Stage::Check;
@@ -1968,7 +2350,7 @@ fn run_review_inner(
                     model: Some(client.model().to_owned()),
                     effort: Some(local_omlx::CHECK_REASONING_EFFORT.to_owned()),
                     endpoint: Some(client.endpoint().to_owned()),
-                    fallback_reason: None,
+                    fallback_reason: check_partial_fallback_reason,
                 });
             }
         } else {
@@ -1990,13 +2372,23 @@ fn run_review_inner(
                     .to_owned(),
             );
         }
-        let answered = batches.iter().zip(answers).flat_map(|(batch, answers)| {
-            answers.into_iter().flatten().map(move |answer| (*batch, answer))
-        });
-        for (batch, (id, mut check)) in answered {
+        let answered =
+            batches.iter().enumerate().zip(answers).flat_map(|((batch_idx, batch), answers)| {
+                answers.into_iter().flatten().map(move |answer| (batch_idx, *batch, answer))
+            });
+        let mut local_check_contributed = false;
+        let mut paid_retry_check_contributed = false;
+        for (batch_idx, batch, (id, mut check)) in answered {
             // An answer about a finding another run was asked about is a
             // slip, and must not replace that run's.
             let Some(finding) = batch.iter().find(|f| f.id == id) else { continue };
+            if used_local_check {
+                if check_paid_retry_batches.contains(&batch_idx) {
+                    paid_retry_check_contributed = true;
+                } else {
+                    local_check_contributed = true;
+                }
+            }
             let is_arch = finding.architecture;
             if check.intent != Intent::None {
                 let (found, provenance) = if is_arch {
@@ -2055,10 +2447,15 @@ fn run_review_inner(
         }
         if !checks.is_empty() {
             checker = Some(if used_local_check {
-                local_client
+                let local_label = local_client
                     .as_ref()
                     .map(|c| format!("oMLX ({})", c.model()))
-                    .unwrap_or_else(|| "oMLX".to_owned())
+                    .unwrap_or_else(|| "oMLX".to_owned());
+                match (local_check_contributed, paid_retry_check_contributed) {
+                    (true, true) => format!("{local_label} + {}", agent.display_name()),
+                    (false, true) => agent.display_name().to_owned(),
+                    _ => local_label,
+                }
             } else {
                 agent.display_name().to_owned()
             });
@@ -2231,6 +2628,7 @@ fn run_review_inner(
         let harm_started = Instant::now();
         let mut used_local_harm = false;
         let mut harm_fallback_reason = local_fallback_reason.clone();
+        let mut harm_partial_fallback_reason: Option<String> = None;
         let mut answers: Vec<Result<Vec<HarmAnswer>, String>> = Vec::new();
         if !weigh_chunks.is_empty() {
             if let Some(client) = local_client.as_ref() {
@@ -2241,24 +2639,33 @@ fn run_review_inner(
                     let expected_keys: Vec<String> =
                         batch.iter().map(|(f, _)| f.id.clone()).collect();
                     let prompt_text = prompt::harm_prompt(&scope, batch);
-                    let res = client.run_harm_batch(&prompt_text, &expected_keys).map(|items| {
-                        items
-                            .into_iter()
-                            .map(|item| HarmAnswer {
-                                key: item.key,
-                                harm: match item.harm.as_str() {
-                                    "serious" => Harm::Serious,
-                                    "limited" => Harm::Limited,
-                                    _ => Harm::Unrated,
-                                },
-                                because: item.because,
-                            })
-                            .collect()
-                    });
+                    let res = client
+                        .run_harm_batch(&prompt_text, &expected_keys, request.cancel)
+                        .map(|items| {
+                            items
+                                .into_iter()
+                                .map(|item| HarmAnswer {
+                                    key: item.key,
+                                    harm: match item.harm.as_str() {
+                                        "serious" => Harm::Serious,
+                                        "limited" => Harm::Limited,
+                                        _ => Harm::Unrated,
+                                    },
+                                    because: item.because,
+                                })
+                                .collect()
+                        });
+                    check_cancelled()?;
                     bump_check();
                     local_answers.push(res);
                 }
-                if local_answers.iter().all(Result::is_err) {
+                let failed_indices: Vec<usize> = local_answers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, r)| r.is_err().then_some(idx))
+                    .collect();
+                if failed_indices.len() == local_answers.len() {
+                    check_cancelled()?;
                     let first_err = local_answers
                         .iter()
                         .find_map(|r| r.as_ref().err())
@@ -2271,14 +2678,64 @@ fn run_review_inner(
                     ));
                     harm_fallback_reason = Some(first_err);
                     update_tracker(&|p| {
+                        p.check_total = weigh_chunks.len();
                         p.check_completed = 0;
                     });
                 } else {
+                    if !failed_indices.is_empty() {
+                        check_cancelled()?;
+                        let first_err = failed_indices
+                            .iter()
+                            .find_map(|&idx| local_answers[idx].as_ref().err())
+                            .cloned()
+                            .unwrap_or_else(|| "unknown error".to_owned());
+                        let retry_prompts: Vec<String> = failed_indices
+                            .iter()
+                            .map(|&idx| prompt::harm_prompt(&scope, weigh_chunks[idx]))
+                            .collect();
+                        update_tracker(&|p| {
+                            p.check_total = retry_prompts.len();
+                            p.check_completed = 0;
+                            p.detail = Some(format!(
+                                "{} retrying {} failed ordering {}",
+                                agent.display_name(),
+                                retry_prompts.len(),
+                                if retry_prompts.len() == 1 { "batch" } else { "batches" }
+                            ));
+                        });
+                        let retried = ask_checker(
+                            context,
+                            agent,
+                            settings::Stage::Harm,
+                            worktree,
+                            &retry_prompts,
+                            parse_harms,
+                            &bump_check,
+                        );
+                        for (&idx, res) in failed_indices.iter().zip(retried) {
+                            local_answers[idx] = res;
+                        }
+                        notes.push(format!(
+                            "Local oMLX ({} at {}) failed on {} of {} Stage::Harm batch(es) ({first_err}); retried those batch(es) on paid frontier model ({}).",
+                            client.model(),
+                            client.endpoint(),
+                            failed_indices.len(),
+                            local_answers.len(),
+                            agent.display_name(),
+                        ));
+                        harm_partial_fallback_reason = Some(format!(
+                            "{} of {} batches retried on paid ({}): {first_err}",
+                            failed_indices.len(),
+                            local_answers.len(),
+                            agent.display_name(),
+                        ));
+                    }
                     used_local_harm = true;
                     answers = local_answers;
                 }
             }
             if !used_local_harm {
+                check_cancelled()?;
                 let prompts: Vec<String> =
                     weigh_chunks.iter().map(|batch| prompt::harm_prompt(&scope, batch)).collect();
                 answers = ask_checker(
@@ -2300,7 +2757,7 @@ fn run_review_inner(
                         model: Some(client.model().to_owned()),
                         effort: Some(local_omlx::HARM_REASONING_EFFORT.to_owned()),
                         endpoint: Some(client.endpoint().to_owned()),
-                        fallback_reason: None,
+                        fallback_reason: harm_partial_fallback_reason,
                     });
                 }
             } else {
@@ -2344,7 +2801,7 @@ fn run_review_inner(
     let round = match (&earlier, owed) {
         (Some(earlier), Some(owed)) => {
             if standings_answered && checker.is_none() {
-                checker = Some(standings_by.display_name().to_owned());
+                checker = standings_checker_label;
             }
             rereview::carry_architecture(&earlier.report, &mut findings);
             findings.extend(owed.asked);
@@ -2430,8 +2887,13 @@ fn run_review_inner(
         failed_batches: harm_failed_batches,
     });
 
-    let stages = (stage_check_exec.is_some() || stage_harm_exec.is_some())
-        .then_some(StageProvenance { check: stage_check_exec, harm: stage_harm_exec });
+    let stages =
+        (stage_standing_exec.is_some() || stage_check_exec.is_some() || stage_harm_exec.is_some())
+            .then_some(StageProvenance {
+                standing: stage_standing_exec,
+                check: stage_check_exec,
+                harm: stage_harm_exec,
+            });
 
     let report = ReviewReport {
         schema_version: REPORT_SCHEMA_VERSION,

@@ -36,20 +36,46 @@ const LONG: usize = 8;
 /// quoted in JSON.
 const LEVELS: usize = 3;
 
+/// How white space or Markdown quoting between pieces of a long secret is
+/// bridged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    /// Only line breaks (raw text from a tracker).
+    None,
+    /// Plain spaces too (text already folded with `one_line`).
+    Spaces,
+    /// Spaces and Markdown blockquote markers (`> `) after line breaks (saved
+    /// agent prompts formatted by `issue_agent_prompt` / `quote_lines`).
+    Prompt,
+}
+
 /// `text` without `secrets`, whole, broken up or written as JSON.
 pub(crate) fn redact<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
-    without(text, find_all(&views(text, &[json_escape]), secrets))
+    without(text, find_all(&views(text, &[json_escape]), secrets, Fold::None))
+}
+
+/// As [`redact`], for text that was already folded to one line (`one_line`
+/// turns line breaks into spaces, so a long secret split over two lines now
+/// has spaces in the middle).
+pub(crate) fn redact_folded<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    without(text, find_all(&views(text, &[json_escape]), secrets, Fold::Spaces))
+}
+
+/// As [`redact_folded`], also bridging `>` blockquote markers after line breaks
+/// in saved agent prompts.
+pub(crate) fn redact_prompt<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    without(text, find_all(&views(text, &[json_escape]), secrets, Fold::Prompt))
 }
 
 /// As [`redact`], for `secrets` that were sent in a form: also as they are
 /// encoded there.
 pub(crate) fn redact_sent_in_form(text: &str, secrets: &[&str]) -> String {
     let views = views(text, &[json_escape, percent_escape]);
-    let mut found = find_all(&views, secrets.iter().copied());
+    let mut found = find_all(&views, secrets.iter().copied(), Fold::None);
     // A form has `+` for a space. A `+` of the secret's own can be left as it
     // is by others, so the views do not take it for a space.
     for secret in secrets.iter().filter(|secret| secret.contains(' ')) {
-        found.extend(find_all(&views, [secret.replace(' ', "+").as_str()]));
+        found.extend(find_all(&views, [secret.replace(' ', "+").as_str()], Fold::None));
     }
     without(text, found)
 }
@@ -61,7 +87,7 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     secrets: impl IntoIterator<Item = &'a str>,
 ) -> String {
     let views = views(text, &[json_escape]);
-    let known = merged(find_all(&views, secrets));
+    let known = merged(find_all(&views, secrets, Fold::None));
     let mut found = known.clone();
     for view in &views {
         for read in READERS {
@@ -99,11 +125,16 @@ fn merged(mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 /// Where `secrets` are in the text `views` are of.
-fn find_all<'a>(views: &[View], secrets: impl IntoIterator<Item = &'a str>) -> Vec<Range<usize>> {
+fn find_all<'a>(
+    views: &[View],
+    secrets: impl IntoIterator<Item = &'a str>,
+    fold: Fold,
+) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     for secret in secrets {
         for view in views {
-            found.extend(find(&view.text, secret).into_iter().map(|range| view.origin(range)));
+            found
+                .extend(find(&view.text, secret, fold).into_iter().map(|range| view.origin(range)));
         }
     }
     found
@@ -287,7 +318,7 @@ struct Partial {
 }
 
 /// Where `secret` is in `text`.
-fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
+fn find(text: &str, secret: &str, fold: Fold) -> Vec<Range<usize>> {
     // White space is a single space here, which any white space matches: line
     // endings change on the way.
     let mut wanted: Vec<char> = Vec::new();
@@ -303,15 +334,18 @@ fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
     if wanted.is_empty() {
         return Vec::new();
     }
-    find_chars(text, &wanted, wanted.len() >= LONG, |a, b| a == b)
+    find_chars(text, &wanted, wanted.len() >= LONG, fold, |a, b| a == b)
 }
 
 /// Where `wanted` is in `text`, going by `same` for what is the same character.
-/// See [`LONG`] for `long`.
+/// See [`LONG`] for `long`. `fold` controls whether spaces (`one_line`) and
+/// Markdown blockquote markers (`> `) after line breaks bridge pieces of a
+/// `long` secret.
 fn find_chars(
     text: &str,
     wanted: &[char],
     long: bool,
+    fold: Fold,
     same: fn(&char, &char) -> bool,
 ) -> Vec<Range<usize>> {
     let mut found = Vec::new();
@@ -336,7 +370,7 @@ fn find_chars(
             let Partial { matched, escape, space, .. } = partial;
             // `ESC E` is a line break too.
             let next_line = escape == Escape::Started && c == 'E';
-            let breaks = is_line_break(c) || next_line;
+            let breaks = is_line_break(c) || next_line || (fold != Fold::None && c.is_whitespace());
 
             // It goes on here.
             let want = wanted[matched];
@@ -372,6 +406,8 @@ fn find_chars(
                 if c.is_whitespace() && (space == Space::Skipped || long) {
                     let blank = if space == Space::Skipped { space } else { Space::Blank };
                     go(matched, escape, if breaks { Space::Skipped } else { blank });
+                } else if fold == Fold::Prompt && long && space == Space::Skipped && c == '>' {
+                    go(matched, escape, Space::Skipped);
                 } else if c.is_control() && !matches!(c, '\n' | '\t') {
                     go(matched, escape, space);
                 }
@@ -403,7 +439,7 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>], read: Read) -> Vec<Ra
     let mut found: Vec<Range<usize>> = Vec::new();
     // Broken up, the word is hardly anything else, however short it is.
     let word = ['b', 'e', 'a', 'r', 'e', 'r'];
-    for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
+    for header in find_chars(text, &word, true, Fold::None, char::eq_ignore_ascii_case) {
         let gap = Gap::before(&text[header.end..], read);
         if gap.len == 0 {
             continue;
@@ -684,6 +720,24 @@ mod tests {
         ] {
             assert_eq!(redact(text, [secret]), text, "{secret:?}");
         }
+        // Folded text (`one_line`) turns line breaks into spaces, so
+        // `redact_folded` bridges spaces for long secrets while leaving
+        // surrounding words intact.
+        assert_eq!(
+            redact_folded("issue TEM-9 ptk_ demo1234: busy", ["ptk_demo1234"]),
+            "issue TEM-9 [REDACTED]: busy"
+        );
+        assert_eq!(redact_folded("issue is not found", ["sn"]), "issue is not found");
+        // Saved prompts also have Markdown blockquote markers (`> `) inserted
+        // at the start of quoted lines (`quote_lines`).
+        assert_eq!(
+            redact_prompt("> ptk_Demo\n> Value123\n> ok", ["ptk_DemoValue123"]),
+            "> [REDACTED]\n> ok"
+        );
+        assert_eq!(
+            redact_prompt("Title: ptk_Demo Value123", ["ptk_DemoValue123"]),
+            "Title: [REDACTED]"
+        );
     }
 
     #[test]

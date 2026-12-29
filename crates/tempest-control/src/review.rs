@@ -184,6 +184,10 @@ impl SecretStore for HostKeys {
     fn delete(&self, _name: &str) -> Result<(), SecretError> {
         Ok(())
     }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
 }
 
 /// A review as JSON. What it withheld is counted, and included only with

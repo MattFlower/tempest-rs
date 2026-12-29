@@ -15,6 +15,7 @@ use super::{
     DiffStats, ResolvedBase, SUBMODULE_COMMITS_ERROR, SubmoduleWork, Tool, VcsError, VcsProvider,
     WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms, symlink_modified_ms,
 };
+use crate::redact::{without_secrets_in_output, without_secrets_in_path};
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
 pub struct GitProvider {
@@ -446,7 +447,8 @@ impl GitProvider {
             0 => Ok(true),
             1 if stderr.trim().is_empty() => Ok(false),
             _ => Err(VcsError::new(format!(
-                "git show-ref --verify --quiet {full_ref} failed (exit {code}): {stderr}"
+                "git show-ref --verify --quiet {} failed (exit {code}): {stderr}",
+                without_secrets_in_path(full_ref)
             ))),
         }
     }
@@ -845,7 +847,9 @@ impl GitProvider {
         let mut git = self.git.command(&[&in_it[..], &GITLINK_HISTORY].concat())?;
         git.current_dir(&self.repo_path);
         git.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let failed = |why: String| VcsError::new(format!("git log failed: {why}"));
+        let failed = |why: String| {
+            VcsError::new(format!("git log failed: {}", without_secrets_in_output(&why)))
+        };
         let mut child = git.spawn().map_err(|error| failed(error.to_string()))?;
         // It tells of every file that was ever changed, which can be too much to keep.
         let lines =
@@ -1867,7 +1871,10 @@ impl VcsProvider for GitProvider {
         let used_at =
             self.run(&["for-each-ref", "--format=%(worktreepath)", &reference], &self.repo_path)?;
         if !used_at.trim().is_empty() {
-            return Err(VcsError::new(format!("it is checked out at {}", used_at.trim())));
+            return Err(VcsError::new(format!(
+                "it is checked out at {}",
+                without_secrets_in_path(used_at.trim())
+            )));
         }
         if self.is_rebased_or_bisected(name)? {
             return Err(VcsError::new("a worktree is in the middle of a rebase or bisect of it"));
@@ -2943,5 +2950,50 @@ mod tests {
             raw_git.diff_stats_from(&raw_repo, non_utf8_base.trim()).unwrap(),
             DiffStats { additions: 0, deletions: 1, files_changed: 1 }
         );
+    }
+
+    #[test]
+    fn git_errors_hide_sign_ins_from_config_paths_and_values() {
+        let (_guard, root) = scratch();
+
+        // 1. Broken included config file at a path naming an address with a sign-in
+        //    (the exact TEM-151 scenario).
+        let repo = git_repo(&root, "app-include");
+        let broken_dir = root.join("https:").join("build:s3cret@forge.test");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let broken_cfg = broken_dir.join("config");
+        std::fs::write(&broken_cfg, "[broken\nnot valid\n").unwrap();
+        let config_path = repo.join(".git/config");
+        let existing = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!("{existing}\n[include]\n\tpath = {}\n", broken_cfg.display()),
+        )
+        .unwrap();
+
+        let git = GitProvider::new(&repo, tool("git"));
+        let list_err = git.list_worktrees(&root).unwrap_err();
+        assert!(!list_err.0.contains("s3cret"), "list_worktrees leaked: {}", list_err.0);
+        assert!(list_err.0.contains("…@forge.test"), "{}", list_err.0);
+
+        let status_err = git.has_uncommitted_changes(&repo).unwrap_err();
+        assert!(!status_err.0.contains("s3cret"), "status leaked: {}", status_err.0);
+
+        // 2. Broken boolean config value holding an address with a sign-in
+        //    (e.g. `core.bare` set by a script before `git status` or `git worktree add`).
+        let repo2 = git_repo(&root, "app-bare");
+        let base_commit = tool("git").run(&["rev-parse", "HEAD"], &repo2).unwrap();
+        let base_commit = base_commit.trim();
+        sh(&repo2, "git config core.bare 'https://build:s3cret@forge.test/repo'");
+        let git2 = GitProvider::new(&repo2, tool("git"));
+
+        let add_err =
+            git2.create_worktree_at("wt", &root.join("wt"), "wt-branch", base_commit).unwrap_err();
+        assert!(!add_err.0.contains("s3cret"), "create_worktree_at leaked: {}", add_err.0);
+        assert!(add_err.0.contains("https://…@forge.test/repo"), "{}", add_err.0);
+
+        let list_err2 = git2.list_worktrees(&root).unwrap_err();
+        assert!(!list_err2.0.contains("s3cret"), "list_worktrees leaked: {}", list_err2.0);
+        assert!(list_err2.0.contains("https://…@forge.test/repo"), "{}", list_err2.0);
     }
 }

@@ -126,16 +126,24 @@ impl LinearIssueProvider {
         // An address on another server is never asked about there: the key is
         // for the connected one.
         if let (IssueTracker::Ptrack, Some(wanted)) = (tracker, &reference.workspace) {
-            let connected =
-                self.client.auth().server_address().map_err(|error| error.to_string())?;
+            // Read the sign-in once so `connected` and the key used to clean
+            // both addresses come from the same snapshot.
+            let kept = self.client.auth().kept().map_err(|error| error.to_string())?;
+            let connected = kept.as_ref().and_then(|creds| creds.server_address());
             match connected {
                 Some(connected) if connected == *wanted => {}
                 Some(connected) => {
+                    let wanted =
+                        LinearClient::without_secret_with_credentials(wanted, kept.as_ref());
+                    let connected =
+                        LinearClient::without_secret_with_credentials(connected, kept.as_ref());
                     return Err(format!(
                         "That link is to an issue on {wanted}, but Tempest is connected to the ptrack server {connected}."
                     ));
                 }
                 None => {
+                    let wanted =
+                        LinearClient::without_secret_with_credentials(wanted, kept.as_ref());
                     return Err(format!(
                         "{wanted} is not a tracker Tempest is connected to. If it is your ptrack server, connect it in Settings → ptrack."
                     ));
@@ -148,17 +156,29 @@ impl LinearIssueProvider {
                 // connected workspace would be another issue.
                 let found = tempest_core::issue::url_workspace(tracker, &issue.summary.url);
                 match (&reference.workspace, found) {
-                    (Some(wanted), Some(found)) if found != *wanted => Err(format!(
-                        "That link is to an issue in the {wanted} workspace, but Tempest is connected to {found}, where {identifier} is another issue."
-                    )),
+                    (Some(wanted), Some(found)) if found != *wanted => {
+                        let wanted = self.client.without_secret(wanted);
+                        let found = self.client.without_secret(&found);
+                        let shown = self.client.without_secret(identifier);
+                        Err(format!(
+                            "That link is to an issue in the {wanted} workspace, but Tempest is connected to {found}, where {shown} is another issue."
+                        ))
+                    }
                     // Claude can leave out an issue's address.
-                    (Some(wanted), None) => Err(format!(
-                        "That link is to an issue in the {wanted} workspace, but {tracker} did not say which workspace the {identifier} it found is in."
-                    )),
+                    (Some(wanted), None) => {
+                        let wanted = self.client.without_secret(wanted);
+                        let shown = self.client.without_secret(identifier);
+                        Err(format!(
+                            "That link is to an issue in the {wanted} workspace, but {tracker} did not say which workspace the {shown} it found is in."
+                        ))
+                    }
                     _ => Ok((detail(tracker, &issue), warning)),
                 }
             }
-            Ok(None) => Err(format!("No {tracker} issue {identifier} found.")),
+            Ok(None) => {
+                let shown = self.client.without_secret(identifier);
+                Err(format!("No {tracker} issue {shown} found."))
+            }
             Err(error) => Err(error.to_string()),
         }
     }

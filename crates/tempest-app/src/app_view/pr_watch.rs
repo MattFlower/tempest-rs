@@ -387,6 +387,9 @@ struct DiscoveredBranchWorktree {
     /// HEAD or a jj change without a bookmark.
     head: Option<String>,
     prs: Vec<BranchPr>,
+    /// The repositories (`owner/repo`, in lower case) the branch is known to be
+    /// pushed to. Empty when that is not known.
+    pushed_to: Vec<String>,
     is_review_checkout: bool,
     /// For Jujutsu PR checkout workspaces (which sit on bookmarkless `@`
     /// above the PR head commit, even if `@-` carries an untracked remote
@@ -666,17 +669,24 @@ impl AppCore {
             .iter_mut()
             .filter_map(|(url, watch)| unbind_watch_from_worktree(watch, path).then(|| url.clone()))
             .collect();
-        if !affected.is_empty() {
-            for url in &affected {
-                self.pr_work.bump_fix_generation(url);
-                self.pr_work.auto_assigned_agent.remove(url);
-                self.pr_work.fix_trouble.remove(url);
-                self.pr_work.archive_put_off.remove(url);
-                self.clear_pr_auto_fix_notice(url);
-            }
-            self.save_pr_watch(cx);
-            cx.notify();
+        self.watches_were_unbound(&affected, cx);
+    }
+
+    /// Stop what is under way for watches no longer bound to a worktree, and save
+    /// them.
+    fn watches_were_unbound(&mut self, affected: &[String], cx: &mut Context<Self>) {
+        if affected.is_empty() {
+            return;
         }
+        for url in affected {
+            self.pr_work.bump_fix_generation(url);
+            self.pr_work.auto_assigned_agent.remove(url);
+            self.pr_work.fix_trouble.remove(url);
+            self.pr_work.archive_put_off.remove(url);
+            self.clear_pr_auto_fix_notice(url);
+        }
+        self.save_pr_watch(cx);
+        cx.notify();
     }
 
     /// Turn off Auto-fix for `url` (using the exact `WatchStore` key so
@@ -1244,6 +1254,7 @@ impl AppCore {
                                 vcs,
                                 head: None,
                                 prs: Vec::new(),
+                                pushed_to: Vec::new(),
                                 is_review_checkout: false,
                                 jj_review_head_oid: None,
                             })
@@ -1261,22 +1272,13 @@ impl AppCore {
                                     vcs,
                                     head: None,
                                     prs,
+                                    pushed_to: Vec::new(),
                                     is_review_checkout: true,
                                     jj_review_head_oid: Some(head_oid),
                                 });
                             }
                         }
                         let mut cached_remotes: Option<Vec<(String, String)>> = None;
-                        // A branch that goes to a fork is not the one of that
-                        // name in the repository asked about.
-                        let goes_elsewhere = |wt: &str, head: &str, owner_repo: &str| {
-                            review::is_pushed_elsewhere(
-                                &tools,
-                                std::path::Path::new(wt),
-                                head,
-                                owner_repo,
-                            )
-                        };
                         for (wt, head_before) in heads {
                             // 1. Persisted Git PR checkout link matching the current branch.
                             if let Some(link) = pr_checkouts.get(&wt)
@@ -1294,18 +1296,31 @@ impl AppCore {
                                         vcs,
                                         head: Some(head_before),
                                         prs,
+                                        pushed_to: Vec::new(),
                                         is_review_checkout: true,
                                         jj_review_head_oid: None,
                                     });
                                 }
                                 continue;
                             }
+                            // A branch that goes to a fork is not the one of that
+                            // name in the repository asked about.
+                            let pushed_to = review::branch_slugs(
+                                &tools,
+                                std::path::Path::new(&wt),
+                                &head_before,
+                            );
+                            let goes_elsewhere = |owner_repo: &str| {
+                                pushed_to
+                                    .as_ref()
+                                    .is_some_and(|to| !to.contains(&owner_repo.to_lowercase()))
+                            };
                             // 2. Ordinary same-repo PR(s) whose headRefName matches this branch.
                             //    When the page is truncated, always run the per-head `--head`
                             //    query so additional open PRs (and PRs on branches that look like
                             //    `tempest/pr-…`) are never hidden by the 500-PR page cap.
                             let ordinary_branch_prs = if let Some(open) = open.as_ref() {
-                                if goes_elsewhere(&wt, &head_before, &open.owner_repo) {
+                                if goes_elsewhere(&open.owner_repo) {
                                     Some(Vec::new())
                                 } else if open.truncated {
                                     match detail::open_branch_prs_for_head(
@@ -1331,6 +1346,7 @@ impl AppCore {
                                     vcs,
                                     head: Some(head_before),
                                     prs: prs.clone(),
+                                    pushed_to: pushed_to.clone().unwrap_or_default(),
                                     is_review_checkout: false,
                                     jj_review_head_oid: None,
                                 });
@@ -1369,6 +1385,7 @@ impl AppCore {
                                             vcs,
                                             head: Some(head_before),
                                             prs,
+                                            pushed_to: Vec::new(),
                                             is_review_checkout: true,
                                             jj_review_head_oid: None,
                                         });
@@ -1382,6 +1399,7 @@ impl AppCore {
                                     vcs,
                                     head: Some(head_before),
                                     prs: branch_prs,
+                                    pushed_to: pushed_to.clone().unwrap_or_default(),
                                     is_review_checkout: false,
                                     jj_review_head_oid: None,
                                 });
@@ -1542,6 +1560,7 @@ impl AppCore {
                                 vcs: VcsType::Git,
                                 head: item.head,
                                 prs: item.prs,
+                                pushed_to: Vec::new(),
                                 is_review_checkout: item.is_review_checkout,
                                 jj_review_head_oid: None,
                             })
@@ -1557,6 +1576,62 @@ impl AppCore {
             })
             .detach();
         }
+    }
+
+    /// Whether the pull request saved for a worktree is that of a branch of the
+    /// same name in another repository than its branch is pushed to. `None` when
+    /// GitHub has not been asked about it. One that a session there opened is its
+    /// own, wherever the branch goes now.
+    fn saved_pr_is_anothers(&self, item: &DiscoveredBranchWorktree) -> Option<bool> {
+        let Some((head, saved)) =
+            item.head.as_ref().zip(self.worktree_pr_state(&item.worktree_path))
+        else {
+            return Some(false);
+        };
+        let key = pr_key(&saved.pr_url);
+        let is_elsewhere = !item.pushed_to.is_empty()
+            && review::parse_pr_reference(&key).is_some_and(|(owner, repo, _)| {
+                !item.pushed_to.contains(&format!("{owner}/{repo}").to_lowercase())
+            });
+        let is_opened_there = self
+            .pr_work
+            .pr_origin_agent
+            .get(&key)
+            .is_some_and(|(worktree, _)| *worktree == item.worktree_path);
+        // What is watched is read first, so that it is let go of as well.
+        if !is_elsewhere || is_opened_there || !self.pr_work.loaded {
+            return Some(false);
+        }
+        let Some((_, detail)) = self.pr_statuses.get(&key) else {
+            return (self.pr_work.is_polling(&key) || self.pr_watch.get(&key).dismissed)
+                .then_some(false);
+        };
+        Some(detail.as_ref().is_some_and(|d| !d.is_cross_repository && d.head_ref_name == *head))
+    }
+
+    /// Forget the pull request saved for a worktree, and no longer tell its agent
+    /// of the feedback or archive it for that.
+    fn drop_saved_pr(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.worktree_pr_state(worktree_path).map(|saved| pr_key(&saved.pr_url))
+        else {
+            return;
+        };
+        self.discovered_pr_states.remove(worktree_path);
+        if let Some(session) = &mut self.session {
+            session.save_pr_state(worktree_path, None);
+        }
+        self.pr_details.remove(worktree_path);
+        self.schedule_save(cx);
+        let affected: Vec<String> = self
+            .pr_watch
+            .prs
+            .iter_mut()
+            .filter(|(url, _)| pr_key(url) == key)
+            .filter_map(|(url, watch)| {
+                unbind_watch_from_worktree(watch, worktree_path).then(|| url.clone())
+            })
+            .collect();
+        self.watches_were_unbound(&affected, cx);
     }
 
     fn apply_discovered_branch_prs(
@@ -1575,6 +1650,17 @@ impl AppCore {
             if self.discovered_branch_heads.get(&item.worktree_path) != Some(&item.head) {
                 self.discovered_branch_heads.insert(item.worktree_path.clone(), item.head.clone());
                 changed = true;
+            }
+            match self.saved_pr_is_anothers(&item) {
+                Some(true) => {
+                    self.drop_saved_pr(&item.worktree_path, cx);
+                    changed = true;
+                }
+                Some(false) => {}
+                // Nothing is known of it yet: the next scan can tell.
+                None => stale_urls.extend(
+                    self.worktree_pr_state(&item.worktree_path).map(|saved| pr_key(&saved.pr_url)),
+                ),
             }
             if item.prs.is_empty() {
                 if self.discovered_branch_prs.remove(&item.worktree_path).is_some() {
@@ -4972,13 +5058,34 @@ esac
 
         // Pushed to a fork, the branch is not the one of that name in `origin`.
         git(&scratch.repo, &["remote", "add", "fork", "https://github.com/me/demo.git"]);
+        let saved = "https://github.com/acme/demo/pull/201";
+        core.update(cx, |core, _| {
+            assert_eq!(core.worktree_pr_state(&bg_worktree).unwrap().pr_url, saved);
+            let mut detail = secondary_detail.clone();
+            (detail.number, detail.url) = (201, saved.to_owned());
+            core.pr_statuses.insert(saved.to_owned(), (std::time::Instant::now(), Some(detail)));
+            let watch = core.pr_watch.entry(saved);
+            watch.auto_fix = true;
+            watch.agent_id = Some("t-1".into());
+            watch.worktree_path = Some(bg_worktree.clone());
+        });
         for (remote, count) in [("fork", 0), ("origin", 2)] {
             git(&scratch.repo, &["config", "branch.feat/multi.pushRemote", remote]);
             core.update(cx, |core, cx| core.discover_branch_prs(cx));
             eventually(cx, "the branch's pull requests are those of its repository", |cx| {
                 core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree).len() == count)
             });
+            if remote == "fork" {
+                // The one saved before is let go of, and its feedback with it.
+                core.read_with(cx, |core, _| {
+                    assert_eq!(core.worktree_pr_state(&bg_worktree), None);
+                    let watch = core.pr_watch.get(saved);
+                    assert_eq!((watch.auto_fix, watch.agent_id), (false, None));
+                });
+            }
         }
+
+        core.update(cx, |core, _| core.pr_statuses.remove(saved));
 
         // Once GitHub no longer returns open PRs for the branch, the next scan clears them.
         std::fs::write(&state_file, "[]").unwrap();
@@ -5685,6 +5792,7 @@ esac
                 &ordinary_wt_dir.to_string_lossy(),
             ],
         );
+        git(&scratch.repo, &["config", "branch.tempest/pr-fix-42.pushRemote", "origin"]);
         let ordinary_wt = ordinary_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
         let pr91_url = "https://github.com/acme/demo/pull/91";
         std::fs::write(

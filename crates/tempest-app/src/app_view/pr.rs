@@ -45,7 +45,8 @@ use crate::pr_review_view::{
 };
 
 /// Said instead of showing the pull request that a branch of the same name has.
-const PUSHED_ELSEWHERE: &str = "No pull request found for this branch. It is pushed to another repository than origin, which has no pull request from it.";
+const PUSHED_ELSEWHERE: &str =
+    "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
 /// Whether `found`, a pull request into `origin` from a branch of this one's name,
 /// is from this one, which is pushed to `pushed_to` if that is known. Pushed to a

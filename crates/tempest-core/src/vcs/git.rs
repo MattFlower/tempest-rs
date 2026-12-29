@@ -1049,21 +1049,36 @@ impl<'a> LogEntry<'a> {
         (are_ids && is_name).then_some(Self { from, to, name, message })
     }
 
-    /// Whether another entry with a message goes on in the message: git writes no tab
-    /// in one.
+    /// Whether another entry goes on in it. One with a message has a tab before that,
+    /// and git writes none in a message. One without can only be told from the subject
+    /// of a commit, `Parse Jo <j@e> 1 +0000`, and other messages have none. Of those it
+    /// matters if the rest is lost: a checkout says what was left.
     fn has_another(&self) -> bool {
-        self.message.rsplit_once('\t').is_some_and(|(it, _)| it.split('\t').any(Self::is_end))
+        let (before, last) = self.message.rsplit_once('\t').unwrap_or(("", self.message));
+        let has_subject = self.message.split_once(": ").is_some_and(|(action, _)| {
+            let command = action.split(' ').next();
+            let with_subject = ["commit", "cherry-pick", "revert", "am", "rebase", "pull"];
+            command.is_some_and(|it| with_subject.contains(&it))
+        });
+        before.split('\t').any(Self::is_end)
+            || Self::is_end(last) && !has_subject
+            || self.words_before_a_name().any(|it| it.ends_with(self.to))
     }
 
-    /// Whether it looks as if another entry goes on in it, which can have lost its
-    /// start. The subject of a commit can look like that, `Parse Jo <j@e> 1 +0000`, and
-    /// so can a name.
+    /// Whether it looks as if another entry goes on in it, though it need not.
     fn can_have_another(&self) -> bool {
         let ends_in_id = |word: &str| {
             let at = word.len().checked_sub(self.to.len());
             at.and_then(|at| word.get(at..)).is_some_and(is_id)
         };
-        Self::is_end(self.message) || self.name.split(' ').any(ends_in_id)
+        Self::is_end(self.message) || self.words_before_a_name().any(ends_in_id)
+    }
+
+    /// The words of its name that have another after them. If an entry that lost its
+    /// first commit goes on in the name, its second one is at the end of such a word.
+    fn words_before_a_name(&self) -> impl Iterator<Item = &'a str> {
+        let name = self.name.split('<').next().unwrap_or_default().trim_end();
+        name.rsplit(' ').skip(1)
     }
 
     /// Whether it ends as an entry without a message does.
@@ -2113,6 +2128,19 @@ mod tests {
         ] {
             assert_eq!(ends(&line, &a), None, "{line}");
         }
+        // What follows can start there too, if the second entry did not move.
+        for line in [
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov K <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckK: L <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcommit: ow K <k@e> 2 +0000\tcommit: a > b"),
+            format!("{a} {b} Jo {a} K <k@e> 2 +0000\tcommit: own"),
+            format!("{a} {b} Jo{b} K <k@e> 2 +0000\tcommit: own"),
+        ] {
+            assert_eq!(ends(&line, &b), None, "{line}");
+        }
+        // Git may have dropped what comes next. A name says nothing then.
+        let line = format!("{a} {b} Jo-{a} <j@{a}> 1 +0000\tcommit: own");
+        assert_eq!(ends(&line, &a).as_deref(), Some("commit: own"));
     }
 
     #[test]

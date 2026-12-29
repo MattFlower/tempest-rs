@@ -316,9 +316,9 @@ look for both before anything is ended.
   So it is in a reftable repository on a branch without a commit that was on others
   before: git does not show its log.
   Two entries of a log file can have run together in one line, and the second can have
-  lost its start. A line that looks like that is damage if a message follows after a tab,
-  which git writes in no message, or if the next line does not start where it ended: the
-  subject of a commit can look like the end of an entry too.
+  lost its start. A line that ends like an entry without a message is damage, unless it
+  can be the subject of a commit and the next line starts where it ended. So is one with a
+  tab after what looks like that end, which git writes in no message.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
   coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless

@@ -89,6 +89,38 @@ pub trait SecretStore: Send + Sync {
     fn set(&self, name: &str, value: &str) -> Result<(), SecretError>;
     fn get(&self, name: &str) -> Result<Option<String>, SecretError>;
     fn delete(&self, name: &str) -> Result<(), SecretError>;
+
+    /// Whether `set` durably persists values across processes. Ephemeral
+    /// read-only stores (such as SSH `HostKeys`) override this to `false` so
+    /// credential migrations never scrub `config.json` after a no-op write.
+    fn is_persistent(&self) -> bool {
+        true
+    }
+}
+
+/// Migrate a legacy plaintext `changeReviewLocalOmlx.apiKey` into Keychain
+/// under `OMLX_API_KEY` when no Keychain entry already exists. Returns `Ok(true)`
+/// if a key was written, `Ok(false)` if none was needed or one already existed.
+pub fn migrate_legacy_omlx_api_key(
+    store: &dyn SecretStore,
+    legacy_key: Option<&str>,
+) -> Result<bool, SecretError> {
+    let Some(key) =
+        legacy_key.map(str::trim).filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
+    else {
+        return Ok(false);
+    };
+    if !store.is_persistent() {
+        return Err(SecretError::Unsupported);
+    }
+    if store.get("OMLX_API_KEY")?.is_some() {
+        return Ok(false);
+    }
+    store.set("OMLX_API_KEY", key)?;
+    if store.get("OMLX_API_KEY")?.as_deref() != Some(key) {
+        return Err(SecretError::Unsupported);
+    }
+    Ok(true)
 }
 
 /// The macOS login keychain, or on Linux the Secret Service. These calls
@@ -324,6 +356,55 @@ mod tests {
         assert_eq!(keychain.set("bad name", "v"), Err(SecretError::InvalidName("bad name".into())));
         assert_eq!(keychain.get("bad name"), Ok(None));
         assert_eq!(keychain.delete("bad name"), Ok(()));
+    }
+
+    #[test]
+    fn migrate_legacy_omlx_api_key_stores_once_and_ignores_existing_or_invalid() {
+        struct MemoryStore(std::sync::Mutex<std::collections::HashMap<String, String>>);
+        impl SecretStore for MemoryStore {
+            fn set(&self, name: &str, value: &str) -> Result<(), SecretError> {
+                self.0.lock().unwrap().insert(name.to_owned(), value.to_owned());
+                Ok(())
+            }
+            fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+                Ok(self.0.lock().unwrap().get(name).cloned())
+            }
+            fn delete(&self, name: &str) -> Result<(), SecretError> {
+                self.0.lock().unwrap().remove(name);
+                Ok(())
+            }
+        }
+
+        let store = MemoryStore(Default::default());
+        assert_eq!(migrate_legacy_omlx_api_key(&store, None), Ok(false));
+        assert_eq!(migrate_legacy_omlx_api_key(&store, Some("   ")), Ok(false));
+        assert_eq!(migrate_legacy_omlx_api_key(&store, Some("bad\nkey")), Ok(false));
+        assert_eq!(store.get("OMLX_API_KEY"), Ok(None));
+
+        assert_eq!(migrate_legacy_omlx_api_key(&store, Some(" legacy-key-1 ")), Ok(true));
+        assert_eq!(store.get("OMLX_API_KEY"), Ok(Some("legacy-key-1".to_owned())));
+
+        // Does not overwrite an existing Keychain entry.
+        assert_eq!(migrate_legacy_omlx_api_key(&store, Some("legacy-key-2")), Ok(false));
+        assert_eq!(store.get("OMLX_API_KEY"), Ok(Some("legacy-key-1".to_owned())));
+
+        // Refuses ephemeral or no-op stores that do not persist writes (F4).
+        struct NoOpStore;
+        impl SecretStore for NoOpStore {
+            fn set(&self, _name: &str, _value: &str) -> Result<(), SecretError> {
+                Ok(())
+            }
+            fn get(&self, _name: &str) -> Result<Option<String>, SecretError> {
+                Ok(None)
+            }
+            fn delete(&self, _name: &str) -> Result<(), SecretError> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            migrate_legacy_omlx_api_key(&NoOpStore, Some("legacy-key-3")),
+            Err(SecretError::Unsupported)
+        );
     }
 
     /// Writes to the real login keychain, so it only runs when asked:

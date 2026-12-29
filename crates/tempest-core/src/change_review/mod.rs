@@ -434,7 +434,9 @@ pub struct Check {
 
 /// Build a loopback oMLX client from Tempest config and Keychain/env/oMLX
 /// config, refusing to silently fall back to default port 8989 when
-/// `config.json` specified an invalid endpoint.
+/// `config.json` specified an invalid endpoint. Migrates any legacy plaintext
+/// `changeReviewLocalOmlx.apiKey` into Keychain and scrubs `config.json` (F9),
+/// and uses a shared per-user lock directory across Tempest profiles (F14).
 fn local_omlx_client_from_config(
     context: &AgentContext<'_>,
     paths: &Paths,
@@ -448,14 +450,24 @@ fn local_omlx_client_from_config(
     }
     let endpoint = config.change_review_local_omlx_endpoint();
     let model = config.change_review_local_omlx_model();
-    let keychain_key = context.secret("OMLX_API_KEY");
+    let (keychain_key, safe_to_scrub) = context.resolve_and_migrate_omlx_api_key(
+        config.legacy_change_review_local_omlx_api_key.as_deref(),
+    );
+    if safe_to_scrub && paths.config_file().is_file() {
+        let _ = crate::config::AppConfig::update_locked(paths, |fresh| {
+            // Only rewrite config.json if the freshly loaded file under the
+            // lock still contains a legacy apiKey (never overwrite a damaged
+            // or already-scrubbed file with defaults, F6).
+            Ok::<_, std::io::Error>((fresh.legacy_change_review_local_omlx_api_key.is_some(), ()))
+        });
+    }
     let api_key = local_omlx::resolve_api_key(
         keychain_key.as_deref(),
         std::env::var("OMLX_API_KEY").ok().as_deref(),
         &home_dir(),
     );
-    Ok(local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)?
-        .with_lock_dir(paths.root().join("locks")))
+    let shared_lock_dir = home_dir().join(".cache/tempest/omlx-locks");
+    Ok(local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)?.with_lock_dir(shared_lock_dir))
 }
 
 fn standing_from_local_answer(ans: local_omlx::LocalStandingAnswer) -> rereview::StandingAnswer {

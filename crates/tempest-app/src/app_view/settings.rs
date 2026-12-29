@@ -187,6 +187,8 @@ impl AppCore {
         let sent_backend = config.change_review_backend;
         let sent_local_omlx = config.change_review_local_omlx.clone();
         let sent_endpoint_invalid = config.change_review_local_omlx_endpoint_invalid;
+        let sent_raw_invalid_endpoint =
+            config.change_review_local_omlx_raw_invalid_endpoint.clone();
         let trace = self.perf_trace.clone();
         self.saving_config = true;
         cx.spawn(async move |this, cx| {
@@ -206,37 +208,62 @@ impl AppCore {
                     Ok(merged) => {
                         this.synced_change_review_backend =
                             tempest_core::config::ChangeReviewBackendBaseline::from_config(&merged);
-                        let prev_ep = sent_local_omlx
-                            .as_ref()
-                            .and_then(|c| c.endpoint.clone())
-                            .unwrap_or_default();
-                        let next_ep = merged
+                        let sent_ep = sent_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                        let sent_model = sent_local_omlx.as_ref().and_then(|c| c.model.clone());
+                        let merged_ep = merged
                             .change_review_local_omlx
                             .as_ref()
-                            .and_then(|c| c.endpoint.clone())
-                            .unwrap_or_default();
+                            .and_then(|c| c.endpoint.clone());
+                        let merged_model =
+                            merged.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+                        let prev_ep = sent_ep.clone().unwrap_or_default();
+                        let next_ep = merged_ep.clone().unwrap_or_default();
                         let mut synced = false;
+                        let mut ep_synced = false;
                         if this.config.change_review_backend == sent_backend
                             && this.config.change_review_backend != merged.change_review_backend
                         {
                             this.config.change_review_backend = merged.change_review_backend;
                             synced = true;
                         }
-                        if this.config.change_review_local_omlx == sent_local_omlx
+                        let cur_ep = this
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.endpoint.clone());
+                        let cur_model = this
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.model.clone());
+                        let mut updated_local =
+                            this.config.change_review_local_omlx.clone().unwrap_or_default();
+                        if cur_ep == sent_ep
                             && this.config.change_review_local_omlx_endpoint_invalid
                                 == sent_endpoint_invalid
-                            && (this.config.change_review_local_omlx
-                                != merged.change_review_local_omlx
+                            && this.config.change_review_local_omlx_raw_invalid_endpoint
+                                == sent_raw_invalid_endpoint
+                            && (cur_ep != merged_ep
                                 || this.config.change_review_local_omlx_endpoint_invalid
-                                    != merged.change_review_local_omlx_endpoint_invalid)
+                                    != merged.change_review_local_omlx_endpoint_invalid
+                                || this.config.change_review_local_omlx_raw_invalid_endpoint
+                                    != merged.change_review_local_omlx_raw_invalid_endpoint)
                         {
-                            this.config.change_review_local_omlx = merged.change_review_local_omlx;
+                            updated_local.endpoint = merged_ep;
                             this.config.change_review_local_omlx_endpoint_invalid =
                                 merged.change_review_local_omlx_endpoint_invalid;
+                            this.config.change_review_local_omlx_raw_invalid_endpoint =
+                                merged.change_review_local_omlx_raw_invalid_endpoint;
+                            synced = true;
+                            ep_synced = true;
+                        }
+                        if cur_model == sent_model && cur_model != merged_model {
+                            updated_local.model = merged_model;
                             synced = true;
                         }
                         if synced {
-                            if prev_ep != next_ep {
+                            this.config.change_review_local_omlx = updated_local.normalized();
+                            if ep_synced && prev_ep != next_ep {
                                 let windows: Vec<_> = this
                                     .windows
                                     .iter()
@@ -376,21 +403,51 @@ impl AppView {
                         core.synced_change_review_backend.backend = disk.backend;
                         updated = true;
                     }
-                    if core.config.change_review_local_omlx == before.local_omlx
+                    let before_ep = before.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                    let before_model = before.local_omlx.as_ref().and_then(|c| c.model.clone());
+                    let disk_ep = disk.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                    let disk_model = disk.local_omlx.as_ref().and_then(|c| c.model.clone());
+                    let cur_ep = core
+                        .config
+                        .change_review_local_omlx
+                        .as_ref()
+                        .and_then(|c| c.endpoint.clone());
+                    let cur_model =
+                        core.config.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+                    let mut next_local =
+                        core.config.change_review_local_omlx.clone().unwrap_or_default();
+                    let mut synced_local =
+                        core.synced_change_review_backend.local_omlx.clone().unwrap_or_default();
+                    if cur_ep == before_ep
                         && core.config.change_review_local_omlx_endpoint_invalid
                             == before.endpoint_invalid
-                        && (core.config.change_review_local_omlx != disk.local_omlx
+                        && core.config.change_review_local_omlx_raw_invalid_endpoint
+                            == before.raw_invalid_endpoint
+                        && (cur_ep != disk_ep
                             || core.config.change_review_local_omlx_endpoint_invalid
-                                != disk.endpoint_invalid)
+                                != disk.endpoint_invalid
+                            || core.config.change_review_local_omlx_raw_invalid_endpoint
+                                != disk.raw_invalid_endpoint)
                     {
-                        core.config.change_review_local_omlx = disk.local_omlx.clone();
+                        next_local.endpoint = disk_ep.clone();
+                        synced_local.endpoint = disk_ep;
                         core.config.change_review_local_omlx_endpoint_invalid =
                             disk.endpoint_invalid;
-                        core.synced_change_review_backend.local_omlx = disk.local_omlx;
+                        core.config.change_review_local_omlx_raw_invalid_endpoint =
+                            disk.raw_invalid_endpoint.clone();
                         core.synced_change_review_backend.endpoint_invalid = disk.endpoint_invalid;
+                        core.synced_change_review_backend.raw_invalid_endpoint =
+                            disk.raw_invalid_endpoint;
+                        updated = true;
+                    }
+                    if cur_model == before_model && cur_model != disk_model {
+                        next_local.model = disk_model.clone();
+                        synced_local.model = disk_model;
                         updated = true;
                     }
                     if updated {
+                        core.config.change_review_local_omlx = next_local.normalized();
+                        core.synced_change_review_backend.local_omlx = synced_local.normalized();
                         cx.notify();
                     }
                 });
@@ -871,7 +928,7 @@ impl ArgumentInputs {
                                         .clone()
                                         .unwrap_or_default();
                                     local.endpoint = None;
-                                    config.change_review_local_omlx_endpoint_invalid = false;
+                                    config.clear_invalid_change_review_local_omlx_endpoint();
                                     config.change_review_local_omlx = local.normalized();
                                 },
                                 cx,
@@ -898,7 +955,7 @@ impl ArgumentInputs {
                                         .clone()
                                         .unwrap_or_default();
                                     local.endpoint = Some(normalized);
-                                    config.change_review_local_omlx_endpoint_invalid = false;
+                                    config.clear_invalid_change_review_local_omlx_endpoint();
                                     config.change_review_local_omlx = local.normalized();
                                 },
                                 cx,
@@ -4145,6 +4202,47 @@ mod tests {
                 })
             })
         });
+
+        // F11/F17: per-field merge preserves a concurrent CLI --model edit when
+        // Settings edits only the endpoint.
+        tempest_core::config::AppConfig::update_locked(&paths, |cfg| {
+            let mut local = cfg.change_review_local_omlx.clone().unwrap_or_default();
+            local.model = Some("Qwen4-CLI-Model".into());
+            cfg.change_review_local_omlx = local.normalized();
+            Ok::<_, std::io::Error>((true, ()))
+        })
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
+                    local.endpoint = Some("http://127.0.0.1:9555".into());
+                    config.clear_invalid_change_review_local_omlx_endpoint();
+                    config.change_review_local_omlx = local.normalized();
+                },
+                cx,
+            );
+        });
+        eventually(
+            cx,
+            "endpoint-only edit preserves concurrent CLI model change on disk and in memory",
+            |cx| {
+                let disk_ok = std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|disk| {
+                        disk["changeReviewLocalOmlx"]["endpoint"] == "http://127.0.0.1:9555"
+                            && disk["changeReviewLocalOmlx"]["model"] == "Qwen4-CLI-Model"
+                    });
+                let mem_ok = view.read_with(cx, |app, cx| {
+                    app.core.read(cx).config.change_review_local_omlx_endpoint()
+                        == "http://127.0.0.1:9555"
+                        && app.core.read(cx).config.change_review_local_omlx_model()
+                            == "Qwen4-CLI-Model"
+                });
+                disk_ok && mem_ok
+            },
+        );
     }
 
     #[gpui_kit::test]

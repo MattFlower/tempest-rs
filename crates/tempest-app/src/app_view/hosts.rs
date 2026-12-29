@@ -396,6 +396,21 @@ impl AppCore {
         }
     }
 
+    /// [`Self::take_machines_answer`] for the regular look, which also tells
+    /// whether herdr-core can be asked. One over a connection that another has
+    /// replaced says nothing of that.
+    pub(super) fn take_polled_machines(
+        &mut self,
+        generation: u64,
+        answer: Result<Vec<Machine>, tempest_hc::HcError>,
+        cx: &mut Context<Self>,
+    ) {
+        let taken = self.take_machines_answer(generation, answer, cx);
+        if self.host_generation == generation {
+            self.machines_verified = taken;
+        }
+    }
+
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each. Runs once per process on `AppCore`.
     pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
@@ -427,7 +442,7 @@ impl AppCore {
                         .await;
                     ticks = ticks.wrapping_add(1);
                     let alive = this.update(cx, |this, cx| {
-                        this.machines_verified = this.take_machines_answer(generation, answer, cx);
+                        this.take_polled_machines(generation, answer, cx);
                         this.supervise_agent_forwards(cx);
                         // Worktrees made or removed on a host outside
                         // Tempest: a window asks its git for them.

@@ -415,6 +415,9 @@ fn place_of_choice(
                     }
                     // However busy this Mac turns out to be.
                     None if takers == Takers::Unknown => "herdr-core is not answering, so Tempest cannot tell which hosts are connected: it is made here.".to_owned(),
+                    None if takers == Takers::NotConnected => {
+                        "No host that Automatic may choose is connected: it is made here.".to_owned()
+                    }
                     None => "It is made here unless this Mac is busy.".to_owned(),
                 }
             }
@@ -2530,6 +2533,10 @@ mod tests {
             place_hint(&state, &here, &any, Takers::Unknown),
             "herdr-core is not answering, so Tempest cannot tell which hosts are connected: it is made here."
         );
+        assert_eq!(
+            place_hint(&state, &here, &any, Takers::NotConnected),
+            "No host that Automatic may choose is connected: it is made here."
+        );
         state.place = Place::Here;
         assert_eq!(place_hint(&state, &there, &any, Takers::Connected), "It is made on this Mac.");
         state.place = Place::Host("box".into());
@@ -3656,6 +3663,17 @@ mod tests {
         });
         assert!(!answered(given_up, cx));
         assert_eq!(automatic(&view, cx).0, None);
+
+        // Nor does it say anything of whether the new one answers.
+        core.update(cx, |core, cx| {
+            let lost = || Err(tempest_hc::HcError::Disconnected);
+            core.machines_verified = true;
+            core.take_polled_machines(given_up, Ok(core.machines.clone()), cx);
+            core.take_polled_machines(given_up, lost(), cx);
+            assert!(core.machines_verified);
+            core.take_polled_machines(given_up + 1, lost(), cx);
+            assert!(!core.machines_verified);
+        });
 
         // The new one says again which are connected.
         assert!(answered(given_up + 1, cx));

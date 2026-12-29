@@ -4,6 +4,7 @@
   after Tempest lost its connection to herdr-core, which ended in an error. The
   worktree is made on this Mac until herdr-core says again which hosts are
   connected.
-- While herdr-core is not answering, New Worktree no longer says "It is made
-  here unless this Mac is busy" before it has measured this Mac. It says that it
-  cannot tell which hosts are connected, and that the worktree is made here.
+- Before it has measured this Mac, New Worktree no longer says "It is made here
+  unless this Mac is busy" when **Automatic** could not choose a host anyway:
+  because herdr-core is not answering, or because none that it may choose is
+  connected. It says so, and that the worktree is made here.

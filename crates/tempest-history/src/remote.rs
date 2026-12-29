@@ -133,7 +133,9 @@ if [ -z "$dir" ] || ! cd -- "$dir" 2>/dev/null; then
     *) grep -Eqs -e "$id" -e '"session_id"[[:space:]]*:[[:space:]]*"[^"]*\\' "$d/meta.json" "$d/listing-summary.json" || continue ;;
     esac
     a=$(size "$d/meta.json") b=$(size "$d/listing-summary.json")
-    [ $((a + b)) -le "$cap" ] || continue
+    # One too large to send does not keep the other from telling.
+    [ "$a" -le "$cap" ] || a=0
+    [ $((a + b)) -le "$cap" ] || b=0
     cap=$((cap - a - b))
     printf '%s %s\n' "$a" "$d"
     [ "$a" -eq 0 ] || head -c "$a" "$d/meta.json"
@@ -238,6 +240,8 @@ impl Default for RemoteService {
 
 #[derive(Default)]
 struct Session {
+    /// A Vibe folder that does not say whose it is.
+    by_name: bool,
     machine: Option<Machine>,
     /// The transcript there, and which file it was.
     path: String,
@@ -555,7 +559,8 @@ impl Session {
     fn read_vibe_once(&mut self, run: &RunScript, id: &str, folder: &str) -> Result<bool, String> {
         let script = format!("{WHO}{VIBE}");
         let cap = CHUNK.to_string();
-        let mut path = self.path.clone();
+        // One found by its name alone gives way to one that says it is it.
+        let mut path = if self.by_name { String::new() } else { self.path.clone() };
         let (stamp, listed) = loop {
             let answer = run(&script, &[id, &path, &self.inode, &cap])?;
             let mut rest = answer.as_slice();
@@ -621,13 +626,14 @@ impl Session {
         };
         let meta = vibe::read_session_meta(dir.path());
         // Found by its name before it said whose it is: look for the right one.
-        if !path.ends_with(&format!("/unified/{id}"))
-            && meta.session_id.is_some_and(|found| found != id)
-        {
+        let is_unified = path.ends_with(&format!("/unified/{id}"));
+        let by_name = !is_unified && meta.session_id.is_none();
+        if !is_unified && meta.session_id.is_some_and(|found| found != id) {
             self.no_transcript(folder);
             return Ok(false);
         }
         self.restart(path, stamp, folder);
+        self.by_name = by_name;
         if let Some(cwd) = meta.cwd.filter(|c| c.starts_with('/')) {
             self.acc.cwd = Some(cwd);
         }
@@ -812,24 +818,25 @@ impl VibeFile {
     }
 }
 
-/// Which of the folders a host names is the session's, as
-/// [`vibe::resolve_session_dir`] decides it: by the id in its `meta.json` or
-/// else its `listing-summary.json`, or by its name if neither has one.
+/// Which of the folders a host names is the session's: the one whose `meta.json`
+/// or else `listing-summary.json` has its id, or without one that is named after
+/// it and has none.
 fn pick_vibe(mut answer: &[u8], id: &str) -> Option<String> {
     let short = id.get(..8).unwrap_or(id);
+    let (mut named, mut named_short) = (None, None);
     while let Some((dir, meta)) = take_file(&mut answer) {
         let (_, listing) = take_file(&mut answer)?;
         let meta = serde_json::from_slice::<Value>(meta).unwrap_or_default();
         let listing = serde_json::from_slice::<Value>(listing).unwrap_or_default();
-        let is_it = match meta["session_id"].as_str().or(listing["entry"]["session_id"].as_str()) {
-            Some(found) => found == id,
-            None => dir.ends_with(&format!("_{id}")) || dir.ends_with(&format!("_{short}")),
-        };
-        if is_it {
-            return Some(dir);
+        match meta["session_id"].as_str().or(listing["entry"]["session_id"].as_str()) {
+            Some(found) if found == id => return Some(dir),
+            Some(_) => {}
+            None if dir.ends_with(&format!("_{id}")) => named = named.or(Some(dir)),
+            None if dir.ends_with(&format!("_{short}")) => named_short = named_short.or(Some(dir)),
+            None => {}
         }
     }
-    None
+    named.or(named_short)
 }
 
 /// Where a session's file named by a host goes below `dir`: only the few
@@ -1525,5 +1532,23 @@ mod tests {
         host.write(&format!("{other}/messages.jsonl"), &line.repeat(2));
         let insights = host.insights(AgentKind::Vibe, ID);
         assert_eq!((insights.turns, insights.transcript_path), (0, None));
+    }
+
+    #[test]
+    fn a_vibe_folder_that_says_it_is_the_session_goes_before_one_named_like_it() {
+        let host = Host::new();
+        let line = format!("{}\n", json!({"role": "user", "content": "hi"}));
+        let root = ".vibe/logs/session";
+        let named = format!("{root}/session_20261201_{}", &ID[..8]);
+        host.write(&format!("{named}/messages.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1, "still");
+        let exact = format!("{root}/session_20261202_{}", &ID[..8]);
+        host.write(&format!("{exact}/meta.json"), &json!({"session_id": ID}).to_string());
+        // Too large to be sent, which the other makes up for.
+        let large = json!({"entry": {"preview": "x".repeat(CHUNK)}}).to_string();
+        host.write(&format!("{exact}/listing-summary.json"), &large);
+        host.write(&format!("{exact}/messages.jsonl"), &line.repeat(2));
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2);
     }
 }

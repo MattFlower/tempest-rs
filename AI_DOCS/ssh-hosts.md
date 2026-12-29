@@ -925,7 +925,8 @@ get it as a `HostSession` from `AppCore::host_session` (`app_view/hosts.rs`).
   ties the pull request to no worktree or agent (`note_mentioned_prs`), here as
   on a host: Auto-fix would send its feedback to an agent it is no matter of.
   A command counts when it runs `gh pr create`, not when it only names it
-  (`insights/shell.rs`).
+  (`insights/shell.rs`), and only when it is plain that what it printed is what
+  it opened: not after a `gh pr view` that may have printed another.
 - **A Vibe session** is read as it was when its files were listed (`VIBE`, then
   `VIBE_PARTS`), so one written to all the time is still read. Only a file that
   was replaced or written over meanwhile (its `cksum` tells) makes a look begin

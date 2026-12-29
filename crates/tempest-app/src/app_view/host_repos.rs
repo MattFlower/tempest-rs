@@ -1698,10 +1698,11 @@ impl AppView {
         let folders: Vec<_> = core.host_folders.of(machine).cloned().collect();
         let ours = repos_for_hosts(&core.repos);
         let git = core.pr_tools().git;
+        let paths = core.paths.clone();
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let asked = machine.clone();
-            let (listed, found, origins, to_link) = cx
+            let (listed, found, origins, to_link, on_record) = cx
                 .background_executor()
                 .spawn(async move {
                     let runner = HcRunner { host, machine: asked };
@@ -1756,10 +1757,12 @@ impl AppView {
                             Some((clone, local))
                         })
                         .collect();
-                    (listed, found, origins, to_link)
+                    let on_record = LaunchesOnRecord::read(&paths);
+                    (listed, found, origins, to_link, on_record)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.core.update(cx, |core, cx| core.show_launches_on_record(on_record, cx));
                 let mut changed = false;
                 for (clone, local) in to_link {
                     this.core.update(cx, |core, _| {

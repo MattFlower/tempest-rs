@@ -255,6 +255,10 @@ pub(super) struct LinearAutoState {
     /// Per-repository cancellation flag signaled when repository settings change
     /// so an in-flight batch stops before claiming more tickets.
     pub in_flight_cancel: HashMap<String, Arc<AtomicBool>>,
+    /// Worktrees whose pending launches have just been marked started on disk
+    /// by an in-flight poll and are waiting for that poll to reconcile their
+    /// resumed tabs onto the main thread, keyed by repository path.
+    pub in_flight_recovered_worktrees: HashMap<String, Arc<parking_lot::Mutex<HashSet<String>>>>,
     /// Tickets currently being claimed by any repository
     /// worker in this Tempest process, preventing overlapping repositories from
     /// picking up the same ticket concurrently.
@@ -332,6 +336,7 @@ impl Default for LinearAutoState {
             in_flight_repos: HashSet::new(),
             in_flight_slots: HashMap::new(),
             in_flight_cancel: HashMap::new(),
+            in_flight_recovered_worktrees: HashMap::new(),
             in_process_claims: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             last_poll: HashMap::new(),
             due_now: HashSet::new(),
@@ -924,15 +929,11 @@ fn read_pending_launches(paths: &Paths) -> io::Result<PendingLaunchesFile> {
     read_pending_launches_unlocked(paths)
 }
 
-fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
-    read_pending_launches_unlocked(paths).map(|file| file.launches).unwrap_or_default()
-}
-
 fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
     read_pending_launches(paths).map(|file| file.launches).unwrap_or_default()
 }
 
-/// A worktree on a host that a launch is on record for.
+/// A worktree that a launch is on record for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LaunchOnRecord {
     worktree_path: String,
@@ -941,12 +942,15 @@ struct LaunchOnRecord {
     started: Option<bool>,
 }
 
-/// The launches on record for worktrees on hosts, as they were at one time.
+/// The launches on record, as they were at one time.
 /// What is drawn goes by this: the records themselves are on disk.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LaunchesOnRecord {
     /// When they were read; none before the first time.
     as_of: Option<Instant>,
+    /// True when the file existed but could not be read or parsed, so a newer
+    /// failed read does not erase what was already known.
+    unreadable: bool,
     launches: Vec<LaunchOnRecord>,
 }
 
@@ -955,19 +959,39 @@ impl LaunchesOnRecord {
     pub fn read(paths: &Paths) -> Self {
         // Held throughout, so that of two readings the later has what is newer.
         let _guard = PENDING_LAUNCH_LOCK.lock();
-        let launches = load_pending_launches_unlocked(paths).into_values();
-        let launches = launches.filter(|launch| is_on_host(&launch.worktree_path));
-        let launches = launches.map(|launch| LaunchOnRecord {
-            started: launch.is_started(paths),
-            worktree_path: launch.worktree_path,
-            repo_path: launch.repo_path,
-        });
-        Self { launches: launches.collect(), as_of: Some(Instant::now()) }
+        let (unreadable, launches) = match read_pending_launches_unlocked(paths) {
+            Ok(file) => {
+                let launches = file
+                    .launches
+                    .into_values()
+                    .map(|launch| LaunchOnRecord {
+                        started: launch.is_started(paths),
+                        worktree_path: launch.worktree_path,
+                        repo_path: launch.repo_path,
+                    })
+                    .collect();
+                (false, launches)
+            }
+            Err(_) => (true, Vec::new()),
+        };
+        Self { as_of: Some(Instant::now()), unreadable, launches }
     }
 
-    /// The worktrees they are for, of whichever repository.
+    /// The worktrees on hosts they are for, of whichever repository.
     pub fn worktrees(&self) -> Vec<String> {
-        self.launches.iter().map(|launch| launch.worktree_path.clone()).collect()
+        self.launches
+            .iter()
+            .filter(|launch| is_on_host(&launch.worktree_path))
+            .map(|launch| launch.worktree_path.clone())
+            .collect()
+    }
+
+    /// Whether `worktree_path` has a launch on record whose agent is not known
+    /// to have started yet.
+    pub fn has_unstarted(&self, worktree_path: &str) -> bool {
+        self.launches
+            .iter()
+            .any(|launch| launch.started != Some(true) && launch.worktree_path == worktree_path)
     }
 }
 
@@ -1889,7 +1913,7 @@ struct PickedUpTicket {
     detail: IssueDetail,
     /// When the ticket was saved as its worktree's, unless that failed.
     linked_at: Option<Instant>,
-    tab: PaneTab,
+    tab: Option<PaneTab>,
     first_prompt: Option<String>,
     warning: Option<String>,
 }
@@ -2020,7 +2044,9 @@ impl AppCore {
     fn taken_ticket_places_with(&self, repo_path: &str, linked: &[(String, String)]) -> usize {
         let mut taken: HashSet<&str> = linked.iter().map(|(path, _)| path.as_str()).collect();
         let on_record = self.linear_auto.on_record.launches.iter().filter(|launch| {
-            launch.repo_path == repo_path && self.is_seen_to(&launch.repo_path, launch.started)
+            is_on_host(&launch.worktree_path)
+                && launch.repo_path == repo_path
+                && self.is_seen_to(&launch.repo_path, launch.started)
         });
         taken.extend(
             on_record
@@ -2028,6 +2054,18 @@ impl AppCore {
                 .map(|launch| launch.worktree_path.as_str()),
         );
         taken.len()
+    }
+
+    /// Whether `worktree_path` has a launch on record whose agent is not known
+    /// to have started yet, or whose resumed tab is still waiting for its
+    /// in-flight poll to reconcile it into the UI.
+    pub(super) fn has_unstarted_pending_launch(&self, worktree_path: &str) -> bool {
+        self.linear_auto.on_record.has_unstarted(worktree_path)
+            || self
+                .linear_auto
+                .in_flight_recovered_worktrees
+                .values()
+                .any(|paths| paths.lock().contains(worktree_path))
     }
 
     /// Whether anything finds out that the worktree of a launch on record is
@@ -2046,7 +2084,7 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         let shown = &mut self.linear_auto.on_record;
-        if read.as_of < shown.as_of {
+        if read.unreadable || read.as_of < shown.as_of {
             return;
         }
         let changed = read.launches != shown.launches;
@@ -2707,9 +2745,13 @@ impl AppCore {
             ptrack: self.prompt_settings(&repo.path, IssueTracker::Ptrack),
         };
 
+        let in_flight_recovered = Arc::new(parking_lot::Mutex::new(HashSet::new()));
         self.linear_auto.in_flight_repos.insert(repo.path.clone());
         self.linear_auto.in_flight_slots.insert(repo.path.clone(), slots);
         self.linear_auto.in_flight_cancel.insert(repo.path.clone(), cancel_flag.clone());
+        self.linear_auto
+            .in_flight_recovered_worktrees
+            .insert(repo.path.clone(), in_flight_recovered.clone());
         self.linear_auto.last_poll.insert(repo.path.clone(), now);
 
         let trackers = self.trackers.clone();
@@ -3043,6 +3085,9 @@ impl AppCore {
                             match launched {
                                 Ok(launched) => {
                                     res.consume_one();
+                                    in_flight_recovered
+                                        .lock()
+                                        .insert(entry.worktree_path.clone());
                                     entry.note_started(&paths);
                                     let mut tab = default_worktree_tab(Some(
                                         entry.agent_kind.to_pane_tab_kind(),
@@ -3101,6 +3146,7 @@ impl AppCore {
                                 });
                             }
                             get_images(&mut entry);
+                            in_flight_recovered.lock().insert(entry.worktree_path.clone());
                             drop_launch(&paths, &entry.worktree_path);
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
@@ -3965,7 +4011,7 @@ impl AppCore {
                                     ));
                                     tab.terminal_id = Some(launched.id);
                                     tab.reattach = true;
-                                    (tab, None, None)
+                                    (Some(tab), None, None)
                                 }
                                 Err(err) => {
                                     // Clean up the fresh worktree and roll back the
@@ -3992,14 +4038,31 @@ impl AppCore {
                                         ));
                                         continue;
                                     }
-                                    let recorded_retry =
+                                    // Retry recording if the initial save
+                                    // failed (e.g. a transient error); while
+                                    // the launch is on record, a later check
+                                    // will resume it in a terminal of its own,
+                                    // so adding an unstarted tab here would
+                                    // leave a second agent tab beside the
+                                    // resumed one. Only when it still cannot be
+                                    // recorded do we seed a tab with the
+                                    // prompt, as no later check will resume it.
+                                    let recorded =
                                         unrecorded.is_none() || pending.record_new(&paths).is_ok();
-                                    has_remaining_pending |= recorded_retry;
-                                    let tab =
-                                        default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
+                                    let (tab, first_prompt) = if recorded {
+                                        has_remaining_pending = true;
+                                        (None, None)
+                                    } else {
+                                        (
+                                            Some(default_worktree_tab(Some(
+                                                agent_kind.to_pane_tab_kind(),
+                                            ))),
+                                            Some(launch_prompt),
+                                        )
+                                    };
                                     (
                                         tab,
-                                        Some(launch_prompt),
+                                        first_prompt,
                                         Some(format!(
                                             "Created worktree for {}, but could not start agent: {}",
                                             detail.label(),
@@ -4013,7 +4076,7 @@ impl AppCore {
                             // prompt without spawning an external agent binary.
                             pending.note_started(&paths);
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
-                            (tab, Some(launch_prompt), None)
+                            (Some(tab), Some(launch_prompt), None)
                         };
                         let PendingLinearLaunch { prepare_warning, images_warning, .. } = pending;
                         // Else it is why the agent could not be started.
@@ -4088,6 +4151,7 @@ impl AppCore {
                 this.linear_auto.in_flight_repos.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_slots.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_cancel.remove(&outcome.repo_path);
+                this.linear_auto.in_flight_recovered_worktrees.remove(&outcome.repo_path);
                 this.linear_auto.recovered_on_startup.insert(outcome.repo_path.clone());
                 if outcome.has_remaining_pending {
                     this.linear_auto.has_pending_launches.insert(outcome.repo_path.clone());
@@ -4152,7 +4216,9 @@ impl AppCore {
                         let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
                         this.issue_links.insert_as_of(path, issue, at);
                     }
-                    this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
+                    if let Some(tab) = item.tab {
+                        this.reconcile_linear_tab(item.worktree_path, tab, item.first_prompt, cx);
+                    }
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
                         one_line(&item.detail.title)
@@ -8654,6 +8720,15 @@ mod tests {
         assert!(launch.unprepared && launch.is_started(&paths) == Some(false));
         let args = Path::new(path.strip_prefix("ssh://box").unwrap()).join(".args");
         assert!(!args.exists());
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.trees.contains_key(*path), "no tab while launch is on record");
+            assert!(
+                core.first_prompts.keys().all(|(wt, _)| wt != *path),
+                "no orphaned first prompt while launch is on record"
+            );
+            assert!(core.has_unstarted_pending_launch(path));
+        });
 
         // Once the host is back it is prepared, and the agent started.
         let ready = Path::new(&home).join("ready");
@@ -8668,6 +8743,272 @@ mod tests {
         assert!(ready.exists(), "prepared before that");
         eventually(cx, "nothing is left to start", |_| {
             !super::pending_launches_path(&paths).exists()
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(*path).expect("resumed agent tab");
+            let tabs: Vec<_> =
+                tree.all_panes().into_iter().flat_map(|pane| pane.tabs.iter()).collect();
+            assert_eq!(tabs.len(), 1, "only the resumed agent tab: {tabs:?}");
+            assert_eq!(tabs[0].kind, tempest_core::types::PaneTabKind::Claude);
+            assert!(tabs[0].reattach, "resumed tab reattaches to the launched terminal");
+            assert!(
+                core.first_prompts.keys().all(|(wt, _)| wt != *path),
+                "resumed launch leaves no stale first prompt"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_worktree_with_an_unstarted_launch_opens_a_shell_not_an_unprompted_agent(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        // 1. Local pending launch: opening the worktree before recovery opens a
+        //    shell even when the default pane is an agent, and an unreadable
+        //    pending-launches file does not erase what is already known.
+        let local_wt = scratch.worktree.clone();
+        let other_wt = format!("{local_wt}-other");
+        let mut local_launch = super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree_path: local_wt.clone(),
+            issue_label: "TEM-9".into(),
+            issue_title: "Local pending".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "WORK_ON_TEM_9".into(),
+            unprepared: false,
+            prepare_warning: None,
+            jj_bookmark: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            state: super::LaunchState::Unstarted,
+            extra: Default::default(),
+        };
+        local_launch.record_new(&paths).unwrap();
+        let on_record = super::LaunchesOnRecord::read(&paths);
+        assert!(on_record.worktrees().is_empty(), "worktrees() stays host-only");
+        assert!(on_record.has_unstarted(&local_wt));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                core.trees.remove(&local_wt);
+                core.show_launches_on_record(on_record, cx);
+                assert!(core.has_unstarted_pending_launch(&local_wt));
+                // Corrupting the file on disk must not wipe what is already known.
+                std::fs::write(super::pending_launches_path(&paths), "{bad json").unwrap();
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                assert!(core.has_unstarted_pending_launch(&local_wt));
+
+                core.ensure_worktree_tree(&local_wt, cx);
+                let tabs: Vec<_> = core.trees[&local_wt]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                    .collect();
+                assert_eq!(tabs, [tempest_core::types::PaneTabKind::Shell]);
+
+                // A worktree without a pending launch still opens the configured agent.
+                core.ensure_worktree_tree(&other_wt, cx);
+                let other_tabs: Vec<_> = core.trees[&other_wt]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                    .collect();
+                assert_eq!(other_tabs, [tempest_core::types::PaneTabKind::Claude]);
+            });
+        });
+        std::fs::remove_file(super::pending_launches_path(&paths)).unwrap();
+
+        // 2. Host pending launch (with herdr-core): opening the worktree while
+        //    its host is down opens a shell, so when the host returns pickup
+        //    still prepares and starts the ticket's agent once with its prompt.
+        let Some((host, home)) = linux_host("tp", &scratch, &view, cx) else {
+            return;
+        };
+        let manager = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.config.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                core.manager.clone().unwrap()
+            })
+        });
+        let set_script = |prepare_script: String| {
+            let settings =
+                tempest_core::config::RepoSettings { prepare_script, ..Default::default() };
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        };
+
+        set_script(cut_the_line(host.far_state_dir()));
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        poll(&view, &repo, 1, cx);
+        let launches = super::load_pending_launches(&paths);
+        let [(path, _)] = &launches.iter().collect::<Vec<_>>()[..] else {
+            panic!("one launch: {launches:?}");
+        };
+        let args = Path::new(path.strip_prefix("ssh://box").unwrap()).join(".args");
+        assert!(!args.exists());
+
+        // User opens the worktree while its launch is still on record.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                assert!(!core.trees.contains_key(*path));
+                assert!(core.has_unstarted_pending_launch(path));
+                core.ensure_worktree_tree(path, cx);
+                let tabs: Vec<_> = core.trees[*path]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                    .collect();
+                assert_eq!(tabs, [tempest_core::types::PaneTabKind::Shell]);
+            });
+        });
+
+        // Host comes back and pickup resumes the ticket's agent with its prompt.
+        let ready = Path::new(&home).join("ready");
+        set_script(format!("[ -e .args ] || touch '{}'", ready.display()));
+        host.reachable(true);
+        eventually(cx, "the host is back", |_| {
+            let machines = host.client.machines().unwrap();
+            machines.iter().any(|machine| machine.name == "box" && machine.is_connected())
+        });
+        poll(&view, &repo, 1, cx);
+        eventually(cx, "the agent starts with the ticket prompt", |_| args.exists());
+        assert!(ready.exists(), "prepared before starting the agent");
+        let given = std::fs::read_to_string(&args).unwrap();
+        assert!(given.contains("TEM-1"), "prompt carries the ticket: {given}");
+        eventually(cx, "nothing is left to start", |_| {
+            !super::pending_launches_path(&paths).exists()
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tabs: Vec<_> = core.trees[*path]
+                .all_panes()
+                .into_iter()
+                .flat_map(|pane| pane.tabs.iter())
+                .collect();
+            let kinds: Vec<_> = tabs.iter().map(|tab| tab.kind).collect();
+            assert_eq!(
+                kinds,
+                [tempest_core::types::PaneTabKind::Shell, tempest_core::types::PaneTabKind::Claude,]
+            );
+            assert!(tabs[1].reattach);
+            assert!(!core.has_unstarted_pending_launch(path));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_during_recovery_keeps_the_shell_fallback_until_the_resumed_tab_is_added(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let wt = scratch.worktree.clone();
+        let gone_wt = format!("{wt}-gone");
+        let make_pending = |path: &str, label: &str| super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree_path: path.into(),
+            issue_label: label.into(),
+            issue_title: "Local pending".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "WORK_ON_TEM_9".into(),
+            unprepared: false,
+            prepare_warning: None,
+            jj_bookmark: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            state: super::LaunchState::Unstarted,
+            extra: Default::default(),
+        };
+        make_pending(&wt, "TEM-9").record_new(&paths).unwrap();
+        make_pending(&gone_wt, "TEM-10").record_new(&paths).unwrap();
+
+        // Signal once recovery has dropped the records on disk and the poll has
+        // moved on to querying the tracker, before the poll finishes and
+        // reconciles the recovered tab onto the main thread.
+        let (reached, is_reached) = futures::channel::oneshot::channel::<()>();
+        fake.before_answering("query Issues(", move || {
+            let _ = reached.send(());
+        });
+
+        let checked_during_recovery = Arc::new(AtomicBool::new(false));
+        let checked_flag = checked_during_recovery.clone();
+        let paths_in_flight = paths.clone();
+        let wt_in_flight = wt.clone();
+        let gone_in_flight = gone_wt.clone();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                core.trees.remove(&wt);
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                    Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        max_concurrent: Some(2),
+                        ..Default::default()
+                    });
+                core.linear_auto.recovered_on_startup.remove(&repo.path);
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+
+                // As soon as recovery has dropped the records on disk, simulate
+                // a concurrent refresh completing and the user opening both the
+                // recovered worktree (still guarded until reconciled) and an
+                // abandoned worktree (no longer guarded once dropped).
+                cx.spawn(async move |this, cx| {
+                    if is_reached.await.is_ok() {
+                        assert!(super::load_pending_launches(&paths_in_flight).is_empty());
+                        let refreshed = super::LaunchesOnRecord::read(&paths_in_flight);
+                        let _ = this.update(cx, |core, cx| {
+                            core.show_launches_on_record(refreshed, cx);
+                            assert!(core.has_unstarted_pending_launch(&wt_in_flight));
+                            assert!(
+                                !core.has_unstarted_pending_launch(&gone_in_flight),
+                                "abandoned launch does not keep the shell fallback"
+                            );
+                            core.ensure_worktree_tree(&wt_in_flight, cx);
+                            let tabs: Vec<_> = core.trees[&wt_in_flight]
+                                .all_panes()
+                                .into_iter()
+                                .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                                .collect();
+                            assert_eq!(tabs, [tempest_core::types::PaneTabKind::Shell]);
+                        });
+                        checked_flag.store(true, Ordering::SeqCst);
+                    }
+                })
+                .detach();
+            });
+        });
+
+        wait_for_poll(&view, &repo, cx);
+        assert!(checked_during_recovery.load(Ordering::SeqCst));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.linear_auto.in_flight_recovered_worktrees.is_empty());
+            assert!(!core.has_unstarted_pending_launch(&wt));
+            let tabs: Vec<_> =
+                core.trees[&wt].all_panes().into_iter().flat_map(|pane| pane.tabs.iter()).collect();
+            let kinds: Vec<_> = tabs.iter().map(|tab| tab.kind).collect();
+            assert_eq!(
+                kinds,
+                [tempest_core::types::PaneTabKind::Shell, tempest_core::types::PaneTabKind::Claude,]
+            );
+            assert!(
+                core.first_prompts
+                    .get(&(wt.clone(), tabs[1].terminal_id.clone().unwrap()))
+                    .is_some_and(|p| p.contains("WORK_ON_TEM_9"))
+            );
         });
     }
 

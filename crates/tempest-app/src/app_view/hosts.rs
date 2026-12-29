@@ -387,29 +387,40 @@ impl AppCore {
     /// that was `generation` (`host_generation`). It counts for nothing once that
     /// one is given up, even if it is still open: it would bring back what
     /// [`Self::forget_machines_answer`] did away with. Nor once that one has
-    /// closed, which can be before `session_host_lost` hears of it. Returns
-    /// whether there is an answer to go by.
+    /// closed, which can be before `session_host_lost` hears of it: then agent
+    /// forwards stop at once too. Returns whether there is an answer to go by.
     pub(super) fn take_machines_answer(
         &mut self,
         generation: u64,
         answer: Result<Vec<Machine>, tempest_hc::HcError>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let is_current = !self.reconnecting
-            && self.host_generation == generation
-            && self.host.as_ref().is_some_and(SessionHost::is_connected);
-        match answer {
-            Ok(machines) if is_current => {
-                self.apply_machines_update(machines, cx);
-                true
-            }
-            // A call can find that out before the connection is marked closed.
-            Err(tempest_hc::HcError::Disconnected) if self.host_generation == generation => {
-                self.forget_machines_answer(cx);
-                false
-            }
-            _ => false,
+        if self.host_generation != generation {
+            return false;
         }
+        let is_up = !self.reconnecting && self.host.as_ref().is_some_and(SessionHost::is_connected);
+        match answer {
+            Ok(machines) if is_up => {
+                self.apply_machines_update(machines, cx);
+                return true;
+            }
+            // The call found that the connection has ended.
+            Err(tempest_hc::HcError::Disconnected) => {
+                self.forget_machines_answer(cx);
+                self.machines_unverified(cx);
+            }
+            _ if !is_up => self.machines_unverified(cx),
+            // It was only slow, or refused to say.
+            _ => {}
+        }
+        false
+    }
+
+    /// herdr-core cannot be asked which hosts are connected: agent forwards stop,
+    /// also those still starting, until a regular look is answered.
+    pub(super) fn machines_unverified(&mut self, cx: &mut Context<Self>) {
+        self.machines_verified = false;
+        self.supervise_agent_forwards(cx);
     }
 
     /// [`Self::take_machines_answer`] for the regular look, which also tells
@@ -443,9 +454,8 @@ impl AppCore {
                 if host.is_none() {
                     // No herdr-core: no host can be said to be connected.
                     let alive = this.update(cx, |this, cx| {
-                        this.machines_verified = false;
                         this.forget_machines_answer(cx);
-                        this.supervise_agent_forwards(cx);
+                        this.machines_unverified(cx);
                     });
                     if alive.is_err() {
                         return;

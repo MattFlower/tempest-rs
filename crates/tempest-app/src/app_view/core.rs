@@ -624,8 +624,9 @@ pub(crate) struct AppCore {
     pub(super) agent_forward_ssh: std::path::PathBuf,
     /// This Mac's agent socket, in place of `SSH_AUTH_SOCK` (tests).
     pub(super) agent_forward_local: Option<String>,
-    /// Whether the last look at herdr-core's machines answered: agent
-    /// forwards run only on what it has just said is connected.
+    /// Whether the last regular look at herdr-core's machines answered, and
+    /// its connection is not known to have ended since: agent forwards run
+    /// only on what it has just said is connected.
     pub(super) machines_verified: bool,
     /// There while what herdr-core last said of its machines is recent enough
     /// for Automatic to choose a host by. Takes itself away when it is not.
@@ -4113,15 +4114,16 @@ impl AppCore {
         .detach();
     }
 
-    fn session_host_lost(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn session_host_lost(&mut self, cx: &mut Context<Self>) {
         if self.reconnecting {
             return;
         }
         self.reconnecting = true;
         self.terminals.clear();
-        // Automatic chooses no host until a herdr-core has said again which are
-        // connected.
+        // Until a herdr-core has said again which hosts are connected, Automatic
+        // chooses none and no ssh-agent is forwarded.
         self.forget_machines_answer(cx);
+        self.machines_unverified(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             loop {

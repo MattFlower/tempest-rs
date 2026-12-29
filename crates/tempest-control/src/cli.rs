@@ -1602,32 +1602,70 @@ mod tests {
 
     /// A repository whose branch changes one line, a scratch data folder
     /// whose settings name a stand-in `claude` that reports `findings`,
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    fn review_scratch_template() -> &'static std::path::Path {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let repo = dir.path();
+                std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
+                let ok = std::process::Command::new("sh")
+                    .args([
+                        "-c",
+                        "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git add -A && git commit -q -m base && git checkout -q -b work",
+                    ])
+                    .current_dir(repo)
+                    .envs([
+                        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ("GIT_AUTHOR_NAME", "t"),
+                        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+                        ("GIT_COMMITTER_NAME", "t"),
+                        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "init review scratch template");
+                std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+                dir
+            })
+            .path()
+    }
+
     /// and what `tempest <line>` printed there.
     fn review_in_scratch(findings: Value, line: &str) -> (i32, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
-        let git = |script: &str| {
-            let ok = std::process::Command::new("sh")
-                .args(["-c", script])
-                .current_dir(&repo)
-                .envs([
-                    ("GIT_AUTHOR_NAME", "t"),
-                    ("GIT_AUTHOR_EMAIL", "t@example.com"),
-                    ("GIT_COMMITTER_NAME", "t"),
-                    ("GIT_COMMITTER_EMAIL", "t@example.com"),
-                ])
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{script}");
-        };
-        git(
-            "git init -q -b main && git add -A && git commit -q -m base && git checkout -q -b work",
-        );
-        std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+        copy_dir_all(review_scratch_template(), &repo);
 
         let reply = dir.path().join("reply.json");
         let review = json!({ "summary": "Read it.", "findings": findings });

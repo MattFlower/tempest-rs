@@ -990,14 +990,31 @@ impl AppCore {
     /// and passes the result to [`Self::finish_loading`]). Performs zero disk I/O
     /// on the main thread.
     pub(crate) fn new_unloaded(paths: Paths, live: bool, cx: &mut Context<Self>) -> Self {
-        let history = crate::ai_context_view::open_history(&paths);
-        let home = tempest_core::config::home_dir();
-        let insights_service =
-            Arc::new(parking_lot::Mutex::new(tempest_history::insights::service::Service::new(
-                home.join(".claude"),
-                home.join(".codex"),
-                home.join(".gemini/antigravity-cli/brain"),
-            )));
+        let (history, insights_service) = if live {
+            let home = tempest_core::config::home_dir();
+            (
+                crate::ai_context_view::open_history(&paths),
+                Arc::new(parking_lot::Mutex::new(
+                    tempest_history::insights::service::Service::new(
+                        home.join(".claude"),
+                        home.join(".codex"),
+                        home.join(".gemini/antigravity-cli/brain"),
+                    ),
+                )),
+            )
+        } else {
+            let scratch_home = paths.root();
+            (
+                crate::ai_context_view::History::default(),
+                Arc::new(parking_lot::Mutex::new(
+                    tempest_history::insights::service::Service::new(
+                        scratch_home.join(".claude"),
+                        scratch_home.join(".codex"),
+                        scratch_home.join(".gemini/antigravity-cli/brain"),
+                    ),
+                )),
+            )
+        };
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
@@ -2472,6 +2489,11 @@ impl AppCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_gh_path_for_test(&mut self, path: &str) {
+        self.config.gh_path = Some(path.to_owned());
+    }
+
+    #[cfg(test)]
     pub(crate) fn console_log_window_handle(&self) -> Option<AnyWindowHandle> {
         self.console_log_window
     }
@@ -3344,16 +3366,16 @@ impl AppCore {
             self.watch_for_updates(cx);
             self.watch_phone(cx);
             self.watch_computer(cx);
+            cx.spawn(async move |this, cx| {
+                let apps = cx
+                    .background_executor()
+                    .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
+                    .await;
+                let _ = this.update(cx, |this, _| this.installed_apps = apps);
+            })
+            .detach();
+            self.refresh_omlx_availability(cx);
         }
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
-                .await;
-            let _ = this.update(cx, |this, _| this.installed_apps = apps);
-        })
-        .detach();
-        self.refresh_omlx_availability(cx);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();

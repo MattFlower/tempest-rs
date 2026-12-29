@@ -5122,21 +5122,21 @@ os.fsync = slow
 
     #[test]
     fn a_message_that_waits_on_a_host_is_withdrawn_when_nothing_is_heard() {
-        let mut helper = Helper::start(Some(1.0));
+        let mut helper = Helper::start(Some(0.35));
         helper.tell(&body("hello"));
         // It waits on for as long as it is told that it is wanted.
         let started = std::time::Instant::now();
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
             helper.tell("KEEP\n");
         }
         assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
-        assert!(started.elapsed() > std::time::Duration::from_millis(2500));
+        assert!(started.elapsed() > std::time::Duration::from_millis(750));
     }
 
     #[test]
     fn silence_counts_while_a_message_is_put_in_a_file_on_a_host() {
-        let mut helper = Helper::start(Some(1.0));
+        let mut helper = Helper::start(Some(0.35));
         std::fs::write(helper.dir.path().join("slow"), "").unwrap();
         helper.tell(&body("one\ntwo"));
         assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");

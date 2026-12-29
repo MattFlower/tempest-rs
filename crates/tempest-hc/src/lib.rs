@@ -282,8 +282,9 @@ impl Machine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MachineList {
     pub machines: Vec<Machine>,
-    /// Those it cannot read: the name of each, unless that cannot be read either
-    /// or is empty, which is no machine's name.
+    /// Those left out of `machines`, as this version cannot read them or their name
+    /// is empty, which is no machine's name: the name of each, if it has one that
+    /// can be read.
     pub unread: Vec<Option<String>>,
 }
 
@@ -294,19 +295,17 @@ impl MachineList {
         let entries = answer["machines"].as_array().ok_or_else(Self::not_said)?;
         let mut list = Self::default();
         for entry in entries {
+            let name = entry["name"].as_str().filter(|name| !name.is_empty());
             match HcClient::machine(entry.clone()) {
-                Ok(machine) => list.machines.push(machine),
-                Err(_) => {
-                    let name = entry["name"].as_str().filter(|name| !name.is_empty());
-                    list.unread.push(name.map(str::to_owned));
-                }
+                Ok(machine) if name.is_some() => list.machines.push(machine),
+                _ => list.unread.push(name.map(str::to_owned)),
             }
         }
         Ok(list)
     }
 
     /// The machine called `name`, if there is one. `Err` if that cannot be told,
-    /// as it may be one that this version cannot read.
+    /// as it may be one of those left out.
     pub fn named(&self, name: &str) -> Result<Option<&Machine>, HcError> {
         let found = self.machines.iter().find(|machine| machine.name == name);
         let is_it = |unread: &Option<String>| unread.as_deref().is_none_or(|it| it == name);
@@ -1584,7 +1583,8 @@ impl HcClient {
 
     /// The other machines this core has been given, and whether each is
     /// connected. One that is not is listed, not waited for. One that this
-    /// version cannot read is left out: [`Self::machine_list`] tells of those.
+    /// version cannot read, or that has no name, is left out:
+    /// [`Self::machine_list`] tells of those.
     pub fn machines(&self) -> Result<Vec<Machine>, HcError> {
         Ok(self.machine_list()?.machines)
     }
@@ -2137,10 +2137,13 @@ mod tests {
             json!({ "target": "me@vps" }),
             json!({ "name": 7 }),
             json!({ "name": "", "state": "connected" }),
+            // All of this one can be read, but no machine is called that.
+            json!({ "name": "", "target": "me@vps", "state": "connected" }),
             json!(null),
         ] {
             let list = read(nameless);
             assert_eq!(list.unread, [None]);
+            assert_eq!(list.machines.len(), 1);
             assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));
             assert!(named(&list, "vps").is_err());
         }

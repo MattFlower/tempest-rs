@@ -351,8 +351,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     looks for the sign-in before the path and before each `?` and `#` there,
     as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
     trimmed (`failed_with` does). Secrets of any length are hidden even inside
-    another word, multiline secrets have each non-blank line matched so Git's
-    per-line `remote: ` prefix cannot break the match, and a secret only
+    another word, multiline secrets have each non-blank line matched per line
+    so Git's per-line `remote: ` prefix cannot break the match while unrelated
+    diagnostics on other lines stay visible, and a secret only
     partially redacted by `without_secrets` (such as a URL-shaped password whose
     query became `?…`) still hides its line because its surviving raw bytes are
     checked. After a failed fetch

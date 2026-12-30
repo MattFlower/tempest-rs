@@ -551,8 +551,11 @@ fn without_these_with_raw(
             false => line.to_owned(),
         }
     };
-    // One can have a line break in it, escaped, and so go on in the next line.
-    if read_parts.iter().chain(&read_values).any(|text| text.contains(['\n', '\r'])) {
+    // A path token with a line break can carry a non-mixed line onto the next
+    // line, so hide the whole output when it matches. Multiline secret values
+    // already match each non-blank line in `value_lines`, so they are checked
+    // per line below and keep unrelated Git diagnostics intact.
+    if read_parts.iter().any(|text| text.contains(['\n', '\r'])) {
         return redact_line(said, raw);
     }
     // One with a `/` of its own, escaped, can go on where another one ends.
@@ -5978,14 +5981,14 @@ mod tests {
         );
 
         // F4: A multiline password split across Git's per-line `remote: `
-        // prefix is still hidden.
+        // prefix is still hidden per line while unrelated diagnostics stay.
         assert_eq!(
             rewritten(
                 "https://me:summer%0Awinter@forge.example/repo",
                 false,
                 "remote: summer\nremote: winter\n",
             ),
-            "…"
+            "…\n…"
         );
         assert_eq!(
             rewritten(
@@ -5993,7 +5996,23 @@ mod tests {
                 false,
                 "remote: summer\nremote: winter\n",
             ),
-            "…"
+            "…\n…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nfatal: certificate verification failed\n",
+            ),
+            "…\nfatal: certificate verification failed"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:maple%0Awinter@forge.example/repo",
+                false,
+                "remote: maple\nfatal: repository moved to forge.example/new-repo\n",
+            ),
+            "…\nfatal: repository moved to forge.example/new-repo"
         );
         assert_eq!(
             rewritten(

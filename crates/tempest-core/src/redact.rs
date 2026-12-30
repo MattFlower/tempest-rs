@@ -1106,19 +1106,22 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
     let views = build_views(text);
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut local: Vec<Range<usize>> = Vec::new();
+    let mut extracted_values: Vec<String> = Vec::new();
     for view in &views {
         local.clear();
         let s = view.text();
         find_pem_private_keys(s, &mut local);
+        let pem_end = local.len();
         find_secret_headers_and_json_fields(s, &mut local);
         find_bearer_tokens(s, &mut local);
         find_secret_assignments(s, &mut local);
+        find_cli_flag_secrets(s, &mut local);
         find_known_tokens(s, &mut local);
-        for range in local.drain(..) {
+        for (idx, range) in local.drain(..).enumerate() {
             if range.is_empty() {
                 continue;
             }
-            let orig = view.origin_for_secret(range, text);
+            let orig = view.origin_for_secret(range.clone(), text);
             if orig.is_empty() {
                 continue;
             }
@@ -1134,7 +1137,41 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
             if skip_unclosed_address && in_unclosed_address(text, orig.start) {
                 continue;
             }
+            // Track concrete non-PEM secret values found in this trace so a
+            // later bare copy (e.g. `+ PASSWORD=demo-pass\n+ auth demo-pass`)
+            // is redacted too.
+            if idx >= pem_end && extracted_values.len() < 64 {
+                let candidate = &s[range];
+                if is_trackable_secret_value(candidate)
+                    && !extracted_values.iter().any(|existing| existing == candidate)
+                {
+                    extracted_values.push(candidate.to_owned());
+                }
+            }
             found.push(orig);
+        }
+    }
+    // Redact later bare occurrences of secrets already identified in this text.
+    if !extracted_values.is_empty() {
+        for secret in &extracted_values {
+            let short = secret.chars().count() < 8;
+            for (hit_start, _) in text.match_indices(secret.as_str()) {
+                let hit_end = hit_start + secret.len();
+                if short {
+                    let prev_word = hit_start
+                        .checked_sub(1)
+                        .is_some_and(|i| text.as_bytes()[i].is_ascii_alphanumeric());
+                    let next_word =
+                        text.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
+                    if prev_word || next_word {
+                        continue;
+                    }
+                }
+                if skip_unclosed_address && in_unclosed_address(text, hit_start) {
+                    continue;
+                }
+                found.push(hit_start..hit_end);
+            }
         }
     }
     if found.is_empty() {
@@ -1149,6 +1186,26 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
         }
     }
     merged
+}
+
+/// Whether an extracted secret value is specific enough to safely redact bare
+/// repeats elsewhere in the same trace without clobbering ordinary prose.
+fn is_trackable_secret_value(val: &str) -> bool {
+    if val.len() > 4096 || val.contains(['\n', '\r', '…']) || is_benign_value(val) {
+        return false;
+    }
+    let trimmed = val.trim();
+    if trimmed != val || looks_like_plain_english_prose(trimmed) {
+        return false;
+    }
+    let chars = trimmed.chars().count();
+    if chars >= 8 {
+        return true;
+    }
+    chars >= 6
+        && trimmed
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/' | b'+' | b'.' | b'='))
 }
 
 /// Redact non-address secrets across `text`.
@@ -1206,12 +1263,32 @@ fn in_unclosed_address(text: &str, offset: usize) -> bool {
 }
 
 /// Whether `tail` (from right after `scheme://`, `scheme:/`, or `@`) ends its
-/// address with a recognizable host before the end of `tail`.
+/// address with a recognizable host before the end of `tail` — including a
+/// single-label internal host that has already entered its path (`registry/pkg`).
 fn is_closed_before_secret(scheme: &str, tail: &str) -> bool {
     let Some(end) = tail.find(ends_address) else {
         return false;
     };
-    starts_with_valid_host(scheme, &tail[..end])
+    let token = &tail[..end];
+    if starts_with_valid_host(scheme, token) {
+        return true;
+    }
+    // A single-label internal host (`http://registry/pkg` or `http://intranet:8080/api`)
+    // has already ended its authority once `/` starts the path, whereas an
+    // unclosed userinfo sign-in (`https://user:pass `) has no `/`.
+    let Some((authority, _)) = token.split_once('/') else {
+        return false;
+    };
+    let host = match authority.split_once(':') {
+        Some((h, port)) if is_valid_port(port) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !looks_like_token(host)
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Known single-word HTTP `Authorization` schemes preserved ahead of `…`.
@@ -1342,6 +1419,119 @@ fn is_secret_key_name(raw_name: &str) -> bool {
     {
         return true;
     }
+    // Qualified short suffixes: `DB_PASS`, `MYSQL_PWD`, `GH_PAT`, `BASIC_AUTH`,
+    // while keeping bare `PASS=12`, `PWD=/path`, `OLDPWD=/path`, `FILE_PAT=*.rs`,
+    // `ENABLE_AUTH=true`, and `SSH_AUTH_SOCK=...` untouched.
+    if segs.len() >= 2 {
+        let prev = segs[segs.len() - 2].as_str();
+        match last {
+            "pass" => {
+                return !matches!(
+                    prev,
+                    "by" | "test"
+                        | "tests"
+                        | "build"
+                        | "check"
+                        | "gate"
+                        | "run"
+                        | "first"
+                        | "second"
+                        | "next"
+                        | "last"
+                        | "prev"
+                        | "skip"
+                        | "force"
+                        | "multi"
+                        | "single"
+                        | "two"
+                        | "one"
+                );
+            }
+            "pwd" => {
+                return !matches!(
+                    prev,
+                    "old"
+                        | "prev"
+                        | "orig"
+                        | "initial"
+                        | "init"
+                        | "start"
+                        | "root"
+                        | "work"
+                        | "cur"
+                        | "current"
+                        | "base"
+                        | "repo"
+                        | "dir"
+                        | "home"
+                );
+            }
+            "pat" => {
+                return !matches!(
+                    prev,
+                    "file"
+                        | "glob"
+                        | "regex"
+                        | "match"
+                        | "search"
+                        | "filter"
+                        | "ignore"
+                        | "exclude"
+                        | "include"
+                        | "path"
+                        | "name"
+                        | "line"
+                        | "text"
+                        | "str"
+                        | "string"
+                        | "url"
+                        | "com"
+                );
+            }
+            "auth" => {
+                return matches!(
+                    prev,
+                    "basic"
+                        | "bearer"
+                        | "http"
+                        | "proxy"
+                        | "npm"
+                        | "docker"
+                        | "registry"
+                        | "api"
+                        | "client"
+                        | "server"
+                        | "db"
+                        | "database"
+                        | "redis"
+                        | "smtp"
+                        | "mail"
+                        | "ftp"
+                        | "git"
+                        | "github"
+                        | "gitlab"
+                        | "ssh"
+                        | "oauth"
+                        | "jwt"
+                        | "token"
+                        | "session"
+                        | "user"
+                        | "admin"
+                        | "service"
+                        | "app"
+                        | "webhook"
+                        | "cloud"
+                        | "aws"
+                        | "gcp"
+                        | "azure"
+                        | "cf"
+                        | "cloudflare"
+                        | "header"
+                );
+            }
+            _ => {}
+        }
+    }
     if last == "key" && segs.len() >= 2 {
         let prev = segs[segs.len() - 2].as_str();
         return matches!(
@@ -1432,36 +1622,21 @@ fn split_key_segments(name: &str) -> Vec<String> {
     segs
 }
 
-/// Values that are clearly placeholders, booleans, empty, or already redacted.
+/// Values that are clearly booleans, null/undefined, empty, or already redacted.
 fn is_benign_value(val: &str) -> bool {
     let trimmed = val.trim();
     if trimmed.is_empty() || trimmed == "…" {
         return true;
-    }
-    // Shell variable references like `$NPM_TOKEN` or `${NPM_TOKEN}` (not
-    // `$'...'` ANSI-C strings or `${VAR:-literal}`).
-    if let Some(rest) = trimmed.strip_prefix('$') {
-        let var = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(rest);
-        if !var.is_empty()
-            && var.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return true;
-        }
     }
     let lower = trimmed.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "true"
             | "false"
-            | "yes"
-            | "no"
             | "null"
             | "none"
             | "nil"
             | "undefined"
-            | "0"
-            | "1"
             | "[redacted]"
             | "<redacted>"
             | "redacted"
@@ -1470,12 +1645,56 @@ fn is_benign_value(val: &str) -> bool {
     )
 }
 
-/// Detector 1: PEM private key blocks (whole or truncated before `END`).
+/// Whether `val` is an unexpanded shell variable reference for `key` (such as
+/// `NPM_TOKEN=$NPM_TOKEN`, `NPM_TOKEN=${NPM_TOKEN}`, or `${NPM_TOKEN}` in
+/// `.npmrc`), rather than a literal password starting with `$` like `$buildpass`.
+fn is_shell_var_reference(key: &str, val: &str) -> bool {
+    let trimmed = val.trim();
+    let Some(rest) = trimmed.strip_prefix('$') else {
+        return false;
+    };
+    if let Some(braced) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return !braced.is_empty()
+            && braced.bytes().next().is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+            && braced.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    // Unbraced `$VAR` is only exempted when it literally echoes the assignment's
+    // own uppercase key name (`NPM_TOKEN=$NPM_TOKEN`), so `PASSWORD=$buildpass`
+    // in `env` output is still redacted.
+    let key_tail = key.trim_start_matches('-').rsplit_once(':').map_or(key, |(_, t)| t);
+    !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && rest.eq_ignore_ascii_case(key_tail)
+}
+
+/// Whether `val` looks like plain English error/validation prose (3+ ASCII
+/// letter words with no digits, `=`, `/`, `+`, `_`, `-`, or long token-like
+/// runs), such as `permission denied for deployment to staging` or
+/// `This field is required.`.
+fn looks_like_plain_english_prose(val: &str) -> bool {
+    let mut words = 0usize;
+    for raw in val.split_whitespace() {
+        let word = raw.trim_end_matches(['.', ',', ';', '!', '?']);
+        if word.is_empty()
+            || word.len() >= 20
+            || !word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+        {
+            return false;
+        }
+        words += 1;
+    }
+    words >= 3
+}
+
+/// Detector 1: PEM and PGP armored private key blocks (whole or truncated
+/// before `END`).
 fn find_pem_private_keys(text: &str, out: &mut Vec<Range<usize>>) {
-    static BEGIN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
-    static END: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+    static BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap()
+    });
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap()
+    });
     if !text.contains("-----") {
         return;
     }
@@ -1499,25 +1718,29 @@ fn find_pem_private_keys(text: &str, out: &mut Vec<Range<usize>>) {
             }
             scan = end.end();
         } else {
-            // Truncated before the END line: hide all following PEM body lines.
+            // Truncated before the END line: hide all following PEM/PGP body lines.
             let mut pos = body_start;
             let mut body_end = body_start;
             while pos < text.len() {
                 let line_end = text[pos..].find('\n').map_or(text.len(), |i| pos + i + 1);
                 let line = text[pos..line_end].trim_end_matches(['\r', '\n']);
-                // Stop before a closing quote if this PEM block sits inside a string.
+                // Stop before a closing quote if this key block sits inside a string.
                 let (content, closed_quote) = match line.find(['"', '\'']) {
                     Some(q) => (&line[..q], true),
                     None => (line, false),
                 };
                 let trimmed = content.trim();
-                let is_pem_line = trimmed.is_empty()
+                let is_armor_line = trimmed.is_empty()
                     || trimmed.starts_with("Proc-Type:")
                     || trimmed.starts_with("DEK-Info:")
+                    || trimmed.starts_with("Version:")
+                    || trimmed.starts_with("Comment:")
+                    || trimmed.starts_with("Charset:")
+                    || trimmed.starts_with("Hash:")
                     || trimmed.bytes().all(|b| {
                         b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b' ' | b'\t')
                     });
-                if !is_pem_line {
+                if !is_armor_line {
                     break;
                 }
                 if !trimmed.is_empty() {
@@ -1562,10 +1785,17 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
         let Some(&first) = text.as_bytes().get(val_pos) else { continue };
         match first {
             b'"' | b'\'' => {
-                push_quoted_json_value(text, val_pos, first, is_auth_header(name), out);
+                push_quoted_json_value(text, val_pos, first, is_auth_header(name), false, out);
             }
             b'[' => {
-                collect_secret_array_values(text, val_pos + 1, is_auth_header(name), out);
+                let is_header = is_auth_header(name) || is_cookie_header(name);
+                collect_secret_array_values(
+                    text,
+                    val_pos + 1,
+                    is_auth_header(name),
+                    !is_header,
+                    out,
+                );
             }
             b'0'..=b'9' | b'-' => {
                 if let Some(num_end) = scan_json_number_end(text, val_pos)
@@ -1578,16 +1808,20 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
         }
     }
 
-    // 2b. HTTP headers: `Authorization: ...`, `Proxy-Authorization: ...`,
-    // `Cookie: ...`, `Set-Cookie: ...`, `X-Api-Key: ...`, `Private-Token: ...`.
+    // 2b. HTTP headers (`Authorization: ...`, `Cookie: ...`, `X-Api-Key: ...`)
+    // and start-of-line YAML/config fields (`  NPM_TOKEN: ...`, `password: ...`,
+    // `api_key: "demo-123"`).
     static HEADER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)([A-Za-z][A-Za-z0-9-]{1,63})[ \t]*(:)[ \t]*").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)([A-Za-z][A-Za-z0-9_-]{1,63})[ \t]*(:)[ \t]*").unwrap());
     for cap in HEADER.captures_iter(text) {
         let Some(name_m) = cap.get(1) else { continue };
         let Some(colon_m) = cap.get(2) else { continue };
         let Some(full_m) = cap.get(0) else { continue };
         let name = name_m.as_str();
-        if !is_secret_header_name(name) {
+        let at_yaml_key_start = is_yaml_line_key_start(text, name_m.start());
+        let is_header = is_secret_header_name(name);
+        let is_yaml_secret = !is_header && at_yaml_key_start && is_secret_key_name(name);
+        if !is_header && !is_yaml_secret {
             continue;
         }
         // Word boundary before header name (reject `Unauthorized:`, `foo.cookie:`, `https://.../x-api-key:`).
@@ -1611,6 +1845,12 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
             continue;
         }
         let mut val_start = full_m.end();
+        // YAML/config fields with quoted values (`api_key: "demo-123"`) keep their
+        // surrounding quotes cleanly.
+        if is_yaml_secret && let Some(&q @ (b'"' | b'\'')) = text.as_bytes().get(val_start) {
+            push_quoted_json_value(text, val_start, q, false, false, out);
+            continue;
+        }
         let val_end = match outer_quote {
             Some(q) => scan_outer_quoted_end(text, val_start, q),
             None => scan_unquoted_header_end(text, val_start),
@@ -1619,21 +1859,30 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
         while val_end > val_start && matches!(text.as_bytes()[val_end - 1], b' ' | b'\t') {
             val_end -= 1;
         }
+        let mut had_auth_scheme = false;
         if is_auth_header(name) {
             let Some(skip) = strip_auth_scheme_prefix(&text[val_start..val_end]) else {
                 continue;
             };
+            had_auth_scheme = skip > 0;
             val_start += skip;
         }
         let val = &text[val_start..val_end];
         if val.trim().is_empty() || val.trim() == "…" {
             continue;
         }
-        // For hyphenated custom headers (`api-token: missing`), avoid hiding
-        // benign error words; `Authorization:` and `Cookie:` are always hidden.
+        // Keep plain English diagnostic prose after `Authorization:` when no
+        // HTTP auth scheme was used (e.g. `Authorization: permission denied for
+        // deployment to staging`).
+        if is_auth_header(name) && !had_auth_scheme && looks_like_plain_english_prose(val) {
+            continue;
+        }
+        // For custom hyphenated headers (`api-token: missing`) and YAML fields,
+        // avoid hiding benign error words or placeholders.
         if !is_auth_header(name)
             && !is_cookie_header(name)
             && (is_benign_value(val)
+                || is_shell_var_reference(name, val)
                 || matches!(
                     val.trim().to_ascii_lowercase().as_str(),
                     "missing" | "required" | "not set" | "empty" | "unset"
@@ -1645,6 +1894,18 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
     }
 }
 
+/// Whether `pos` starts a YAML/config key on its line (preceded on that line
+/// only by indentation and an optional `- ` list marker), so prose like
+/// `SyntaxError: Unexpected token: '}'` is never mistaken for a YAML field.
+fn is_yaml_line_key_start(text: &str, pos: usize) -> bool {
+    let line_start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    let prefix = text[line_start..pos].trim_start_matches([' ', '\t']);
+    prefix.is_empty()
+        || prefix
+            .strip_prefix('-')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| matches!(b, b' ' | b'\t')))
+}
+
 /// Push the value span of a quoted string starting at `quote_pos` (`"` or `'`)
 /// and return the byte index right after its closing quote.
 fn push_quoted_json_value(
@@ -1652,6 +1913,7 @@ fn push_quoted_json_value(
     quote_pos: usize,
     quote: u8,
     auth_header: bool,
+    skip_validation_prose: bool,
     out: &mut Vec<Range<usize>>,
 ) -> usize {
     let val_start_raw = quote_pos + 1;
@@ -1664,7 +1926,11 @@ fn push_quoted_json_value(
             None => keep = false,
         }
     }
-    if keep && !is_benign_value(&text[val_start..val_end]) {
+    let val = &text[val_start..val_end];
+    if keep
+        && !is_benign_value(val)
+        && !(skip_validation_prose && looks_like_plain_english_prose(val))
+    {
         out.push(val_start..val_end);
     }
     if text.as_bytes().get(val_end) == Some(&quote) { val_end + 1 } else { val_end }
@@ -1672,11 +1938,14 @@ fn push_quoted_json_value(
 
 /// Scan a JSON/list array body (starting right after `[`) for a secret header
 /// or field (`{"Cookie":["sid=...","..."]}`), redacting each string or numeric
-/// item until the closing `]`.
+/// item until the closing `]`. When `skip_validation_prose` is true (for
+/// non-header fields such as `{"errors":{"password":["This field is required."]}}`),
+/// plain English validation sentences stay visible.
 fn collect_secret_array_values(
     text: &str,
     mut pos: usize,
     auth_header: bool,
+    skip_validation_prose: bool,
     out: &mut Vec<Range<usize>>,
 ) {
     let bytes = text.as_bytes();
@@ -1689,7 +1958,14 @@ fn collect_secret_array_values(
         }
         match bytes[pos] {
             b'"' | b'\'' => {
-                let next = push_quoted_json_value(text, pos, bytes[pos], auth_header, out);
+                let next = push_quoted_json_value(
+                    text,
+                    pos,
+                    bytes[pos],
+                    auth_header,
+                    skip_validation_prose,
+                    out,
+                );
                 pos = next.max(pos + 1);
             }
             b'0'..=b'9' | b'-' => {
@@ -1794,10 +2070,26 @@ fn scan_quoted_string_end(text: &str, start: usize, quote: u8) -> usize {
     i
 }
 
+/// Whether a quote on a later line looks like an opening quote for a new
+/// diagnostic token (such as `cannot open "config.toml"`) rather than the
+/// closing quote of an earlier multiline assignment.
+fn looks_like_new_opening_quote(text: &str, quote_pos: usize) -> bool {
+    let prev_opens = quote_pos == 0
+        || text.as_bytes().get(quote_pos - 1).is_some_and(|&b| {
+            b.is_ascii_whitespace() || matches!(b, b'(' | b'[' | b'{' | b'=' | b':')
+        });
+    let next_starts_word = text
+        .get(quote_pos + 1..)
+        .and_then(|s| s.chars().next())
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+    prev_opens && next_starts_word
+}
+
 /// Like [`scan_quoted_string_end`], but allows a closed multiline quoted value
 /// (`PASSWORD="first\nsecond"` or `PASSWORD=$'first\nsecond'`) to span lines;
-/// if no closing quote exists before EOF, falls back to the first line break so
-/// an unclosed quote never swallows subsequent diagnostics.
+/// if no closing quote exists before EOF, or a later line opens a fresh quoted
+/// diagnostic token (`cannot open "config.toml"`), falls back to the first line
+/// break so an unclosed quote never swallows subsequent diagnostics.
 fn scan_quoted_string_end_multiline(text: &str, start: usize, quote: u8) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
@@ -1812,6 +2104,11 @@ fn scan_quoted_string_end_multiline(text: &str, start: usize, quote: u8) -> usiz
             continue;
         }
         if b == quote {
+            if let Some(brk) = first_break
+                && looks_like_new_opening_quote(text, i)
+            {
+                return brk;
+            }
             return i;
         }
         i += 1;
@@ -1861,6 +2158,11 @@ fn scan_outer_quoted_end_inner(text: &str, start: usize, quote: u8, multiline: b
             if quote == b'\'' && text[i..].starts_with("'\"'\"'") {
                 i += 5;
                 continue;
+            }
+            if let Some(brk) = first_break
+                && looks_like_new_opening_quote(text, i)
+            {
+                return brk;
             }
             return i;
         }
@@ -2025,8 +2327,9 @@ fn find_bearer_tokens(text: &str, out: &mut Vec<Range<usize>>) {
         {
             continue;
         }
-        // Wrapped multi-line token continuation (including a short final
-        // wrapped line such as `Z9q` when it stands alone on its line).
+        // Wrapped multi-line token continuation (only when the continuation
+        // stands alone on its line so an error code like `TS2307-error failed`
+        // on the next line is never swallowed).
         let mut current = token;
         while looks_like_bearer_token(current) {
             let (next_gap, next_break) = scan_whitespace(&text[at..]);
@@ -2036,10 +2339,13 @@ fn find_bearer_tokens(text: &str, out: &mut Vec<Range<usize>>) {
             let next_start = at + next_gap;
             let next_len = scan_bearer_token_len(&text[next_start..]);
             let next_tok = &text[next_start..next_start + next_len];
-            if looks_like_bearer_token(next_tok) {
+            let after_next = &text[next_start + next_len..];
+            let rest = after_next.trim_start_matches([' ', '\t']);
+            let alone_on_line = rest.is_empty() || rest.starts_with(['\r', '\n']);
+            if alone_on_line && looks_like_bearer_token(next_tok) {
                 at = next_start + next_len;
                 current = next_tok;
-            } else if looks_like_wrapped_bearer_tail(next_tok, &text[next_start + next_len..]) {
+            } else if looks_like_wrapped_bearer_tail(next_tok, after_next) {
                 at = next_start + next_len;
                 break;
             } else {
@@ -2100,6 +2406,20 @@ fn scan_bearer_token_len(text: &str) -> usize {
     at
 }
 
+/// Whether `key` at `key_start` is an `ALL_CAPS_ENV=` line starting at column 0
+/// (as printed by `env` / `printenv`), where values are emitted raw and
+/// unquoted through end of line (including spaces, `&`, `;`, or leading `=`).
+fn is_env_dump_assignment(text: &str, key_start: usize, key: &str, eq: &str) -> bool {
+    let at_col_zero = key_start == 0 || text.as_bytes()[key_start - 1] == b'\n';
+    at_col_zero && eq == "=" && is_upper_env_name(key)
+}
+
+fn is_upper_env_name(key: &str) -> bool {
+    key.len() >= 3
+        && key.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Detector 4: `SECRET_NAME=value` assignments (env dumps, `set -x`, `.npmrc`,
 /// TOML/INI `api_key = "..."`, `--api-key=...`).
 fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
@@ -2109,13 +2429,24 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
     for cap in ASSIGN.captures_iter(text) {
         let Some(key_m) = cap.get(1) else { continue };
         let Some(eq_m) = cap.get(2) else { continue };
-        // Ignore comparisons (`==`, `===`).
-        if text[eq_m.end()..].starts_with('=') {
-            continue;
-        }
         let key = key_m.as_str();
         if !is_secret_key_name(key) {
             continue;
+        }
+        let env_line = is_env_dump_assignment(text, key_m.start(), key, eq_m.as_str());
+        // Ignore code comparisons (`token == "expected"`, `TOKEN == x`), while
+        // still matching an env/exported secret whose value itself starts with
+        // `=` (`DATABASE_PASSWORD==temporary-pass`).
+        if text[eq_m.end()..].starts_with('=') {
+            let value_starts_with_eq = eq_m.as_str() == "="
+                && is_upper_env_name(key)
+                && text[eq_m.end() + 1..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| !b.is_ascii_whitespace() && b != b'=');
+            if !value_starts_with_eq {
+                continue;
+            }
         }
         // Only allow whitespace after `=` when there was whitespace before `=`
         // (`api_key = "val"`). Without leading space (`NPM_TOKEN= npm install`),
@@ -2151,6 +2482,8 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
         let (redact_start, redact_end) = if let Some(q) = outer_quote {
             let end = scan_outer_quoted_end_multiline(text, val_start, q);
             (val_start, end)
+        } else if env_line {
+            scan_env_line_value(text, val_start)
         } else {
             scan_assignment_value(text, val_start)
         };
@@ -2158,10 +2491,199 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
             continue;
         }
         let val = &text[redact_start..redact_end];
-        if is_benign_value(val) {
+        if is_benign_value(val) || is_shell_var_reference(key, val) {
             continue;
         }
         out.push(redact_start..redact_end);
+    }
+}
+
+/// Scan the value of a column-0 `ALL_CAPS_ENV=...` line (`env` / `printenv`
+/// output). Preserves clean single/double/multiline quotes when properly closed,
+/// and otherwise redacts the raw unquoted value (including spaces, `&`, `;`,
+/// `,`, or an unclosed leading quote like `PASSWORD="orchid`) through EOL.
+fn scan_env_line_value(text: &str, start: usize) -> (usize, usize) {
+    let eol = text[start..].find(['\r', '\n']).map_or(text.len(), |i| start + i);
+    let rest = &text[start..];
+    if let Some(&q @ (b'\'' | b'"')) = rest.as_bytes().first() {
+        let content_start = start + 1;
+        let close = if q == b'\'' {
+            scan_outer_quoted_end_multiline(text, content_start, b'\'')
+        } else {
+            scan_quoted_string_end_multiline(text, content_start, b'"')
+        };
+        if text.as_bytes().get(close) == Some(&q) {
+            let after = text[close + 1..].trim_start_matches([' ', '\t']);
+            if after.is_empty() || after.starts_with(['\r', '\n']) {
+                return (content_start, close);
+            }
+        }
+        // Unclosed leading quote on an `env` line (e.g. `PASSWORD="orchid\n...`):
+        // redact the literal value through EOL without spilling to later lines.
+        return (start, eol);
+    }
+    if rest.starts_with("$'") {
+        return scan_assignment_value(text, start);
+    }
+    let mut end = eol;
+    while end > start && matches!(text.as_bytes()[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Prose words that follow CLI flags in error messages (`error: --token is
+/// required`, `flag --password must be set`) rather than carrying a credential.
+fn is_cli_flag_prose_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "is" | "was"
+            | "are"
+            | "were"
+            | "must"
+            | "should"
+            | "can"
+            | "cannot"
+            | "may"
+            | "will"
+            | "has"
+            | "have"
+            | "needs"
+            | "need"
+            | "requires"
+            | "require"
+            | "expected"
+            | "expects"
+            | "missing"
+            | "not"
+            | "required"
+            | "invalid"
+            | "expired"
+            | "empty"
+            | "unset"
+            | "given"
+            | "provided"
+            | "supplied"
+            | "passed"
+            | "set"
+            | "specified"
+            | "unsupported"
+            | "unknown"
+            | "deprecated"
+            | "ignored"
+            | "failed"
+            | "error"
+            | "option"
+            | "flag"
+            | "argument"
+            | "arg"
+            | "value"
+            | "parameter"
+            | "param"
+            | "file"
+            | "path"
+            | "from"
+            | "for"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "with"
+            | "without"
+            | "or"
+            | "and"
+            | "as"
+            | "by"
+            | "at"
+            | "takes"
+            | "accepts"
+            | "allows"
+            | "only"
+            | "but"
+            | "when"
+            | "if"
+    )
+}
+
+/// Detector 4b: space-separated credentials in `set -x` / CLI command traces:
+/// - `--<secret-flag> <value>` (`+ some-cli --token demo-token-12345`)
+/// - `npm config set <secret-key> <value>` / `:_authToken <value>`
+/// - `curl ... -u <user:pass>` / `curl ... --user <user:pass>`
+/// - `docker|podman|helm|oras|skopeo|gh ... login ... -p <pw>`
+fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
+    // 1. `--<secret-flag> <value>` and `.npmrc` `:_authToken <value>` / `:_auth <value>` / `:_password <value>`.
+    static CLI_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[\s'(\[{;|&])(?:--([A-Za-z][A-Za-z0-9_-]{1,63})|[^\s'&;|]*:_(?:authToken|auth|password))[ \t]+",
+        )
+        .unwrap()
+    });
+    for cap in CLI_SECRET.captures_iter(text) {
+        let Some(full_m) = cap.get(0) else { continue };
+        let key = match cap.get(1) {
+            Some(flag_m) => {
+                let flag = flag_m.as_str();
+                if !is_secret_key_name(flag) {
+                    continue;
+                }
+                flag
+            }
+            None => "_authToken",
+        };
+        let val_start = full_m.end();
+        if val_start >= text.len() {
+            continue;
+        }
+        // Skip another flag (`--verbose`), usage placeholder (`<TOKEN>`, `[FILE]`), or EOL.
+        if text[val_start..].starts_with(['-', '<', '[', '\r', '\n']) {
+            continue;
+        }
+        let (redact_start, redact_end) = scan_assignment_value(text, val_start);
+        if redact_start >= redact_end {
+            continue;
+        }
+        let val = &text[redact_start..redact_end];
+        let quoted = redact_start > val_start;
+        if is_benign_value(val)
+            || is_shell_var_reference(key, val)
+            || (!quoted && is_cli_flag_prose_word(val))
+        {
+            continue;
+        }
+        out.push(redact_start..redact_end);
+    }
+
+    // 2. Command-specific short credential flags (`curl -u`/`--user` and
+    // container/registry `login -p`).
+    static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b[^\r\n]*?(?:\s(?:-u|--user)[ \t]+|\s--user=)").unwrap()
+    });
+    for m in CURL_USER.find_iter(text) {
+        let val_start = m.end();
+        if val_start >= text.len() || text[val_start..].starts_with(['-', '<', '\r', '\n']) {
+            continue;
+        }
+        let (redact_start, redact_end) = scan_assignment_value(text, val_start);
+        if redact_start < redact_end && !is_benign_value(&text[redact_start..redact_end]) {
+            out.push(redact_start..redact_end);
+        }
+    }
+
+    static LOGIN_PASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?(?:docker|podman|helm|oras|skopeo|gh)\b[^\r\n]*?\blogin\b[^\r\n]*?\s-p[ \t]+",
+        )
+        .unwrap()
+    });
+    for m in LOGIN_PASS.find_iter(text) {
+        let val_start = m.end();
+        if val_start >= text.len() || text[val_start..].starts_with(['-', '<', '\r', '\n']) {
+            continue;
+        }
+        let (redact_start, redact_end) = scan_assignment_value(text, val_start);
+        if redact_start < redact_end && !is_benign_value(&text[redact_start..redact_end]) {
+            out.push(redact_start..redact_end);
+        }
     }
 }
 
@@ -2329,7 +2851,7 @@ fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
             r"|rubygems_[a-fA-F0-9]{32,}",
             r"|do[po]_v1_[a-f0-9]{64}",
             r"|dapi[a-f0-9]{32}",
-            r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+            r"|eyJ[A-Za-z0-9_-]{6,}\.(?:eyJ[A-Za-z0-9_-]{2,}|e30)\.[A-Za-z0-9_-]{10,}",
             r")"
         ))
         .unwrap()
@@ -2348,11 +2870,10 @@ fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
         {
             continue;
         }
-        // Require at least one digit for generic prefixes that could resemble
-        // camelCase identifiers (`npm_...`, `hf_...`, `ptk_...`, bare `sk-...`).
+        // Require at least one digit only for generic prefixes that could
+        // resemble camelCase identifiers (`npm_...`, bare `sk-...`), while
+        // redacting letter-only `ptk_` and `hf_` credentials.
         let needs_digit = tok.starts_with("npm_")
-            || tok.starts_with("hf_")
-            || tok.starts_with("ptk_")
             || (tok.starts_with("sk-")
                 && !tok.starts_with("sk-ant-")
                 && !tok.starts_with("sk-proj-")
@@ -2490,10 +3011,10 @@ mod tests {
             ("NPM_\x1b[31mTOKEN\x1b[0m=demo-token-12345", "NPM_\x1b[31mTOKEN\x1b[0m=…"),
             ("NPM_\x1b[31mTOKEN=\x1b[demo-token-12345", "NPM_\x1b[31mTOKEN=…"),
             ("Au\x1b[31mthorization: Basic \x1b[dXNlcjpwYXNz", "Au\x1b[31mthorization: Basic …"),
-            ("NPM_TOKEN=abc\x1b]0;a title\x07def next", "NPM_TOKEN=… next"),
+            ("+ NPM_TOKEN=abc\x1b]0;a title\x07def next", "+ NPM_TOKEN=… next"),
             ("Bearer abc\x1b]0;a title\x07def next", "Bearer … next"),
-            ("NPM_TOKEN=abc'def next", "NPM_TOKEN=… next"),
-            ("NPM_TOKEN=abc\"def next", "NPM_TOKEN=… next"),
+            ("+ NPM_TOKEN=abc'def next", "+ NPM_TOKEN=… next"),
+            ("+ NPM_TOKEN=abc\"def next", "+ NPM_TOKEN=… next"),
             ("echo 'error: NPM_TOKEN=demo'", "echo 'error: NPM_TOKEN=…'"),
             (
                 r#"{"msg":"NPM_TOKEN=\"demo token 12345\" failed"}"#,
@@ -2578,15 +3099,84 @@ mod tests {
             ("+ export 'CLIENT_SECRET=first line\nsecond line'", "+ export 'CLIENT_SECRET=…'"),
             ("PASSWORD=\"first\nsecond\"", "PASSWORD=\"…\""),
             ("Bearer abcdefgh1234\nZ9q\n", "Bearer …\n"),
-            ("API_KEY=café\\été next", "API_KEY=… next"),
-            ("API_KEY='café'\\été next", "API_KEY=… next"),
+            ("+ API_KEY=café\\été next", "+ API_KEY=… next"),
+            ("+ API_KEY='café'\\été next", "+ API_KEY=… next"),
+            // Space-separated CLI flags & command arguments in `set -x` traces (F2)
+            (
+                "+ npm config set //registry.npmjs.org/:_authToken demo-token-12345",
+                "+ npm config set //registry.npmjs.org/:_authToken …",
+            ),
+            ("+ some-cli --token demo-token-12345 --verbose", "+ some-cli --token … --verbose"),
+            ("+ some-cli --api-key 'my secret key' run", "+ some-cli --api-key '…' run"),
+            (
+                "+ docker login -u alice -p s3cret registry.example",
+                "+ docker login -u alice -p … registry.example",
+            ),
+            ("+ curl -u alice:s3cret https://api.example/v1", "+ curl -u … https://api.example/v1"),
+            (
+                "+ curl --user 'alice:my secret' https://api.example/v1",
+                "+ curl --user '…' https://api.example/v1",
+            ),
+            // Raw `env` lines with spaces, punctuation, or leading `=` (F3, F10, F13)
+            ("DATABASE_PASSWORD=Xy7&kP2;q9", "DATABASE_PASSWORD=…"),
+            ("SMTP_PASSWORD=correct horse", "SMTP_PASSWORD=…"),
+            ("DATABASE_PASSWORD=red fox,west", "DATABASE_PASSWORD=…"),
+            ("DATABASE_PASSWORD==temporary-pass", "DATABASE_PASSWORD=…"),
+            ("+ export DATABASE_PASSWORD==temporary-pass", "+ export DATABASE_PASSWORD=…"),
+            // Literal passwords resembling `$var`, `yes`, or `1` (F4)
+            ("PASSWORD=$buildpass", "PASSWORD=…"),
+            ("PASSWORD=yes", "PASSWORD=…"),
+            ("PASSWORD=1", "PASSWORD=…"),
+            // Single-label internal URL before `PASSWORD=a@b` (F5)
+            (
+                "GET http://registry/pkg failed PASSWORD=build@private",
+                "GET http://registry/pkg failed PASSWORD=…",
+            ),
+            // Second bare copy of an extracted secret in the same trace (F6)
+            (
+                "++ get-password\n+ PASSWORD=demo-pass\n+ authenticate demo-pass",
+                "++ get-password\n+ PASSWORD=…\n+ authenticate …",
+            ),
+            // Qualified short secret suffixes (`PASS`, `PWD`, `PAT`, `AUTH`) (F7)
+            ("DB_PASS=s3cret", "DB_PASS=…"),
+            ("SMTP_PASS=s3cret", "SMTP_PASS=…"),
+            ("MYSQL_PWD=s3cret", "MYSQL_PWD=…"),
+            ("GH_PAT=demo-pat-123", "GH_PAT=…"),
+            ("AZURE_DEVOPS_EXT_PAT=demo-pat-123", "AZURE_DEVOPS_EXT_PAT=…"),
+            ("BASIC_AUTH=user:pass", "BASIC_AUTH=…"),
+            // Indented YAML / config `key: value` fields (F8)
+            ("      NPM_TOKEN: demo-token-12345", "      NPM_TOKEN: …"),
+            ("  password: s3cret", "  password: …"),
+            ("  api_key: \"demo-123\"", "  api_key: \"…\""),
+            ("  - client_secret: demo-123", "  - client_secret: …"),
+            // Short-payload and empty-payload JWTs, and letter-only `ptk_` / `hf_` (F11, F12, F14, F15)
+            (
+                "rejected eyJhbGciOiJIUzI1NiJ9.eyJpIjoxfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                "rejected …",
+            ),
+            (
+                "rejected eyJhbGciOiJIUzI1NiJ9.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                "rejected …",
+            ),
+            ("rejected ptk_readonly from tracker", "rejected … from tracker"),
+            // Authorization prose, JSON validation arrays, wrapped Bearer next-line
+            // error codes, and unclosed leading quote on an `env` line (F16, F17, F18, F19)
+            (
+                "Authorization: Bearer demo-token-12345\nTS2307-error failed to resolve module",
+                "Authorization: Bearer …\nTS2307-error failed to resolve module",
+            ),
+            (
+                "PASSWORD=\"orchid\nbuild failed: cannot open \"config.toml\"",
+                "PASSWORD=…\nbuild failed: cannot open \"config.toml\"",
+            ),
         ];
         for &(said, shown) in cases {
             assert_eq!(without_secrets_in_output(said), shown, "in_output: {said:?}");
             assert_eq!(without_secrets_in_output(shown), shown, "idempotent: {shown:?}");
         }
-        // Raw JWT, GitHub PAT, and npm token
-        for tok in [jwt, ghp, npm_tok] {
+        // Raw JWT, GitHub PAT, npm token, and letter-only Hugging Face token
+        let hf_tok = format!("{}{}", "hf_", "abcdefghijklmnopqrstuvwxyzABCDEFGH");
+        for tok in [jwt, ghp, npm_tok, hf_tok.as_str()] {
             let line = format!("error: rejected {tok} from registry");
             assert_eq!(without_secrets_in_output(&line), "error: rejected … from registry");
             assert_eq!(without_secrets(&line), "error: rejected … from registry");
@@ -2602,6 +3192,13 @@ mod tests {
         );
         let truncated = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n5678abcd";
         assert_eq!(without_secrets_in_output(truncated), "-----BEGIN RSA PRIVATE KEY-----\n…");
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGP1234abcd\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----";
+        assert_eq!(
+            without_secrets_in_output(pgp),
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n…\n-----END PGP PRIVATE KEY BLOCK-----"
+        );
+        let pgp_pub = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQINBGP1234abcd\n-----END PGP PUBLIC KEY BLOCK-----";
+        assert_eq!(without_secrets_in_output(pgp_pub), pgp_pub);
         let public = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----";
         assert_eq!(without_secrets_in_output(public), public);
         let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----";
@@ -2650,6 +3247,16 @@ mod tests {
             "npm_package_version=1.2.3",
             "api-token: missing",
             "auth-token: not set",
+            "Authorization: permission denied for deployment to staging",
+            r#"{"errors":{"password":["This field is required."]}}"#,
+            "error: --token is required",
+            "usage: cli --token <TOKEN>",
+            "docker run -u 1000:1000 alpine",
+            "git push -u origin main",
+            "PWD=/Users/me/repo",
+            "OLDPWD=/Users/me",
+            "FILE_PAT=*.rs",
+            "ENABLE_AUTH=true",
         ] {
             assert_eq!(without_secrets_in_output(benign), benign, "in_output: {benign:?}");
             assert_eq!(without_secrets(benign), benign, "without_secrets: {benign:?}");

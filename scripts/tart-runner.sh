@@ -32,6 +32,12 @@ SLOT="${TEMPEST_RUNNER_SLOT:-1}"
 # Sequoia image) fails several tempest-core tests, so the image carries
 # Homebrew's git and a job refuses to start on anything older.
 MIN_GIT="${TEMPEST_RUNNER_MIN_GIT:-2.54}"
+# Seconds before the first try after a failure; doubled for each failure in a
+# row, up to the longest.
+RETRY_FIRST=10
+RETRY_LONGEST=600
+# Exit status when GitHub does not accept gh's login (EX_NOPERM).
+LOGIN_REJECTED=77
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -273,6 +279,28 @@ deregister_runner() {
   fi
 }
 
+# Print a token to register a runner with. Returns LOGIN_REJECTED when GitHub
+# does not accept gh's login, which trying again would not change.
+#
+# GitHub counts what a rejected token asks for as asked without a login, and
+# allows 60 of those an hour for every machine behind one address together. Two
+# runners retrying with an expired token used them up within minutes, for
+# everything else on the network too. Once they are gone it answers "API rate
+# limit exceeded" and no longer says that the token is bad; only the hint about
+# authenticated requests tells that from the limit of a login that works.
+registration_token() {
+  local said="" status=0
+  { said="$(gh api -X POST "repos/${REPO}/actions/runners/registration-token" --jq .token 2>&1 >&3)" ||
+    status=$?; } 3>&1
+  [ -z "$said" ] || printf '%s\n' "$said" >&2
+  [ "$status" -ne 0 ] || return 0
+  case "$status:$said" in
+  # gh exits with 4 when it has no login at all.
+  4:* | *"(HTTP 401)"* | *"Authenticated requests get a higher rate limit"*) return "$LOGIN_REJECTED" ;;
+  esac
+  return 1
+}
+
 # Wait for the runner script (process $1) to be gone, then remove what it left:
 # VM $2 and runner registration $3. Runs in a session of its own, so it outlives
 # a closed terminal, Tempest's Stop (a hangup, then SIGKILL to the process group
@@ -302,9 +330,13 @@ run_one_job() {
   local run_pid=""
   local reaper_pid=""
   local interrupted=0
+  local registering=0
 
   cleanup_vm() {
-    deregister_runner "$runner_name"
+    # Nothing to ask GitHub about when it never got as far as registering.
+    if [ "$registering" = 1 ]; then
+      deregister_runner "$runner_name"
+    fi
     tart stop "$vm" >/dev/null 2>&1 || true
     if [ -n "$run_pid" ]; then
       wait "$run_pid" 2>/dev/null || true
@@ -335,8 +367,13 @@ run_one_job() {
   prepare_cache_disk "$cache_disk" || return 1
 
   echo "==> Requesting ephemeral registration token for $REPO..."
-  local reg_token
-  reg_token="$(gh api -X POST "repos/${REPO}/actions/runners/registration-token" --jq .token)" || return 1
+  local reg_token token_status=0
+  reg_token="$(registration_token)" || token_status=$?
+  if [ "$token_status" -eq "$LOGIN_REJECTED" ]; then
+    echo "error: GitHub does not accept this Mac's gh login. Run: gh auth login -h github.com" >&2
+    echo "       Then start the runner again." >&2
+  fi
+  [ "$token_status" -eq 0 ] || return "$token_status"
   if [ -z "$reg_token" ]; then
     echo "error: failed to get registration token (check 'gh auth status' and repo admin rights)" >&2
     return 1
@@ -355,6 +392,7 @@ run_one_job() {
   echo "==> Registering ephemeral runner '$runner_name' (label: $RUNNER_LABEL) on $ip..."
 
   local job_status=0
+  registering=1
   vm_ssh "$ip" "bash -euo pipefail -s" "$REPO" "$runner_name" "$RUNNER_LABEL" "$reg_token" "$MIN_GIT" <<'EOF' || job_status=$?
 REPO="$1"
 RUNNER_NAME="$2"
@@ -452,16 +490,29 @@ run_loop() {
     return "$once_status"
   fi
 
+  local delay="$RETRY_FIRST"
   while true; do
-    local status=0
+    local status=0 started="$SECONDS"
     run_one_job || status=$?
-    if [ "$status" -eq 78 ]; then
+    # Set by run_one_job, which has cleaned up: Ctrl-C during the wait below
+    # only has to end the script.
+    trap - RETURN INT
+    # One that failed after running for a while is not failing over and over.
+    if [ "$status" -eq 0 ] || [ $((SECONDS - started)) -ge "$RETRY_LONGEST" ]; then
+      delay="$RETRY_FIRST"
+    fi
+    if [ "$status" -eq "$LOGIN_REJECTED" ]; then
+      echo "error: stopping the runner loop until gh is logged in again." >&2
+      exit "$LOGIN_REJECTED"
+    elif [ "$status" -eq 78 ]; then
       # The base image is unfit (git too old): retrying would only fail again.
       echo "error: stopping the runner loop until the base image is updated." >&2
       exit 78
     elif [ "$status" -ne 0 ]; then
-      echo "warning: runner iteration exited with status $status; retrying in 10s..." >&2
-      sleep 10
+      echo "warning: runner iteration exited with status $status; retrying in ${delay}s..." >&2
+      sleep "$delay"
+      delay=$((delay * 2))
+      [ "$delay" -le "$RETRY_LONGEST" ] || delay="$RETRY_LONGEST"
     else
       sleep 2
     fi

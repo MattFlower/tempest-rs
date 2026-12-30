@@ -46,7 +46,11 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        return Err(crate::redact::without_secrets_in_output(&String::from_utf8_lossy(
+            &output.stderr,
+        ))
+        .trim()
+        .to_owned());
     }
     String::from_utf8(output.stdout).map_err(|e| e.to_string())
 }

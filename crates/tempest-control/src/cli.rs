@@ -510,7 +510,7 @@ fn execute(
                 }
             }
         }
-        Command::Review { base, worktree, request, request_file, agents, all, full } => {
+        Command::Review { base, worktree, request, request_file, agents, backend, all, full } => {
             let request = read_prompt_source(&request, request_file.as_deref(), io)?;
             let machine = std::env::var(tempest_core::agents::HOST_MACHINE_ENV).ok();
             let machine = machine.as_deref().map(str::trim).filter(|_| schedule_env.on_host);
@@ -523,6 +523,7 @@ fn execute(
                 id: None,
                 source: tempest_core::review_stats::ReviewSource::Cli,
                 full,
+                backend,
             };
             let ran = if schedule_env.on_host {
                 review::run_on_host(schedule_env.paths, &review::HostKeys::kept(), &ask)
@@ -531,6 +532,114 @@ fn execute(
             };
             let report = ran.map_err(|message| ControlError::new(422, "review_failed", message))?;
             show_review(io, json, &report, all);
+        }
+        Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model } => {
+            let wants_update = backend.is_some()
+                || clear_endpoint
+                || endpoint.is_some()
+                || clear_model
+                || model.is_some();
+            // Validate CLI arguments before touching disk or acquiring the lock.
+            let normalized_endpoint = if let Some(raw_ep) = endpoint {
+                let Some(normalized) =
+                    tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
+                else {
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_endpoint",
+                        "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
+                    ));
+                };
+                Some(normalized)
+            } else {
+                None
+            };
+            let normalized_model = if let Some(raw_model) = model {
+                let trimmed = raw_model.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_model",
+                        format!("'{raw_model}' is not a valid oMLX model ID."),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            } else {
+                None
+            };
+            let (config, changed) = if wants_update {
+                tempest_core::config::AppConfig::update_locked(schedule_env.paths, |config| {
+                    // Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into
+                    // Keychain before saving `config.json` drops it (F9/F1/F3). If Keychain
+                    // cannot be opened or written, fail before writing `config.json` so the
+                    // user's only credential is never silently erased.
+                    migrate_legacy_key_before_save(
+                        tempest_core::secrets::MacKeychain::from_env(),
+                        config.legacy_change_review_local_omlx_api_key.as_deref(),
+                    )?;
+                    if let Some(new_backend) = backend {
+                        config.set_change_review_backend(new_backend);
+                    }
+                    if clear_endpoint
+                        || normalized_endpoint.is_some()
+                        || clear_model
+                        || normalized_model.is_some()
+                    {
+                        let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
+                        if clear_endpoint {
+                            local.endpoint = None;
+                            config.clear_invalid_change_review_local_omlx_endpoint();
+                        } else if let Some(ep) = normalized_endpoint {
+                            local.endpoint = Some(ep);
+                            config.clear_invalid_change_review_local_omlx_endpoint();
+                        }
+                        if clear_model {
+                            local.model = None;
+                        } else if let Some(m) = normalized_model {
+                            local.model = Some(m);
+                        }
+                        config.change_review_local_omlx = local.normalized();
+                    }
+                    Ok::<_, std::io::Error>((true, true))
+                })
+                .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?
+            } else {
+                (tempest_core::config::AppConfig::load(schedule_env.paths), false)
+            };
+            let active = config.change_review_backend();
+            let endpoint_invalid = config.change_review_local_omlx_endpoint_invalid();
+            let resolved_endpoint =
+                (!endpoint_invalid).then(|| config.change_review_local_omlx_endpoint());
+            let resolved_model = config.change_review_local_omlx_model();
+            let payload = json!({
+                "ok": true,
+                "backend": active.key(),
+                "label": active.label(),
+                "localOmlx": {
+                    "endpoint": resolved_endpoint,
+                    "endpointInvalid": endpoint_invalid,
+                    "model": resolved_model,
+                },
+                "updated": changed,
+            });
+            let endpoint_line = match resolved_endpoint.as_deref() {
+                Some(ep) => ep.to_owned(),
+                None => format!(
+                    "(invalid in config.json; fix with --endpoint or --clear-endpoint — default {})",
+                    tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
+                ),
+            };
+            let text = format!(
+                "Change Review backend: {} ({})\nLocal oMLX endpoint: {}\nLocal oMLX model: {}",
+                active.label(),
+                active.key(),
+                endpoint_line,
+                resolved_model,
+            );
+            io.show(json, &payload, text);
         }
         Command::ReviewShow { id, all } => {
             let report = change_review::load_report(schedule_env.paths, &id)
@@ -1571,6 +1680,35 @@ fn garden_summary(r: &tempest_core::arch::gardener::GardenRunReport) -> String {
     arch_line(&info)
 }
 
+fn migrate_legacy_key_before_save<S: tempest_core::secrets::SecretStore>(
+    keychain: Result<S, tempest_core::secrets::SecretError>,
+    legacy_key: Option<&str>,
+) -> std::io::Result<()> {
+    let Some(legacy_key) = legacy_key else {
+        return Ok(());
+    };
+    let store = keychain.map_err(|err| {
+        std::io::Error::other(format!(
+            "Failed to open Keychain before saving config (refusing to drop legacy changeReviewLocalOmlx.apiKey): {err}"
+        ))
+    })?;
+    tempest_core::secrets::migrate_legacy_omlx_api_key(&store, Some(legacy_key)).map_err(|err| {
+        // Redact the legacy key if a secret-store helper echoed it in stderr (F3).
+        let mut detail = err.to_string();
+        let trimmed = legacy_key.trim();
+        if !trimmed.is_empty() {
+            detail = detail.replace(trimmed, "[REDACTED]");
+        }
+        if !legacy_key.is_empty() && legacy_key != trimmed {
+            detail = detail.replace(legacy_key, "[REDACTED]");
+        }
+        std::io::Error::other(format!(
+            "Failed to migrate legacy changeReviewLocalOmlx.apiKey into Keychain (refusing to drop it from config.json): {detail}"
+        ))
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1602,32 +1740,73 @@ mod tests {
 
     /// A repository whose branch changes one line, a scratch data folder
     /// whose settings name a stand-in `claude` that reports `findings`,
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    fn review_scratch_template() -> &'static std::path::Path {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let repo = dir.path();
+                std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
+                let ok = std::process::Command::new("sh")
+                    .args([
+                        "-c",
+                        "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git config core.excludesFile /dev/null && git add -A && git commit -q -m base && git checkout -q -b work",
+                    ])
+                    .current_dir(repo)
+                    .env_remove("GIT_CONFIG")
+                    .env_remove("GIT_CONFIG_PARAMETERS")
+                    .envs([
+                        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ("GIT_CONFIG_COUNT", "0"),
+                        ("GIT_AUTHOR_NAME", "t"),
+                        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+                        ("GIT_COMMITTER_NAME", "t"),
+                        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "init review scratch template");
+                std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+                dir
+            })
+            .path()
+    }
+
     /// and what `tempest <line>` printed there.
     fn review_in_scratch(findings: Value, line: &str) -> (i32, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
-        let git = |script: &str| {
-            let ok = std::process::Command::new("sh")
-                .args(["-c", script])
-                .current_dir(&repo)
-                .envs([
-                    ("GIT_AUTHOR_NAME", "t"),
-                    ("GIT_AUTHOR_EMAIL", "t@example.com"),
-                    ("GIT_COMMITTER_NAME", "t"),
-                    ("GIT_COMMITTER_EMAIL", "t@example.com"),
-                ])
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{script}");
-        };
-        git(
-            "git init -q -b main && git add -A && git commit -q -m base && git checkout -q -b work",
-        );
-        std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+        copy_dir_all(review_scratch_template(), &repo);
 
         let reply = dir.path().join("reply.json");
         let review = json!({ "summary": "Read it.", "findings": findings });
@@ -2067,6 +2246,146 @@ mod tests {
         let cleared: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(cleared["cleared"], json!(true));
         assert!(!paths.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn review_backend_cli_toggles_persists_and_rejects_non_loopback_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = tempest_core::config::Paths::new(dir.path());
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        // Defaults to Paid.
+        let (code, out, err) = run_cli("review backend --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("paid"));
+        assert_eq!(
+            val["localOmlx"]["endpoint"],
+            json!(tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT)
+        );
+        assert_eq!(
+            val["localOmlx"]["model"],
+            json!(tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_MODEL)
+        );
+
+        // Switch to Local oMLX with custom loopback endpoint and model.
+        let (code, out, err) = run_cli(
+            "review backend local-omlx --endpoint http://127.0.0.1:9090 --model Qwen4-35B-A3B-8bit --json",
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("localOmlx"));
+        assert_eq!(val["updated"], json!(true));
+        let persisted = tempest_core::config::AppConfig::load(&paths);
+        assert_eq!(
+            persisted.change_review_backend(),
+            tempest_core::config::ChangeReviewBackend::LocalOmlx
+        );
+        assert_eq!(persisted.change_review_local_omlx_endpoint(), "http://127.0.0.1:9090");
+        assert_eq!(persisted.change_review_local_omlx_model(), "Qwen4-35B-A3B-8bit");
+
+        // Non-loopback endpoints and credentialed URLs are rejected without echoing secrets.
+        let (code, _, _) = run_cli("review backend --endpoint https://evil.example:8989");
+        assert_ne!(code, 0);
+        let (code, out, err) =
+            run_cli("review backend --endpoint http://alice:secret-pass-42@127.0.0.1:8989");
+        assert_ne!(code, 0);
+        assert!(!out.contains("secret-pass-42") && !err.contains("secret-pass-42"), "{err}");
+        assert!(!out.contains("alice") && !err.contains("alice"), "{err}");
+
+        // Switch back to Paid and reset endpoint/model overrides.
+        let (code, out, err) = run_cli("review backend paid --clear-endpoint --clear-model --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["backend"], json!("paid"));
+        let reverted = tempest_core::config::AppConfig::load(&paths);
+        assert_eq!(
+            reverted.change_review_backend(),
+            tempest_core::config::ChangeReviewBackend::Paid
+        );
+        assert_eq!(
+            reverted.change_review_local_omlx_endpoint(),
+            tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
+        );
+
+        // F1/F3: if Keychain cannot be opened or refuses the write, the CLI
+        // update aborts before saving config.json so the legacy apiKey is preserved.
+        std::fs::write(
+            paths.config_file(),
+            serde_json::to_string_pretty(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": {
+                    "endpoint": "http://127.0.0.1:8989",
+                    "model": "Q1",
+                    "apiKey": "only-credential-do-not-drop"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let failed_open: Result<_, _> =
+            tempest_core::config::AppConfig::update_locked(&paths, |cfg| {
+                migrate_legacy_key_before_save::<tempest_core::secrets::MacKeychain>(
+                    Err(tempest_core::secrets::SecretError::Unsupported),
+                    cfg.legacy_change_review_local_omlx_api_key.as_deref(),
+                )?;
+                Ok::<_, std::io::Error>((true, ()))
+            });
+        assert!(failed_open.is_err());
+        let still_on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(still_on_disk.contains("only-credential-do-not-drop"));
+
+        // F3: a secret-store error that echoes the legacy credential is redacted.
+        struct EchoingFailStore;
+        impl tempest_core::secrets::SecretStore for EchoingFailStore {
+            fn set(
+                &self,
+                name: &str,
+                value: &str,
+            ) -> Result<(), tempest_core::secrets::SecretError> {
+                Err(tempest_core::secrets::SecretError::Keychain {
+                    action: "save",
+                    name: name.to_owned(),
+                    detail: format!("store rejected value {value}"),
+                })
+            }
+            fn get(
+                &self,
+                _name: &str,
+            ) -> Result<Option<String>, tempest_core::secrets::SecretError> {
+                Ok(None)
+            }
+            fn delete(&self, _name: &str) -> Result<(), tempest_core::secrets::SecretError> {
+                Ok(())
+            }
+        }
+        let echoed_err = migrate_legacy_key_before_save(
+            Ok(EchoingFailStore),
+            Some("local-demo-key-do-not-echo"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!echoed_err.contains("local-demo-key-do-not-echo"), "{echoed_err}");
+        assert!(echoed_err.contains("[REDACTED]"), "{echoed_err}");
     }
 
     #[test]

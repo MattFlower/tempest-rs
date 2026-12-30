@@ -301,9 +301,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   (`HostListing::of_one_made`): the prepare script may have checked out
   another, and Delete with Branch would offer the wrong one. It counts as asked
   for once the script had ended, so that a sync from while it ran does not
-  bring the branch back. Ticket pickup, which runs the prepare script itself once
-  the agent is on record (`issue-trackers.md`) and lists again after it, does the
-  same. The command line
+  bring the branch back. Ticket pickup, which skips `start_worktree`'s initial
+  listing (`StartHostWorktree::skip_list`), runs the prepare script itself once
+  the agent is on record (`issue-trackers.md`), and lists the clone after it,
+  does the same. The command line
   and the MCP tools pass a `list_error` on as a warning. The worktree's path is
   resolved before it is made, as the machine may be lost afterwards.
 - **Tokens in a remote's address.** They can be this Mac's or the host's, and
@@ -349,13 +350,26 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     name unless that is a plain word such as `git` (`secret_values`, which
     looks for the sign-in before the path and before each `?` and `#` there,
     as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
-    trimmed (`failed_with` does). One of
-    under 8 characters counts only where it stands alone. After a failed fetch
+    trimmed (`failed_with` does). Secrets of any length are hidden even inside
+    another word, multiline secrets have each non-blank line matched so Git's
+    per-line `remote: ` prefix cannot break the match, and a secret only
+    partially redacted by `without_secrets` (such as a URL-shaped password whose
+    query became `?…`) still hides its line because its surviving raw bytes are
+    checked. After a failed fetch
     or clone, `failed_with` asks the host's Git
     for the address it went to (`git remote get-url` for a remote's name,
     `git ls-remote --get-url` for an address: both contact nothing and apply
     `insteadOf`, but the second takes the name of a remote that was removed since
-    for an address), and its last part counts too. If it cannot say, or the command was stopped, every word that looks like a token is
+    for an address), and its last part counts too. Non-truncated lossy output
+    still hides secrets from an intact authority/query (plus token-like words),
+    and fails closed if a replacement character sits inside the scheme,
+    authority, query or fragment. When `git remote get-url`
+    exits non-zero for a remote's name (no such remote, or removed since), it
+    also asks `git ls-remote --get-url` and hides both what is secret in any
+    rewritten address and every word that looks like a token; if that fallback
+    lookup cannot answer, the raw error is withheld rather than risking an
+    ordinary password. If the first lookup cannot say,
+    or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
     `create_worktree`'s fetch warning, the

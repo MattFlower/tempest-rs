@@ -10,8 +10,9 @@ use super::diff_filter::{
 use super::{
     BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DiffStats, ResolvedBase,
     Tool, VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp,
-    parse_diff_stat_summary, path_modified_ms,
+    parse_diff_stat_summary, path_modified_ms, redacted_command,
 };
+use crate::redact::{without_secrets_in_output, without_secrets_in_path};
 use crate::types::VcsType;
 
 const WORKSPACE_NAME_TEMPLATE: &str = r#"name ++ "\n""#;
@@ -42,7 +43,11 @@ fn path_str(path: &Path) -> &str {
 }
 
 fn io_error(action: &str, path: &Path, error: std::io::Error) -> VcsError {
-    VcsError::new(format!("Failed to {action} {}: {error}", path.display()))
+    VcsError::new(format!(
+        "Failed to {action} {}: {}",
+        without_secrets_in_path(&path.display().to_string()),
+        without_secrets_in_output(&error.to_string())
+    ))
 }
 
 impl JjProvider {
@@ -272,8 +277,8 @@ impl JjProvider {
         let (code, stdout, stderr) = self.jj.output_raw(&args, cwd)?;
         if code != 0 {
             return Err(VcsError::new(format!(
-                "jj {} failed (exit {code}): {stderr}",
-                args.join(" ")
+                "{} failed (exit {code}): {stderr}",
+                redacted_command("jj", &args)
             )));
         }
         let text = std::str::from_utf8(&stdout)
@@ -549,9 +554,9 @@ impl VcsProvider for JjProvider {
             // for manual recovery.
             return Err(VcsError::new(format!(
                 "Created jj workspace '{}' at {}, but failed to create bookmark '{}': {}. Left the partial workspace intact for manual recovery.",
-                name,
-                at_path.display(),
-                branch,
+                without_secrets_in_path(name),
+                without_secrets_in_path(&at_path.display().to_string()),
+                without_secrets_in_path(branch),
                 err.0.trim()
             )));
         }
@@ -732,7 +737,7 @@ impl VcsProvider for JjProvider {
         if path.exists() && !self.is_own_workspace(path) {
             return Err(VcsError::new(format!(
                 "{} is not a workspace of this repository; nothing was removed",
-                path.display()
+                without_secrets_in_path(&path.display().to_string())
             )));
         }
         self.jj.run(&["workspace", "forget", name], &self.repo_path)?;
@@ -1581,5 +1586,54 @@ mod tests {
                 DiffStats { additions: 1, deletions: 1, files_changed: 2 }
             );
         }
+    }
+
+    #[test]
+    fn jj_errors_hide_sign_ins_from_workspace_list_and_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, root) = scratch();
+        let repo = root.join("jj-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let shim = root.join("failing-jj");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\necho 'Error: bad config at https://build:s3cret@forge.test/repo?token=tok_hidden' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let jj =
+            JjProvider::new(&repo, Tool::new("jj", Some(shim.display().to_string()), resolver()));
+        let err = jj.all_worktree_paths(&root).unwrap_err();
+        assert!(!err.0.contains("s3cret"), "leaked password: {}", err.0);
+        assert!(!err.0.contains("tok_hidden"), "leaked query: {}", err.0);
+        assert!(err.0.contains("https://…@forge.test/repo?…"), "{}", err.0);
+
+        // Partial workspace creation failure hides sign-ins in both the path and
+        // the bookmark name.
+        let partial_shim = root.join("partial-jj");
+        std::fs::write(
+            &partial_shim,
+            "#!/bin/sh\nif [ \"$1\" = workspace ]; then exit 0; fi\necho 'bookmark failed' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&partial_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let partial_ws = root.join("ws");
+        std::fs::create_dir_all(&partial_ws).unwrap();
+        let partial_jj = JjProvider::new(
+            &repo,
+            Tool::new("jj", Some(partial_shim.display().to_string()), resolver()),
+        );
+        let partial_err = partial_jj
+            .create_worktree_at(
+                "ws",
+                &partial_ws,
+                "https://build:s3cret@forge.test/repo",
+                "1111111111111111111111111111111111111111",
+            )
+            .unwrap_err();
+        assert!(!partial_err.0.contains("s3cret"), "{}", partial_err.0);
+        assert!(partial_err.0.contains("https://…@forge.test/repo"), "{}", partial_err.0);
     }
 }

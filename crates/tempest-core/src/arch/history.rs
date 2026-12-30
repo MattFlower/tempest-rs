@@ -47,7 +47,9 @@ impl History {
             "--",
         ])?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).into());
+            return Err(crate::redact::without_secrets_in_output(&String::from_utf8_lossy(
+                &out.stderr,
+            )));
         }
         let mut history = Self::default();
         let mut id = 0;

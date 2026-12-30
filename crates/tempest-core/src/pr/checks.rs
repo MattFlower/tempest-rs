@@ -1197,7 +1197,7 @@ fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(7)]
 }
 
-fn sanitize_inline(text: &str) -> String {
+pub(crate) fn sanitize_inline(text: &str) -> String {
     strip_ansi_and_control(text)
         .replace(['\n', '\t'], " ")
         .split_whitespace()
@@ -1376,6 +1376,7 @@ mod tests {
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 10,
             deletions: 2,
             changed_files: 1,

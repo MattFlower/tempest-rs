@@ -30,7 +30,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::{REDACTED, redact};
+use crate::redact::{REDACTED, redact, redact_folded, redact_prompt};
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -251,6 +251,27 @@ pub enum ClaimOutcome {
     /// The caller no longer wanted it by the time it had been looked up.
     /// Nothing was changed.
     Stopped,
+}
+
+/// Outcome of releasing a ticket claim interrupted before its worktree launch
+/// was recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseClaimOutcome {
+    /// The claim was still ours and was released (status restored if it was
+    /// still in the claimed state and restorable, and/or claim attachment
+    /// removed).
+    Released {
+        /// Whether the issue's workflow state was moved back.
+        restored: bool,
+        /// The name of the workflow state it was restored to, if moved back.
+        restored_to: Option<String>,
+        /// Non-fatal cleanup warnings (for example, the claim attachment could
+        /// not be removed, or the previous state ID was unknown).
+        warnings: Vec<String>,
+    },
+    /// The issue no longer exists, was already moved out of the claimed state
+    /// without our attachment, or was claimed by another instance.
+    AlreadySettled,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -659,7 +680,8 @@ impl Answer {
         let Some(secret) = secret_of(authorization) else {
             return self;
         };
-        let clean = |text: &str| redact(text, [secret]);
+        let (lower, upper) = (secret.to_lowercase(), secret.to_uppercase());
+        let clean = |text: &str| redact(text, [secret, &lower, &upper]);
         match self {
             Answer::Data(mut data) => {
                 claude::redact_json_strings(&mut data, &clean);
@@ -682,6 +704,15 @@ impl Answer {
 fn secret_of(authorization: &str) -> Option<&str> {
     let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
     (secret.len() >= 8).then_some(secret)
+}
+
+/// The secret part of a kept `Authorization` header for cleaning saved text
+/// (which is never parsed for error phrases like `"not found"`), so shorter
+/// self-hosted ptrack keys are redacted too. `redact` already disables fuzzy
+/// matching across line breaks and escape sequences below 8 characters.
+fn saved_secret_of(authorization: &str) -> Option<&str> {
+    let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization).trim();
+    (!secret.is_empty()).then_some(secret)
 }
 
 fn read_answer(tracker: IssueTracker, reply: &http::Reply) -> Answer {
@@ -815,16 +846,86 @@ impl LinearClient {
     /// `text` without the key kept for this tracker. Answers are cleaned as
     /// they come; this is for what Tempest saved itself before they were,
     /// such as the identifier of an issue a worktree was linked to then.
-    /// Also where it was put in small letters, as the workspace of an address
-    /// is. Reads the sign-in as kept, never refreshing it. When it cannot be
-    /// read, or there is none any more, nothing of `text` is left but an
-    /// identifier alone (`TEM-9`), as the key could be in anything else.
+    /// Also where it was put in small letters (as the workspace of an address
+    /// is) or in capital letters (as a normalized identifier is). Reads the
+    /// sign-in as kept, never refreshing it. When it cannot be read, or there
+    /// is none any more, nothing of `text` is left but an identifier alone
+    /// (`TEM-9`), as the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
+        let Ok(kept) = self.auth.kept() else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        Self::without_secret_with_credentials(text, kept.as_ref())
+    }
+
+    /// As [`Self::without_secret`], using an already-read sign-in snapshot so
+    /// a concurrent reconnect cannot pair an earlier address with another key.
+    pub(crate) fn without_secret_with_credentials(
+        text: &str,
+        kept: Option<&Credentials>,
+    ) -> String {
+        let Some(kept) = kept else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::without_secret`], for text that was already folded to one
+    /// line (`one_line`) before being saved, so a key split over a line break
+    /// now has a space in the middle.
+    pub fn without_secret_folded(&self, text: &str) -> String {
         let Ok(Some(kept)) = self.auth.kept() else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
-        match secret_of(&kept.authorization()) {
-            Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// `text` with only the kept key taken out (as is, lowercase, uppercase).
+    /// Unlike [`Self::without_secret`], leaves unrelated error text intact when
+    /// signed out or when the Keychain cannot be read.
+    pub fn redact_kept_secret(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// where a line break used to be inside the key.
+    pub fn redact_kept_secret_folded(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// and Markdown blockquote markers (`> `) after line breaks in a saved
+    /// agent prompt.
+    pub fn redact_kept_secret_prompt(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_prompt(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
             None => text.to_owned(),
         }
     }
@@ -833,14 +934,14 @@ impl LinearClient {
     /// piece of it: a name can be made from an issue's identifier and title
     /// ([`IssueDetail::worktree_name`]), in small letters and cut off. Also when
     /// the sign-in cannot be read, or there is none any more.
-    pub(crate) fn is_secret_in_name(&self, name: &str) -> bool {
+    pub fn is_secret_in_name(&self, name: &str) -> bool {
         /// How much of the key gives it away. Its start is the same for all.
         const PIECE: usize = 12;
         let Ok(Some(kept)) = self.auth.kept() else {
             return true;
         };
         let authorization = kept.authorization();
-        let secret = secret_of(&authorization).unwrap_or_default();
+        let secret = saved_secret_of(&authorization).filter(|s| s.len() >= 4).unwrap_or_default();
         let (name, secret) = (issue_slug(name, usize::MAX), issue_slug(secret, usize::MAX));
         // Both are ASCII alone.
         let mut pieces = secret.as_bytes().windows(PIECE.min(secret.len()).max(1));
@@ -1875,6 +1976,135 @@ impl LinearClient {
             claim_attachment_id: attachment_id,
             comments_warning,
         })
+    }
+
+    /// Release a ticket claim that was interrupted before a worktree launch was
+    /// recorded, only if the issue is still held by this claim. Never reverts a
+    /// status the user changed since, nor a claim overwritten by another
+    /// Tempest instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_interrupted_claim(
+        &self,
+        issue_id_or_identifier: &str,
+        issue_url: &str,
+        claim_id: &str,
+        confirmed_claimed: bool,
+        moved: bool,
+        expected_in_progress_status: &str,
+        fallback_available_status: &str,
+        previous_state_id: Option<&str>,
+        claim_attachment_id: Option<&str>,
+    ) -> Result<ReleaseClaimOutcome> {
+        let client = self.on_server_of(issue_url).on_connected_server()?;
+        let shown = client.without_secret(issue_id_or_identifier);
+        let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
+            return Ok(ReleaseClaimOutcome::AlreadySettled);
+        };
+        let expected_workspace = tempest_core::issue::url_workspace(client.tracker(), issue_url);
+        if let Some(expected) =
+            expected_workspace.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let actual =
+                tempest_core::issue::url_workspace(client.tracker(), &found.issue.summary.url);
+            if actual.as_deref() != Some(expected) {
+                let place = match client.tracker() {
+                    IssueTracker::Linear => "Linear workspace",
+                    IssueTracker::Ptrack => "ptrack server",
+                };
+                let expected = client.without_secret(expected);
+                let actual = client.without_secret(&actual.unwrap_or_default());
+                return Err(client.api_error(format!(
+                    "This ticket belongs to {place} \"{expected}\", but Tempest is connected to \"{actual}\", where {shown} is a different issue."
+                )));
+            }
+        }
+
+        let claim_att = found.attachments.iter().find(|att| att.url == CLAIM_ATTACHMENT_URL);
+        let (our_attachment_id, proved_ours) = match claim_att {
+            Some(att) => {
+                let att_claim_id = att.metadata.get("claimId").and_then(Value::as_str);
+                let matches = match att_claim_id {
+                    Some(id) => id == claim_id,
+                    None => claim_attachment_id == Some(att.id.as_str()),
+                };
+                if !matches {
+                    return Ok(ReleaseClaimOutcome::AlreadySettled);
+                }
+                (Some(att.id.as_str()), true)
+            }
+            None => {
+                // Without an attachment, only roll back when the claim finished
+                // without attachment support (for example Claude's connector).
+                if confirmed_claimed && claim_attachment_id.is_none() {
+                    (None, true)
+                } else {
+                    return Ok(ReleaseClaimOutcome::AlreadySettled);
+                }
+            }
+        };
+
+        let mut warnings = Vec::new();
+        let mut restored = false;
+        let mut restored_to = None;
+        let still_in_progress =
+            eq_ignore_case_trimmed(&found.issue.summary.state.name, expected_in_progress_status);
+
+        if proved_ours && still_in_progress && (!confirmed_claimed || moved) {
+            let target_state = if let Some(prev_id) = previous_state_id {
+                let name = found
+                    .team
+                    .states
+                    .nodes
+                    .iter()
+                    .find(|s| s.id == prev_id)
+                    .map(|s| s.name.clone());
+                Some((prev_id.to_owned(), name))
+            } else if !confirmed_claimed {
+                client
+                    .resolve_team_state(&found.team, fallback_available_status)
+                    .ok()
+                    .map(|s| (s.id.clone(), Some(s.name.clone())))
+            } else {
+                None
+            };
+            match target_state {
+                Some((target_id, target_name)) => {
+                    if found.issue.summary.state.id != target_id {
+                        let updated = client.update_issue_state_expecting(
+                            &found.issue.summary.id,
+                            &target_id,
+                            target_name.as_deref(),
+                        )?;
+                        restored = true;
+                        restored_to = Some(updated.summary.state.name)
+                            .filter(|s| !s.is_empty())
+                            .or(target_name);
+                    }
+                }
+                None => {
+                    warnings.push(format!(
+                        "could not restore previous {} status because its previous state was not known",
+                        client.tracker()
+                    ));
+                }
+            }
+        }
+
+        if let Some(att_id) = our_attachment_id
+            && let Err(err) = client.delete_attachment(att_id)
+        {
+            warnings.push(format!(
+                "could not remove {} claim marker: {}",
+                client.tracker(),
+                one_line_error(&err)
+            ));
+        }
+
+        if !restored && our_attachment_id.is_none() && warnings.is_empty() {
+            return Ok(ReleaseClaimOutcome::AlreadySettled);
+        }
+
+        Ok(ReleaseClaimOutcome::Released { restored, restored_to, warnings })
     }
 
     /// Find "Available" issues matching a repository's configuration,

@@ -7,7 +7,7 @@
 //! duplicating background timers, watchers, sockets, or file writers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use tempest_core::config::{
     AppConfig, AutomaticHosts, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
 };
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
+use tempest_core::pr::review::PushTarget;
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
 use tempest_core::types::{AgentKind, PaneTabKind};
@@ -37,7 +38,7 @@ use super::issue_links::IssueLinksOnDisk;
 #[cfg(test)]
 use super::load;
 use super::ticket_hosts::{
-    KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
+    AdoptedClone, KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
 };
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
@@ -90,7 +91,68 @@ impl GardeningInfo {
 
 pub(super) enum SidebarInfoUpdate {
     Full(SidebarInfo),
-    TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
+    TimestampsOnly {
+        created_at_ms: Option<i64>,
+        last_modified_at_ms: Option<i64>,
+    },
+    /// The worktree's branch and where it is pushed to.
+    PushedBranch(PushedBranch),
+}
+
+/// The branch a worktree's work is on, and where it is pushed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PushedBranch {
+    /// In Jujutsu the bookmark of the change before when the current one is empty
+    /// and has none, as after `jj new`: a pull request is opened from that one.
+    pub(super) name: Option<String>,
+    pub(super) to: PushTarget,
+}
+
+impl PushedBranch {
+    const UNREAD: Self = Self { name: None, to: PushTarget::Unread };
+
+    pub(super) fn read(
+        tools: &tempest_core::pr::Tools,
+        folder: &Path,
+        shown: Option<&str>,
+    ) -> Self {
+        let name = shown.map(str::to_owned).or_else(|| {
+            let is_jj = folder.join(".jj").is_dir();
+            is_jj
+                .then(|| {
+                    tempest_core::pr::current_head(tools, folder, tempest_core::types::VcsType::Jj)
+                })
+                .flatten()
+        });
+        let to = name.as_deref().map_or(PushTarget::Unread, |branch| {
+            tempest_core::pr::review::push_target(tools, folder, branch)
+        });
+        Self { name, to }
+    }
+}
+
+/// What `targets` have to say of each worktree, and of the repositories its
+/// branch is pushed to: of none when that cannot be told, as what was read before
+/// may no longer be so.
+fn read_sidebar_targets(
+    tools: &tempest_core::pr::Tools,
+    targets: Vec<tempest_core::worktree::SidebarTarget>,
+) -> Vec<(String, SidebarInfoUpdate)> {
+    let mut infos = Vec::new();
+    for target in targets {
+        let path = target.worktree_path.clone();
+        let Some(info) = target.info() else {
+            let (created_at_ms, last_modified_at_ms) = target.timestamps();
+            let entry = SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms };
+            infos.push((path.clone(), entry));
+            infos.push((path, SidebarInfoUpdate::PushedBranch(PushedBranch::UNREAD)));
+            continue;
+        };
+        let branch = PushedBranch::read(tools, Path::new(&path), info.bookmark_name.as_deref());
+        infos.push((path.clone(), SidebarInfoUpdate::Full(info)));
+        infos.push((path, SidebarInfoUpdate::PushedBranch(branch)));
+    }
+    infos
 }
 
 /// A `HostRunner` that refuses every command when a machine cannot be bound
@@ -483,6 +545,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
+    /// Each worktree's branch and where it is pushed to, by the worktree's path:
+    /// read with `sidebar_info`.
+    pub(super) pushed_branches: HashMap<String, PushedBranch>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -622,6 +687,10 @@ pub(crate) struct AppCore {
     pub(super) linear_browser: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(super) saving_config: bool,
     pub(super) config_changed_while_saving: bool,
+    /// Last-synced Change Review backend values on the UI thread, passed as the
+    /// merge baseline on saves so background Settings refreshes never race with
+    /// unrelated saves (F3).
+    pub(super) synced_change_review_backend: tempest_core::config::ChangeReviewBackendBaseline,
     pub(super) git_list_width: Option<f32>,
     pub(super) jj_list_width: Option<f32>,
     pub(super) ai_panel_ratio: Option<f32>,
@@ -817,6 +886,36 @@ pub(crate) struct AppCore {
 
 /// Tickets worked on on hosts ([`super::ticket_hosts`]).
 impl AppCore {
+    /// Build an `HcClient` and host runner factory when herdr-core is running,
+    /// keeping `host_repos::HcRunner` behind `core.rs`.
+    pub(super) fn host_runner_pair(
+        &self,
+    ) -> Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)> {
+        self.host.clone().map(|host| {
+            let client = host.client().clone();
+            let folders = self.host_folders.clone();
+            let runner_on =
+                move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
+                    let runner = super::host_repos::HcRunner {
+                        host: host.clone(),
+                        machine: machine.to_owned(),
+                    };
+                    match host.client().machines() {
+                        Ok(machines) => match super::host_repos::BoundHcRunner::for_host(
+                            runner, &machines, &folders,
+                        ) {
+                            Ok(bound) => Box::new(bound),
+                            Err(error) => Box::new(RefusedHostRunner(error)),
+                        },
+                        Err(error) => {
+                            Box::new(RefusedHostRunner(crate::host_fs::hc_error(machine, error)))
+                        }
+                    }
+                };
+            (client, Box::new(runner_on) as _)
+        })
+    }
+
     /// The hosts as a poll of `repo` is to see them.
     pub(super) fn ticket_hosts(
         &self,
@@ -829,29 +928,7 @@ impl AppCore {
             Some((machine.name.clone(), ((machine.target.clone(), machine.id.clone()), os)))
         });
         TicketHosts::new(TicketHostsParts {
-            core: self.host.clone().map(|host| {
-                let client = host.client().clone();
-                let folders = self.host_folders.clone();
-                let runner_on =
-                    move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
-                        let runner = super::host_repos::HcRunner {
-                            host: host.clone(),
-                            machine: machine.to_owned(),
-                        };
-                        match host.client().machines() {
-                            Ok(machines) => match super::host_repos::BoundHcRunner::for_host(
-                                runner, &machines, &folders,
-                            ) {
-                                Ok(bound) => Box::new(bound),
-                                Err(error) => Box::new(RefusedHostRunner(error)),
-                            },
-                            Err(error) => Box::new(RefusedHostRunner(crate::host_fs::hc_error(
-                                machine, error,
-                            ))),
-                        }
-                    };
-                (client, Box::new(runner_on) as _)
-            }),
+            core: self.host_runner_pair(),
             manager,
             paths: self.paths.clone(),
             config: self.config.placement.clone().unwrap_or_default(),
@@ -910,6 +987,57 @@ impl AppCore {
         self.host_folders.add_repo(clone);
         self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
+        cx.notify();
+    }
+
+    /// Save a clone finished on a host before an earlier Tempest run quit,
+    /// listing its worktrees when available, and drop it from the pending
+    /// claim record only once `hosts.json` is saved.
+    pub(super) fn keep_adopted_clone(&mut self, adopted: AdoptedClone, cx: &mut Context<Self>) {
+        let AdoptedClone {
+            made: MadeClone { repo: mut clone, on: (target, id) },
+            listed,
+            claim_id,
+            clone_path,
+        } = adopted;
+        let replaced = self.machines.iter().any(|machine| {
+            machine.name == clone.machine && (machine.target != target || machine.id != id)
+        });
+        if replaced {
+            let paths = self.paths.clone();
+            let machine = clone.machine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    super::linear_auto::forget_pending_claim_clone(
+                        &paths,
+                        &claim_id,
+                        &machine,
+                        &clone_path,
+                    );
+                })
+                .detach();
+            return;
+        }
+        clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
+        let (machine, path) = (clone.machine.clone(), clone.path.clone());
+        self.host_folders.add_repo(clone);
+        self.host_folders.prefer_repo(&machine, &path);
+        if let Some(listed) = &listed {
+            self.settle_linked_worktrees(&machine, &path, listed, None);
+            self.host_folders.add_listed(&machine, &path, listed);
+        }
+        let paths = self.paths.clone();
+        self.save_host_folders_then(
+            move || {
+                super::linear_auto::forget_pending_claim_clone(
+                    &paths,
+                    &claim_id,
+                    &machine,
+                    &clone_path,
+                );
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1027,14 +1155,31 @@ impl AppCore {
     /// and passes the result to [`Self::finish_loading`]). Performs zero disk I/O
     /// on the main thread.
     pub(crate) fn new_unloaded(paths: Paths, live: bool, cx: &mut Context<Self>) -> Self {
-        let history = crate::ai_context_view::open_history(&paths);
-        let home = tempest_core::config::home_dir();
-        let insights_service =
-            Arc::new(parking_lot::Mutex::new(tempest_history::insights::service::Service::new(
-                home.join(".claude"),
-                home.join(".codex"),
-                home.join(".gemini/antigravity-cli/brain"),
-            )));
+        let (history, insights_service) = if live {
+            let home = tempest_core::config::home_dir();
+            (
+                crate::ai_context_view::open_history(&paths),
+                Arc::new(parking_lot::Mutex::new(
+                    tempest_history::insights::service::Service::new(
+                        home.join(".claude"),
+                        home.join(".codex"),
+                        home.join(".gemini/antigravity-cli/brain"),
+                    ),
+                )),
+            )
+        } else {
+            let scratch_home = paths.root();
+            (
+                crate::ai_context_view::History::default(),
+                Arc::new(parking_lot::Mutex::new(
+                    tempest_history::insights::service::Service::new(
+                        scratch_home.join(".claude"),
+                        scratch_home.join(".codex"),
+                        scratch_home.join(".gemini/antigravity-cli/brain"),
+                    ),
+                )),
+            )
+        };
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
@@ -1165,6 +1310,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            pushed_branches: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -1261,6 +1407,8 @@ impl AppCore {
             linear_browser: None,
             saving_config: false,
             config_changed_while_saving: false,
+            synced_change_review_backend:
+                tempest_core::config::ChangeReviewBackendBaseline::default(),
             git_list_width: None,
             jj_list_width: None,
             ai_panel_ratio: None,
@@ -2509,6 +2657,11 @@ impl AppCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_gh_path_for_test(&mut self, path: &str) {
+        self.config.gh_path = Some(path.to_owned());
+    }
+
+    #[cfg(test)]
     pub(crate) fn console_log_window_handle(&self) -> Option<AnyWindowHandle> {
         self.console_log_window
     }
@@ -3364,6 +3517,8 @@ impl AppCore {
         }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        self.synced_change_review_backend =
+            tempest_core::config::ChangeReviewBackendBaseline::from_config(&self.config);
         self.sync_auto_pickup_pauses(cx);
         self.sync_perf_trace(cx);
         let light = self.config.theme == Some(tempest_core::config::Theme::Light);
@@ -3381,16 +3536,16 @@ impl AppCore {
             self.watch_for_updates(cx);
             self.watch_phone(cx);
             self.watch_computer(cx);
+            cx.spawn(async move |this, cx| {
+                let apps = cx
+                    .background_executor()
+                    .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
+                    .await;
+                let _ = this.update(cx, |this, _| this.installed_apps = apps);
+            })
+            .detach();
+            self.refresh_omlx_availability(cx);
         }
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
-                .await;
-            let _ = this.update(cx, |this, _| this.installed_apps = apps);
-        })
-        .detach();
-        self.refresh_omlx_availability(cx);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -3546,8 +3701,9 @@ impl AppCore {
         let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((scan_gen, host_batches)) = this.update(cx, |this, _| {
-                    (this.next_sidebar_info_gen(), this.host_worktree_timestamp_batches())
+                let Ok((scan_gen, host_batches, tools)) = this.update(cx, |this, _| {
+                    let batches = this.host_worktree_timestamp_batches();
+                    (this.next_sidebar_info_gen(), batches, this.pr_tools())
                 }) else {
                     break;
                 };
@@ -3563,24 +3719,7 @@ impl AppCore {
                                 let changes = manager.check_for_worktree_changes();
                                 (changes, manager.repos(), manager.sidebar_targets())
                             };
-                            let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
-                                .into_iter()
-                                .map(|target| {
-                                    let path = target.worktree_path.clone();
-                                    let entry = match target.info() {
-                                        Some(info) => SidebarInfoUpdate::Full(info),
-                                        None => {
-                                            let (created_at_ms, last_modified_at_ms) =
-                                                target.timestamps();
-                                            SidebarInfoUpdate::TimestampsOnly {
-                                                created_at_ms,
-                                                last_modified_at_ms,
-                                            }
-                                        }
-                                    };
-                                    (path, entry)
-                                })
-                                .collect();
+                            let mut infos = read_sidebar_targets(&tools, targets);
                             infos.extend(collect_host_worktree_timestamps(host_batches));
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
@@ -3598,6 +3737,7 @@ impl AppCore {
                     this.apply_colocated(&repos);
                     this.apply_worktree_changes(changes, cx);
                     this.apply_sidebar_infos(scan_gen, infos);
+                    this.let_go_of_others_prs(cx);
                     // Runs end and survivors appear without the app's doing.
                     this.refresh_gardening(cx);
                     this.show_launches_on_record(on_record, cx);
@@ -3911,6 +4051,12 @@ impl AppCore {
             None => self.tree_from_running_terminals(path).unwrap_or_else(|| {
                 new_worktree_tree(if tempest_core::cloud_worktrees::is_cloud_path(path) {
                     Some(tempest_core::types::PaneTabKind::Claude)
+                } else if self.has_unstarted_pending_launch(path) {
+                    // A pending automatic pickup launch is still waiting to
+                    // start this ticket's agent with its prompt; open a shell
+                    // so opening the worktree does not start an unprompted
+                    // agent that would be mistaken for the ticket's.
+                    None
                 } else {
                     self.config.default_pane_kind
                 })
@@ -3938,20 +4084,22 @@ impl AppCore {
         };
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let (changes, repos, issue_links, pr_checkouts) = cx
+            let (changes, repos, on_record, issue_links, pr_checkouts) = cx
                 .background_executor()
                 .spawn(async move {
                     let (changes, repos) = {
                         let mut manager = manager.lock();
                         (manager.check_for_worktree_changes(), manager.repos())
                     };
+                    let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                     let links = IssueLinksOnDisk::read(&paths);
                     let pr_checkouts =
                         tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
-                    (changes, repos, links, pr_checkouts)
+                    (changes, repos, on_record, links, pr_checkouts)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.show_launches_on_record(on_record, cx);
                 this.apply_colocated(&repos);
                 let mut changed = !changes.is_empty();
                 let had_changes = changed;
@@ -4490,6 +4638,13 @@ impl AppCore {
             (None, None) => None,
         };
         for (path, entry) in infos {
+            let entry = match entry {
+                SidebarInfoUpdate::PushedBranch(branch) => {
+                    self.pushed_branches.insert(path, branch);
+                    continue;
+                }
+                entry => entry,
+            };
             let prev = self.sidebar_info.get(&path);
             let prev_created = prev.and_then(|info| info.created_at_ms);
             let prev_modified = prev.and_then(|info| info.last_modified_at_ms);
@@ -4507,6 +4662,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
+                SidebarInfoUpdate::PushedBranch(_) => {}
             }
         }
     }
@@ -4584,34 +4740,20 @@ impl AppCore {
         };
         let scan_gen = self.next_sidebar_info_gen();
         let host_batches = self.host_worktree_timestamp_batches();
+        let tools = self.pr_tools();
         cx.spawn(async move |this, cx| {
             let infos = cx
                 .background_executor()
                 .spawn(async move {
                     let targets = manager.lock().sidebar_targets();
-                    let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
-                        .into_iter()
-                        .map(|target| {
-                            let path = target.worktree_path.clone();
-                            let entry = match target.info() {
-                                Some(info) => SidebarInfoUpdate::Full(info),
-                                None => {
-                                    let (created_at_ms, last_modified_at_ms) = target.timestamps();
-                                    SidebarInfoUpdate::TimestampsOnly {
-                                        created_at_ms,
-                                        last_modified_at_ms,
-                                    }
-                                }
-                            };
-                            (path, entry)
-                        })
-                        .collect();
+                    let mut infos = read_sidebar_targets(&tools, targets);
                     infos.extend(collect_host_worktree_timestamps(host_batches));
                     infos
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.apply_sidebar_infos(scan_gen, infos);
+                this.let_go_of_others_prs(cx);
                 cx.notify();
             });
         })

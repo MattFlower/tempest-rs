@@ -541,3 +541,112 @@ fn a_key_the_server_sends_back_broken_up_is_not_shown() {
     let error = update_error("Issue not found for ptk_\x1b[0mdemo1234");
     assert_eq!(error, "ptrack: Issue not found for [REDACTED]");
 }
+
+#[test]
+fn ptrack_lookup_errors_hide_keys_in_uppercase_ids_and_server_addresses() {
+    const KEY: &str = "Demo1234";
+    let fake = FakeLinear::start_ptrack();
+    fake.accept_ptrack_key(KEY, FULL);
+
+    // F11: A normalized uppercase identifier that repeats the key is redacted.
+    let auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: fake.address(),
+            key: KEY.into(),
+            can_write: true,
+        },
+        account: None,
+    })));
+    let provider = LinearIssueProvider::new(LinearClient::new(auth));
+    let parsed = parse_any_issue_target("ptrack:Demo1234-7", || IssueTracker::Ptrack).unwrap();
+    assert_eq!(parsed.identifier.as_deref(), Some("DEMO1234-7"));
+    let error = provider.fetch_with_warning(&parsed).unwrap_err();
+    assert_eq!(error, "No ptrack issue [REDACTED]-7 found.");
+
+    // F9: Server mismatch hides the key in both `wanted` and `connected`.
+    let auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: format!("https://{}.example", KEY.to_lowercase()),
+            key: KEY.into(),
+            can_write: true,
+        },
+        account: None,
+    })));
+    let provider = LinearIssueProvider::new(LinearClient::new(auth));
+    let other =
+        parse_any_issue_target("https://old.example/issue/PT-7", || IssueTracker::Ptrack).unwrap();
+    let error = provider.fetch_with_warning(&other).unwrap_err();
+    assert!(!error.contains(&KEY.to_lowercase()), "{error}");
+    assert_eq!(
+        error,
+        "That link is to an issue on https://old.example, but Tempest is connected to the \
+         ptrack server https://[REDACTED].example."
+    );
+
+    // F7/F10: Signed out, a saved ptrack server address is hidden too.
+    let signed_out = LinearIssueProvider::new(unconnected());
+    let saved_with_key = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Ptrack,
+        number: 7,
+        title: String::new(),
+        url: format!("https://{}.example/issue/PT-7", KEY.to_lowercase()),
+        repo_slug: None,
+        identifier: Some("PT-7".into()),
+    };
+    let error = signed_out.fetch_with_warning(&saved_with_key.reference()).unwrap_err();
+    assert!(!error.contains(&KEY.to_lowercase()), "{error}");
+    assert_eq!(
+        error,
+        "[REDACTED] is not a tracker Tempest is connected to. If it is your ptrack server, \
+         connect it in Settings → ptrack."
+    );
+
+    // F12/F16/F20: Incoming tracker answers (both data and GraphQL errors)
+    // strip uppercase and lowercase copies of a mixed-case key.
+    let auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: fake.address(),
+            key: KEY.into(),
+            can_write: true,
+        },
+        account: None,
+    })));
+    let client = LinearClient::new(auth);
+    let provider = LinearIssueProvider::new(client.clone());
+    fake.add_issue(ptrack_issue_json(
+        "PT-20",
+        &format!("Investigate {} and {}", KEY.to_uppercase(), KEY.to_lowercase()),
+        "",
+        "",
+    ));
+    let fetched = client.issue("PT-20").unwrap().unwrap();
+    assert_eq!(fetched.summary.title, "Investigate [REDACTED] and [REDACTED]");
+
+    fake.set_update_error(Some(&format!("Access denied to {}-7", KEY.to_uppercase())));
+    let err = client.update_issue_state("id-PT-20", "s-1").unwrap_err().to_string();
+    assert_eq!(err, "ptrack: Access denied to [REDACTED]-7");
+    fake.set_update_error(None);
+
+    // F13: Accepted short ptrack keys (< 8 bytes) are still redacted from
+    // saved text and worktree names.
+    const SHORT_KEY: &str = "demo123";
+    let short_auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: fake.address(),
+            key: SHORT_KEY.into(),
+            can_write: true,
+        },
+        account: None,
+    })));
+    let short_client = LinearClient::new(short_auth);
+    assert_eq!(
+        short_client.without_secret("tracker replied demo123"),
+        "tracker replied [REDACTED]"
+    );
+    assert_eq!(
+        short_client.redact_kept_secret_prompt("Work on PT-1: demo123"),
+        "Work on PT-1: [REDACTED]"
+    );
+    assert!(short_client.is_secret_in_name("pt-1-demo123"));
+    let _ = provider;
+}

@@ -31,7 +31,8 @@ use tempest_core::config::{
 };
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
-use tempest_core::host_worktrees::prompt_on_host;
+use tempest_core::host_worktrees::{RemoteId, prompt_on_host};
+use tempest_core::issue::linear::parse_identifier;
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
     auto_pickup_agent_prompt, one_line, one_line_error, unique_issue_names, url_workspace,
@@ -39,13 +40,19 @@ use tempest_core::issue::{
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
 use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
-use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
-use tempest_linear::{ClaimOutcome, Error as LinearError, Providers, TeamWithStates};
+use tempest_core::worktree::{
+    CreateWorktreeOptions, PreparePolicy, SourceRepo, Worktree, WorktreeManager,
+};
+use tempest_linear::{
+    ClaimOutcome, Error as LinearError, Providers, ReleaseClaimOutcome, TeamWithStates,
+};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
-    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, TicketHosts, TicketTarget, host_env,
-    is_on_host, listed_errors, runs_here,
+    AdoptedClone, Found, HostTicketWorktree, KeptOnHost, MadeFrom, MakeProgress, NotMade,
+    PendingHostClone, PendingWorktree, PendingWorktreeOutcome, TicketHosts, TicketTarget,
+    adopt_pending_clone_with, discard_pending_worktree_with, host_env, is_on_host, listed_errors,
+    runs_here,
 };
 
 /// How often the loop checks whether any repository is due for a Linear poll.
@@ -105,18 +112,24 @@ pub(super) struct RepoPickupStatus {
 /// A ticket pickup could not get to work, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FailedTicket {
-    /// Its identifier as the tracker has it, in uppercase.
+    /// Its identifier as the tracker has it, in uppercase (for matching
+    /// against linked worktrees and available tickets, never displayed raw).
     pub id: String,
+    /// Its identifier as shown to the user, without any tracker key.
+    pub shown_id: String,
     pub why: String,
     /// Its worktree, when it has one and only its agent could not be started.
     pub worktree: Option<String>,
     /// Whether it was left available in the tracker, or is again.
     pub available: bool,
+    /// Whether its pending launch stays on record to be retried in every check
+    /// (rather than being skipped or given up).
+    pub retry_each_check: bool,
 }
 
 impl FailedTicket {
     fn new(id: String, why: String, available: bool) -> Self {
-        Self { id, why, worktree: None, available }
+        Self { shown_id: id.clone(), id, why, worktree: None, available, retry_each_check: false }
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
@@ -134,7 +147,65 @@ impl FailedTicket {
     }
 
     fn error(&self) -> String {
-        format!("{}: {}", one_line(&self.id), self.why)
+        format!("{}: {}", one_line(&self.shown_id), self.why)
+    }
+}
+
+/// Monotonic timestamp that advances while the Mac sleeps when the OS provides
+/// a sleep-inclusive clock (`CLOCK_MONOTONIC` on macOS, `CLOCK_BOOTTIME` on
+/// Linux). Keeping the fallback clock in its own variant prevents comparing
+/// readings from unrelated epochs if a clock read fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CooldownClock {
+    Continuous(Duration),
+    Uptime(Instant),
+}
+
+impl CooldownClock {
+    fn now() -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            #[cfg(target_os = "macos")]
+            const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+            #[cfg(target_os = "linux")]
+            const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `clock_gettime` writes only into `ts`, which is valid.
+            if unsafe { libc::clock_gettime(CLOCK, &mut ts) } == 0
+                && ts.tv_sec >= 0
+                && ts.tv_nsec >= 0
+            {
+                return Self::Continuous(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+            }
+        }
+        Self::Uptime(Instant::now())
+    }
+
+    fn after(self, delay: Duration) -> Self {
+        match self {
+            Self::Continuous(t) => Self::Continuous(t.saturating_add(delay)),
+            Self::Uptime(t) => Self::Uptime(t + delay),
+        }
+    }
+
+    #[cfg(test)]
+    fn before(self, delta: Duration) -> Self {
+        match self {
+            Self::Continuous(t) => Self::Continuous(t.saturating_sub(delta)),
+            Self::Uptime(t) => Self::Uptime(t - delta),
+        }
+    }
+
+    /// Whether `self` is at or past `deadline`. If one reading fell back to a
+    /// different clock source, never compare readings across unrelated epochs.
+    fn reached(self, deadline: Self) -> bool {
+        match (self, deadline) {
+            (Self::Continuous(now), Self::Continuous(due)) => now >= due,
+            (Self::Uptime(now), Self::Uptime(due)) => now >= due,
+            (Self::Continuous(_), Self::Uptime(due)) => Instant::now() >= due,
+            (Self::Uptime(_), Self::Continuous(_)) => false,
+        }
     }
 }
 
@@ -142,7 +213,8 @@ impl FailedTicket {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SkippedTicket {
     pub ticket: FailedTicket,
-    pub since: Instant,
+    /// When the skip expires, on [`CooldownClock`].
+    pub due_at: CooldownClock,
     /// Whether it was available when it failed, or a check has found it so
     /// since. If a later one does not, it was taken or changed elsewhere.
     /// Otherwise the tracker may not have taken it back.
@@ -150,8 +222,8 @@ pub(super) struct SkippedTicket {
 }
 
 impl SkippedTicket {
-    fn is_due(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= FAILURE_COOLDOWN
+    fn is_due(&self, now: CooldownClock) -> bool {
+        now.reached(self.due_at)
     }
 
     /// Whether one of the repository's worktrees, `linked` to tickets by path,
@@ -173,10 +245,10 @@ impl RepoPickupStatus {
         let any_new = errors.iter().any(|error| !self.last_errors.contains(error));
         self.last_errors = errors;
         self.check_error = check_error;
-        let since = Instant::now();
+        let due_at = CooldownClock::now().after(FAILURE_COOLDOWN);
         for ticket in failed {
             let seen_available = ticket.available;
-            let skipped = SkippedTicket { ticket, since, seen_available };
+            let skipped = SkippedTicket { ticket, due_at, seen_available };
             let same = |had: &&mut SkippedTicket| {
                 let (had, new) = (&had.ticket, &skipped.ticket);
                 had.id == new.id && had.worktree == new.worktree
@@ -190,10 +262,31 @@ impl RepoPickupStatus {
     }
 
     /// Skip the tickets `is_over` is true of no longer, and forget why they
-    /// were. Says whether there were any.
+    /// were. For skipped or given-up tickets (`!retry_each_check`), also forget
+    /// them from `last_errors` so failing again after no check ran in between
+    /// is still news; pending launches kept on record (`retry_each_check`) are
+    /// retried on every check, so their errors stay in `last_errors`. Says
+    /// whether there were any.
     fn stop_skipping(&mut self, is_over: impl Fn(&SkippedTicket) -> bool) -> bool {
         let before = self.skipped.len();
-        self.skipped.retain(|ticket| !is_over(ticket));
+        let mut forgotten = Vec::new();
+        self.skipped.retain(|ticket| {
+            if is_over(ticket) {
+                if !ticket.ticket.retry_each_check {
+                    forgotten.push(ticket.ticket.error());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !forgotten.is_empty() {
+            self.last_errors.retain(|error| {
+                !forgotten.contains(error)
+                    || self.check_error.as_ref() == Some(error)
+                    || self.skipped.iter().any(|kept| kept.ticket.error() == *error)
+            });
+        }
         self.skipped.len() != before
     }
 
@@ -249,6 +342,10 @@ pub(super) struct LinearAutoState {
     /// Per-repository cancellation flag signaled when repository settings change
     /// so an in-flight batch stops before claiming more tickets.
     pub in_flight_cancel: HashMap<String, Arc<AtomicBool>>,
+    /// Worktrees whose pending launches have just been marked started on disk
+    /// by an in-flight poll and are waiting for that poll to reconcile their
+    /// resumed tabs onto the main thread, keyed by repository path.
+    pub in_flight_recovered_worktrees: HashMap<String, Arc<parking_lot::Mutex<HashSet<String>>>>,
     /// Tickets currently being claimed by any repository
     /// worker in this Tempest process, preventing overlapping repositories from
     /// picking up the same ticket concurrently.
@@ -256,7 +353,8 @@ pub(super) struct LinearAutoState {
     /// Last time each repository was polled.
     pub last_poll: HashMap<String, Instant>,
     /// Repositories scheduled to poll on the next tick (e.g. after archive or settings save).
-    pub due_now: HashSet<String>,
+    /// The value is whether to forget prior errors and skipped tickets before checking.
+    pub due_now: HashMap<String, bool>,
     /// Per-repository status shown in Settings and the sidebar.
     pub status: HashMap<String, RepoPickupStatus>,
     /// Tickets already picked up when `move_to_in_progress` is off,
@@ -283,6 +381,17 @@ pub(super) struct LinearAutoState {
     pub listed_started: Option<Instant>,
     /// The worktrees it could not list, and why.
     pub unlisted: HashMap<String, String>,
+    /// Claim IDs currently being set up or recovered by an in-flight task in
+    /// this process, so concurrent tasks never treat an active claim as
+    /// interrupted or settle one twice.
+    pub in_flight_claim_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    /// Whether [`AppCore::settle_interrupted_claims`] is at work, and when it
+    /// last was.
+    pub settling_claims: bool,
+    pub settled_claims: Option<Instant>,
+    /// Interrupted claims that could not be returned by
+    /// [`AppCore::settle_interrupted_claims`], and why (deduplicates notices).
+    pub claim_release_errors: HashMap<String, String>,
     /// The launches on record when that was last read, for the numbers shown.
     pub on_record: LaunchesOnRecord,
     /// Repositories with a background `repo-settings.json` save in flight from
@@ -304,6 +413,14 @@ pub(super) enum LinearAutoToggleState {
     Enabled { globally_paused: bool, has_error: bool },
 }
 
+impl LinearAutoState {
+    /// Schedule `repo_path` to be checked as soon as it can be. Once asked to
+    /// forget prior errors, keep that until the check runs.
+    pub fn queue_due_now(&mut self, repo_path: String, forget_errors: bool) {
+        *self.due_now.entry(repo_path).or_insert(false) |= forget_errors;
+    }
+}
+
 impl Default for LinearAutoState {
     fn default() -> Self {
         Self {
@@ -315,9 +432,10 @@ impl Default for LinearAutoState {
             in_flight_repos: HashSet::new(),
             in_flight_slots: HashMap::new(),
             in_flight_cancel: HashMap::new(),
+            in_flight_recovered_worktrees: HashMap::new(),
             in_process_claims: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             last_poll: HashMap::new(),
-            due_now: HashSet::new(),
+            due_now: HashMap::new(),
             status: HashMap::new(),
             locally_claimed: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             paused: PerTracker::default(),
@@ -329,6 +447,10 @@ impl Default for LinearAutoState {
             listing_started: false,
             listed_started: None,
             unlisted: HashMap::new(),
+            in_flight_claim_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            settling_claims: false,
+            settled_claims: None,
+            claim_release_errors: HashMap::new(),
             on_record: LaunchesOnRecord::default(),
             saving_auto_pickup: HashSet::new(),
             pending_auto_pickup_save: HashMap::new(),
@@ -372,6 +494,36 @@ impl PromptSettings {
     }
 }
 
+/// Whether the agent of a launch has been started, and how that is told on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LaunchState {
+    /// Not started, with no mark file (a local worktree, an older host record
+    /// from before marks existed, or a launch not yet recorded).
+    #[default]
+    Unstarted,
+    /// A host launch with a mark file in `linear-unstarted-launches/`:
+    /// unstarted while the file is there, started once it is gone.
+    Marked(uuid::Uuid),
+    /// A host launch recorded as already started, without a mark file: only its
+    /// worktree is left to list in `hosts.json`.
+    Started,
+}
+
+impl LaunchState {
+    fn mark(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Marked(mark) => Some(mark),
+            Self::Unstarted | Self::Started => None,
+        }
+    }
+
+    fn take_mark(&mut self) -> Option<uuid::Uuid> {
+        let mark = self.mark()?;
+        *self = Self::Unstarted;
+        Some(mark)
+    }
+}
+
 /// Durable record of a newly created ticket worktree whose agent has not yet
 /// finished launching. Persisted to `linear-pending-launches.json` so a crash
 /// or restart between `create_worktree_from_issue` and `control.launch` resumes
@@ -394,6 +546,9 @@ struct PendingLinearLaunch {
     unprepared: bool,
     /// What the user is to be told about it once the agent is started.
     prepare_warning: Option<String>,
+    /// For a local Jujutsu worktree whose prepare script was deferred, the
+    /// bookmark name to create at `@` once preparation finishes.
+    jj_bookmark: Option<String>,
     /// How many of the ticket's comments `prompt` was made from.
     comments: usize,
     /// The ticket, while its images are not all saved in the worktree. `prompt`
@@ -403,15 +558,44 @@ struct PendingLinearLaunch {
     images_warning: Option<String>,
     /// What tells the clone a worktree on a host was made in.
     made_from: MadeFrom,
-    /// Names the file that is there until the agent of a worktree on a host
-    /// was started ([`mark_unstarted`]). After that, the worktree is only left
-    /// to list.
-    unstarted: Option<uuid::Uuid>,
+    /// Whether the agent of a worktree on a host was started, and which mark
+    /// file in `linear-unstarted-launches/` tracks it ([`mark_unstarted`]).
+    /// After it is started, the worktree is only left to list.
+    state: LaunchState,
+    /// Whether the launch was written after tracker answers were cleaned of
+    /// keys. Older launches without this flag may hold a key from an earlier
+    /// sign-in that is no longer kept in the Keychain.
+    answers_cleaned: bool,
+    /// Unknown fields written by another version, preserved across rewrites.
+    extra: BTreeMap<String, serde_json::Value>,
 }
+
+const PENDING_LAUNCH_KNOWN_FIELDS: &[&str] = &[
+    "tracker",
+    "repoId",
+    "repoPath",
+    "worktreePath",
+    "issueLabel",
+    "issueTitle",
+    "agentKind",
+    "prompt",
+    "unprepared",
+    "prepareWarning",
+    "jjBookmark",
+    "comments",
+    "imagesOf",
+    "imagesWarning",
+    "hostRemote",
+    "hostCommit",
+    "hostNewClone",
+    "unstarted",
+    "started",
+    "answersCleaned",
+];
 
 impl PendingLinearLaunch {
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "tracker": self.tracker,
             "repoId": self.repo_id,
             "repoPath": self.repo_path,
@@ -422,17 +606,32 @@ impl PendingLinearLaunch {
             "prompt": self.prompt,
             "unprepared": self.unprepared,
             "prepareWarning": self.prepare_warning,
+            "jjBookmark": self.jj_bookmark,
             "comments": self.comments,
             "imagesOf": self.images_of,
             "imagesWarning": self.images_warning,
             "hostRemote": self.made_from.remote,
             "hostCommit": self.made_from.commit,
             "hostNewClone": self.made_from.new_clone,
-            "unstarted": self.unstarted.map(|mark| mark.to_string()),
-        })
+            "unstarted": self.state.mark().map(|mark| mark.to_string()),
+            "started": self.state == LaunchState::Started,
+            "answersCleaned": self.answers_cleaned,
+        });
+        if let Some(obj) = value.as_object_mut() {
+            for (key, extra_value) in &self.extra {
+                obj.entry(key.clone()).or_insert_with(|| extra_value.clone());
+            }
+        }
+        value
     }
 
     fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let extra = obj
+            .iter()
+            .filter(|(k, _)| !PENDING_LAUNCH_KNOWN_FIELDS.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Some(Self {
             // Linear was the only one before this was recorded.
             tracker: match v.get("tracker") {
@@ -450,6 +649,7 @@ impl PendingLinearLaunch {
             // prepared.
             unprepared: !matches!(v.get("unprepared"), None | Some(serde_json::Value::Bool(false))),
             prepare_warning: v["prepareWarning"].as_str().map(str::to_owned),
+            jj_bookmark: v["jjBookmark"].as_str().map(str::to_owned),
             comments: v["comments"].as_u64().unwrap_or_default() as usize,
             images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
             images_warning: v["imagesWarning"].as_str().map(str::to_owned),
@@ -458,32 +658,141 @@ impl PendingLinearLaunch {
                 commit: v["hostCommit"].as_str().map(str::to_owned),
                 new_clone: v["hostNewClone"].as_str().map(str::to_owned),
             },
-            unstarted: match v["unstarted"].as_str() {
-                Some(mark) => mark.parse().ok(),
-                // For a while the record itself said so: a mark that is not
-                // there says the same.
-                None => (v["started"] == true).then(uuid::Uuid::new_v4),
+            state: match v["unstarted"].as_str().and_then(|mark| mark.parse().ok()) {
+                Some(mark) => LaunchState::Marked(mark),
+                None if v["started"] == true => LaunchState::Started,
+                None => LaunchState::Unstarted,
             },
+            answers_cleaned: matches!(v.get("answersCleaned"), Some(serde_json::Value::Bool(true))),
+            extra,
         })
     }
 
-    /// Its ticket, as one whose agent could not be started.
-    fn failed(&self, why: String) -> FailedTicket {
+    /// Its ticket's identifier without the tracker's key, for when the launch
+    /// was saved before answers were cleaned. For a legacy record without
+    /// `answersCleaned`, only a short alphabetic bare identifier (such as
+    /// `TEM-9`, never an 8+ character alphanumeric team prefix that could be a
+    /// key like `DEMO1234-7`) is shown, even after rotating keys or switching
+    /// to Claude.
+    fn shown_label(&self, trackers: &Providers) -> String {
+        let client = trackers[self.tracker].client();
+        if !self.answers_cleaned && !is_safe_legacy_identifier(&self.issue_label) {
+            return "[REDACTED]".to_owned();
+        }
+        client.without_secret(&self.issue_label)
+    }
+
+    /// Its ticket's title without the tracker's key, for the same reason.
+    fn shown_title(&self, trackers: &Providers) -> String {
+        if !self.answers_cleaned {
+            return "[REDACTED]".to_owned();
+        }
+        trackers[self.tracker].client().without_secret(&self.issue_title)
+    }
+
+    /// `text` with this launch's worktree path and folder name replaced by
+    /// `[REDACTED]` when the launch is legacy or its folder name contains a
+    /// piece of the tracker's key.
+    fn hide_worktree_in(&self, trackers: &Providers, text: &str) -> String {
+        let client = trackers[self.tracker].client();
+        let folder = tempest_core::hosts::parse_host_path(&self.worktree_path)
+            .map(|(_, folder)| folder)
+            .unwrap_or(&self.worktree_path);
+        let name = folder.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(folder);
+        if !self.answers_cleaned || client.is_secret_in_name(name) {
+            let shown_path =
+                tempest_core::host_worktrees::without_secrets_in_path(&self.worktree_path);
+            let shown_folder = tempest_core::host_worktrees::without_secrets_in_path(folder);
+            let mut needles = [
+                self.worktree_path.clone(),
+                one_line(&self.worktree_path),
+                shown_path.clone(),
+                one_line(&shown_path),
+                folder.to_owned(),
+                one_line(folder),
+                shown_folder.clone(),
+                one_line(&shown_folder),
+                name.to_owned(),
+                one_line(name),
+            ];
+            needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+            let mut out = text.to_owned();
+            for needle in needles {
+                if !needle.is_empty() {
+                    out = out.replace(&needle, "[REDACTED]");
+                }
+            }
+            out
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// `why` without the tracker's key, including where it appears in the
+    /// launch's own worktree path or folder name.
+    fn shown_error(&self, trackers: &Providers, why: &str) -> String {
+        let out = self.hide_worktree_in(trackers, why);
+        trackers[self.tracker].client().redact_kept_secret_folded(&out)
+    }
+
+    /// Its prompt without the tracker's key, for when the launch was saved
+    /// before answers were cleaned or its worktree folder name contains a piece
+    /// of the key.
+    fn shown_prompt(&self, trackers: &Providers, rebuilt: bool) -> String {
+        if self.answers_cleaned || rebuilt {
+            let prompt = trackers[self.tracker].client().redact_kept_secret_prompt(&self.prompt);
+            self.hide_worktree_in(trackers, &prompt)
+        } else {
+            "[REDACTED]".to_owned()
+        }
+    }
+
+    /// Its prepare warning without the tracker's key, for when it was saved on
+    /// disk or mentions a worktree folder named after the key.
+    fn shown_prepare_warning(&self, trackers: &Providers, from_disk: bool) -> Option<String> {
+        let warning = self.prepare_warning.as_deref()?;
+        if from_disk && !self.answers_cleaned {
+            return Some("[REDACTED]".to_owned());
+        }
+        let client = trackers[self.tracker].client();
+        let cleaned = if from_disk {
+            client.without_secret_folded(warning)
+        } else {
+            client.redact_kept_secret_folded(warning)
+        };
+        Some(self.shown_error(trackers, &cleaned))
+    }
+
+    /// Its ticket, as one whose pending launch could not be resumed and stays
+    /// on record to be retried in every check.
+    fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
             id: self.issue_label.to_ascii_uppercase(),
-            why,
+            shown_id: self.shown_label(trackers).to_ascii_uppercase(),
+            why: self.shown_error(trackers, &why),
             worktree: Some(self.worktree_path.clone()),
             available: false,
+            retry_each_check: true,
         }
+    }
+
+    /// Its ticket, as one whose pending launch was given up and dropped.
+    fn abandoned(&self, trackers: &Providers, why: String) -> FailedTicket {
+        let mut ticket = self.failed(trackers, why);
+        ticket.retry_each_check = false;
+        ticket
     }
 
     /// Whether its agent was started, and its worktree is left to list. None
     /// when that cannot be told: it is neither started again nor forgotten.
     fn is_started(&self, paths: &Paths) -> Option<bool> {
-        let Some(mark) = &self.unstarted else {
-            return Some(false);
-        };
-        unstarted_mark(paths, mark).try_exists().ok().map(|there| !there)
+        match self.state {
+            LaunchState::Unstarted => Some(false),
+            LaunchState::Started => Some(true),
+            LaunchState::Marked(mark) => {
+                unstarted_mark(paths, &mark).try_exists().ok().map(|there| !there)
+            }
+        }
     }
 
     /// Bring what is on record of it up to date. One that is not on record
@@ -493,7 +802,11 @@ impl PendingLinearLaunch {
             let Some(on_record) = map.get_mut(&self.worktree_path) else {
                 return false;
             };
+            let preserved = self.extra.is_empty().then(|| std::mem::take(&mut on_record.extra));
             on_record.clone_from(self);
+            if let Some(extra) = preserved {
+                on_record.extra = extra;
+            }
             true
         })
     }
@@ -520,17 +833,54 @@ impl PendingLinearLaunch {
     /// that ended would leave the ticket without an agent.
     fn record_new(&mut self, paths: &Paths) -> io::Result<()> {
         if is_on_host(&self.worktree_path) {
-            self.unstarted = Some(mark_unstarted(paths)?);
+            self.state = LaunchState::Marked(mark_unstarted(paths)?);
         }
         let recorded = update_pending_launches(paths, |map| {
             map.insert(self.worktree_path.clone(), self.clone());
         });
         if recorded.is_err()
-            && let Some(mark) = self.unstarted.take()
+            && let Some(mark) = self.state.take_mark()
         {
             let _ = std::fs::remove_file(unstarted_mark(paths, &mark));
         }
         recorded
+    }
+
+    /// Take note that the agent in this worktree was started. The record of one
+    /// on a host stays until the worktree is listed, even if it had no mark or
+    /// could not be put on record before the launch.
+    fn note_started(&mut self, paths: &Paths) {
+        if !is_on_host(&self.worktree_path) {
+            drop_launch(paths, &self.worktree_path);
+            return;
+        }
+        if let LaunchState::Marked(mark) = self.state {
+            match std::fs::remove_file(unstarted_mark(paths, &mark)) {
+                Ok(()) => return,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => {}
+            }
+        }
+        if self.state == LaunchState::Started {
+            return;
+        }
+        // Without a removable mark (an older record, an unreachable mark
+        // folder, or a launch that could not be recorded before starting),
+        // record it as already started so a quit before `hosts.json` is saved
+        // does not lose the worktree. If that cannot be written either, drop
+        // any unstarted record so the agent is not started a second time.
+        let mut started = self.clone();
+        started.state = LaunchState::Started;
+        started.unprepared = false;
+        started.images_of = None;
+        let recorded = update_pending_launches(paths, |map| {
+            map.insert(started.worktree_path.clone(), started);
+        });
+        if recorded.is_ok() {
+            self.state = LaunchState::Started;
+        } else {
+            drop_launch(paths, &self.worktree_path);
+        }
     }
 
     /// Prepare its worktree on a host with `run`, and put on record what came of
@@ -543,9 +893,16 @@ impl PendingLinearLaunch {
     fn prepare(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         run: impl FnOnce() -> Result<Option<String>, String>,
     ) -> Result<(), String> {
-        let result = run().map_err(|error| format!("The prepare script could not be run: {error}"));
+        let clean = |warning: String| {
+            let cleaned = trackers[self.tracker].client().redact_kept_secret_folded(&warning);
+            self.shown_error(trackers, &cleaned)
+        };
+        let result = run()
+            .map(|warning| warning.map(&clean))
+            .map_err(|error| clean(format!("The prepare script could not be run: {error}")));
         self.unprepared = result.is_err();
         self.prepare_warning = result.clone().unwrap_or_else(Some);
         // If this fails, what is on record still has it as to be run.
@@ -562,6 +919,7 @@ impl PendingLinearLaunch {
     fn save_images(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         issue: &IssueDetail,
         images: DownloadedImages,
         settings: &PromptSettings,
@@ -573,7 +931,10 @@ impl PendingLinearLaunch {
         let result = save(images);
         let (Ok(saved) | Err(saved)) = &result;
         self.prompt = settings.prompt(issue, saved, &self.worktree_path);
-        self.images_warning = saved.warning(self.tracker.name(), &issue.label());
+        self.prompt = self.shown_prompt(trackers, true);
+        self.images_warning = saved
+            .warning(self.tracker.name(), &issue.label())
+            .map(|warning| self.shown_error(trackers, &warning));
         if result.is_ok() {
             self.images_of = None;
         }
@@ -583,18 +944,36 @@ impl PendingLinearLaunch {
 
     /// Get the images that the run which made the worktree did not get to
     /// saving. If the ticket cannot be read again its agent does without: the
-    /// prompt says how else to see them.
+    /// prompt says how else to see them. Returns whether `self.prompt` was
+    /// rebuilt from a newly fetched issue.
     fn get_images_again(
         &mut self,
         paths: &Paths,
         trackers: &Providers,
         settings: &PerTracker<PromptSettings>,
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
-    ) {
+    ) -> bool {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
-            return;
+            if let Some(warning) = self.images_warning.take() {
+                self.images_warning = Some(if !self.answers_cleaned {
+                    "[REDACTED]".to_owned()
+                } else {
+                    let cleaned = trackers[self.tracker].client().without_secret_folded(&warning);
+                    self.shown_error(trackers, &cleaned)
+                });
+            }
+            return false;
         };
         let tracker = self.tracker;
+        if !self.answers_cleaned
+            && reference.identifier.as_deref().is_none_or(|id| !is_safe_legacy_identifier(id))
+        {
+            self.images_warning = Some(format!(
+                "The agent did not get the images of {tracker} issue {}.",
+                one_line(&self.shown_label(trackers))
+            ));
+            return false;
+        }
         let read = trackers[tracker].fetch_with_warning(&reference);
         // The prompt on record has the comments there were. One without them
         // would be worse than one without images.
@@ -613,19 +992,38 @@ impl PendingLinearLaunch {
                 self.prompt_without_images(&issue, &images, settings);
                 // If this fails, the launch is still on record as it was read.
                 let _ = self.record(paths);
-                self.save_images(paths, &issue, images, settings, save)
+                self.save_images(paths, trackers, &issue, images, settings, save);
+                true
             }
-            Err(error) => {
+            Err(mut error) => {
+                if !self.answers_cleaned
+                    && let Some(wanted) = &reference.workspace
+                    && !wanted.is_empty()
+                {
+                    error = error.replace(wanted, "[REDACTED]");
+                }
+                let error = self.shown_error(trackers, &error);
                 self.images_warning = Some(format!(
                     "The agent did not get the images of {tracker} issue {}: {error}",
-                    one_line(&self.issue_label)
+                    one_line(&self.shown_label(trackers))
                 ));
+                false
             }
         }
     }
 }
 
 static PENDING_LAUNCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Whether `text` is a bare ticket identifier whose team prefix is short and
+/// alphabetic (such as `TEM-9`), so a legacy record cannot smuggle an 8+
+/// character alphanumeric key in the team prefix (such as `DEMO1234-7`).
+fn is_safe_legacy_identifier(text: &str) -> bool {
+    parse_identifier(text).is_some()
+        && text.trim().split_once('-').is_some_and(|(team, _)| {
+            team.len() < 8 && team.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
 
 const PENDING_LAUNCHES_FILE: &str = "linear-pending-launches.json";
 const UNSTARTED_DIR: &str = "linear-unstarted-launches";
@@ -647,19 +1045,92 @@ fn pending_launches_path(paths: &Paths) -> PathBuf {
     paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
+enum TopLevelPendingLaunches {
+    Object(Vec<(String, serde_json::Value)>),
+    Duplicate,
+    NotObject,
+}
+
+impl<'de> serde::Deserialize<'de> for TopLevelPendingLaunches {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TopLevelPendingLaunches;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = HashSet::new();
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    if !seen.insert(key.clone()) {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        return Ok(TopLevelPendingLaunches::Duplicate);
+                    }
+                    entries.push((key, value));
+                }
+                Ok(TopLevelPendingLaunches::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Default)]
 struct PendingLaunchesFile {
     launches: BTreeMap<String, PendingLinearLaunch>,
-    /// Entries this version does not understand, kept verbatim so writes never
-    /// drop them while readable launches can still be added, updated and
-    /// removed normally.
+    /// Entries this version does not understand (or whose outer key does not
+    /// match `worktreePath`), kept verbatim so writes never drop or overwrite
+    /// them while readable launches can still be added, updated and removed
+    /// normally.
     unreadable: BTreeMap<String, serde_json::Value>,
 }
 
 /// Read the waiting launches on disk. Only a missing file counts as empty;
-/// any read error, invalid JSON or non-object root is an error so a write
-/// never replaces what it could not read. Individual entries this version does
-/// not understand are kept verbatim in `unreadable`.
+/// any read error, invalid JSON, non-object root or duplicate entry key is an
+/// error so a write never replaces what it could not read. Individual entries
+/// this version does not understand or whose key does not match `worktreePath`
+/// are kept verbatim in `unreadable`.
 fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFile> {
     let path = pending_launches_path(paths);
     let bytes = match std::fs::read(&path) {
@@ -675,8 +1146,14 @@ fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFi
         }
     };
     let entries = match serde_json::from_slice(&bytes) {
-        Ok(serde_json::Value::Object(entries)) => entries,
-        Ok(_) => {
+        Ok(TopLevelPendingLaunches::Object(entries)) => entries,
+        Ok(TopLevelPendingLaunches::Duplicate) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PENDING_LAUNCHES_FILE} has duplicate entries"),
+            ));
+        }
+        Ok(TopLevelPendingLaunches::NotObject) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{PENDING_LAUNCHES_FILE} is not a JSON object"),
@@ -692,10 +1169,10 @@ fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFi
     let mut file = PendingLaunchesFile::default();
     for (key, value) in entries {
         match PendingLinearLaunch::from_json(&value) {
-            Some(launch) => {
+            Some(launch) if launch.worktree_path == key => {
                 file.launches.insert(key, launch);
             }
-            None => {
+            _ => {
                 file.unreadable.insert(key, value);
             }
         }
@@ -708,15 +1185,11 @@ fn read_pending_launches(paths: &Paths) -> io::Result<PendingLaunchesFile> {
     read_pending_launches_unlocked(paths)
 }
 
-fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
-    read_pending_launches_unlocked(paths).map(|file| file.launches).unwrap_or_default()
-}
-
 fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
     read_pending_launches(paths).map(|file| file.launches).unwrap_or_default()
 }
 
-/// A worktree on a host that a launch is on record for.
+/// A worktree that a launch is on record for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LaunchOnRecord {
     worktree_path: String,
@@ -725,12 +1198,15 @@ struct LaunchOnRecord {
     started: Option<bool>,
 }
 
-/// The launches on record for worktrees on hosts, as they were at one time.
+/// The launches on record, as they were at one time.
 /// What is drawn goes by this: the records themselves are on disk.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LaunchesOnRecord {
     /// When they were read; none before the first time.
     as_of: Option<Instant>,
+    /// True when the file existed but could not be read or parsed, so a newer
+    /// failed read does not erase what was already known.
+    unreadable: bool,
     launches: Vec<LaunchOnRecord>,
 }
 
@@ -739,19 +1215,39 @@ impl LaunchesOnRecord {
     pub fn read(paths: &Paths) -> Self {
         // Held throughout, so that of two readings the later has what is newer.
         let _guard = PENDING_LAUNCH_LOCK.lock();
-        let launches = load_pending_launches_unlocked(paths).into_values();
-        let launches = launches.filter(|launch| is_on_host(&launch.worktree_path));
-        let launches = launches.map(|launch| LaunchOnRecord {
-            started: launch.is_started(paths),
-            worktree_path: launch.worktree_path,
-            repo_path: launch.repo_path,
-        });
-        Self { launches: launches.collect(), as_of: Some(Instant::now()) }
+        let (unreadable, launches) = match read_pending_launches_unlocked(paths) {
+            Ok(file) => {
+                let launches = file
+                    .launches
+                    .into_values()
+                    .map(|launch| LaunchOnRecord {
+                        started: launch.is_started(paths),
+                        worktree_path: launch.worktree_path,
+                        repo_path: launch.repo_path,
+                    })
+                    .collect();
+                (false, launches)
+            }
+            Err(_) => (true, Vec::new()),
+        };
+        Self { as_of: Some(Instant::now()), unreadable, launches }
     }
 
-    /// The worktrees they are for, of whichever repository.
+    /// The worktrees on hosts they are for, of whichever repository.
     pub fn worktrees(&self) -> Vec<String> {
-        self.launches.iter().map(|launch| launch.worktree_path.clone()).collect()
+        self.launches
+            .iter()
+            .filter(|launch| is_on_host(&launch.worktree_path))
+            .map(|launch| launch.worktree_path.clone())
+            .collect()
+    }
+
+    /// Whether `worktree_path` has a launch on record whose agent is not known
+    /// to have started yet.
+    pub fn has_unstarted(&self, worktree_path: &str) -> bool {
+        self.launches
+            .iter()
+            .any(|launch| launch.started != Some(true) && launch.worktree_path == worktree_path)
     }
 }
 
@@ -766,7 +1262,7 @@ fn update_pending_launches_if_changed(
     let _guard = PENDING_LAUNCH_LOCK.lock();
     let mut file = read_pending_launches_unlocked(paths)?;
     let marks = |map: &BTreeMap<String, PendingLinearLaunch>| -> HashSet<uuid::Uuid> {
-        map.values().filter_map(|launch| launch.unstarted).collect()
+        map.values().filter_map(|launch| launch.state.mark()).collect()
     };
     let before = marks(&file.launches);
     if !f(&mut file.launches) {
@@ -818,16 +1314,6 @@ fn drop_launch(paths: &Paths, worktree_path: &str) {
     let _ = update_pending_launches_if_changed(paths, |map| map.remove(worktree_path).is_some());
 }
 
-/// Take note that the agent in a worktree was started. The record of one on a
-/// host stays until the worktree is listed.
-fn note_started(paths: &Paths, worktree_path: &str) {
-    let launch = load_pending_launches(paths).remove(worktree_path);
-    let mark = launch.and_then(|launch| launch.unstarted);
-    if !mark.is_some_and(|mark| std::fs::remove_file(unstarted_mark(paths, &mark)).is_ok()) {
-        drop_launch(paths, worktree_path);
-    }
-}
-
 /// Drop the record of a launch, unless its agent has yet to be started.
 pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
     let _ = update_pending_launches_if_changed(paths, |map| {
@@ -835,6 +1321,656 @@ pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
         map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
         map.len() != before
     });
+}
+
+/// Durable record of a ticket claim while its worktree is still being set up
+/// (cloning on an SSH host, fetching, or running `git worktree add`), before
+/// [`PendingLinearLaunch::record_new`] takes over. Persisted to
+/// `linear-pending-claims.json` so quitting before there is a recorded launch
+/// adopts any finished clone, removes any unrecorded worktree, and returns the
+/// ticket to the tracker instead of stranding it In Progress without an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingLinearClaim {
+    claim_id: String,
+    tracker: IssueTracker,
+    repo_id: String,
+    repo_path: String,
+    issue_id: String,
+    issue_label: String,
+    issue_url: String,
+    /// True once `claim_issue_for_worktree_unless` returned `Claimed`.
+    confirmed: bool,
+    /// Whether claiming moved the issue's workflow state.
+    moved: bool,
+    available_status: String,
+    in_progress_status: String,
+    previous_state_id: Option<String>,
+    claim_attachment_id: Option<String>,
+    /// True once the tracker side needs no further rollback (either returned,
+    /// already settled, or `move_to_in_progress` was off), leaving only host
+    /// cleanup/adoption if a host was unreachable.
+    ticket_settled: bool,
+    clones: Vec<PendingHostClone>,
+    worktree: Option<PendingWorktree>,
+}
+
+impl PendingLinearClaim {
+    fn is_done(&self) -> bool {
+        self.ticket_settled && self.clones.is_empty() && self.worktree.is_none()
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let clones: Vec<serde_json::Value> = self
+            .clones
+            .iter()
+            .map(|clone| {
+                serde_json::json!({
+                    "machine": clone.machine,
+                    "machineTarget": clone.machine_target,
+                    "machineId": clone.machine_id,
+                    "path": clone.path,
+                    "remoteFingerprint": clone.remote_fingerprint,
+                    "origin": clone.origin,
+                    "managed": clone.managed,
+                })
+            })
+            .collect();
+        let worktree = self.worktree.as_ref().map(|wt| {
+            serde_json::json!({
+                "path": wt.path,
+                "branch": wt.branch,
+                "hostRepo": wt.host_repo,
+                "machineTarget": wt.machine_target,
+                "machineId": wt.machine_id,
+                "hostRemote": wt.made_from.remote,
+                "hostCommit": wt.made_from.commit,
+                "hostNewClone": wt.made_from.new_clone,
+            })
+        });
+        serde_json::json!({
+            "claimId": self.claim_id,
+            "tracker": self.tracker,
+            "repoId": self.repo_id,
+            "repoPath": self.repo_path,
+            "issueId": self.issue_id,
+            "issueLabel": self.issue_label,
+            "issueUrl": self.issue_url,
+            "confirmed": self.confirmed,
+            "moved": self.moved,
+            "availableStatus": self.available_status,
+            "inProgressStatus": self.in_progress_status,
+            "previousStateId": self.previous_state_id,
+            "claimAttachmentId": self.claim_attachment_id,
+            "ticketSettled": self.ticket_settled,
+            "clones": clones,
+            "worktree": worktree,
+        })
+    }
+
+    fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let clones = match v.get("clones") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    Some(PendingHostClone {
+                        machine: item["machine"].as_str()?.to_owned(),
+                        machine_target: item["machineTarget"].as_str()?.to_owned(),
+                        machine_id: item["machineId"].as_str()?.to_owned(),
+                        path: item["path"].as_str()?.to_owned(),
+                        remote_fingerprint: item["remoteFingerprint"].as_str()?.to_owned(),
+                        origin: serde_json::from_value::<RemoteId>(item["origin"].clone()).ok()?,
+                        managed: item["managed"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) => return None,
+        };
+        let worktree = match v.get("worktree") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(wt) => Some(PendingWorktree {
+                path: wt["path"].as_str()?.to_owned(),
+                branch: wt["branch"].as_str()?.to_owned(),
+                host_repo: wt["hostRepo"].as_str().map(str::to_owned),
+                machine_target: wt["machineTarget"].as_str().map(str::to_owned),
+                machine_id: wt["machineId"].as_str().map(str::to_owned),
+                made_from: MadeFrom {
+                    remote: wt["hostRemote"].as_str().map(str::to_owned),
+                    commit: wt["hostCommit"].as_str().map(str::to_owned),
+                    new_clone: wt["hostNewClone"].as_str().map(str::to_owned),
+                },
+            }),
+        };
+        Some(Self {
+            claim_id: v["claimId"].as_str()?.to_owned(),
+            tracker: serde_json::from_value(v["tracker"].clone()).ok()?,
+            repo_id: v["repoId"].as_str()?.to_owned(),
+            repo_path: v["repoPath"].as_str()?.to_owned(),
+            issue_id: v["issueId"].as_str()?.to_owned(),
+            issue_label: v["issueLabel"].as_str()?.to_owned(),
+            issue_url: v["issueUrl"].as_str()?.to_owned(),
+            confirmed: v["confirmed"].as_bool().unwrap_or(false),
+            moved: v["moved"].as_bool().unwrap_or(false),
+            available_status: v["availableStatus"].as_str().unwrap_or("Todo").to_owned(),
+            in_progress_status: v["inProgressStatus"].as_str().unwrap_or("In Progress").to_owned(),
+            previous_state_id: v["previousStateId"].as_str().map(str::to_owned),
+            claim_attachment_id: v["claimAttachmentId"].as_str().map(str::to_owned),
+            ticket_settled: v["ticketSettled"].as_bool().unwrap_or(false),
+            clones,
+            worktree,
+        })
+    }
+}
+
+static PENDING_CLAIM_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+const PENDING_CLAIMS_FILE: &str = "linear-pending-claims.json";
+
+fn pending_claims_path(paths: &Paths) -> PathBuf {
+    paths.root().join(PENDING_CLAIMS_FILE)
+}
+
+fn load_pending_claims_strict_unlocked(
+    paths: &Paths,
+) -> io::Result<BTreeMap<String, PendingLinearClaim>> {
+    let path = pending_claims_path(paths);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err),
+    };
+    let serde_json::Value::Object(entries) = serde_json::from_slice(&bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending claims file is not a JSON object",
+        ));
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in entries {
+        let claim = PendingLinearClaim::from_json(&v).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed pending claim entry")
+        })?;
+        map.insert(k, claim);
+    }
+    Ok(map)
+}
+
+fn load_pending_claims(paths: &Paths) -> BTreeMap<String, PendingLinearClaim> {
+    let _guard = PENDING_CLAIM_LOCK.lock();
+    let path = pending_claims_path(paths);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(&bytes) else {
+        return BTreeMap::new();
+    };
+    entries.into_iter().filter_map(|(k, v)| Some((k, PendingLinearClaim::from_json(&v)?))).collect()
+}
+
+fn update_pending_claims(
+    paths: &Paths,
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearClaim>),
+) -> io::Result<()> {
+    let _guard = PENDING_CLAIM_LOCK.lock();
+    let mut map = load_pending_claims_strict_unlocked(paths)?;
+    f(&mut map);
+    if map.is_empty() {
+        match std::fs::remove_file(pending_claims_path(paths)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    } else {
+        let obj: serde_json::Map<String, serde_json::Value> =
+            map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
+        write_atomic_private_under(paths.root(), &[], PENDING_CLAIMS_FILE, &bytes)?;
+    }
+    Ok(())
+}
+
+fn record_pending_claim(paths: &Paths, claim: &PendingLinearClaim) -> io::Result<()> {
+    update_pending_claims(paths, |map| {
+        map.insert(claim.claim_id.clone(), claim.clone());
+    })
+}
+
+fn drop_pending_claim(paths: &Paths, claim_id: &str) {
+    let _ = update_pending_claims(paths, |map| {
+        map.remove(claim_id);
+    });
+}
+
+/// Drop an adopted clone from a pending claim record once `hosts.json` has
+/// saved it; removes the entire claim entry if nothing else remains.
+pub(super) fn forget_pending_claim_clone(
+    paths: &Paths,
+    claim_id: &str,
+    machine: &str,
+    clone_path: &str,
+) {
+    let _ = update_pending_claims(paths, |map| {
+        let Some(claim) = map.get_mut(claim_id) else {
+            return;
+        };
+        claim.clones.retain(|clone| !(clone.machine == machine && clone.path == clone_path));
+        if claim.is_done() {
+            map.remove(claim_id);
+        }
+    });
+}
+
+/// RAII guard that releases a claim ID from `in_flight_claim_ids` when dropped.
+struct InFlightClaimIdGuard {
+    ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    claim_id: String,
+}
+
+impl InFlightClaimIdGuard {
+    fn acquire(ids: &Arc<parking_lot::Mutex<HashSet<String>>>, claim_id: String) -> Option<Self> {
+        let mut locked = ids.lock();
+        if !locked.insert(claim_id.clone()) {
+            return None;
+        }
+        Some(Self { ids: ids.clone(), claim_id })
+    }
+}
+
+impl Drop for InFlightClaimIdGuard {
+    fn drop(&mut self) {
+        self.ids.lock().remove(&self.claim_id);
+    }
+}
+
+/// Persists host clone/worktree progress into `linear-pending-claims.json`
+/// before long remote operations run.
+struct ClaimRecorder<'a> {
+    paths: &'a Paths,
+    claim: &'a mut PendingLinearClaim,
+}
+
+impl MakeProgress for ClaimRecorder<'_> {
+    fn before_clone(&mut self, clone: PendingHostClone) -> Result<(), String> {
+        self.claim.clones.push(clone);
+        if let Err(error) = record_pending_claim(self.paths, self.claim) {
+            self.claim.clones.pop();
+            let folder = self.paths.root().display();
+            return Err(format!("Tempest could not save the claim in {folder}: {error}"));
+        }
+        Ok(())
+    }
+
+    fn clone_not_made(&mut self, machine: &str, path: &str) {
+        let before = self.claim.clones.len();
+        self.claim.clones.retain(|clone| !(clone.machine == machine && clone.path == path));
+        if self.claim.clones.len() != before {
+            let _ = record_pending_claim(self.paths, self.claim);
+        }
+    }
+
+    fn clone_made(&mut self, machine: &str, planned: &str, actual: &str) {
+        if planned == actual {
+            return;
+        }
+        let mut changed = false;
+        for clone in &mut self.claim.clones {
+            if clone.machine == machine && clone.path == planned {
+                clone.path = actual.to_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = record_pending_claim(self.paths, self.claim);
+        }
+    }
+
+    fn before_worktree(&mut self, worktree: PendingWorktree) -> Result<(), String> {
+        self.claim.worktree = Some(worktree);
+        if let Err(error) = record_pending_claim(self.paths, self.claim) {
+            self.claim.worktree = None;
+            let folder = self.paths.root().display();
+            return Err(format!("Tempest could not save the claim in {folder}: {error}"));
+        }
+        Ok(())
+    }
+}
+
+/// Run the repository's prepare script on this Mac, off the `WorktreeManager`
+/// lock, under an exclusive per-worktree lock so a cut-off script from an
+/// earlier run is stopped before starting it again. For a local Jujutsu
+/// workspace with a deferred bookmark, creates the bookmark at `@` afterwards
+/// so a script that runs `jj new` receives the bookmark on the new `@`.
+fn prepare_here(
+    paths: &Paths,
+    manager: &parking_lot::Mutex<WorktreeManager>,
+    repo_path: &str,
+    path: &str,
+    jj_bookmark: Option<&str>,
+    left: bool,
+) -> Result<Option<String>, String> {
+    let (script, jj_tool) = {
+        let mgr = manager.lock();
+        let script = mgr.repo_settings(repo_path).prepare_script;
+        let jj_tool = jj_bookmark.map(|_| (mgr.config().jj_path.clone(), mgr.resolver().clone()));
+        (script, jj_tool)
+    };
+    let mut told = Vec::new();
+    if !script.trim().is_empty() {
+        let failed =
+            tempest_core::worktree::prepare_worktree_exclusive(paths, &script, Path::new(path))?;
+        if left {
+            told.push(
+                "Tempest had not seen the prepare script finish, so it ran it before starting the agent."
+                    .to_owned(),
+            );
+        }
+        told.extend(failed);
+    }
+    if let (Some(branch), Some((jj_path, resolver))) = (jj_bookmark, jj_tool) {
+        told.extend(tempest_core::worktree::create_jj_bookmark(
+            jj_path,
+            resolver,
+            Path::new(path),
+            branch,
+        ));
+    }
+    Ok((!told.is_empty()).then(|| told.join(" ")))
+}
+
+fn forget_claim_link(paths: &Paths, worktree_path: &str, claim: &PendingLinearClaim) {
+    let expected = Ticket::new(claim.tracker, &claim.issue_label, &claim.issue_url);
+    let _ = IssueLinkStore::update_if_changed(paths, |links| {
+        links.get(worktree_path).and_then(Ticket::linked) == Some(expected.clone())
+            && links.remove(worktree_path)
+    });
+}
+
+#[derive(Default)]
+struct SettledClaimResult {
+    adopted_clones: Vec<AdoptedClone>,
+    notices: Vec<String>,
+    error: Option<String>,
+    released_ticket: bool,
+    worktrees_changed: bool,
+    still_pending: bool,
+}
+
+enum ClaimHostAccess<'a> {
+    TicketHosts(&'a TicketHosts),
+    Direct {
+        core: Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)>,
+        folders: &'a tempest_core::hosts::HostFolders,
+        local_origin: Option<String>,
+        local_repo: Option<String>,
+    },
+}
+
+impl ClaimHostAccess<'_> {
+    fn keeps(&self, path: &str) -> bool {
+        match self {
+            Self::TicketHosts(hosts) => hosts.keeps(path),
+            Self::Direct { folders, .. } => folders.find(path).is_some(),
+        }
+    }
+
+    fn adopt_clone(
+        &self,
+        clone: &PendingHostClone,
+    ) -> Result<
+        Option<(super::ticket_hosts::MadeClone, Option<tempest_core::hosts::HostListing>)>,
+        String,
+    > {
+        match self {
+            Self::TicketHosts(hosts) => hosts.adopt_pending_clone(clone),
+            Self::Direct { core: Some((client, runner_on)), folders, local_repo, .. } => {
+                adopt_pending_clone_with(client, runner_on, folders, clone, local_repo.as_deref())
+            }
+            Self::Direct { core: None, .. } => Err("herdr-core is not running".to_owned()),
+        }
+    }
+
+    fn discard_worktree(
+        &self,
+        paths: &Paths,
+        wt: &PendingWorktree,
+        control: Option<&Control>,
+    ) -> Result<PendingWorktreeOutcome, String> {
+        match self {
+            Self::TicketHosts(hosts) => hosts.discard_pending_worktree(wt, control),
+            Self::Direct { core: Some((client, runner_on)), local_origin, .. } => {
+                discard_pending_worktree_with(
+                    client,
+                    runner_on,
+                    paths,
+                    wt,
+                    local_origin.as_deref(),
+                    control,
+                )
+            }
+            Self::Direct { core: None, .. } => Err("herdr-core is not running".to_owned()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_one_interrupted_claim(
+    mut claim: PendingLinearClaim,
+    paths: &Paths,
+    trackers: &Providers,
+    manager: Option<&Arc<parking_lot::Mutex<WorktreeManager>>>,
+    hc_client: Option<&tempest_hc::HcClient>,
+    hosts: &ClaimHostAccess<'_>,
+    hook_binary: Option<&PathBuf>,
+    mcp_binary: Option<&PathBuf>,
+) -> SettledClaimResult {
+    let mut out = SettledClaimResult::default();
+    if let Some(wt) = &claim.worktree {
+        match read_pending_launches(paths) {
+            Ok(file) if file.launches.contains_key(&wt.path) => {
+                drop_pending_claim(paths, &claim.claim_id);
+                return out;
+            }
+            Ok(file) if file.unreadable.contains_key(&wt.path) => {
+                out.still_pending = true;
+                out.error = Some(format!(
+                    "Could not read pending launch entry for {} issue {}",
+                    claim.tracker,
+                    one_line(&claim.issue_label)
+                ));
+                return out;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                out.still_pending = true;
+                out.error = Some(format!(
+                    "Could not check pending launches for {} issue {}: {err}",
+                    claim.tracker,
+                    one_line(&claim.issue_label)
+                ));
+                return out;
+            }
+        }
+    }
+
+    // 1. Clean up any unrecorded worktree first (before listing adopted clones
+    //    so a deleted worktree is not listed in the sidebar).
+    let mut agent_running = false;
+    let mut local_agent_check_failed = false;
+    if let Some(wt) = claim.worktree.clone() {
+        let control = hc_client.map(|client| {
+            let caller = Caller {
+                agent_id: None,
+                worktree_path: Some(wt.path.clone()),
+                cwd: wt.path.clone(),
+                hc_terminal: None,
+                host: None,
+            };
+            let mut control = Control::new(client.clone(), paths.clone(), caller);
+            control.hook_binary = hook_binary.cloned();
+            control.mcp_binary = mcp_binary.cloned();
+            control.mcp_hint = mcp_binary.is_some();
+            control.host_env = host_env(&wt.path);
+            control
+        });
+        if is_on_host(&wt.path) {
+            match hosts.discard_worktree(paths, &wt, control.as_ref()) {
+                Ok(PendingWorktreeOutcome::AgentRunning) => {
+                    agent_running = true;
+                    claim.worktree = None;
+                    claim.ticket_settled = true;
+                }
+                Ok(PendingWorktreeOutcome::Cleared) => {
+                    forget_claim_link(paths, &wt.path, &claim);
+                    claim.worktree = None;
+                }
+                Err(_) => {
+                    // Host unreachable or temporary error: keep worktree
+                    // cleanup pending until the host is back, while still
+                    // returning the ticket below.
+                }
+            }
+        } else {
+            let local_running =
+                control.as_ref().map(|control| control.has_live_local_agent_in_worktree(&wt.path));
+            match local_running {
+                Some(Ok(true)) => {
+                    agent_running = true;
+                    claim.worktree = None;
+                    claim.ticket_settled = true;
+                }
+                Some(Err(_)) => {
+                    local_agent_check_failed = true;
+                }
+                Some(Ok(false)) | None => {
+                    let removed = match manager {
+                        Some(mgr) => mgr.lock().discard_unprepared_worktree(
+                            &claim.repo_id,
+                            &wt.path,
+                            &wt.branch,
+                        ),
+                        None => Ok(false),
+                    };
+                    match removed {
+                        Ok(did_remove) => {
+                            out.worktrees_changed |= did_remove;
+                            tempest_core::placement::release_worktree(paths, &wt.path);
+                            forget_claim_link(paths, &wt.path, &claim);
+                            claim.worktree = None;
+                        }
+                        Err(_) => {
+                            // Keep pending to retry later.
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Adopt any newly finished host clones into `hosts.json`.
+    let mut remaining_clones = Vec::new();
+    for clone in std::mem::take(&mut claim.clones) {
+        match hosts.adopt_clone(&clone) {
+            Ok(Some((made, listed))) => {
+                out.adopted_clones.push(AdoptedClone {
+                    made,
+                    listed,
+                    claim_id: claim.claim_id.clone(),
+                    clone_path: clone.path.clone(),
+                });
+                // Kept until `keep_adopted_clone`'s `save_host_folders_then`
+                // confirms `hosts.json` is durably saved.
+                remaining_clones.push(clone);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                remaining_clones.push(clone);
+            }
+        }
+    }
+    claim.clones = remaining_clones;
+
+    // 3. Release the ticket in the tracker unless already settled, an agent is
+    //    already running there, or another live worktree is working on it.
+    if !claim.ticket_settled && !agent_running && !local_agent_check_failed {
+        let claim_ticket = Ticket::new(claim.tracker, &claim.issue_label, &claim.issue_url);
+        let claimed_path = claim.worktree.as_ref().map(|w| w.path.as_str());
+        let another_live = IssueLinkStore::load(paths).all().iter().any(|(wt_path, link)| {
+            claimed_path != Some(wt_path.as_str())
+                && Ticket::linked(link) == Some(claim_ticket.clone())
+                && if is_on_host(wt_path) {
+                    hosts.keeps(wt_path)
+                } else {
+                    Path::new(wt_path).exists()
+                }
+        });
+        if another_live {
+            claim.ticket_settled = true;
+        } else {
+            let client = trackers[claim.tracker].client();
+            let id_or_label =
+                if claim.issue_id.is_empty() { &claim.issue_label } else { &claim.issue_id };
+            match client.release_interrupted_claim(
+                id_or_label,
+                &claim.issue_url,
+                &claim.claim_id,
+                claim.confirmed,
+                claim.moved,
+                &claim.in_progress_status,
+                &claim.available_status,
+                claim.previous_state_id.as_deref(),
+                claim.claim_attachment_id.as_deref(),
+            ) {
+                Ok(ReleaseClaimOutcome::AlreadySettled) => {
+                    claim.ticket_settled = true;
+                    if let Some(wt) = &claim.worktree {
+                        forget_claim_link(paths, &wt.path, &claim);
+                    }
+                }
+                Ok(ReleaseClaimOutcome::Released { restored, restored_to, warnings }) => {
+                    claim.ticket_settled = true;
+                    if let Some(wt) = &claim.worktree {
+                        forget_claim_link(paths, &wt.path, &claim);
+                    }
+                    if restored {
+                        out.released_ticket = true;
+                        let label = one_line(&claim.issue_label);
+                        let where_to = restored_to
+                            .as_deref()
+                            .map(|status| format!(" to {}", one_line(status)))
+                            .unwrap_or_default();
+                        out.notices.push(format!(
+                            "Returned {} issue {label}{where_to} after Tempest ended before its worktree was ready.",
+                            claim.tracker
+                        ));
+                    }
+                    for warning in warnings {
+                        out.notices.push(format!(
+                            "{} issue {}: {}",
+                            claim.tracker,
+                            one_line(&claim.issue_label),
+                            one_line_error(&warning)
+                        ));
+                    }
+                }
+                Err(err) => {
+                    out.error = Some(format!(
+                        "Could not return interrupted {} issue {}: {}",
+                        claim.tracker,
+                        one_line(&claim.issue_label),
+                        one_line_error(&err)
+                    ));
+                }
+            }
+        }
+    }
+
+    if claim.is_done() {
+        drop_pending_claim(paths, &claim.claim_id);
+    } else {
+        out.still_pending = true;
+        let _ = record_pending_claim(paths, &claim);
+    }
+    out
 }
 
 /// What [`Control::launch_in_host_worktree`] fails with when the worktree is not
@@ -846,12 +1982,13 @@ const NOT_THE_WORKTREE: &str = "not_the_worktree";
 fn give_up(
     paths: &Paths,
     hosts: &TicketHosts,
+    trackers: &Providers,
     launch: &PendingLinearLaunch,
     why: &str,
 ) -> FailedTicket {
     drop_launch(paths, &launch.worktree_path);
     hosts.forget_launch(&launch.worktree_path);
-    launch.failed(format!("Its agent was not started: {why}."))
+    launch.abandoned(trackers, format!("Its agent was not started: {why}."))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -1033,7 +2170,7 @@ struct PickedUpTicket {
     detail: IssueDetail,
     /// When the ticket was saved as its worktree's, unless that failed.
     linked_at: Option<Instant>,
-    tab: PaneTab,
+    tab: Option<PaneTab>,
     first_prompt: Option<String>,
     warning: Option<String>,
 }
@@ -1060,6 +2197,11 @@ struct PollOutcome {
     /// Worktrees on hosts, by path, whose agents turned out to be running
     /// though no run had got to noting that.
     started_on_hosts: Vec<(String, KeptOnHost)>,
+    /// Host clones finished before an earlier Tempest run quit, ready to save
+    /// in `hosts.json`.
+    adopted_clones: Vec<AdoptedClone>,
+    /// Notices produced while settling interrupted claims from an earlier run.
+    claim_notices: Vec<String>,
     has_remaining_pending: bool,
     /// Worktrees that wait for an agent no longer, by path, though this check
     /// started none: one runs there already, or the worktree is gone.
@@ -1159,7 +2301,9 @@ impl AppCore {
     fn taken_ticket_places_with(&self, repo_path: &str, linked: &[(String, String)]) -> usize {
         let mut taken: HashSet<&str> = linked.iter().map(|(path, _)| path.as_str()).collect();
         let on_record = self.linear_auto.on_record.launches.iter().filter(|launch| {
-            launch.repo_path == repo_path && self.is_seen_to(&launch.repo_path, launch.started)
+            is_on_host(&launch.worktree_path)
+                && launch.repo_path == repo_path
+                && self.is_seen_to(&launch.repo_path, launch.started)
         });
         taken.extend(
             on_record
@@ -1167,6 +2311,18 @@ impl AppCore {
                 .map(|launch| launch.worktree_path.as_str()),
         );
         taken.len()
+    }
+
+    /// Whether `worktree_path` has a launch on record whose agent is not known
+    /// to have started yet, or whose resumed tab is still waiting for its
+    /// in-flight poll to reconcile it into the UI.
+    pub(super) fn has_unstarted_pending_launch(&self, worktree_path: &str) -> bool {
+        self.linear_auto.on_record.has_unstarted(worktree_path)
+            || self
+                .linear_auto
+                .in_flight_recovered_worktrees
+                .values()
+                .any(|paths| paths.lock().contains(worktree_path))
     }
 
     /// Whether anything finds out that the worktree of a launch on record is
@@ -1185,7 +2341,7 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         let shown = &mut self.linear_auto.on_record;
-        if read.as_of < shown.as_of {
+        if read.unreadable || read.as_of < shown.as_of {
             return;
         }
         let changed = read.launches != shown.launches;
@@ -1240,7 +2396,9 @@ impl AppCore {
                 .filter(|(_, tracker)| resumed.contains(tracker))
                 .map(|(repo, _)| repo.path.clone())
                 .collect();
-            self.linear_auto.due_now.extend(due);
+            for path in due {
+                self.linear_auto.queue_due_now(path, false);
+            }
             self.poll_linear_auto(cx);
         }
         cx.notify();
@@ -1398,6 +2556,18 @@ impl AppCore {
         }
     }
 
+    /// Clear any recorded errors and skipped tickets for `repo_path`.
+    fn forget_linear_pickup_errors(&mut self, repo_path: &str, cx: &mut Context<Self>) {
+        if let Some(status) = self.linear_auto.status.get_mut(repo_path) {
+            let had_errors = status.has_errors();
+            status.note_errors(None, Vec::new());
+            status.skipped.clear();
+            if had_errors {
+                cx.notify();
+            }
+        }
+    }
+
     /// Trigger an immediate check for `repo_path` (e.g. after archiving a
     /// worktree, saving Repository Settings, or clicking "Check Now").
     /// When `forget_errors` is true, what went wrong in `repo_path` before is
@@ -1409,22 +2579,23 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         let Some(repo) = self.repos.iter().find(|r| r.path == repo_path).cloned() else {
+            self.linear_auto.due_now.remove(repo_path);
             return;
         };
         let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
             self.linear_auto.status.remove(repo_path);
+            self.linear_auto.due_now.remove(repo_path);
             return;
         };
         if self.auto_pickup_paused(tracker) {
             return;
         }
-        if forget_errors && let Some(status) = self.linear_auto.status.get_mut(repo_path) {
-            status.note_errors(None, Vec::new());
-            status.skipped.clear();
-        }
         if self.linear_auto.in_flight_repos.contains(&repo.path) {
-            self.linear_auto.due_now.insert(repo.path);
+            self.linear_auto.queue_due_now(repo.path, forget_errors);
             return;
+        }
+        if forget_errors {
+            self.forget_linear_pickup_errors(repo_path, cx);
         }
         self.poll_linear_repo(repo, tracker, cfg, cx);
     }
@@ -1463,9 +2634,11 @@ impl AppCore {
         let repos = self.repos.clone();
         let active_paths: HashSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
+        self.linear_auto.due_now.retain(|path, _| active_paths.contains(path));
+        let skip_now = CooldownClock::now();
         let mut any_due = false;
         for status in self.linear_auto.status.values_mut() {
-            any_due |= status.stop_skipping(|ticket| ticket.is_due(now));
+            any_due |= status.stop_skipping(|ticket| ticket.is_due(skip_now));
         }
         if any_due {
             cx.notify();
@@ -1479,6 +2652,7 @@ impl AppCore {
         for repo in repos {
             let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
                 self.linear_auto.status.remove(&repo.path);
+                self.linear_auto.due_now.remove(&repo.path);
                 continue;
             };
             if self.linear_auto.paused[tracker] {
@@ -1503,10 +2677,142 @@ impl AppCore {
                 .last_poll
                 .get(&repo.path)
                 .is_none_or(|last| now.saturating_duration_since(*last) >= POLL_INTERVAL);
-            if forced || elapsed_due {
+            if forced.is_some() || elapsed_due {
+                if forced == Some(true) && !self.auto_pickup_paused(tracker) {
+                    self.forget_linear_pickup_errors(&repo.path, cx);
+                }
                 self.poll_linear_repo(repo, tracker, cfg, cx);
             }
         }
+
+        let settled_claims = self.linear_auto.settled_claims;
+        if settled_claims.is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL) {
+            self.settle_interrupted_claims(cx);
+        }
+    }
+
+    /// Settle interrupted claims from `linear-pending-claims.json` whose
+    /// repositories are not currently being polled (for example, pickup is off
+    /// or paused, the repository is at capacity, or it was removed).
+    fn settle_interrupted_claims(&mut self, cx: &mut Context<Self>) {
+        if self.linear_auto.settling_claims {
+            return;
+        }
+        self.linear_auto.settling_claims = true;
+        let paths = self.paths.clone();
+        let trackers = self.trackers.clone();
+        let in_flight_claim_ids = self.linear_auto.in_flight_claim_ids.clone();
+        let hook_binary = self.hook_binary.clone();
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let from = paths.clone();
+            let claims: Vec<PendingLinearClaim> = background
+                .spawn(async move { load_pending_claims(&from).into_values().collect() })
+                .await;
+            let mcp_binary = hook_binary
+                .as_deref()
+                .and_then(|hook| Some(hook.parent()?.join("tempest")))
+                .filter(|p| p.is_file());
+            let mut next_errors = HashMap::new();
+            let mut wake_repos = Vec::new();
+            for claim in claims {
+                let Some(_guard) =
+                    InFlightClaimIdGuard::acquire(&in_flight_claim_ids, claim.claim_id.clone())
+                else {
+                    continue;
+                };
+                let snapshot = this.update(cx, |this, _| {
+                    if this.linear_auto.in_flight_repos.contains(&claim.repo_path) {
+                        return None;
+                    }
+                    let repo_exists = this.repos.iter().any(|r| r.path == claim.repo_path);
+                    let manager = repo_exists.then(|| this.manager.clone()).flatten();
+                    let core = this.host_runner_pair();
+                    let folders = this.host_folders.clone();
+                    Some((manager, repo_exists, core, folders))
+                });
+                let Ok(Some((manager, repo_exists, core, folders))) = snapshot else {
+                    continue;
+                };
+                let paths_bg = paths.clone();
+                let trackers_bg = trackers.clone();
+                let hook_bg = hook_binary.clone();
+                let mcp_bg = mcp_binary.clone();
+                let claim_id = claim.claim_id.clone();
+                let repo_id = claim.repo_id.clone();
+                let repo_path = claim.repo_path.clone();
+                let repo_id_bg = repo_id.clone();
+                let repo_path_bg = repo_path.clone();
+                let res = background
+                    .spawn(async move {
+                        let local_origin =
+                            manager.as_ref().and_then(|mgr| mgr.lock().origin_url(&repo_path_bg));
+                        let hc_client = core.as_ref().map(|(client, _)| client.clone());
+                        let access = ClaimHostAccess::Direct {
+                            core,
+                            folders: &folders,
+                            local_origin,
+                            local_repo: repo_exists.then_some(repo_path_bg),
+                        };
+                        let settled = settle_one_interrupted_claim(
+                            claim,
+                            &paths_bg,
+                            &trackers_bg,
+                            manager.as_ref(),
+                            hc_client.as_ref(),
+                            &access,
+                            hook_bg.as_ref(),
+                            mcp_bg.as_ref(),
+                        );
+                        let refreshed = (settled.worktrees_changed)
+                            .then(|| manager.as_ref().map(|mgr| mgr.lock().worktrees(&repo_id_bg)))
+                            .flatten();
+                        (settled, refreshed)
+                    })
+                    .await;
+                let (settled, refreshed) = res;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(worktrees) = refreshed {
+                        this.worktrees.insert(repo_id, worktrees);
+                    }
+                    for adopted in settled.adopted_clones {
+                        this.keep_adopted_clone(adopted, cx);
+                    }
+                    let mut notices = settled.notices;
+                    if let Some(error) = settled.error {
+                        if this.linear_auto.claim_release_errors.get(&claim_id) != Some(&error) {
+                            notices.push(error.clone());
+                        }
+                        next_errors.insert(claim_id, error);
+                    }
+                    if !notices.is_empty() {
+                        this.show_notice(notices.join("\n"), cx);
+                    }
+                    if settled.released_ticket {
+                        wake_repos.push(repo_path);
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.linear_auto.claim_release_errors = next_errors;
+                this.linear_auto.settling_claims = false;
+                this.linear_auto.settled_claims = Some(Instant::now());
+                let mut any_due = false;
+                for repo_path in wake_repos {
+                    if let Some((tracker, _)) = this.auto_pickup_config(&repo_path)
+                        && !this.auto_pickup_paused(tracker)
+                    {
+                        this.linear_auto.queue_due_now(repo_path, false);
+                        any_due = true;
+                    }
+                }
+                if any_due {
+                    this.poll_linear_auto(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// List the worktrees on hosts whose agents an earlier run started without
@@ -1518,6 +2824,7 @@ impl AppCore {
         }
         self.linear_auto.listing_started = true;
         let paths = self.paths.clone();
+        let trackers = self.trackers.clone();
         cx.spawn(async move |this, cx| {
             let background = cx.background_executor().clone();
             let from = paths.clone();
@@ -1534,12 +2841,29 @@ impl AppCore {
                 let Ok(Some(hosts)) = hosts else {
                     continue;
                 };
-                let (path, made_from) = (launch.worktree_path.clone(), launch.made_from.clone());
-                let found = background.spawn(async move { hosts.find(&path, &made_from) }).await;
-                let path = launch.worktree_path;
+                let path = launch.worktree_path.clone();
+                let repo_path = launch.repo_path.clone();
+                let trackers = trackers.clone();
+                let (found, label) = background
+                    .spawn(async move {
+                        let found = hosts.find(&launch.worktree_path, &launch.made_from);
+                        let found = match found {
+                            Ok(Found::NotOurs(why)) => {
+                                Ok(Found::NotOurs(launch.shown_error(&trackers, &why)))
+                            }
+                            Err(why) => Err(launch.shown_error(&trackers, &why)),
+                            other => other,
+                        };
+                        let label = match &found {
+                            Ok(Found::Kept(_) | Found::Gone) => None,
+                            Ok(Found::NotOurs(_)) | Err(_) => Some(launch.shown_label(&trackers)),
+                        };
+                        (found, label)
+                    })
+                    .await;
                 let over = this.update(cx, |this, cx| {
                     // The repository can have been removed meanwhile.
-                    if !this.repos.iter().any(|repo| repo.path == launch.repo_path) {
+                    if !this.repos.iter().any(|repo| repo.path == repo_path) {
                         return false;
                     }
                     let (why, over) = match found {
@@ -1554,7 +2878,7 @@ impl AppCore {
                     };
                     // Said once, however often it is tried.
                     if this.linear_auto.unlisted.get(&path) != Some(&why) {
-                        let label = one_line(&launch.issue_label);
+                        let label = one_line(label.as_deref().unwrap_or_default());
                         this.show_notice(
                             format!("Could not list the worktree of {label}: {why}."),
                             cx,
@@ -1609,7 +2933,8 @@ impl AppCore {
         let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
         status.active_count = taken_places;
         status.max_concurrent = max_concurrent;
-        if status.stop_skipping(|ticket| ticket.is_due(now) || ticket.is_begun_in(&linked)) {
+        let skip_now = CooldownClock::now();
+        if status.stop_skipping(|ticket| ticket.is_due(skip_now) || ticket.is_begun_in(&linked)) {
             cx.notify();
         }
         let skipped_ids: HashSet<String> =
@@ -1683,13 +3008,14 @@ impl AppCore {
                 // reserved the remaining global slot(s). Queue this repository
                 // to run as soon as that poll releases its unused reservation
                 // instead of stamping `last_poll` and starving it for a minute.
-                self.linear_auto.due_now.insert(repo.path);
+                self.linear_auto.queue_due_now(repo.path, false);
                 return;
             }
             if !needs_pending_check {
                 let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
                 status.last_checked_ms = Some(now_ms());
-                let changed = status.waiting != cap_wait;
+                let changed = status.waiting != cap_wait || status.check_error.is_some();
+                status.note_errors(None, Vec::new());
                 status.waiting = cap_wait;
                 self.linear_auto.last_poll.insert(repo.path, Instant::now());
                 if changed {
@@ -1705,6 +3031,7 @@ impl AppCore {
 
         let locally_claimed = self.linear_auto.locally_claimed.clone();
         let in_process_claims = self.linear_auto.in_process_claims.clone();
+        let in_flight_claim_ids = self.linear_auto.in_flight_claim_ids.clone();
         let instance_id = self.linear_auto.instance_id.clone();
         let claim_verify_delay = self.linear_auto.claim_verify_delay;
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1716,9 +3043,13 @@ impl AppCore {
             ptrack: self.prompt_settings(&repo.path, IssueTracker::Ptrack),
         };
 
+        let in_flight_recovered = Arc::new(parking_lot::Mutex::new(HashSet::new()));
         self.linear_auto.in_flight_repos.insert(repo.path.clone());
         self.linear_auto.in_flight_slots.insert(repo.path.clone(), slots);
         self.linear_auto.in_flight_cancel.insert(repo.path.clone(), cancel_flag.clone());
+        self.linear_auto
+            .in_flight_recovered_worktrees
+            .insert(repo.path.clone(), in_flight_recovered.clone());
         self.linear_auto.last_poll.insert(repo.path.clone(), now);
 
         let trackers = self.trackers.clone();
@@ -1784,8 +3115,51 @@ impl AppCore {
                     let mut failed_issues = Vec::new();
                     let mut recovered = Vec::new();
                     let mut started_on_hosts = Vec::new();
+                    let mut adopted_clones = Vec::new();
+                    let mut claim_notices = Vec::new();
                     let mut settled = Vec::new();
                     let mut has_remaining_pending = launches_unreadable;
+                    let mut local_worktrees_changed = false;
+
+                    // Settle any interrupted claims for this repository from an
+                    // earlier run before checking available issues, so returned
+                    // tickets can be picked up again in this same poll.
+                    let interrupted_claims: Vec<PendingLinearClaim> = load_pending_claims(&paths)
+                        .into_values()
+                        .filter(|claim| claim.repo_path == repo.path)
+                        .collect();
+                    let hc_client = host.as_ref().map(|h| h.client().clone());
+                    let host_access = ClaimHostAccess::TicketHosts(&ticket_hosts);
+                    for claim in interrupted_claims {
+                        let Some(_claim_guard) = InFlightClaimIdGuard::acquire(
+                            &in_flight_claim_ids,
+                            claim.claim_id.clone(),
+                        ) else {
+                            continue;
+                        };
+                        let issue_label = claim.issue_label.clone();
+                        let res = settle_one_interrupted_claim(
+                            claim,
+                            &paths,
+                            &trackers,
+                            Some(&manager),
+                            hc_client.as_ref(),
+                            &host_access,
+                            hook_binary.as_ref(),
+                            mcp_binary.as_ref(),
+                        );
+                        adopted_clones.extend(res.adopted_clones);
+                        claim_notices.extend(res.notices);
+                        local_worktrees_changed |= res.worktrees_changed;
+                        has_remaining_pending |= res.still_pending;
+                        if let Some(error) = res.error {
+                            failed_issues.push(FailedTicket::new(
+                                issue_label.to_ascii_uppercase(),
+                                error,
+                                false,
+                            ));
+                        }
+                    }
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
@@ -1809,13 +3183,15 @@ impl AppCore {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
-                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    let told =
+                                        give_up(&paths, &ticket_hosts, &trackers, &entry, &why);
                                     failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
@@ -1873,7 +3249,7 @@ impl AppCore {
                             };
                             match running {
                                 Ok(true) => {
-                                    note_started(&paths, &entry.worktree_path);
+                                    entry.note_started(&paths);
                                     settled.push(entry.worktree_path.clone());
                                     started_on_hosts
                                         .extend(on_host.map(|kept| (entry.worktree_path, kept)));
@@ -1882,11 +3258,24 @@ impl AppCore {
                                 Err(err) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not verify pending agent: {}", err.message),
                                     ));
                                     continue;
                                 }
                                 Ok(false) => {}
+                            }
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
                             }
                             let refused = match &on_host {
                                 Some(KeptOnHost { repo, remote, .. }) => ticket_hosts
@@ -1896,13 +3285,15 @@ impl AppCore {
                             match refused {
                                 Ok(None) => {}
                                 Ok(Some(why)) => {
-                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    let told =
+                                        give_up(&paths, &ticket_hosts, &trackers, &entry, &why);
                                     failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
@@ -1950,20 +3341,53 @@ impl AppCore {
                                     Err(why) => Err(unreachable(why)),
                                 };
                             let mut notes = Vec::new();
-                            let prepared = match &mut on_host {
-                                Some(kept) if entry.unprepared => may_start(&path).and_then(|()| {
-                                    let run = || ticket_hosts.prepare(&path, true);
-                                    entry.prepare(&paths, run).map_err(unreachable)?;
-                                    notes.extend(ticket_hosts.list_again(&path, kept));
-                                    Ok(())
-                                }),
-                                _ => Ok(()),
+                            let prepare_from_disk = !entry.unprepared;
+                            let prepared = if entry.unprepared {
+                                match &mut on_host {
+                                    Some(kept) => may_start(&path).and_then(|()| {
+                                        let run = || ticket_hosts.prepare(&path, true);
+                                        entry.prepare(&paths, &trackers, run).map_err(unreachable)?;
+                                        notes.extend(
+                                            ticket_hosts
+                                                .list_again(&path, kept)
+                                                .map(|warning| entry.shown_error(&trackers, &warning)),
+                                        );
+                                        Ok(())
+                                    }),
+                                    None => {
+                                        if !manager.lock().is_worktree_at(&repo.id, &path) {
+                                            Err(ControlError::new(
+                                                409,
+                                                NOT_THE_WORKTREE,
+                                                "its worktree is no longer there".to_owned(),
+                                            ))
+                                        } else {
+                                            let jj_bookmark = entry.jj_bookmark.clone();
+                                            let run = || {
+                                                prepare_here(
+                                                    &paths,
+                                                    &manager,
+                                                    &repo.path,
+                                                    &path,
+                                                    jj_bookmark.as_deref(),
+                                                    true,
+                                                )
+                                            };
+                                            entry
+                                                .prepare(&paths, &trackers, run)
+                                                .map_err(unreachable)
+                                        }
+                                    }
+                                }
+                            } else {
+                                Ok(())
                             };
                             let launched = prepared.and_then(|()| {
-                                get_images(&mut entry);
+                                let rebuilt = get_images(&mut entry);
+                                let prompt = entry.shown_prompt(&trackers, rebuilt);
                                 let params = LaunchAgentParams {
                                     agent: Some(entry.agent_kind),
-                                    prompt: Some(entry.prompt.clone()),
+                                    prompt: Some(prompt),
                                     worktree: Some(path.clone()),
                                     cwd_fallback: None,
                                     model: None,
@@ -1984,32 +3408,51 @@ impl AppCore {
                             match launched {
                                 Ok(launched) => {
                                     res.consume_one();
-                                    note_started(&paths, &entry.worktree_path);
+                                    in_flight_recovered
+                                        .lock()
+                                        .insert(entry.worktree_path.clone());
+                                    entry.note_started(&paths);
                                     let mut tab = default_worktree_tab(Some(
                                         entry.agent_kind.to_pane_tab_kind(),
                                     ));
                                     tab.terminal_id = Some(launched.id);
                                     tab.reattach = true;
-                                    notes.extend(entry.prepare_warning);
-                                    notes.extend(entry.images_warning);
+                                    let issue_label = entry.shown_label(&trackers);
+                                    let issue_title = entry.shown_title(&trackers);
+                                    notes.extend(
+                                        entry.shown_prepare_warning(&trackers, prepare_from_disk),
+                                    );
+                                    notes.extend(
+                                        entry
+                                            .images_warning
+                                            .as_deref()
+                                            .map(|warning| entry.shown_error(&trackers, warning)),
+                                    );
                                     recovered.push(RecoveredLaunch {
                                         tracker: entry.tracker,
                                         worktree_path: entry.worktree_path,
                                         on_host,
-                                        issue_label: entry.issue_label,
-                                        issue_title: entry.issue_title,
+                                        issue_label,
+                                        issue_title,
                                         tab,
                                         first_prompt: None,
                                         warnings: notes,
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
-                                    let told = give_up(&paths, &ticket_hosts, &entry, &err.message);
+                                    let told = give_up(
+                                        &paths,
+                                        &ticket_hosts,
+                                        &trackers,
+                                        &entry,
+                                        &err.message,
+                                    );
                                     failed_issues.push(told);
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not resume pending agent: {}", err.message),
                                     ));
                                 }
@@ -2017,19 +3460,71 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
-                            get_images(&mut entry);
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
+                            let prepare_from_disk = !(entry.unprepared && !there);
+                            if entry.unprepared && !there {
+                                if !manager.lock().is_worktree_at(&repo.id, &entry.worktree_path) {
+                                    let told = give_up(
+                                        &paths,
+                                        &ticket_hosts,
+                                        &trackers,
+                                        &entry,
+                                        "its worktree is no longer there",
+                                    );
+                                    failed_issues.push(told);
+                                    continue;
+                                }
+                                let wt_path = entry.worktree_path.clone();
+                                let jj_bookmark = entry.jj_bookmark.clone();
+                                let _ = entry.prepare(&paths, &trackers, || {
+                                    prepare_here(
+                                        &paths,
+                                        &manager,
+                                        &repo.path,
+                                        &wt_path,
+                                        jj_bookmark.as_deref(),
+                                        true,
+                                    )
+                                });
+                            }
+                            let rebuilt = get_images(&mut entry);
+                            in_flight_recovered.lock().insert(entry.worktree_path.clone());
                             drop_launch(&paths, &entry.worktree_path);
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
+                            let issue_label = entry.shown_label(&trackers);
+                            let issue_title = entry.shown_title(&trackers);
+                            let prompt = entry.shown_prompt(&trackers, rebuilt);
+                            let mut warnings: Vec<String> = entry
+                                .shown_prepare_warning(&trackers, prepare_from_disk)
+                                .into_iter()
+                                .collect();
+                            warnings.extend(
+                                entry
+                                    .images_warning
+                                    .as_deref()
+                                    .map(|warning| entry.shown_error(&trackers, warning)),
+                            );
                             recovered.push(RecoveredLaunch {
                                 tracker: entry.tracker,
                                 worktree_path: entry.worktree_path,
                                 on_host,
-                                issue_label: entry.issue_label,
-                                issue_title: entry.issue_title,
+                                issue_label,
+                                issue_title,
                                 tab,
-                                first_prompt: Some(entry.prompt),
-                                warnings: entry.images_warning.into_iter().collect(),
+                                first_prompt: Some(prompt),
+                                warnings,
                             });
                         }
                     }
@@ -2037,6 +3532,8 @@ impl AppCore {
                     // If we only ran to check/recover pending launches (repository
                     // already at capacity or global cap full), skip polling the tracker.
                     if slots == 0 {
+                        let worktrees =
+                            local_worktrees_changed.then(|| manager.lock().worktrees(&repo.id));
                         return PollOutcome {
                             tracker,
                             repo_id: repo.id,
@@ -2046,9 +3543,11 @@ impl AppCore {
                             picked: Vec::new(),
                             recovered,
                             started_on_hosts,
+                            adopted_clones,
+                            claim_notices,
                             has_remaining_pending,
                             settled,
-                            worktrees: None,
+                            worktrees,
                             failed_issues,
                             available: None,
                             error: None,
@@ -2065,6 +3564,8 @@ impl AppCore {
                     let (client, candidates) = match found {
                         Ok(found) => found,
                         Err(LinearError::NotConnected(_)) => {
+                            let worktrees =
+                                local_worktrees_changed.then(|| manager.lock().worktrees(&repo.id));
                             return PollOutcome {
                                 tracker,
                                 repo_id: repo.id,
@@ -2074,9 +3575,11 @@ impl AppCore {
                                 picked: Vec::new(),
                                 recovered,
                                 started_on_hosts,
+                                adopted_clones,
+                                claim_notices,
                                 has_remaining_pending,
                                 settled,
-                                worktrees: None,
+                                worktrees,
                                 failed_issues,
                                 available: None,
                                 error: Some(format!(
@@ -2086,6 +3589,8 @@ impl AppCore {
                             };
                         }
                         Err(err) => {
+                            let worktrees =
+                                local_worktrees_changed.then(|| manager.lock().worktrees(&repo.id));
                             return PollOutcome {
                                 tracker,
                                 repo_id: repo.id,
@@ -2095,9 +3600,11 @@ impl AppCore {
                                 picked: Vec::new(),
                                 recovered,
                                 started_on_hosts,
+                                adopted_clones,
+                                claim_notices,
                                 has_remaining_pending,
                                 settled,
-                                worktrees: None,
+                                worktrees,
                                 failed_issues,
                                 available: None,
                                 error: Some(one_line_error(&err)),
@@ -2309,11 +3816,46 @@ impl AppCore {
                         // Claim in the tracker FIRST (when enabled) using our unique
                         // instance + claim ID attachment and post-write verify so
                         // competing Tempest instances never both claim the same ticket.
+                        // Record the claim on disk beforehand so quitting during
+                        // claim verification, image download, host cloning, or
+                        // worktree creation cleanly returns the ticket on restart.
                         let target_status =
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
+                        let _claim_id_guard = InFlightClaimIdGuard::acquire(
+                            &in_flight_claim_ids,
+                            claim_id.clone(),
+                        );
+                        let mut pending_claim = PendingLinearClaim {
+                            claim_id: claim_id.clone(),
+                            tracker,
+                            repo_id: repo.id.clone(),
+                            repo_path: repo.path.clone(),
+                            issue_id: candidate.id.clone(),
+                            issue_label: candidate.identifier.clone(),
+                            issue_url: candidate.url.clone(),
+                            confirmed: false,
+                            moved: false,
+                            available_status: available_status.clone(),
+                            in_progress_status: in_progress_status.clone(),
+                            previous_state_id: None,
+                            claim_attachment_id: None,
+                            ticket_settled: !move_to_in_progress,
+                            clones: Vec::new(),
+                            worktree: None,
+                        };
+                        if let Err(error) = record_pending_claim(&paths, &pending_claim) {
+                            let folder = paths.root().display();
+                            let why = format!(
+                                "Could not start agent: Tempest could not save the claim in \
+                                 {folder}: {error}"
+                            );
+                            failed_issues.push(FailedTicket::new(id_upper, why, true));
+                            break;
+                        }
                         let (
                             issue,
+                            moved,
                             restorable,
                             previous_state_id,
                             claim_attachment_id,
@@ -2335,6 +3877,7 @@ impl AppCore {
                                 comments_warning,
                             }) => (
                                 *issue,
+                                moved,
                                 // Whether its status is as it was once it
                                 // is given back.
                                 !moved || previous_state_id.is_some(),
@@ -2347,10 +3890,15 @@ impl AppCore {
                                 | ClaimOutcome::ClaimedByAnother { .. }
                                 | ClaimOutcome::NotFound,
                             ) => {
+                                drop_pending_claim(&paths, &claim_id);
                                 continue;
                             }
-                            Ok(ClaimOutcome::Stopped) => break,
+                            Ok(ClaimOutcome::Stopped) => {
+                                drop_pending_claim(&paths, &claim_id);
+                                break;
+                            }
                             Err(err @ LinearError::MissingWorkflowState { .. }) => {
+                                drop_pending_claim(&paths, &claim_id);
                                 // Only this team lacks the configured status; record
                                 // it and continue checking tickets from other teams.
                                 // Nothing was changed: the ticket is still available.
@@ -2360,6 +3908,7 @@ impl AppCore {
                                 continue;
                             }
                             Err(err) => {
+                                drop_pending_claim(&paths, &claim_id);
                                 // Do NOT create the worktree if transitioning to
                                 // In Progress failed; otherwise the ticket would
                                 // stay Available and be picked up again. The
@@ -2385,6 +3934,7 @@ impl AppCore {
                                 previous_state_id.as_deref(),
                                 claim_attachment_id.as_deref(),
                             );
+                            drop_pending_claim(&paths, &claim_id);
                             if !rb_errs.is_empty() {
                                 let systems = HostOs::names(&systems);
                                 let why = format!("It was labelled for {systems} meanwhile");
@@ -2392,6 +3942,34 @@ impl AppCore {
                                     id_upper, tracker, why, restorable, rb_errs,
                                 ));
                             }
+                            continue;
+                        }
+
+                        pending_claim.confirmed = true;
+                        pending_claim.moved = moved;
+                        pending_claim.issue_id = issue.summary.id.clone();
+                        pending_claim.issue_label = issue.summary.identifier.clone();
+                        pending_claim.issue_url = issue.summary.url.clone();
+                        pending_claim.previous_state_id = previous_state_id.clone();
+                        pending_claim.claim_attachment_id = claim_attachment_id.clone();
+                        pending_claim.ticket_settled = !moved && claim_attachment_id.is_none();
+                        if let Err(error) = record_pending_claim(&paths, &pending_claim) {
+                            cannot_record = true;
+                            let rb_errs = rollback_linear_claim(
+                                &client,
+                                &issue.summary.id,
+                                previous_state_id.as_deref(),
+                                claim_attachment_id.as_deref(),
+                            );
+                            drop_pending_claim(&paths, &claim_id);
+                            let folder = paths.root().display();
+                            let why = format!(
+                                "Could not start agent: Tempest could not save the claim in \
+                                 {folder}: {error}"
+                            );
+                            failed_issues.push(FailedTicket::given_back(
+                                id_upper, tracker, why, restorable, rb_errs,
+                            ));
                             continue;
                         }
 
@@ -2407,6 +3985,7 @@ impl AppCore {
                             AlreadyLinked,
                             CopyLinked,
                             CapacityFull,
+                            CannotRecord(String),
                             Failed(String),
                         }
                         // To be asked with the manager's lock held.
@@ -2423,7 +4002,8 @@ impl AppCore {
                                 .then_some(CreateAttempt::CapacityFull)
                         };
                         let make_here =
-                            |reservation: tempest_control::placement::ReservationGuard| {
+                            |reservation: tempest_control::placement::ReservationGuard,
+                             pending_claim: &mut PendingLinearClaim| {
                                 let result = {
                                     let mut mgr = manager.lock();
                                     let live_wts = mgr.current_worktrees(&repo.id);
@@ -2444,11 +4024,34 @@ impl AppCore {
                                         &existing_wt_names,
                                         &existing_local_branches,
                                     );
-                                    mgr.create_worktree_from_issue(
+                                    if let Some(planned) =
+                                        mgr.planned_worktree_path(&repo.id, &wt_name)
+                                    {
+                                        pending_claim.worktree = Some(PendingWorktree {
+                                            path: planned,
+                                            branch: branch_name.clone(),
+                                            host_repo: None,
+                                            machine_target: None,
+                                            machine_id: None,
+                                            made_from: MadeFrom::default(),
+                                        });
+                                        if let Err(error) =
+                                            record_pending_claim(&paths, pending_claim)
+                                        {
+                                            pending_claim.worktree = None;
+                                            let folder = paths.root().display();
+                                            return CreateAttempt::CannotRecord(format!(
+                                                "Tempest could not save the claim in {folder}: \
+                                                 {error}"
+                                            ));
+                                        }
+                                    }
+                                    mgr.create_worktree_from_issue_with_options(
                                         &repo.id,
                                         Some(&wt_name),
                                         Some(&branch_name),
                                         &detail,
+                                        CreateWorktreeOptions { prepare: PreparePolicy::Defer },
                                     )
                                 };
                                 match result {
@@ -2467,7 +4070,9 @@ impl AppCore {
                         // it is looked at again once the worktree is there.
                         let mut left_there = None;
                         let attempt = match place {
-                            TicketTarget::Here(reservation) => make_here(reservation),
+                            TicketTarget::Here(reservation) => {
+                                make_here(reservation, &mut pending_claim)
+                            }
                             TicketTarget::Host(place) => {
                                 let precheck = {
                                     let mgr = manager.lock();
@@ -2476,8 +4081,16 @@ impl AppCore {
                                 match precheck {
                                     Some(attempt) => attempt,
                                     None => {
-                                        match ticket_hosts.make(
-                                            place, &systems, &detail, in_the_way,
+                                        let mut recorder = ClaimRecorder {
+                                            paths: &paths,
+                                            claim: &mut pending_claim,
+                                        };
+                                        match ticket_hosts.make_recording(
+                                            place,
+                                            &systems,
+                                            &detail,
+                                            in_the_way,
+                                            &mut recorder,
                                         ) {
                                             Ok(made) => CreateAttempt::Created(
                                                 TicketWorktree::OnHost(Box::new(made)),
@@ -2486,10 +4099,16 @@ impl AppCore {
                                                 left_there = left;
                                                 what
                                             }
+                                            Err(NotMade::CannotRecord(error)) => {
+                                                CreateAttempt::CannotRecord(error)
+                                            }
                                             Err(NotMade::BeforeStart(_))
                                                 if runs_here(&systems) =>
                                             {
-                                                make_here(ticket_hosts.reserve_here())
+                                                make_here(
+                                                    ticket_hosts.reserve_here(),
+                                                    &mut pending_claim,
+                                                )
                                             }
                                             Err(
                                                 NotMade::BeforeStart(error)
@@ -2503,6 +4122,7 @@ impl AppCore {
                         let mut created = match attempt {
                             CreateAttempt::Created(created) => created,
                             CreateAttempt::AlreadyLinked => {
+                                drop_pending_claim(&paths, &claim_id);
                                 failed_issues.extend(
                                     left_there.map(|left| {
                                         FailedTicket::new(id_upper.clone(), left, false)
@@ -2519,6 +4139,7 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
+                                drop_pending_claim(&paths, &claim_id);
                                 let what = format!(
                                     "This repository began work on another {} before worktree creation",
                                     one_line(&id_upper)
@@ -2541,6 +4162,7 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
+                                drop_pending_claim(&paths, &claim_id);
                                 let what = "Repository reached its concurrent ticket limit before worktree creation";
                                 failed_issues.extend(failed_in_giving_way(
                                     id_upper,
@@ -2552,6 +4174,21 @@ impl AppCore {
                                 ));
                                 break;
                             }
+                            CreateAttempt::CannotRecord(err_msg) => {
+                                cannot_record = true;
+                                let rb_errs = rollback_linear_claim(
+                                    &client,
+                                    &issue.summary.id,
+                                    previous_state_id.as_deref(),
+                                    claim_attachment_id.as_deref(),
+                                );
+                                drop_pending_claim(&paths, &claim_id);
+                                let why = format!("Could not start agent: {err_msg}");
+                                failed_issues.push(FailedTicket::given_back(
+                                    id_upper, tracker, why, restorable, rb_errs,
+                                ));
+                                continue;
+                            }
                             CreateAttempt::Failed(err_msg) => {
                                 let rb_errs = rollback_linear_claim(
                                     &client,
@@ -2559,6 +4196,7 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
+                                drop_pending_claim(&paths, &claim_id);
                                 failed_issues.push(FailedTicket::given_back(
                                     id_upper, tracker, err_msg, restorable, rb_errs,
                                 ));
@@ -2567,6 +4205,10 @@ impl AppCore {
                         };
 
                         let worktree_path = created.path().to_owned();
+                        let jj_bookmark = (repo.vcs_type == VcsType::Jj
+                            && !is_on_host(&worktree_path))
+                        .then(|| pending_claim.worktree.as_ref().map(|wt| wt.branch.clone()))
+                        .flatten();
                         // Record the pending launch on disk before anything else
                         // so a crash or restart before launch finishes resumes
                         // the agent on the next startup.
@@ -2580,13 +4222,16 @@ impl AppCore {
                             issue_title: detail.title.clone(),
                             agent_kind,
                             prompt: String::new(),
-                            unprepared: is_on_host(&worktree_path),
+                            unprepared: true,
                             prepare_warning: None,
+                            jj_bookmark,
                             comments: 0,
                             images_of: None,
                             images_warning: None,
                             made_from: created.made_from(),
-                            unstarted: None,
+                            state: LaunchState::Unstarted,
+                            answers_cleaned: true,
+            extra: Default::default(),
                         };
                         let mut control = host.as_ref().map(|session_host| {
                             let caller = Caller {
@@ -2625,37 +4270,88 @@ impl AppCore {
                                 previous_state_id.as_deref(),
                                 claim_attachment_id.as_deref(),
                             );
+                            drop_pending_claim(&paths, &claim_id);
                             let why = format!("Could not start agent: {why}");
                             failed_issues.push(FailedTicket::given_back(
                                 id_upper, tracker, why, restorable, rb_errs,
                             ));
                             continue;
                         }
-                        // One here was prepared as it was made. One that is not
-                        // on record is prepared too, as it is not left to wait.
-                        let mut prepared = Ok(());
-                        if let TicketWorktree::OnHost(made) = &mut created {
-                            let run = || ticket_hosts.prepare(&made.path, false);
-                            prepared = pending.prepare(&paths, run);
-                            made.notes
-                                .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
-                        }
+                        // The launch is now on record (or its worktree could not
+                        // be taken back and its agent is about to start).
+                        drop_pending_claim(&paths, &claim_id);
+                        // One on a host whose launch could not be saved (and
+                        // whose worktree could not be taken back) is not
+                        // prepared: a script can take minutes while nothing is
+                        // on record, so the agent is started at once instead.
+                        let mut skipped_prepare = false;
+                        let mut skipped_prepare_warning = None;
+                        let prepared = match &mut created {
+                            TicketWorktree::OnHost(made) => match &unrecorded {
+                                None => {
+                                    let run = || ticket_hosts.prepare(&made.path, false);
+                                    let prepared = pending.prepare(&paths, &trackers, run);
+                                    made.notes.extend(
+                                        ticket_hosts
+                                            .list_again(&made.path, &mut made.kept)
+                                            .map(|warning| pending.shown_error(&trackers, &warning)),
+                                    );
+                                    prepared
+                                }
+                                Some(why) => {
+                                    if ticket_hosts.has_prepare_script() {
+                                        skipped_prepare = true;
+                                        skipped_prepare_warning = Some(format!(
+                                            "The prepare script was not run for {} issue {}: {}",
+                                            tracker.name(),
+                                            one_line(&detail.label()),
+                                            one_line(why),
+                                        ));
+                                    }
+                                    Ok(())
+                                }
+                            },
+                            TicketWorktree::Here(made) => {
+                                let jj_bookmark = pending.jj_bookmark.clone();
+                                let run = || {
+                                    prepare_here(
+                                        &paths,
+                                        &manager,
+                                        &repo.path,
+                                        &made.worktree.path,
+                                        jj_bookmark.as_deref(),
+                                        false,
+                                    )
+                                };
+                                pending.prepare(&paths, &trackers, run)
+                            }
+                        };
                         if prepared.is_ok() {
-                            pending.save_images(&paths, &detail, images, settings, |images| {
-                                match &unrecorded {
+                            pending.save_images(
+                                &paths,
+                                &trackers,
+                                &detail,
+                                images,
+                                settings,
+                                |images| match &unrecorded {
                                     None => Ok(save_images(&worktree_path, agent_kind, images)),
                                     // Its worktree could not be taken back. The
                                     // agent is started at once, without them.
                                     Some(why) => Err(images.unsaved(why)),
-                                }
-                            });
+                                },
+                            );
                         }
-                        let PendingLinearLaunch {
-                            prompt, prepare_warning, images_warning, ..
-                        } = pending;
-                        // Else it is why the agent could not be started.
-                        let prepare_warning = prepare_warning.filter(|_| prepared.is_ok());
-
+                        let prepared_ok = prepared.is_ok();
+                        let base_prompt = pending.shown_prompt(&trackers, true);
+                        let launch_prompt = if skipped_prepare {
+                            format!(
+                                "{base_prompt}\n\nThe repository's prepare script was not run in \
+                                 this worktree, so dependencies or setup it handles may be \
+                                 missing."
+                            )
+                        } else {
+                            base_prompt
+                        };
                         let (tab, first_prompt, launch_warning) = if let Some(control) =
                             &mut control
                         {
@@ -2664,7 +4360,7 @@ impl AppCore {
                             let launched = prepared.and_then(|()| {
                                 control.launch(LaunchAgentParams {
                                     agent: Some(agent_kind),
-                                    prompt: Some(prompt.clone()),
+                                    prompt: Some(launch_prompt.clone()),
                                     worktree: Some(worktree_path.clone()),
                                     cwd_fallback: None,
                                     model: None,
@@ -2679,7 +4375,7 @@ impl AppCore {
                             });
                             match launched {
                                 Ok(launched) => {
-                                    note_started(&paths, &worktree_path);
+                                    pending.note_started(&paths);
                                     if let Some(res) = slot_reservation.as_mut() {
                                         res.consume_one();
                                     }
@@ -2688,7 +4384,7 @@ impl AppCore {
                                     ));
                                     tab.terminal_id = Some(launched.id);
                                     tab.reattach = true;
-                                    (tab, None, None)
+                                    (Some(tab), None, None)
                                 }
                                 Err(err) => {
                                     // Clean up the fresh worktree and roll back the
@@ -2715,12 +4411,31 @@ impl AppCore {
                                         ));
                                         continue;
                                     }
-                                    has_remaining_pending = true;
-                                    let tab =
-                                        default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
+                                    // Retry recording if the initial save
+                                    // failed (e.g. a transient error); while
+                                    // the launch is on record, a later check
+                                    // will resume it in a terminal of its own,
+                                    // so adding an unstarted tab here would
+                                    // leave a second agent tab beside the
+                                    // resumed one. Only when it still cannot be
+                                    // recorded do we seed a tab with the
+                                    // prompt, as no later check will resume it.
+                                    let recorded =
+                                        unrecorded.is_none() || pending.record_new(&paths).is_ok();
+                                    let (tab, first_prompt) = if recorded {
+                                        has_remaining_pending = true;
+                                        (None, None)
+                                    } else {
+                                        (
+                                            Some(default_worktree_tab(Some(
+                                                agent_kind.to_pane_tab_kind(),
+                                            ))),
+                                            Some(launch_prompt),
+                                        )
+                                    };
                                     (
                                         tab,
-                                        Some(prompt),
+                                        first_prompt,
                                         Some(format!(
                                             "Created worktree for {}, but could not start agent: {}",
                                             detail.label(),
@@ -2732,10 +4447,22 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the tab and
                             // prompt without spawning an external agent binary.
-                            note_started(&paths, &worktree_path);
+                            pending.note_started(&paths);
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
-                            (tab, Some(prompt), None)
+                            (Some(tab), Some(launch_prompt), None)
                         };
+                        let created_notice =
+                            created.notice().map(|notice| pending.shown_error(&trackers, &notice));
+                        let launch_warning = launch_warning
+                            .map(|warning| pending.shown_error(&trackers, &warning));
+                        let images_warning = pending
+                            .images_warning
+                            .as_deref()
+                            .map(|warning| pending.shown_error(&trackers, warning));
+                        let PendingLinearLaunch { prepare_warning, .. } = pending;
+                        // Else it is why the agent could not be started.
+                        let prepare_warning =
+                            prepare_warning.filter(|_| prepared_ok).or(skipped_prepare_warning);
 
                         known_ids.insert(id_upper.clone());
                         if !move_to_in_progress {
@@ -2745,7 +4472,7 @@ impl AppCore {
                         let warnings: Vec<String> = [
                             comments_warning,
                             images_warning,
-                            created.notice(),
+                            created_notice,
                             prepare_warning,
                             launch_warning,
                         ]
@@ -2771,8 +4498,8 @@ impl AppCore {
                         });
                     }
 
-                    let worktrees =
-                        (!picked.is_empty()).then(|| manager.lock().worktrees(&repo.id));
+                    let worktrees = (!picked.is_empty() || local_worktrees_changed)
+                        .then(|| manager.lock().worktrees(&repo.id));
                     PollOutcome {
                         tracker,
                         repo_id: repo.id,
@@ -2782,6 +4509,8 @@ impl AppCore {
                         picked,
                         recovered,
                         started_on_hosts,
+                        adopted_clones,
+                        claim_notices,
                         has_remaining_pending,
                         settled,
                         worktrees,
@@ -2803,6 +4532,7 @@ impl AppCore {
                 this.linear_auto.in_flight_repos.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_slots.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_cancel.remove(&outcome.repo_path);
+                this.linear_auto.in_flight_recovered_worktrees.remove(&outcome.repo_path);
                 this.linear_auto.recovered_on_startup.insert(outcome.repo_path.clone());
                 if outcome.has_remaining_pending {
                     this.linear_auto.has_pending_launches.insert(outcome.repo_path.clone());
@@ -2812,6 +4542,7 @@ impl AppCore {
                 let repo_exists = this.repos.iter().any(|r| r.path == outcome.repo_path);
                 if !repo_exists {
                     this.linear_auto.status.remove(&outcome.repo_path);
+                    this.linear_auto.due_now.remove(&outcome.repo_path);
                     if !this.linear_auto.due_now.is_empty() {
                         this.poll_linear_auto(cx);
                     }
@@ -2823,11 +4554,14 @@ impl AppCore {
                     this.worktrees.insert(outcome.repo_id.clone(), worktrees);
                 }
 
-                let mut notices = Vec::new();
+                let mut notices = outcome.claim_notices;
                 let mut last_picked = None;
                 let tracker = outcome.tracker;
                 let repo_name = one_line(&outcome.repo_name);
                 let mut settled = outcome.settled;
+                for adopted in outcome.adopted_clones {
+                    this.keep_adopted_clone(adopted, cx);
+                }
                 for (path, kept) in outcome.started_on_hosts {
                     this.keep_on_host(&path, &kept, cx);
                 }
@@ -2864,7 +4598,9 @@ impl AppCore {
                         let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
                         this.issue_links.insert_as_of(path, issue, at);
                     }
-                    this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
+                    if let Some(tab) = item.tab {
+                        this.reconcile_linear_tab(item.worktree_path, tab, item.first_prompt, cx);
+                    }
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
                         one_line(&item.detail.title)
@@ -2894,7 +4630,7 @@ impl AppCore {
                 // Every ticket is named: a launch that is given up is not heard
                 // of again.
                 let failed: Vec<String> =
-                    outcome.failed_issues.iter().map(|ticket| one_line(&ticket.id)).collect();
+                    outcome.failed_issues.iter().map(|ticket| one_line(&ticket.shown_id)).collect();
                 let any_new = status.note_errors(outcome.error, outcome.failed_issues);
                 let failure = (!status.last_errors.is_empty()).then(|| {
                     let errors = errors_notice(&status.last_errors, &failed);
@@ -2915,8 +4651,8 @@ impl AppCore {
                     this.show_notice(notices.join("\n"), cx);
                 }
 
-                if this.linear_auto.due_now.remove(&outcome.repo_path) {
-                    this.trigger_linear_pickup_for_repo(&outcome.repo_path, false, cx);
+                if let Some(forget_errors) = this.linear_auto.due_now.remove(&outcome.repo_path) {
+                    this.trigger_linear_pickup_for_repo(&outcome.repo_path, forget_errors, cx);
                 }
                 // Wake any other repositories that deferred because this poll
                 // held the remaining global agent slot(s).
@@ -3092,30 +4828,34 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: true,
             prepare_warning: Some("It failed".into()),
+            jj_bookmark: None,
             comments: 3,
             images_of: Some(ticket("TEM-9", "me/task").to_linked()),
             images_warning: Some("One is missing".into()),
             made_from: made_from.clone(),
-            unstarted: Some(uuid::Uuid::from_u128(7)),
+            state: super::LaunchState::Marked(uuid::Uuid::from_u128(7)),
+            answers_cleaned: true,
+            extra: Default::default(),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
             let images_of = launch.images_of.map(|issue| issue.label());
             let images = (launch.comments, images_of, launch.images_warning);
             let prepare = (launch.unprepared, launch.prepare_warning);
-            (launch.tracker, launch.made_from, launch.unstarted, images, prepare)
+            (launch.tracker, launch.made_from, launch.state, images, prepare)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
         let images = (3, Some("TEM-9".to_owned()), Some("One is missing".to_owned()));
-        let unstarted = Some(uuid::Uuid::from_u128(7));
+        let marked = super::LaunchState::Marked(uuid::Uuid::from_u128(7));
         let prepare = (true, Some("It failed".to_owned()));
-        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, unstarted, images, prepare));
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, marked, images, prepare));
         for later in [
             "tracker",
             "hostRemote",
             "hostCommit",
             "hostNewClone",
             "unstarted",
+            "started",
             "comments",
             "imagesOf",
             "imagesWarning",
@@ -3127,7 +4867,13 @@ mod tests {
         let (no_images, prepared) = ((0, None, None), (false, None));
         assert_eq!(
             read(&kept),
-            (IssueTracker::Linear, MadeFrom::default(), None, no_images, prepared)
+            (
+                IssueTracker::Linear,
+                MadeFrom::default(),
+                super::LaunchState::Unstarted,
+                no_images,
+                prepared,
+            )
         );
         // Anything but a plain no is not taken for prepared.
         for (said, is) in [(json!(false), false), (json!("true"), true), (json!(null), true)] {
@@ -3136,7 +4882,21 @@ mod tests {
         }
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
-        assert_eq!(read(&kept).2, None);
+        assert_eq!(read(&kept).2, super::LaunchState::Unstarted);
+        // Only a plain true marks a launch as already started, and a valid
+        // `unstarted` mark always takes precedence over `started`.
+        for (said, is) in [
+            (json!(true), super::LaunchState::Started),
+            (json!(false), super::LaunchState::Unstarted),
+            (json!("true"), super::LaunchState::Unstarted),
+            (json!(null), super::LaunchState::Unstarted),
+        ] {
+            kept["started"] = said;
+            assert_eq!(read(&kept).2, is);
+        }
+        kept["started"] = json!(true);
+        kept["unstarted"] = json!(uuid::Uuid::from_u128(7).to_string());
+        assert_eq!(read(&kept).2, marked);
     }
 
     #[test]
@@ -3158,11 +4918,14 @@ mod tests {
             prompt: String::new(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
         };
         let issue = ticket("TEM-9", "me/task");
         let settings =
@@ -3178,11 +4941,23 @@ mod tests {
                 |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
             )
         };
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::with(Saved {
+                    credentials: Credentials::ApiKey { key: "lin_api_test_key_12345".into() },
+                    account: None,
+                })),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         // Its host could not be asked. An agent started now is told, and one
         // that has to wait gets them after all.
         launch.prompt_without_images(&issue, &images(), &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, images(), &settings, |images| {
+        launch.save_images(&paths, &trackers, &issue, images(), &settings, |images| {
             Err(images.unsaved("the host is away"))
         });
         assert!(launch.prompt.contains("/files/1: the host is away"), "{}", launch.prompt);
@@ -3199,7 +4974,7 @@ mod tests {
         // What the next run finds if this one ends while saving them.
         launch.prompt_without_images(&issue, &images(), &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, images(), &settings, |images| {
+        launch.save_images(&paths, &trackers, &issue, images(), &settings, |images| {
             let left = on_record();
             assert_eq!(left.images_of, Some(issue.to_linked()));
             let why = "- shot, shown as /files/1: Tempest ended before it was saved";
@@ -3222,7 +4997,8 @@ mod tests {
         let none = super::DownloadedImages::default();
         launch.prompt_without_images(&issue, &none, &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
+        launch
+            .save_images(&paths, &trackers, &issue, none, &settings, |_| panic!("nothing to save"));
         assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
         assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
 
@@ -3238,7 +5014,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         block_launches(&paths);
         launch.record_new(&paths).unwrap_err();
-        assert_eq!(launch.unstarted, None);
+        assert_eq!(launch.state, super::LaunchState::Unstarted);
         assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
         std::fs::remove_dir_all(&file).unwrap();
         launch.record_new(&paths).unwrap();
@@ -3348,11 +5124,14 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
         };
 
         let mut first = make_launch("ssh://box/1", "TEM-1");
@@ -3374,7 +5153,7 @@ mod tests {
                 let mut second = make_launch("ssh://box/2", "TEM-2");
                 let err = second.record_new(&paths).unwrap_err();
                 assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-                assert_eq!(second.unstarted, None);
+                assert_eq!(second.state, super::LaunchState::Unstarted);
                 assert_eq!(marks(), 1);
 
                 assert_eq!(
@@ -3397,7 +5176,7 @@ mod tests {
             let mut second = make_launch("ssh://box/2", "TEM-2");
             let err = second.record_new(&paths).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad:?}: {err}");
-            assert_eq!(second.unstarted, None);
+            assert_eq!(second.state, super::LaunchState::Unstarted);
             assert_eq!(marks(), 1);
 
             assert_eq!(first.record(&paths).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
@@ -3431,7 +5210,7 @@ mod tests {
         let mut colliding = make_launch("ssh://box/future", "TEM-X");
         let err = colliding.record_new(&paths).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(colliding.unstarted, None);
+        assert_eq!(colliding.state, super::LaunchState::Unstarted);
         assert_eq!(marks(), 1);
 
         // Recording another launch keeps both readable and unreadable entries.
@@ -3447,7 +5226,7 @@ mod tests {
         // A started host launch can be forgotten cleanly, and dropping the
         // remaining readable launch cleans up its mark while keeping the file
         // with the unreadable entry intact.
-        super::note_started(&paths, &first.worktree_path);
+        first.note_started(&paths);
         super::forget_started_launch(&paths, &first.worktree_path);
         assert_eq!(
             super::load_pending_launches(&paths).keys().collect::<Vec<_>>(),
@@ -3458,6 +5237,86 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(raw, json!({ "ssh://box/future": unknown }));
+    }
+
+    #[test]
+    fn duplicate_keys_unknown_fields_and_mismatched_keys_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let file = super::pending_launches_path(&paths);
+        let make_launch = |path: &str, label: &str| super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: path.into(),
+            issue_label: label.into(),
+            issue_title: "Task".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
+            jj_bookmark: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
+        };
+
+        // 1. Duplicate JSON keys (including escaped forms) refuse writes so
+        //    neither launch is silently discarded.
+        let dup_first = make_launch("/w", "TEM-1").to_json().to_string();
+        let dup_second = make_launch("/w", "TEM-2").to_json().to_string();
+        let duplicate_json = format!("{{\"/w\":{dup_first},\"/\\u0077\":{dup_second}}}");
+        std::fs::write(&file, &duplicate_json).unwrap();
+        let mut other = make_launch("/other", "TEM-3");
+        let err = other.record_new(&paths).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("has duplicate entries"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), duplicate_json);
+
+        // 2. Unknown fields written by a newer version stay intact when other
+        //    launches are recorded or the same launch is updated.
+        let mut with_extra = make_launch("/w1", "TEM-1").to_json();
+        with_extra["resumeSessionId"] = json!("session-17");
+        std::fs::write(&file, json!({ "/w1": with_extra }).to_string()).unwrap();
+
+        let mut second = make_launch("/w2", "TEM-2");
+        second.record_new(&paths).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["/w1"]["resumeSessionId"], json!("session-17"));
+        assert_eq!(raw["/w2"]["issueLabel"], json!("TEM-2"));
+
+        let mut updated_first = make_launch("/w1", "TEM-1");
+        updated_first.prepare_warning = Some("warn".into());
+        updated_first.record(&paths).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["/w1"]["resumeSessionId"], json!("session-17"));
+        assert_eq!(raw["/w1"]["prepareWarning"], json!("warn"));
+
+        // 3. An entry whose outer key disagrees with its `worktreePath` cannot
+        //    be overwritten by a new launch for that outer key, and stays
+        //    intact across writes for unrelated worktrees.
+        let mismatched = make_launch("/work/TEM-1", "TEM-1").to_json();
+        std::fs::write(&file, json!({ "/work/TEM-2": mismatched }).to_string()).unwrap();
+
+        let mut colliding = make_launch("/work/TEM-2", "TEM-2");
+        let err = colliding.record_new(&paths).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw, json!({ "/work/TEM-2": mismatched }));
+
+        let mut unrelated = make_launch("/work/TEM-3", "TEM-3");
+        unrelated.record_new(&paths).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["/work/TEM-2"], mismatched);
+        assert_eq!(raw["/work/TEM-3"]["issueLabel"], json!("TEM-3"));
     }
 
     #[gpui_kit::test]
@@ -3480,6 +5339,7 @@ mod tests {
                 "issueTitle": "Waiting task",
                 "agentKind": "claude",
                 "prompt": "RECOVERED_PROMPT_FOR_TEM_1",
+                "answersCleaned": true,
             }
         });
         let waiting_text = waiting.to_string();
@@ -3579,11 +5439,14 @@ mod tests {
             prompt: String::new(),
             unprepared: true,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
         };
         let settings = super::PromptSettings::default();
         let images = super::DownloadedImages::fetch(
@@ -3598,11 +5461,20 @@ mod tests {
             |_| Ok(PNG.to_vec()),
         );
         let issue = ticket("TEM-9", "me/task");
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::default()),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         launch.prompt_without_images(&issue, &images, &settings);
         launch.record_new(&paths).unwrap();
 
         // The line was lost: it is still to be run.
-        let lost = launch.prepare(&paths, || {
+        let lost = launch.prepare(&paths, &trackers, || {
             assert_eq!(on_record(), (true, None), "on record while it runs");
             Err("lost the line".into())
         });
@@ -3610,19 +5482,19 @@ mod tests {
         assert_eq!(lost, Err(why.to_owned()));
         assert_eq!(on_record(), (true, Some(why.to_owned())));
         // One that failed has ended, and is not run again.
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         assert_eq!(on_record(), (false, Some("It failed".to_owned())));
-        assert_eq!(launch.prepare(&paths, || Ok(None)), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(None)), Ok(()));
         assert_eq!(on_record(), (false, None));
 
         // One that is not on record is not put there without its mark.
         let mut unrecorded = super::PendingLinearLaunch {
             worktree_path: "ssh://box/2".into(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
             ..launch.clone()
         };
-        assert_eq!(unrecorded.prepare(&paths, || Ok(None)), Ok(()));
-        unrecorded.save_images(&paths, &issue, images, &settings, |images| {
+        assert_eq!(unrecorded.prepare(&paths, &trackers, || Ok(None)), Ok(()));
+        unrecorded.save_images(&paths, &trackers, &issue, images, &settings, |images| {
             Err(images.unsaved("the disk is full"))
         });
         assert_eq!(super::load_pending_launches(&paths).keys().collect::<Vec<_>>(), [path]);
@@ -3634,7 +5506,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         mode(0o000);
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         mode(0o600);
         assert_eq!(on_record(), (false, None));
 
@@ -3648,7 +5520,7 @@ mod tests {
     fn that_an_agent_was_started_is_noted_without_writing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let paths = super::Paths::new(dir.path());
-        let launch = |path: &str, mark| super::PendingLinearLaunch {
+        let launch = |path: &str, state| super::PendingLinearLaunch {
             tracker: IssueTracker::Linear,
             repo_id: "r".into(),
             repo_path: "/r".into(),
@@ -3659,19 +5531,26 @@ mod tests {
             prompt: "Do it".into(),
             unprepared: false,
             prepare_warning: None,
+            jj_bookmark: None,
             comments: 0,
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: mark,
+            state,
+            answers_cleaned: true,
+            extra: Default::default(),
         };
         let marks = || std::fs::read_dir(dir.path().join(super::UNSTARTED_DIR)).unwrap().count();
         let (first, second, here) = ("ssh://box/1", "ssh://box/2", "/w/3");
+        let mut first_launch =
+            launch(first, super::LaunchState::Marked(super::mark_unstarted(&paths).unwrap()));
+        let mut second_launch =
+            launch(second, super::LaunchState::Marked(super::mark_unstarted(&paths).unwrap()));
+        let mut here_launch = launch(here, super::LaunchState::Unstarted);
         super::update_pending_launches(&paths, |map| {
-            for path in [first, second] {
-                map.insert(path.into(), launch(path, super::mark_unstarted(&paths).ok()));
-            }
-            map.insert(here.into(), launch(here, None));
+            map.insert(first.into(), first_launch.clone());
+            map.insert(second.into(), second_launch.clone());
+            map.insert(here.into(), here_launch.clone());
         })
         .unwrap();
         let assert_started = |expected: &[(&str, Option<bool>)]| {
@@ -3693,12 +5572,18 @@ mod tests {
             (std::fs::read(&file).unwrap(), modified)
         };
         let before = written();
-        super::note_started(&paths, first);
+        first_launch.note_started(&paths);
+        assert_eq!(written(), before);
+        assert_started(&[(here, no), (first, yes), (second, no)]);
+
+        // If its mark is already gone, the record still stays without rewriting.
+        let before = written();
+        first_launch.note_started(&paths);
         assert_eq!(written(), before);
         assert_started(&[(here, no), (first, yes), (second, no)]);
 
         // One here has nothing left to do, and goes.
-        super::note_started(&paths, here);
+        here_launch.note_started(&paths);
         assert_started(&[(first, yes), (second, no)]);
 
         // While the marks cannot be read, nothing is known of either, and
@@ -3721,9 +5606,52 @@ mod tests {
         super::update_pending_launches(&paths, |map| map.clear()).unwrap();
         assert_eq!((marks(), file.exists()), (0, false));
 
+        // If an agent starts while the marks folder cannot be changed, the
+        // launch is recorded as started directly so it can still be listed and
+        // forgotten without touching the marks folder.
+        second_launch.record_new(&paths).unwrap();
+        let orphan_mark = second_launch.state.mark().unwrap();
+        mode(0o000);
+        second_launch.note_started(&paths);
+        assert_started(&[(second, yes)]);
+        super::forget_started_launch(&paths, second);
+        assert!(!file.exists());
+        mode(0o700);
+        std::fs::remove_file(super::unstarted_mark(&paths, &orphan_mark)).unwrap();
+
+        // An older host record without a mark, or a launch that could not be
+        // recorded before starting, is recorded as started instead of dropped,
+        // even when the marks folder is blocked by a file.
+        let marks_dir = dir.path().join(super::UNSTARTED_DIR);
+        std::fs::remove_dir(&marks_dir).unwrap();
+        std::fs::write(&marks_dir, "").unwrap();
+        let mut unrecorded = launch(first, super::LaunchState::Unstarted);
+        unrecorded.unprepared = true;
+        unrecorded.images_of = Some(ticket("TEM-9", "me/task").to_linked());
+        unrecorded.note_started(&paths);
+        assert_started(&[(first, yes)]);
+        let saved = super::load_pending_launches(&paths).remove(first).unwrap();
+        assert_eq!(saved.state, super::LaunchState::Started);
+        assert!(!saved.unprepared && saved.images_of.is_none());
+        super::forget_started_launch(&paths, first);
+        assert!(!file.exists());
+        std::fs::remove_file(&marks_dir).unwrap();
+
+        // An unreadable pending-launches file is left untouched by updates.
+        second_launch.record_new(&paths).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut unrecorded = launch(first, super::LaunchState::Unstarted);
+        unrecorded.note_started(&paths);
+        super::drop_launch(&paths, second);
+        super::forget_started_launch(&paths, second);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_started(&[(second, no)]);
+        super::update_pending_launches(&paths, |map| map.clear()).unwrap();
+        assert_eq!((marks(), file.exists()), (0, false));
+
         // For a while the record itself said that an agent was started.
         for (said, is) in [(json!(true), yes), (json!(false), no)] {
-            let mut older = launch(first, None).to_json();
+            let mut older = launch(first, super::LaunchState::Unstarted).to_json();
             older["started"] = said;
             std::fs::write(&file, json!({ first: older }).to_string()).unwrap();
             assert_started(&[(first, is)]);
@@ -3752,9 +5680,99 @@ mod tests {
         assert!(!status.note_errors(Some("No answer".into()), Vec::new()));
     }
 
+    #[test]
+    fn stopping_a_skip_forgets_its_error_without_forgetting_other_errors() {
+        let pending_failed = |id: &str, why: &str, worktree: &str| super::FailedTicket {
+            id: id.into(),
+            shown_id: id.into(),
+            why: why.into(),
+            worktree: Some(worktree.into()),
+            available: false,
+            retry_each_check: true,
+        };
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(
+            Some("No answer".into()),
+            vec![failed("TEM-1", "no", None), pending_failed("TEM-2", "stuck", "/w/2")],
+        ));
+        assert!(status.stop_skipping(|skipped| skipped.ticket.id == "TEM-1"));
+        // TEM-2 and the check error stayed, so neither is news by itself.
+        assert!(
+            !status.note_errors(
+                Some("No answer".into()),
+                vec![pending_failed("TEM-2", "stuck", "/w/2")],
+            )
+        );
+        // TEM-1 was forgotten, so failing with the same error again is news.
+        assert!(status.note_errors(None, vec![failed("TEM-1", "no", None)]));
+
+        // A retryable pending launch (`retry_each_check`) is tried on every
+        // check rather than skipped, so removing it from `skipped` must not
+        // forget its error from `last_errors`.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(None, vec![pending_failed("TEM-1", "stuck", "/w/1")]));
+        assert!(status.stop_skipping(|s| s.ticket.worktree.as_deref() == Some("/w/1")));
+        assert!(!status.has_errors());
+        assert!(!status.note_errors(None, vec![pending_failed("TEM-1", "stuck", "/w/1")]));
+
+        // A given-up launch (`!retry_each_check`, even with a worktree path) IS
+        // forgotten on expiry, so a later abandoned launch for the same ticket
+        // and path still gets its only notice.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(
+            None,
+            vec![failed("TEM-3", "Its agent was not started: no.", Some("/w/3"))],
+        ));
+        assert!(status.stop_skipping(|s| s.ticket.worktree.as_deref() == Some("/w/3")));
+        assert!(status.note_errors(
+            None,
+            vec![failed("TEM-3", "Its agent was not started: no.", Some("/w/3"))],
+        ));
+
+        // A check_error that happens to match a dropped skipped ticket stays
+        // remembered.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(Some("TEM-1: no".into()), vec![failed("TEM-1", "no", None)]));
+        assert!(status.stop_skipping(|s| s.ticket.id == "TEM-1"));
+        assert!(!status.note_errors(Some("TEM-1: no".into()), Vec::new()));
+
+        // The cooldown clock advances monotonically, never expires early when
+        // readings come from mixed clock sources, and on macOS reads
+        // CLOCK_MONOTONIC (which advances while the Mac sleeps, unlike
+        // std::time::Instant's CLOCK_UPTIME_RAW).
+        let t0 = super::CooldownClock::now();
+        let t1 = super::CooldownClock::now();
+        assert!(t1.reached(t0));
+        let uptime_due =
+            super::CooldownClock::Uptime(std::time::Instant::now() + super::FAILURE_COOLDOWN);
+        assert!(
+            !super::CooldownClock::Continuous(std::time::Duration::from_secs(86_401))
+                .reached(uptime_due)
+        );
+        let continuous_due = super::CooldownClock::Continuous(std::time::Duration::from_secs(300));
+        assert!(!super::CooldownClock::Uptime(std::time::Instant::now()).reached(continuous_due));
+        #[cfg(target_os = "macos")]
+        {
+            let super::CooldownClock::Continuous(d0) = t0 else {
+                panic!("expected CLOCK_MONOTONIC on macOS");
+            };
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+            let clock = std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            assert!(clock >= d0 && clock.saturating_sub(d0) < std::time::Duration::from_secs(5));
+        }
+    }
+
     fn failed(id: &str, why: &str, worktree: Option<&str>) -> super::FailedTicket {
         let worktree = worktree.map(str::to_owned);
-        super::FailedTicket { id: id.into(), why: why.into(), worktree, available: false }
+        super::FailedTicket {
+            id: id.into(),
+            shown_id: id.into(),
+            why: why.into(),
+            worktree,
+            available: false,
+            retry_each_check: false,
+        }
     }
 
     #[test]
@@ -3782,10 +5800,10 @@ mod tests {
         status.note_available(&ids(&["TEM-2"]));
         assert_eq!(shown(&status), "TEM-2: no");
 
-        let since = status.skipped[0].since;
-        let almost = since + super::FAILURE_COOLDOWN - std::time::Duration::from_millis(1);
+        let due_at = status.skipped[0].due_at;
+        let almost = due_at.before(std::time::Duration::from_millis(1));
         assert!(!status.stop_skipping(|ticket| ticket.is_due(almost)));
-        assert!(status.stop_skipping(|ticket| ticket.is_due(since + super::FAILURE_COOLDOWN)));
+        assert!(status.stop_skipping(|ticket| ticket.is_due(due_at)));
         assert!(!status.has_errors());
     }
 
@@ -3823,8 +5841,8 @@ mod tests {
             let linked: Vec<_> =
                 linked.iter().map(|(path, id)| ((*path).to_owned(), (*id).to_owned())).collect();
             let ticket = failed("TEM-1", "no", worktree);
-            let since = std::time::Instant::now();
-            super::SkippedTicket { ticket, since, seen_available: false }.is_begun_in(&linked)
+            let due_at = super::CooldownClock::now().after(super::FAILURE_COOLDOWN);
+            super::SkippedTicket { ticket, due_at, seen_available: false }.is_begun_in(&linked)
         };
         assert!(!begun(None, &[]) && !begun(None, &[("/w/2", "TEM-2")]));
         assert!(begun(None, &[("/w/2", "TEM-2"), ("/w/1", "TEM-1")]));
@@ -3903,7 +5921,7 @@ mod tests {
         // Its time is up, which takes no check to be seen.
         core.update(cx, |core, cx| {
             let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
-            status.skipped[0].since -= super::FAILURE_COOLDOWN;
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
             core.poll_linear_auto(cx);
             assert!(core.linear_auto.in_flight_repos.is_empty(), "it was checked just now");
         });
@@ -3923,6 +5941,169 @@ mod tests {
         });
         assert_eq!(check_again(&view, &repo, cx), None);
         assert_eq!(notice(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_that_fails_again_is_told_of_even_when_no_check_ran_while_it_was_skipped(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let why = error.expect("it failed");
+        let told = Some(format!("Linear auto-pickup for {}: {why}", repo.name));
+        assert_eq!(notice(cx), told);
+
+        // 1. Sleep / no check ran while it was skipped: expiring directly in
+        //    poll_linear_repo still makes the next failure news.
+        core.update(cx, |core, _| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+        });
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // 2. Pickup is paused for more than five minutes: no check runs while
+        //    paused, and unpausing tells of the failure again.
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "paused");
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
+        });
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert_eq!(shown_errors(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // 3. Global limit on active agents is reached with no pending launch:
+        //    the early return clears check_error and last_errors while keeping
+        //    the skipped ticket's error shown until its five minutes are up.
+        core.update(cx, |core, cx| {
+            assert!(core.linear_auto.recovered_on_startup.contains(&repo.path));
+            assert!(!core.linear_auto.has_pending_launches.contains(&repo.path));
+            core.hosted.insert("a".into(), hosted_agent(Some("working")));
+            core.config.max_concurrent_agents = Some(1);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.check_error = Some("Stale error".into());
+            core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "returned early at cap");
+            let status = &core.linear_auto.status[&repo.path];
+            assert!(status.waiting.as_deref().is_some_and(|w| w.contains("1 of 1")));
+            assert_eq!(status.check_error, None);
+            assert_eq!(status.error_text().as_ref(), Some(&why));
+        });
+        assert_eq!(notice(cx), None);
+        core.update(cx, |core, _| {
+            core.hosted.insert("a".into(), hosted_agent(Some("idle")));
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+        });
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_that_cannot_be_resumed_is_not_told_of_in_every_check(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let host_wt = "ssh://box/work";
+        core.update(cx, |core, _| {
+            let left = json!({
+                host_wt: {
+                    "repoId": repo.id,
+                    "repoPath": repo.path,
+                    "worktreePath": host_wt,
+                    "issueLabel": "TEM-9",
+                    "issueTitle": "Pending task",
+                    "agentKind": "claude",
+                    "prompt": "Go on with it",
+                }
+            });
+            std::fs::write(super::pending_launches_path(&core.paths), left.to_string()).unwrap();
+            core.linear_auto.has_pending_launches.insert(repo.path.clone());
+        });
+
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let first = error.expect("pending launch and API-1 both failed");
+        assert!(first.contains("TEM-9: Could not resume pending agent:"), "{first}");
+        assert!(first.contains("API-1: Linear team API has no "), "{first}");
+        assert!(notice(cx).is_some(), "told on first check");
+
+        // Next checks try the pending launch again and get the same error,
+        // without showing a new notice.
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&first));
+            assert_eq!(notice(cx), None);
+        }
+
+        // Expiring API-1 does not cause the still-failing pending launch to
+        // re-notify when API-1 is no longer available.
+        fake.set_issue_state("API-1", "Done");
+        core.update(cx, |core, _| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            let api = status.skipped.iter_mut().find(|s| s.ticket.id == "API-1").unwrap();
+            api.due_at = api.due_at.before(super::FAILURE_COOLDOWN);
+        });
+        let shown = check_again(&view, &repo, cx).expect("TEM-9 still fails");
+        assert!(shown.starts_with("TEM-9: Could not resume pending agent:"), "{shown}");
+        assert!(!shown.contains("API-1"), "{shown}");
+        assert_eq!(notice(cx), None);
+
+        // Pausing for more than five minutes still does not make the unchanged
+        // pending-launch error announce itself again on resume.
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "paused");
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
+        });
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert_eq!(shown_errors(&view, &repo, cx).as_ref(), Some(&shown));
+        assert_eq!(notice(cx), None);
+
+        // A second linked worktree for TEM-9 matches `is_begun_in`, which drops
+        // the skipped entry before recovery retries the pending launch; the
+        // unchanged failure must still not re-notify on every poll.
+        core.update(cx, |core, _| {
+            let manager = core.manager.clone().unwrap();
+            let mut manager = manager.lock();
+            let issue = ticket("TEM-9", "me/tem-9");
+            let made = manager.create_worktree_from_issue(&repo.id, None, None, &issue).unwrap();
+            core.issue_links.insert(made.worktree.path, issue.to_linked());
+            core.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
+        });
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&shown));
+            assert_eq!(notice(cx), None);
+        }
     }
 
     #[gpui_kit::test]
@@ -3947,6 +6128,193 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn check_now_during_a_check_retries_the_ticket_that_failed_in_it(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // Team API has "Working" rather than the default "In Progress", so the
+        // first check will fail on API-1.
+        fake.set_team_states(
+            "API",
+            vec![
+                json!({ "id": "api-todo", "name": "Todo", "type": "unstarted", "position": 0.0 }),
+                json!({ "id": "api-working", "name": "Working", "type": "started", "position": 1.0 }),
+                json!({ "id": "api-done", "name": "Done", "type": "completed", "position": 2.0 }),
+            ],
+        );
+        add_issue(&fake, "API-1", "Fix it", &[]);
+
+        let (at_tx, at_rx) = futures::channel::oneshot::channel();
+        fake.before_answering("query IssueWithStates(", move || {
+            let _ = at_tx.send(());
+        });
+
+        let mid_ran = Arc::new(AtomicBool::new(false));
+        let mid_ran_task = mid_ran.clone();
+        let repo_path = repo.path.clone();
+        core.update(cx, |core, cx| {
+            core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() });
+            // While the first check is in flight at IssueWithStates, fix the
+            // target status and request Check Now (followed by a non-forgetting
+            // trigger such as an archive, which must not downgrade it).
+            cx.spawn(async move |this, cx| {
+                let _ = at_rx.await;
+                let _ = this.update(cx, |core, cx| {
+                    assert!(core.linear_auto.in_flight_repos.contains(&repo_path));
+                    core.repo_settings.entry(repo_path.clone()).or_default().linear =
+                        Some(LinearRepoConfig {
+                            auto_pickup: Some(true),
+                            in_progress_status: Some("Working".into()),
+                            ..Default::default()
+                        });
+                    core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                    core.trigger_linear_pickup_for_repo(&repo_path, false, cx);
+                    assert_eq!(core.linear_auto.due_now.get(&repo_path), Some(&true));
+                    mid_ran_task.store(true, Ordering::SeqCst);
+                });
+            })
+            .detach();
+            core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert!(mid_ran.load(Ordering::SeqCst), "mid-check trigger ran");
+
+        assert_eq!(state(&fake, "API-1"), "Working");
+        assert_eq!(shown_errors(&view, &repo, cx), None);
+        let claim_lookups = fake
+            .requests()
+            .iter()
+            .filter(|req| req.body.contains("query IssueWithStates("))
+            .count();
+        assert_eq!(claim_lookups, 2, "the queued Check Now must retry API-1");
+        core.read_with(cx, |core, _| {
+            assert!(core.active_ticket_identifiers(&repo.id).contains("API-1"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn queued_rechecks_during_a_check_honor_forget_errors_toggle_and_pause(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        add_failing_issue(&fake, "API");
+
+        let count =
+            |needle: &str| fake.requests().iter().filter(|req| req.body.contains(needle)).count();
+
+        // Run `while_running` on AppCore after the check reaches IssueWithStates
+        // (so it fails on API-1) and before its completion callback runs, then
+        // wait for all queued checks to finish.
+        fn run_during_check(
+            view: &gpui_kit::Entity<AppView>,
+            core: &gpui_kit::Entity<super::AppCore>,
+            fake: &FakeLinear,
+            repo: &SourceRepo,
+            cx: &mut gpui_kit::VisualTestContext,
+            while_running: impl FnOnce(&mut super::AppCore, &mut gpui_kit::Context<super::AppCore>)
+            + 'static,
+        ) {
+            let (at_tx, at_rx) = futures::channel::oneshot::channel();
+            fake.before_answering("query IssueWithStates(", move || {
+                let _ = at_tx.send(());
+            });
+            let mid_ran = Arc::new(AtomicBool::new(false));
+            let mid_ran_task = mid_ran.clone();
+            let repo_path = repo.path.clone();
+            core.update(cx, |core, cx| {
+                cx.spawn(async move |this, cx| {
+                    let _ = at_rx.await;
+                    let _ = this.update(cx, |core, cx| {
+                        assert!(core.linear_auto.in_flight_repos.contains(&repo_path));
+                        while_running(core, cx);
+                        mid_ran_task.store(true, Ordering::SeqCst);
+                    });
+                })
+                .detach();
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+            });
+            wait_for_poll(view, repo, cx);
+            assert!(mid_ran.load(Ordering::SeqCst), "mid-check action ran");
+        }
+
+        core.update(cx, |core, _| {
+            let mut settings = core.repo_settings.get(&repo.path).cloned().unwrap_or_default();
+            settings.linear = Some(LinearRepoConfig {
+                auto_pickup: Some(true),
+                max_concurrent: Some(1),
+                ..Default::default()
+            });
+            core.manager
+                .as_ref()
+                .unwrap()
+                .lock()
+                .save_repo_settings(&repo.path, &settings)
+                .unwrap();
+            core.repo_settings.insert(repo.path.clone(), settings);
+        });
+
+        // 1. A non-forgetting recheck (such as after archiving a worktree)
+        //    queued during a check must still skip the ticket that failed in it.
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo_path, false, cx);
+        });
+        assert_eq!(count("query Issues("), 2, "the queued recheck ran");
+        assert_eq!(count("query IssueWithStates("), 1, "API-1 stayed skipped");
+        assert!(
+            shown_errors(&view, &repo, cx)
+                .is_some_and(|err| err.starts_with("API-1: Linear team API has no ")),
+            "API-1's error must remain shown"
+        );
+
+        // 2. A non-forgetting trigger followed by Check Now during a check
+        //    upgrades the queued recheck to forget errors and retry API-1.
+        let before_claims = count("query IssueWithStates(");
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo_path, false, cx);
+            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+        });
+        assert_eq!(count("query IssueWithStates(") - before_claims, 2);
+
+        // 3. Toggling pickup off and back on in the sidebar during a check also
+        //    retries the ticket that failed in the running check.
+        let before_claims = count("query IssueWithStates(");
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.set_repo_linear_auto_pickup(repo_path.clone(), false, cx).unwrap();
+            core.set_repo_linear_auto_pickup(repo_path, true, cx).unwrap();
+        });
+        eventually(cx, "sidebar auto-pickup save finishes", |cx| {
+            core.read_with(cx, |core, _| !core.linear_auto.saving_auto_pickup.contains(&repo.path))
+        });
+        assert_eq!(count("query IssueWithStates(") - before_claims, 2);
+
+        // 4. Pausing after requesting Check Now during a check keeps the
+        //    running check's failure instead of wiping it while paused.
+        let before_claims = count("query IssueWithStates(");
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+        });
+        assert_eq!(count("query IssueWithStates(") - before_claims, 1);
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.linear_auto.status[&repo.path]
+                    .error_text()
+                    .is_some_and(|err| err.starts_with("API-1: Linear team API has no ")),
+                "pausing must preserve the error from the finished check"
+            );
+            assert!(!core.linear_auto.due_now.contains_key(&repo.path));
+        });
+    }
+
+    #[gpui_kit::test]
     fn why_an_agent_could_not_be_started_is_not_shown_once_its_worktree_waits_no_longer(
         cx: &mut TestAppContext,
     ) {
@@ -3961,7 +6329,7 @@ mod tests {
                     json!({
                         "repoId": repo.id, "repoPath": repo.path, "worktreePath": path,
                         "issueLabel": id, "issueTitle": "Task", "agentKind": "claude",
-                        "prompt": "Go on with it",
+                        "prompt": "Go on with it", "answersCleaned": true,
                     })
                 };
                 let left = json!({
@@ -4536,7 +6904,7 @@ mod tests {
                 .unwrap();
                 // Test F5: poll_linear_auto must not discard due_now while repo is in flight.
                 core.linear_auto.in_flight_repos.insert(repo.path.clone());
-                core.linear_auto.due_now.insert(repo.path.clone());
+                core.linear_auto.queue_due_now(repo.path.clone(), false);
                 let cfg = LinearRepoConfig {
                     auto_pickup: Some(true),
                     available_status: Some("ready".into()),
@@ -4554,7 +6922,7 @@ mod tests {
                 core.repo_settings.insert(repo.path.clone(), settings);
                 core.poll_linear_auto(cx);
                 assert!(
-                    core.linear_auto.due_now.contains(&repo.path),
+                    core.linear_auto.due_now.contains_key(&repo.path),
                     "due_now must stay queued while poll is in flight"
                 );
                 core.linear_auto.in_flight_repos.remove(&repo.path);
@@ -4846,11 +7214,14 @@ mod tests {
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
                             unprepared: false,
                             prepare_warning: None,
+                            jj_bookmark: None,
                             comments: 0,
                             images_of: None,
                             images_warning: Some("An image\nis missing".into()),
                             made_from: Default::default(),
-                            unstarted: None,
+                            state: super::LaunchState::Unstarted,
+                            answers_cleaned: true,
+                            extra: Default::default(),
                         },
                     );
                 })
@@ -5005,11 +7376,14 @@ mod tests {
                         prompt: "WORK_ON_TEM_1".into(),
                         unprepared: false,
                         prepare_warning: None,
+                        jj_bookmark: None,
                         comments: 0,
                         images_of: None,
                         images_warning: None,
                         made_from: Default::default(),
-                        unstarted: None,
+                        state: super::LaunchState::Unstarted,
+                        answers_cleaned: true,
+                        extra: Default::default(),
                     },
                 );
             })
@@ -6126,7 +8500,9 @@ mod tests {
     ) -> Result<HostTicketWorktree, String> {
         let nothing = |_: &[_]| None::<std::convert::Infallible>;
         hosts.make(place, &[HostOs::Linux], issue, nothing).map_err(|error| match error {
-            NotMade::BeforeStart(error) | NotMade::Failed(error) => error,
+            NotMade::BeforeStart(error) | NotMade::Failed(error) | NotMade::CannotRecord(error) => {
+                error
+            }
             NotMade::InTheWay { what, .. } => match what {},
         })
     }
@@ -6284,14 +8660,21 @@ mod tests {
         assert!(Path::new(&clone).join(".git").exists());
         wait_for_made_clone(&paths, &clone, cx);
 
-        // 2. Where it cannot be taken back, as git there locks it, it is
-        //    prepared and the agent started, without the images. This time only
-        //    its mark cannot be made.
+        // 2. Where it cannot be taken back, as git there locks it, the agent is
+        //    started at once without running the prepare script or copying the
+        //    images, and both it and the user are told. This time only its mark
+        //    cannot be made. Even if Tempest quits before `hosts.json` is
+        //    saved, the started launch stays on record and lists the worktree
+        //    on the next run without starting a second agent.
         let (file, folder) =
             (super::pending_launches_path(&paths), paths.root().join(super::UNSTARTED_DIR));
         std::fs::remove_dir_all(&file).unwrap();
         std::fs::remove_dir(&folder).unwrap();
         std::fs::write(&folder, "").unwrap();
+        let hosts_file = paths.root().join("hosts.json");
+        let hosts_before = std::fs::read(&hosts_file).unwrap();
+        std::fs::remove_file(&hosts_file).unwrap();
+        std::fs::create_dir_all(hosts_file.join("in the way")).unwrap();
         let hook = far("tempest/repos/app/.git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\n").unwrap();
@@ -6299,20 +8682,92 @@ mod tests {
         std::fs::set_permissions(&hook, mode).unwrap();
         assert_eq!(poll(&view, &repo, 1, cx), None);
         assert_eq!(state(&fake, "TEM-1"), "In Progress");
-        let [folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
-        let args = folder.join(".args");
+        let [wt_folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
+        let args = wt_folder.join(".args");
         eventually(cx, "the agent starts there", |_| args.exists());
         let args = std::fs::read_to_string(args).unwrap();
         assert!(args.contains("TEM-1") && args.contains(&missing), "{args}");
-        assert!(!folder.join(".tempest/issue-images").exists());
-        assert!(ran.exists(), "it was prepared");
+        assert!(args.contains("prepare script was not run"), "{args}");
+        assert!(!wt_folder.join(".tempest/issue-images").exists());
+        assert!(!ran.exists(), "not prepared while nothing is on record");
         assert_eq!(agents(), 1);
-        assert!(!file.exists(), "nothing is left to start");
-        let path = format!("ssh://box{}", folder.display());
-        eventually(cx, "it is in the sidebar for good", |_| {
-            paths.root().join("hosts.json").exists() && is_saved(&paths, &path)
+        let path = format!("ssh://box{}", wt_folder.display());
+        let recorded = super::load_pending_launches(&paths).remove(&path).expect("kept on record");
+        assert_eq!(recorded.is_started(&paths), Some(true));
+        //    Simulate restarting after quitting before `hosts.json` was saved,
+        //    with the marks folder still blocked.
+        std::fs::remove_dir_all(&hosts_file).unwrap();
+        std::fs::write(&hosts_file, &hosts_before).unwrap();
+        assert!(!is_saved(&paths, &path));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders = tempest_core::hosts::HostFolders::load(&core.paths);
+                core.list_started_launches(cx);
+            });
         });
+        eventually(cx, "it is in the sidebar for good", |_| {
+            hosts_file.exists() && is_saved(&paths, &path) && !file.exists()
+        });
+        assert_eq!(agents(), 1);
         wait_for_made_clone(&paths, &clone, cx);
+
+        //    The same holds for a ticket without images: its started launch is
+        //    kept on record until `hosts.json` is saved.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(3);
+            })
+        });
+        add_issue(&fake, "TEM-1B", "Fix it without images", &["linux"]);
+        let hosts_before = std::fs::read(&hosts_file).unwrap();
+        std::fs::remove_file(&hosts_file).unwrap();
+        std::fs::create_dir_all(hosts_file.join("in the way")).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-1B"), "In Progress");
+        let made_now = made();
+        let wt_no_images = made_now
+            .iter()
+            .find(|entry| entry.as_path() != wt_folder.as_path())
+            .expect("second worktree")
+            .clone();
+        let path_no_images = format!("ssh://box{}", wt_no_images.display());
+        eventually(cx, "second agent starts there", |_| wt_no_images.join(".args").exists());
+        let recorded = super::load_pending_launches(&paths)
+            .remove(&path_no_images)
+            .expect("ticket without images kept on record");
+        assert_eq!(recorded.is_started(&paths), Some(true));
+        std::fs::remove_dir_all(&hosts_file).unwrap();
+        std::fs::write(&hosts_file, &hosts_before).unwrap();
+        assert!(!is_saved(&paths, &path_no_images));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders = tempest_core::hosts::HostFolders::load(&core.paths);
+                core.list_started_launches(cx);
+            });
+        });
+        eventually(cx, "ticket without images is in the sidebar for good", |_| {
+            hosts_file.exists() && is_saved(&paths, &path_no_images) && !file.exists()
+        });
+        assert_eq!(agents(), 2);
+        //    Clean up the extra worktree and its agent so step 3 starts with
+        //    only TEM-1's.
+        for terminal in host.client.list(&Default::default()).unwrap() {
+            if terminal.labels.get(tempest_hc::labels::WORKTREE) == Some(&path_no_images) {
+                host.client.kill(&terminal.address).unwrap();
+            }
+        }
+        eventually(cx, "extra agent is gone", |_| agents() == 1);
+        tempest_core::placement::release_worktree(&paths, &path_no_images);
+        std::fs::remove_dir_all(&wt_no_images).unwrap();
+        let folder = wt_folder;
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.folders.retain(|f| f.worktree_path() != path_no_images);
+                core.host_folders.save(&core.paths).unwrap();
+            })
+        });
+        let _ =
+            super::IssueLinkStore::update_if_changed(&paths, |links| links.remove(&path_no_images));
 
         // 3. Once the user has deleted the clone but not that worktree, no other
         //    is made for the next ticket: its git would not know the worktree.
@@ -6374,6 +8829,7 @@ mod tests {
         for id in ["TEM-2", "TEM-3"] {
             assert_eq!(state(&fake, id), "In Progress", "{id}");
         }
+        assert!(ran.exists(), "prepared once launches can be saved again");
         view.read_with(cx, |app, cx| {
             let folders = &app.core.read(cx).host_folders;
             let used = folders.repo_for("box", &repo.path, None).unwrap();
@@ -6381,6 +8837,109 @@ mod tests {
             assert_eq!(folders.worktrees_of(used).len(), 3, "the clone and the tickets'");
             let others = folders.repo_at("box", &another).unwrap();
             assert_eq!(others.local_repo.as_deref(), Some("/another"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_unrecorded_host_launch_without_a_prepare_script_warns_nothing_about_preparing(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("up", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.paths.clone()
+            })
+        });
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: "   \n".into(),
+            ..Default::default()
+        };
+        view.update(cx, |app, cx| {
+            let manager = app.core.read(cx).manager.clone().unwrap();
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        });
+        let far = |name: &str| Path::new(&home).join(name);
+        let made = || -> Vec<std::path::PathBuf> {
+            let folder = std::fs::read_dir(far("tempest/worktrees/repos-app"));
+            folder.into_iter().flatten().map(|entry| entry.unwrap().path()).collect()
+        };
+
+        // First trigger a clone on the host, then lock new worktrees in its
+        // post-checkout hook and block recording unstarted marks.
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        block_launches(&paths);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        assert!(error.is_some());
+        assert_eq!(made().len(), 0);
+
+        let (file, marks_dir) =
+            (super::pending_launches_path(&paths), paths.root().join(super::UNSTARTED_DIR));
+        std::fs::remove_dir_all(&file).unwrap();
+        std::fs::remove_dir(&marks_dir).unwrap();
+        std::fs::write(&marks_dir, "").unwrap();
+        let hook = far("tempest/repos/app/.git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&hook, mode).unwrap();
+
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let [folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
+        let args = folder.join(".args");
+        eventually(cx, "the agent starts there", |_| args.exists());
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(args.contains("TEM-1"), "{args}");
+        assert!(!args.contains("prepare script"), "{args}");
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(!told.contains("prepare script"), "{told}");
+        });
+        let running = host.client.list(&Default::default()).unwrap();
+        assert_eq!(running.iter().filter(|t| t.is_live()).count(), 1);
+
+        // With a prepare script set, it is still skipped while nothing is on
+        // record, and both the notice and the agent's prompt say so.
+        let ran = far("ran");
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: format!("touch '{}'", ran.display()),
+            ..Default::default()
+        };
+        view.update(cx, |app, cx| {
+            let manager = app.core.read(cx).manager.clone().unwrap();
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+            app.core.update(cx, |core, _| {
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(3);
+            });
+        });
+        fake.add_file("/files/a/b", PNG);
+        let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
+        add_issue(&fake, "TEM-2", &text, &["linux"]);
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        let second = made()
+            .into_iter()
+            .find(|entry| entry.as_path() != folder.as_path())
+            .expect("second worktree");
+        let args = second.join(".args");
+        eventually(cx, "second agent starts there", |_| args.exists());
+        let args = std::fs::read_to_string(args).unwrap();
+        let missing = format!("Tempest could not save the launch in {}: ", paths.root().display());
+        assert!(args.contains("TEM-2") && args.contains(&missing), "{args}");
+        assert!(args.contains("prepare script was not run"), "{args}");
+        assert!(!ran.exists(), "not prepared while nothing is on record");
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            let image = format!("The agent did not get 1 image of Linear issue TEM-2: {missing}");
+            let prepare =
+                format!("The prepare script was not run for Linear issue TEM-2: {missing}");
+            assert!(told.contains(&image), "{told}");
+            assert!(told.contains(&prepare), "{told}");
         });
     }
 
@@ -6673,6 +9232,7 @@ mod tests {
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
                 "agentKind": "claude", "prompt": "Go on with it", "hostRemote": made_from,
+                "answersCleaned": true,
             })
         };
         git(&scratch.repo, &["remote", "set-url", "origin", "git@example.test:new/name.git"]);
@@ -7014,6 +9574,15 @@ mod tests {
         assert!(launch.unprepared && launch.is_started(&paths) == Some(false));
         let args = Path::new(path.strip_prefix("ssh://box").unwrap()).join(".args");
         assert!(!args.exists());
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.trees.contains_key(*path), "no tab while launch is on record");
+            assert!(
+                core.first_prompts.keys().all(|(wt, _)| wt != *path),
+                "no orphaned first prompt while launch is on record"
+            );
+            assert!(core.has_unstarted_pending_launch(path));
+        });
 
         // Once the host is back it is prepared, and the agent started.
         let ready = Path::new(&home).join("ready");
@@ -7028,6 +9597,274 @@ mod tests {
         assert!(ready.exists(), "prepared before that");
         eventually(cx, "nothing is left to start", |_| {
             !super::pending_launches_path(&paths).exists()
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(*path).expect("resumed agent tab");
+            let tabs: Vec<_> =
+                tree.all_panes().into_iter().flat_map(|pane| pane.tabs.iter()).collect();
+            assert_eq!(tabs.len(), 1, "only the resumed agent tab: {tabs:?}");
+            assert_eq!(tabs[0].kind, tempest_core::types::PaneTabKind::Claude);
+            assert!(tabs[0].reattach, "resumed tab reattaches to the launched terminal");
+            assert!(
+                core.first_prompts.keys().all(|(wt, _)| wt != *path),
+                "resumed launch leaves no stale first prompt"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_worktree_with_an_unstarted_launch_opens_a_shell_not_an_unprompted_agent(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        // 1. Local pending launch: opening the worktree before recovery opens a
+        //    shell even when the default pane is an agent, and an unreadable
+        //    pending-launches file does not erase what is already known.
+        let local_wt = scratch.worktree.clone();
+        let other_wt = format!("{local_wt}-other");
+        let mut local_launch = super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree_path: local_wt.clone(),
+            issue_label: "TEM-9".into(),
+            issue_title: "Local pending".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "WORK_ON_TEM_9".into(),
+            unprepared: false,
+            prepare_warning: None,
+            jj_bookmark: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
+        };
+        local_launch.record_new(&paths).unwrap();
+        let on_record = super::LaunchesOnRecord::read(&paths);
+        assert!(on_record.worktrees().is_empty(), "worktrees() stays host-only");
+        assert!(on_record.has_unstarted(&local_wt));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                core.trees.remove(&local_wt);
+                core.show_launches_on_record(on_record, cx);
+                assert!(core.has_unstarted_pending_launch(&local_wt));
+                // Corrupting the file on disk must not wipe what is already known.
+                std::fs::write(super::pending_launches_path(&paths), "{bad json").unwrap();
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                assert!(core.has_unstarted_pending_launch(&local_wt));
+
+                core.ensure_worktree_tree(&local_wt, cx);
+                let tabs: Vec<_> = core.trees[&local_wt]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                    .collect();
+                assert_eq!(tabs, [tempest_core::types::PaneTabKind::Shell]);
+
+                // A worktree without a pending launch still opens the configured agent.
+                core.ensure_worktree_tree(&other_wt, cx);
+                let other_tabs: Vec<_> = core.trees[&other_wt]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                    .collect();
+                assert_eq!(other_tabs, [tempest_core::types::PaneTabKind::Claude]);
+            });
+        });
+        std::fs::remove_file(super::pending_launches_path(&paths)).unwrap();
+
+        // 2. Host pending launch (with herdr-core): opening the worktree while
+        //    its host is down opens a shell, so when the host returns pickup
+        //    still prepares and starts the ticket's agent once with its prompt.
+        let Some((host, home)) = linux_host("tp", &scratch, &view, cx) else {
+            return;
+        };
+        let manager = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.config.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                core.manager.clone().unwrap()
+            })
+        });
+        let set_script = |prepare_script: String| {
+            let settings =
+                tempest_core::config::RepoSettings { prepare_script, ..Default::default() };
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        };
+
+        set_script(cut_the_line(host.far_state_dir()));
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        poll(&view, &repo, 1, cx);
+        let launches = super::load_pending_launches(&paths);
+        let [(path, _)] = &launches.iter().collect::<Vec<_>>()[..] else {
+            panic!("one launch: {launches:?}");
+        };
+        let args = Path::new(path.strip_prefix("ssh://box").unwrap()).join(".args");
+        assert!(!args.exists());
+
+        // User opens the worktree while its launch is still on record.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                assert!(!core.trees.contains_key(*path));
+                assert!(core.has_unstarted_pending_launch(path));
+                core.ensure_worktree_tree(path, cx);
+                let tabs: Vec<_> = core.trees[*path]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                    .collect();
+                assert_eq!(tabs, [tempest_core::types::PaneTabKind::Shell]);
+            });
+        });
+
+        // Host comes back and pickup resumes the ticket's agent with its prompt.
+        let ready = Path::new(&home).join("ready");
+        set_script(format!("[ -e .args ] || touch '{}'", ready.display()));
+        host.reachable(true);
+        eventually(cx, "the host is back", |_| {
+            let machines = host.client.machines().unwrap();
+            machines.iter().any(|machine| machine.name == "box" && machine.is_connected())
+        });
+        poll(&view, &repo, 1, cx);
+        eventually(cx, "the agent starts with the ticket prompt", |_| args.exists());
+        assert!(ready.exists(), "prepared before starting the agent");
+        let given = std::fs::read_to_string(&args).unwrap();
+        assert!(given.contains("TEM-1"), "prompt carries the ticket: {given}");
+        eventually(cx, "nothing is left to start", |_| {
+            !super::pending_launches_path(&paths).exists()
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tabs: Vec<_> = core.trees[*path]
+                .all_panes()
+                .into_iter()
+                .flat_map(|pane| pane.tabs.iter())
+                .collect();
+            let kinds: Vec<_> = tabs.iter().map(|tab| tab.kind).collect();
+            assert_eq!(
+                kinds,
+                [tempest_core::types::PaneTabKind::Shell, tempest_core::types::PaneTabKind::Claude,]
+            );
+            assert!(tabs[1].reattach);
+            assert!(!core.has_unstarted_pending_launch(path));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_during_recovery_keeps_the_shell_fallback_until_the_resumed_tab_is_added(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let wt = scratch.worktree.clone();
+        let gone_wt = format!("{wt}-gone");
+        let make_pending = |path: &str, label: &str| super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            worktree_path: path.into(),
+            issue_label: label.into(),
+            issue_title: "Local pending".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "WORK_ON_TEM_9".into(),
+            unprepared: false,
+            prepare_warning: None,
+            jj_bookmark: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
+        };
+        make_pending(&wt, "TEM-9").record_new(&paths).unwrap();
+        make_pending(&gone_wt, "TEM-10").record_new(&paths).unwrap();
+
+        // Signal once recovery has dropped the records on disk and the poll has
+        // moved on to querying the tracker, before the poll finishes and
+        // reconciles the recovered tab onto the main thread.
+        let (reached, is_reached) = futures::channel::oneshot::channel::<()>();
+        fake.before_answering("query Issues(", move || {
+            let _ = reached.send(());
+        });
+
+        let checked_during_recovery = Arc::new(AtomicBool::new(false));
+        let checked_flag = checked_during_recovery.clone();
+        let paths_in_flight = paths.clone();
+        let wt_in_flight = wt.clone();
+        let gone_in_flight = gone_wt.clone();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                core.trees.remove(&wt);
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                    Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        max_concurrent: Some(2),
+                        ..Default::default()
+                    });
+                core.linear_auto.recovered_on_startup.remove(&repo.path);
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+
+                // As soon as recovery has dropped the records on disk, simulate
+                // a concurrent refresh completing and the user opening both the
+                // recovered worktree (still guarded until reconciled) and an
+                // abandoned worktree (no longer guarded once dropped).
+                cx.spawn(async move |this, cx| {
+                    if is_reached.await.is_ok() {
+                        assert!(super::load_pending_launches(&paths_in_flight).is_empty());
+                        let refreshed = super::LaunchesOnRecord::read(&paths_in_flight);
+                        let _ = this.update(cx, |core, cx| {
+                            core.show_launches_on_record(refreshed, cx);
+                            assert!(core.has_unstarted_pending_launch(&wt_in_flight));
+                            assert!(
+                                !core.has_unstarted_pending_launch(&gone_in_flight),
+                                "abandoned launch does not keep the shell fallback"
+                            );
+                            core.ensure_worktree_tree(&wt_in_flight, cx);
+                            let tabs: Vec<_> = core.trees[&wt_in_flight]
+                                .all_panes()
+                                .into_iter()
+                                .flat_map(|pane| pane.tabs.iter().map(|tab| tab.kind))
+                                .collect();
+                            assert_eq!(tabs, [tempest_core::types::PaneTabKind::Shell]);
+                        });
+                        checked_flag.store(true, Ordering::SeqCst);
+                    }
+                })
+                .detach();
+            });
+        });
+
+        wait_for_poll(&view, &repo, cx);
+        assert!(checked_during_recovery.load(Ordering::SeqCst));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.linear_auto.in_flight_recovered_worktrees.is_empty());
+            assert!(!core.has_unstarted_pending_launch(&wt));
+            let tabs: Vec<_> =
+                core.trees[&wt].all_panes().into_iter().flat_map(|pane| pane.tabs.iter()).collect();
+            let kinds: Vec<_> = tabs.iter().map(|tab| tab.kind).collect();
+            assert_eq!(
+                kinds,
+                [tempest_core::types::PaneTabKind::Shell, tempest_core::types::PaneTabKind::Claude,]
+            );
+            assert!(
+                core.first_prompts
+                    .get(&(wt.clone(), tabs[1].terminal_id.clone().unwrap()))
+                    .is_some_and(|p| p.contains("WORK_ON_TEM_9"))
+            );
         });
     }
 
@@ -7203,7 +10040,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -7646,7 +10483,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -7820,7 +10657,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": spaced_path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made.made_from.remote,
             });
             std::fs::write(&file, json!({ &spaced_path: launch }).to_string()).unwrap();
@@ -9457,6 +12294,806 @@ mod tests {
         assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing was cloned on host");
     }
 
+    #[test]
+    fn a_pending_claim_round_trips_and_leaves_unreadable_files_alone() {
+        use crate::app_view::ticket_hosts::{PendingHostClone, PendingWorktree};
+        use tempest_core::host_worktrees::RemoteId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path().join("config"));
+        let secret_url = "https://user:s3cret-token@example.test/team/app.git";
+        let fp = tempest_core::host_worktrees::remote_fingerprint(secret_url);
+        let origin = RemoteId::of_clone(&tempest_core::host_worktrees::without_sign_in(secret_url));
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-1".into(),
+            tracker: IssueTracker::Ptrack,
+            repo_id: "r1".into(),
+            repo_path: "/repo".into(),
+            issue_id: "id-1".into(),
+            issue_label: "TEM-142".into(),
+            issue_url: "https://ptrack.test/issue/TEM-142".into(),
+            confirmed: true,
+            moved: true,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: Some("todo".into()),
+            claim_attachment_id: Some("att-1".into()),
+            ticket_settled: false,
+            clones: vec![PendingHostClone {
+                machine: "box".into(),
+                machine_target: "box.test".into(),
+                machine_id: "m1".into(),
+                path: "/home/me/tempest/repos/app".into(),
+                remote_fingerprint: fp.clone(),
+                origin: origin.clone(),
+                managed: true,
+            }],
+            worktree: Some(PendingWorktree {
+                path: "ssh://box/home/me/tempest/worktrees/app/tem-142".into(),
+                branch: "me/tem-142".into(),
+                host_repo: Some("/home/me/tempest/repos/app".into()),
+                machine_target: Some("box.test".into()),
+                machine_id: Some("m1".into()),
+                made_from: MadeFrom {
+                    remote: Some(fp),
+                    commit: None,
+                    new_clone: Some("/home/me/tempest/repos/app".into()),
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        let raw = std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap();
+        assert!(!raw.contains("s3cret-token"), "secrets must never be written to disk: {raw}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                std::fs::metadata(super::pending_claims_path(&paths)).unwrap().permissions().mode()
+                    & 0o777;
+            assert_eq!(mode, 0o600, "pending claims file must be 0600, got {mode:o}");
+        }
+        assert_eq!(super::load_pending_claims(&paths).get("claim-1"), Some(&claim));
+
+        // Corrupt JSON is not silently wiped or overwritten on an update.
+        std::fs::write(super::pending_claims_path(&paths), "{corrupt").unwrap();
+        assert!(super::record_pending_claim(&paths, &claim).is_err());
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            "{corrupt"
+        );
+
+        // Malformed individual claim entry (missing required `repoId`) or
+        // nested malformed `worktree` (missing `branch`) is NOT silently
+        // dropped or coerced to null on a subsequent write.
+        let mut malformed_entry = claim.to_json();
+        malformed_entry.as_object_mut().unwrap().remove("repoId");
+        let file_with_malformed = serde_json::json!({ "claim-bad": malformed_entry }).to_string();
+        std::fs::write(super::pending_claims_path(&paths), &file_with_malformed).unwrap();
+        assert!(super::record_pending_claim(&paths, &claim).is_err());
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            file_with_malformed
+        );
+
+        let mut malformed_wt = claim.to_json();
+        malformed_wt["worktree"].as_object_mut().unwrap().remove("branch");
+        let file_with_malformed_wt = serde_json::json!({ "claim-1": malformed_wt }).to_string();
+        std::fs::write(super::pending_claims_path(&paths), &file_with_malformed_wt).unwrap();
+        assert!(super::record_pending_claim(&paths, &claim).is_err());
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            file_with_malformed_wt
+        );
+
+        // Malformed entry keys must not be echoed in the error message (they could
+        // hold arbitrary untrusted text or credentials).
+        let secret_key_file =
+            r#"{"https://alice:sample-password@git.example/repo":null}"#.to_owned();
+        std::fs::write(super::pending_claims_path(&paths), &secret_key_file).unwrap();
+        let err = super::record_pending_claim(&paths, &claim).unwrap_err();
+        assert!(!err.to_string().contains("sample-password"), "{err}");
+        assert!(!err.to_string().contains("git.example"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
+            secret_key_file
+        );
+
+        // Removing the file lets new records succeed again, and dropping removes the file.
+        std::fs::remove_file(super::pending_claims_path(&paths)).unwrap();
+        super::record_pending_claim(&paths, &claim).unwrap();
+        super::drop_pending_claim(&paths, "claim-1");
+        assert!(!super::pending_claims_path(&paths).exists());
+    }
+
+    /// Quitting while a local prepare script runs records the launch first,
+    /// re-runs the prepare script on the next run, and refuses to run it if
+    /// the worktree folder was replaced.
+    #[gpui_kit::test]
+    fn a_local_prepare_script_that_was_cut_off_is_run_again_before_the_agent_starts(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            (core.manager.clone().unwrap(), core.paths.clone())
+        });
+        let launches_file = super::pending_launches_path(&paths);
+        let claims_file = super::pending_claims_path(&paths);
+        let runs = scratch._dir.path().join("local-runs");
+        let noted_launch = scratch._dir.path().join("noted-launch.json");
+        let noted_claim_exists = scratch._dir.path().join("claim-existed");
+        let set_script = |extra: &str| {
+            let prepare_script = format!(
+                "echo run >> '{runs}'\ncp '{launches}' '{noted}'\n\
+                 [ ! -e '{claims}' ] || touch '{claim_flag}'\n{extra}",
+                runs = runs.display(),
+                launches = launches_file.display(),
+                noted = noted_launch.display(),
+                claims = claims_file.display(),
+                claim_flag = noted_claim_exists.display(),
+            );
+            let settings =
+                tempest_core::config::RepoSettings { prepare_script, ..Default::default() };
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        };
+        let told = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned()
+            })
+        };
+
+        // 1. Local launch is already on record as `unprepared: true` (and the
+        //    pending claim is already dropped) while the prepare script runs.
+        set_script("");
+        add_issue(&fake, "TEM-1", "Fix locally", &[]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+        assert!(!noted_claim_exists.exists(), "pending claim dropped once launch is on record");
+        assert!(!launches_file.exists());
+        assert!(!claims_file.exists());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&noted_launch).unwrap()).unwrap();
+        let [(wt_path, launch)] = &saved.as_object().unwrap().iter().collect::<Vec<_>>()[..] else {
+            panic!("one local launch: {saved}");
+        };
+        assert_eq!(launch["unprepared"], true);
+
+        // 2. Simulate quitting mid-local-prepare-script: next poll re-runs the
+        //    prepare script and tells the user before starting the agent.
+        std::fs::write(&launches_file, saved.to_string()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.first_prompts.clear();
+                core.notice.clear();
+                core.linear_auto.recovered_on_startup.clear();
+            });
+        });
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\nrun\n");
+        let notice = told(cx);
+        assert!(notice.starts_with("Resumed agent for Linear issue TEM-1 "), "{notice}");
+        assert!(
+            notice.contains(
+                "Tempest had not seen the prepare script finish, so it ran it before starting the agent."
+            ),
+            "{notice}"
+        );
+        assert!(!launches_file.exists());
+
+        // 3. If the worktree folder was replaced with a plain directory, the
+        //    prepare script is NOT run and the launch is given up.
+        let wt_dir = Path::new(wt_path);
+        std::fs::remove_dir_all(wt_dir).unwrap();
+        std::fs::create_dir_all(wt_dir).unwrap();
+        std::fs::write(&launches_file, saved.to_string()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.linear_auto.recovered_on_startup.clear();
+            });
+        });
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("given up when replaced");
+        assert!(error.contains("Its agent was not started"), "{error}");
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\nrun\n");
+        assert!(!launches_file.exists());
+    }
+
+    /// Quitting while a host is cloning a ticket's repository or making its
+    /// worktree returns the ticket, adopts any finished clone into the sidebar,
+    /// and removes any unrecorded worktree (including once an offline host
+    /// reconnects).
+    #[gpui_kit::test]
+    fn quitting_during_host_clone_or_worktree_returns_ticket_and_adopts_clone(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::ticket_hosts::{PendingHostClone, PendingWorktree};
+        use tempest_core::host_worktrees::{self, RemoteId};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tc", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths, box_machine) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                let box_m =
+                    core.machines.iter().find(|m| m.name == "box").cloned().expect("box machine");
+                (core.manager.clone().unwrap(), core.paths.clone(), box_m)
+            })
+        });
+        let origin_url = manager.lock().origin_url(&repo.path).expect("origin url");
+        let fp = host_worktrees::remote_fingerprint(&origin_url);
+        let remote_id = RemoteId::of_clone(&host_worktrees::without_sign_in(&origin_url));
+        let clone_path = format!("{home}/tempest/repos/app");
+
+        let linear_client =
+            view.read_with(cx, |app, cx| app.core.read(cx).trackers.linear.client().clone());
+        let claim_ticket = |id: &str, claim_id: &str| match linear_client
+            .claim_issue_for_worktree(
+                id,
+                "Todo",
+                Some("In Progress"),
+                "old-mac",
+                claim_id,
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+        {
+            tempest_linear::ClaimOutcome::Claimed {
+                issue,
+                moved,
+                previous_state_id,
+                claim_attachment_id,
+                ..
+            } => (issue, moved, previous_state_id, claim_attachment_id),
+            other => panic!("expected claimed, got {other:?}"),
+        };
+
+        // 1. Quit while `git clone` was in progress and left no clone behind:
+        //    with pickup disabled, `poll_linear_auto` returns the ticket to Todo.
+        add_issue(&fake, "TEM-1", "Clone interrupted", &["linux"]);
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-1");
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-1".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: vec![PendingHostClone {
+                machine: "box".into(),
+                machine_target: box_machine.target.clone(),
+                machine_id: box_machine.id.clone(),
+                path: clone_path.clone(),
+                remote_fingerprint: fp.clone(),
+                origin: remote_id.clone(),
+                managed: true,
+            }],
+            worktree: None,
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.auto_pickup_disabled = Some(true);
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "interrupted claim returned even with pickup off", |_| {
+            !super::pending_claims_path(&paths).exists() && state(&fake, "TEM-1") == "Todo"
+        });
+        assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+
+        // 2. Quit AFTER `git clone` finished AND `git worktree add` created an
+        //    unrecorded worktree on the host (before `PendingLinearLaunch::record_new`):
+        //    next run removes the unrecorded worktree + branch + stale link,
+        //    adopts the finished clone into `hosts.json` (`managed == true`)
+        //    without listing the deleted worktree, and returns the ticket to Todo!
+        std::fs::create_dir_all(Path::new(&home).join("tempest/repos")).unwrap();
+        git(Path::new(&home), &["clone", "-q", &repo.path, &clone_path]);
+        git(Path::new(&clone_path), &["remote", "set-url", "origin", &origin_url]);
+        let wt_folder = format!("{home}/tempest/worktrees/app/tem-1");
+        std::fs::create_dir_all(Path::new(&home).join("tempest/worktrees/app")).unwrap();
+        git(Path::new(&clone_path), &["worktree", "add", "-q", "-b", "me/tem-1", &wt_folder]);
+        let wt_ssh = format!("ssh://box{wt_folder}");
+        IssueLinkStore::update(&paths, |links| {
+            links.set(&wt_ssh, ticket("TEM-1", "me/tem-1").to_linked());
+        })
+        .unwrap();
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-2");
+        let claim2 = super::PendingLinearClaim {
+            claim_id: "claim-2".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: vec![PendingHostClone {
+                machine: "box".into(),
+                machine_target: box_machine.target.clone(),
+                machine_id: box_machine.id.clone(),
+                path: clone_path.clone(),
+                remote_fingerprint: fp.clone(),
+                origin: remote_id.clone(),
+                managed: true,
+            }],
+            worktree: Some(PendingWorktree {
+                path: wt_ssh.clone(),
+                branch: "me/tem-1".into(),
+                host_repo: Some(clone_path.clone()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom {
+                    remote: Some(fp.clone()),
+                    commit: None,
+                    new_clone: Some(clone_path.clone()),
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim2).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.repos.clear();
+                core.host_folders.folders.clear();
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "claim settled, worktree removed, clone adopted and saved", |cx| {
+            !super::pending_claims_path(&paths).exists()
+                && state(&fake, "TEM-1") == "Todo"
+                && !Path::new(&wt_folder).exists()
+                && view.read_with(cx, |app, cx| {
+                    app.core
+                        .read(cx)
+                        .host_folders
+                        .repo_at("box", &clone_path)
+                        .is_some_and(|r| r.managed && r.local_repo.as_deref() == Some(&repo.path))
+                })
+        });
+        assert!(IssueLinkStore::load(&paths).get(&wt_ssh).is_none(), "stale link removed");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.host_folders.find(&wt_ssh).is_none(),
+                "deleted unrecorded worktree must not be listed"
+            );
+            assert!(
+                core.host_folders.find(&format!("ssh://box{clone_path}")).is_some(),
+                "adopted clone's main checkout is listed in the sidebar"
+            );
+        });
+
+        // 3. If the host is OFFLINE at restart: the ticket is STILL returned to
+        //    Todo right away, while host worktree cleanup stays pending until
+        //    the host reconnects.
+        let wt2_folder = format!("{home}/tempest/worktrees/app/tem-1-b");
+        git(Path::new(&clone_path), &["worktree", "add", "-q", "-b", "me/tem-1-b", &wt2_folder]);
+        let wt2_ssh = format!("ssh://box{wt2_folder}");
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-3");
+        let claim3 = super::PendingLinearClaim {
+            claim_id: "claim-3".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: wt2_ssh,
+                branch: "me/tem-1-b".into(),
+                host_repo: Some(clone_path.clone()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom { remote: Some(fp), commit: None, new_clone: None },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim3).unwrap();
+        host.reachable(false);
+        host.cut();
+        eventually(cx, "host disconnects", |_| {
+            !host.client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected())
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "ticket returned even while host is offline", |_| {
+            state(&fake, "TEM-1") == "Todo"
+                && super::load_pending_claims(&paths)
+                    .get("claim-3")
+                    .is_some_and(|c| c.ticket_settled && c.worktree.is_some())
+        });
+        assert!(Path::new(&wt2_folder).exists(), "host was offline");
+
+        // Once the host reconnects, the orphaned worktree is removed and the claim clears.
+        host.reachable(true);
+        eventually(cx, "host reconnects", |_| {
+            host.client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected())
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "orphaned worktree cleaned up after reconnect", |_| {
+            !super::pending_claims_path(&paths).exists() && !Path::new(&wt2_folder).exists()
+        });
+
+        // 3b. A replacement worktree at the recorded host path on a DIFFERENT
+        //     branch (with uncommitted edits) must NEVER be forcibly removed.
+        let wt_rep_folder = format!("{home}/tempest/worktrees/app/tem-1-rep");
+        git(Path::new(&clone_path), &["worktree", "add", "-q", "-b", "hotfix", &wt_rep_folder]);
+        std::fs::write(Path::new(&wt_rep_folder).join("edits.txt"), "keep me\n").unwrap();
+        let wt_rep_ssh = format!("ssh://box{wt_rep_folder}");
+        let claim_rep = super::PendingLinearClaim {
+            claim_id: "claim-rep".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: "id-rep".into(),
+            issue_label: "TEM-99".into(),
+            issue_url: "https://linear.app/acme/issue/TEM-99".into(),
+            confirmed: true,
+            moved: false,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: None,
+            claim_attachment_id: None,
+            ticket_settled: true,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: wt_rep_ssh,
+                branch: "me/tem-99".into(),
+                host_repo: Some(clone_path.clone()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom {
+                    remote: Some(host_worktrees::remote_fingerprint(&origin_url)),
+                    commit: None,
+                    new_clone: None,
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim_rep).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "claim cleared without removing replacement worktree", |_| {
+            !super::pending_claims_path(&paths).exists()
+        });
+        assert!(
+            Path::new(&wt_rep_folder).join("edits.txt").exists(),
+            "replacement host worktree on another branch must be preserved"
+        );
+
+        // 4. With pickup ENABLED, an interrupted claim is returned AND picked
+        //    back up in the very same poll.
+        let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-4");
+        let claim4 = super::PendingLinearClaim {
+            claim_id: "claim-4".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: prev,
+            claim_attachment_id: att,
+            ticket_settled: false,
+            clones: Vec::new(),
+            worktree: None,
+        };
+        super::record_pending_claim(&paths, &claim4).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.auto_pickup_disabled = None;
+            });
+        });
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        assert!(!super::pending_claims_path(&paths).exists());
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.issue_links
+                    .iter()
+                    .any(|(p, link)| super::is_on_host(p)
+                        && link.identifier.as_deref() == Some("TEM-1")),
+                "re-picked up on the host in the same poll"
+            );
+        });
+    }
+
+    /// Blocking `linear-pending-claims.json` prevents claiming any ticket in
+    /// the tracker, and an interrupted local worktree creation is cleaned up
+    /// without running the archive script (unless a `PendingLinearLaunch` or
+    /// another live worktree already owns the ticket).
+    #[gpui_kit::test]
+    fn a_claim_that_cannot_be_saved_is_not_made_and_local_interrupted_claims_clean_up(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::ticket_hosts::PendingWorktree;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            (core.manager.clone().unwrap(), core.paths.clone())
+        });
+        add_issue(&fake, "TEM-1", "Blocked claim", &[]);
+        add_issue(&fake, "TEM-2", "Second ticket", &[]);
+
+        // 1. Block `linear-pending-claims.json`: neither ticket is claimed at all.
+        let claims_file = super::pending_claims_path(&paths);
+        std::fs::create_dir_all(claims_file.join("in the way")).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("error reported");
+        assert!(error.contains("Tempest could not save the claim"), "{error}");
+        assert!(!error.contains("TEM-2"), "stops after first failure: {error}");
+        for id in ["TEM-1", "TEM-2"] {
+            assert_eq!((state(&fake, id).as_str(), fake.attachment_claim_id(id)), ("Todo", None));
+        }
+        std::fs::remove_dir_all(&claims_file).unwrap();
+
+        // 2. Interrupted local worktree creation (even with a failing archive
+        //    script!): removes the unprepared local worktree, removes its link,
+        //    and returns the ticket to Todo.
+        let settings = tempest_core::config::RepoSettings {
+            archive_script: "exit 1".to_owned(),
+            ..Default::default()
+        };
+        manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        let detail = ticket("TEM-1", "me/tem-1");
+        let made = manager
+            .lock()
+            .create_worktree_from_issue_with_options(
+                &repo.id,
+                Some("tem-1-interrupted"),
+                Some("me/tem-1-interrupted"),
+                &detail,
+                tempest_core::worktree::CreateWorktreeOptions {
+                    prepare: tempest_core::worktree::PreparePolicy::Defer,
+                },
+            )
+            .unwrap();
+        let wt_path = made.worktree.path.clone();
+        assert!(Path::new(&wt_path).exists());
+        let client =
+            view.read_with(cx, |app, cx| app.core.read(cx).trackers.linear.client().clone());
+        let tempest_linear::ClaimOutcome::Claimed {
+            issue,
+            moved,
+            previous_state_id,
+            claim_attachment_id,
+            ..
+        } = client
+            .claim_issue_for_worktree(
+                "TEM-1",
+                "Todo",
+                Some("In Progress"),
+                "old-mac",
+                "claim-local-1",
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+        else {
+            panic!("expected claimed");
+        };
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-local-1".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: issue.summary.id,
+            issue_label: issue.summary.identifier,
+            issue_url: issue.summary.url,
+            confirmed: true,
+            moved,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id,
+            claim_attachment_id,
+            ticket_settled: false,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: wt_path.clone(),
+                branch: "me/tem-1-interrupted".into(),
+                host_repo: None,
+                machine_target: None,
+                machine_id: None,
+                made_from: MadeFrom::default(),
+            }),
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.auto_pickup_disabled = Some(true);
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "interrupted local worktree cleaned and ticket returned", |_| {
+            !claims_file.exists()
+                && !Path::new(&wt_path).exists()
+                && state(&fake, "TEM-1") == "Todo"
+        });
+        assert!(IssueLinkStore::load(&paths).get(&wt_path).is_none());
+
+        // 3. If a `PendingLinearLaunch` ALREADY took over the worktree, the
+        //    stale pending claim is dropped without touching the worktree or ticket!
+        let made2 = manager
+            .lock()
+            .create_worktree_from_issue(
+                &repo.id,
+                Some("tem-2-owned"),
+                Some("me/tem-2-owned"),
+                &ticket("TEM-2", "me/tem-2"),
+            )
+            .unwrap();
+        let wt2_path = made2.worktree.path.clone();
+        let tempest_linear::ClaimOutcome::Claimed {
+            issue,
+            moved,
+            previous_state_id,
+            claim_attachment_id,
+            ..
+        } = client
+            .claim_issue_for_worktree(
+                "TEM-2",
+                "Todo",
+                Some("In Progress"),
+                "old-mac",
+                "claim-local-2",
+                std::time::Duration::ZERO,
+            )
+            .unwrap()
+        else {
+            panic!("expected claimed");
+        };
+        super::update_pending_launches(&paths, |map| {
+            map.insert(
+                wt2_path.clone(),
+                super::PendingLinearLaunch {
+                    tracker: IssueTracker::Linear,
+                    repo_id: repo.id.clone(),
+                    repo_path: repo.path.clone(),
+                    worktree_path: wt2_path.clone(),
+                    issue_label: "TEM-2".into(),
+                    issue_title: "Second ticket".into(),
+                    agent_kind: AgentKind::Claude,
+                    prompt: "Go".into(),
+                    unprepared: false,
+                    prepare_warning: None,
+                    jj_bookmark: None,
+                    comments: 0,
+                    images_of: None,
+                    images_warning: None,
+                    made_from: MadeFrom::default(),
+                    state: super::LaunchState::Unstarted,
+                    answers_cleaned: true,
+                    extra: Default::default(),
+                },
+            );
+        })
+        .unwrap();
+        super::record_pending_claim(
+            &paths,
+            &super::PendingLinearClaim {
+                claim_id: "claim-local-2".into(),
+                tracker: IssueTracker::Linear,
+                repo_id: repo.id.clone(),
+                repo_path: repo.path.clone(),
+                issue_id: issue.summary.id,
+                issue_label: issue.summary.identifier,
+                issue_url: issue.summary.url,
+                confirmed: true,
+                moved,
+                available_status: "Todo".into(),
+                in_progress_status: "In Progress".into(),
+                previous_state_id,
+                claim_attachment_id,
+                ticket_settled: false,
+                clones: Vec::new(),
+                worktree: Some(PendingWorktree {
+                    path: wt2_path.clone(),
+                    branch: "me/tem-2-owned".into(),
+                    host_repo: None,
+                    machine_target: None,
+                    machine_id: None,
+                    made_from: MadeFrom::default(),
+                }),
+            },
+        )
+        .unwrap();
+        // If `linear-pending-launches.json` is temporarily unreadable, recovery
+        // fails closed and leaves both the worktree and ticket alone.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let launches_file = super::pending_launches_path(&paths);
+            std::fs::set_permissions(&launches_file, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.linear_auto.settled_claims = None;
+                    core.poll_linear_auto(cx);
+                });
+            });
+            eventually(cx, "recovery finishes fail-closed sweep", |cx| {
+                view.read_with(cx, |app, cx| !app.core.read(cx).linear_auto.settling_claims)
+            });
+            std::fs::set_permissions(&launches_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(claims_file.exists(), "claim stays pending when launch file is unreadable");
+            assert!(Path::new(&wt2_path).exists(), "worktree preserved on unreadable launch file");
+            assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        }
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "stale claim dropped while launch keeps ownership", |_| {
+            !claims_file.exists()
+        });
+        assert!(Path::new(&wt2_path).exists(), "worktree owned by PendingLinearLaunch stays");
+        assert_eq!(state(&fake, "TEM-2"), "In Progress", "ticket stays In Progress");
+
+        // 4. A replacement worktree at the same path on a DIFFERENT branch (with
+        //    uncommitted edits) must NEVER be forcibly removed by recovery.
+        let replacement = manager
+            .lock()
+            .create_worktree(&repo.id, "tem-1-replaced", Some("hotfix"), false)
+            .unwrap();
+        let rep_path = replacement.worktree.path.clone();
+        std::fs::write(Path::new(&rep_path).join("work.txt"), "unsaved\n").unwrap();
+        let removed = manager
+            .lock()
+            .discard_unprepared_worktree(&repo.id, &rep_path, "me/tem-1-interrupted")
+            .unwrap();
+        assert!(!removed, "must not remove a worktree on a different branch");
+        assert!(Path::new(&rep_path).join("work.txt").exists(), "user edits preserved");
+    }
+
     #[gpui_kit::test]
     fn two_worktrees_with_the_same_ticket_id_count_as_two_places(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
@@ -9659,5 +13296,705 @@ mod tests {
             assert_eq!(core.taken_ticket_places(&repo), 5);
             assert_eq!(core.linear_auto.status[&repo.path].active_count, 5);
         });
+    }
+
+    /// Keeps a sign-in it cannot read, as a Keychain that is locked does.
+    struct UnreadableStore(IssueTracker);
+
+    impl tempest_linear::credentials::CredentialStore for UnreadableStore {
+        fn load(&self) -> tempest_linear::Result<Option<Saved>> {
+            Err(tempest_linear::Error::Store(self.0, "it is locked".into()))
+        }
+
+        fn save(&self, _: &Saved) -> tempest_linear::Result<()> {
+            unreachable!("nothing is saved")
+        }
+
+        fn clear(&self) -> tempest_linear::Result<()> {
+            unreachable!("nothing is cleared")
+        }
+
+        fn lock(&self) -> tempest_linear::Result<Box<dyn Send>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    #[test]
+    fn saved_launch_text_has_the_trackers_key_taken_out() {
+        const LINEAR_KEY: &str = "lin_api_SecretKey12345";
+        const PTRACK_KEY: &str = "ptrack_SecretKey98765";
+        let linear_fake = FakeLinear::start();
+        linear_fake.accept_api_key(LINEAR_KEY);
+        let ptrack_fake = FakeLinear::start_ptrack();
+        ptrack_fake.accept_api_key(PTRACK_KEY);
+
+        let providers =
+            |linear_store: Arc<dyn tempest_linear::credentials::CredentialStore>,
+             ptrack_store: Arc<dyn tempest_linear::credentials::CredentialStore>| {
+                tempest_core::config::PerTracker {
+                    linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                        linear_store,
+                        linear_fake.endpoints.clone(),
+                    ))),
+                    ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(ptrack_store))),
+                }
+            };
+        let connected = providers(
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::ApiKey { key: LINEAR_KEY.into() },
+                account: None,
+            })),
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::Ptrack {
+                    address: ptrack_fake.address(),
+                    key: PTRACK_KEY.into(),
+                    can_write: true,
+                },
+                account: None,
+            })),
+        );
+        let signed_out =
+            providers(Arc::new(MemoryStore::default()), Arc::new(MemoryStore::default()));
+        let locked = providers(
+            Arc::new(UnreadableStore(IssueTracker::Linear)),
+            Arc::new(UnreadableStore(IssueTracker::Ptrack)),
+        );
+
+        let make = |tracker, label: &str, title: &str| super::PendingLinearLaunch {
+            tracker,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: "ssh://box/home/me/wt".into(),
+            issue_label: label.into(),
+            issue_title: title.into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
+            jj_bookmark: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: MadeFrom::default(),
+            state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
+            extra: Default::default(),
+        };
+
+        // Exact case, lowercase, ANSI-split and multiline keys are removed
+        // before uppercasing in `failed`.
+        for label in [
+            format!("tem-9 {LINEAR_KEY}"),
+            format!("tem-9 {}", LINEAR_KEY.to_lowercase()),
+            "tem-9 lin_api_\x1b[31mSecretKey12345".into(),
+            "tem-9 lin_api_\nSecretKey12345".into(),
+        ] {
+            let launch = make(IssueTracker::Linear, &label, &format!("Fix {LINEAR_KEY}"));
+            let failed = launch.failed(&connected, "box is out of reach".into());
+            assert_eq!(failed.id, label.to_ascii_uppercase(), "{label:?}");
+            assert_eq!(failed.shown_id, "TEM-9 [REDACTED]", "{label:?}");
+            assert_eq!(failed.error(), "TEM-9 [REDACTED]: box is out of reach", "{label:?}");
+            assert_eq!(launch.shown_title(&connected), "Fix [REDACTED]");
+        }
+
+        // F5: Retry bookkeeping still matches the original unredacted uppercase
+        // ID while `error()` shows only the redacted `shown_id`.
+        let raw_label = format!("tem-9 {LINEAR_KEY}");
+        let mut bookkeeping = make(IssueTracker::Linear, &raw_label, "Task");
+        bookkeeping.answers_cleaned = false;
+        let failed = bookkeeping.failed(&connected, "box is out of reach".into());
+        assert_eq!(failed.error(), "[REDACTED]: box is out of reach");
+        let skipped = super::SkippedTicket {
+            ticket: failed,
+            due_at: super::CooldownClock::now().after(super::FAILURE_COOLDOWN),
+            seen_available: false,
+        };
+        assert!(skipped.is_begun_in(&[("/other/wt".into(), raw_label.to_ascii_uppercase())]));
+
+        // A ptrack launch uses ptrack's key, not Linear's.
+        let ptrack_launch =
+            make(IssueTracker::Ptrack, &format!("pt-7 {PTRACK_KEY}"), &format!("Use {PTRACK_KEY}"));
+        assert_eq!(ptrack_launch.failed(&connected, "no".into()).error(), "PT-7 [REDACTED]: no");
+        assert_eq!(ptrack_launch.shown_title(&connected), "Use [REDACTED]");
+
+        // Signed out or with a locked Keychain: anything other than a bare
+        // identifier is hidden, while a bare identifier stays readable.
+        for trackers in [&signed_out, &locked] {
+            let poisoned =
+                make(IssueTracker::Linear, &format!("TEM-9 {LINEAR_KEY}"), "Plain title");
+            assert_eq!(poisoned.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(poisoned.shown_label(trackers), "[REDACTED]");
+            assert_eq!(poisoned.shown_title(trackers), "[REDACTED]");
+
+            let clean = make(IssueTracker::Linear, "tem-9", "Plain title");
+            assert_eq!(clean.failed(trackers, "no".into()).error(), "TEM-9: no");
+            assert_eq!(clean.shown_label(trackers), "tem-9");
+        }
+
+        // F2: A legacy launch (without `answersCleaned`) hides any non-bare ID
+        // and title even after rotating to another API key or switching Linear
+        // to its Claude connector.
+        let rotated = providers(
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::ApiKey { key: "lin_api_OtherKey99999".into() },
+                account: None,
+            })),
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::Ptrack {
+                    address: ptrack_fake.address(),
+                    key: "ptrack_OtherKey99999".into(),
+                    can_write: true,
+                },
+                account: None,
+            })),
+        );
+        let claude = providers(
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::Claude { mcp_server: None },
+                account: None,
+            })),
+            Arc::new(MemoryStore::default()),
+        );
+        for trackers in [&rotated, &claude] {
+            let mut legacy = make(
+                IssueTracker::Linear,
+                &format!("TEM-9 {LINEAR_KEY}"),
+                &format!("Fix {LINEAR_KEY}"),
+            );
+            legacy.answers_cleaned = false;
+            assert_eq!(legacy.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(legacy.shown_label(trackers), "[REDACTED]");
+            assert_eq!(legacy.shown_title(trackers), "[REDACTED]");
+
+            let mut bare_legacy = make(IssueTracker::Linear, "TEM-9", &format!("Fix {LINEAR_KEY}"));
+            bare_legacy.answers_cleaned = false;
+            assert_eq!(bare_legacy.failed(trackers, "no".into()).error(), "TEM-9: no");
+            assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
+
+            // F11: An 8+ character alphanumeric team prefix (such as a former
+            // key like `DEMO1234-7`) is not treated as a safe legacy ID.
+            let mut key_prefix_legacy = make(IssueTracker::Ptrack, "DEMO1234-7", "Task");
+            key_prefix_legacy.answers_cleaned = false;
+            assert_eq!(key_prefix_legacy.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(key_prefix_legacy.shown_label(trackers), "[REDACTED]");
+        }
+
+        // F3/F5/F2/F7: A host error that repeats the tracker key through a
+        // worktree folder name hides the folder path and name too — connected,
+        // signed out, and on a legacy launch after rotating to another key.
+        let mut slug_wt = make(IssueTracker::Ptrack, "PT-9", "Task");
+        slug_wt.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
+        let why =
+            "/home/me/pt-9-ptrack-secretkey98765 on box is no longer a worktree of this repository";
+        let failed = slug_wt.failed(&connected, why.into()).error();
+        assert!(!failed.contains("secretkey98765"), "{failed}");
+        assert_eq!(failed, "PT-9: [REDACTED] on box is no longer a worktree of this repository");
+        let failed_signed_out = slug_wt.failed(&signed_out, why.into()).error();
+        assert!(!failed_signed_out.contains("secretkey98765"), "{failed_signed_out}");
+        assert_eq!(
+            failed_signed_out,
+            "PT-9: [REDACTED] on box is no longer a worktree of this repository"
+        );
+        let mut legacy_slug = slug_wt.clone();
+        legacy_slug.answers_cleaned = false;
+        let failed_rotated = legacy_slug.failed(&rotated, why.into()).error();
+        assert!(!failed_rotated.contains("secretkey98765"), "{failed_rotated}");
+        assert_eq!(
+            failed_rotated,
+            "PT-9: [REDACTED] on box is no longer a worktree of this repository"
+        );
+
+        // F3/F9: Prompt redaction bridges both spaces (from `one_line`) and
+        // `> ` Markdown blockquote markers (from `quote_lines`).
+        let mut formatted_prompt = make(IssueTracker::Linear, "TEM-9", "Task");
+        formatted_prompt.prompt =
+            "Title: Fix lin_api_ SecretKey12345\n> lin_api_\n> SecretKey12345\n> ok".into();
+        assert_eq!(
+            formatted_prompt.shown_prompt(&connected, false),
+            "Title: Fix [REDACTED]\n> [REDACTED]\n> ok"
+        );
+
+        // F14: `prepare` redacts `prepareWarning` before writing it to disk so
+        // rotating keys before recovery cannot expose the earlier key.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let mut prepared = make(IssueTracker::Ptrack, "PT-9", "Task");
+        prepared.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
+        prepared.unprepared = true;
+        prepared.record_new(&paths).unwrap();
+        let err = prepared
+            .prepare(&paths, &connected, || {
+                Err(format!("setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"))
+            })
+            .unwrap_err();
+        assert!(!err.contains(PTRACK_KEY), "{err}");
+        assert!(!err.contains("secretkey98765"), "{err}");
+        assert_eq!(
+            err,
+            "The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]"
+        );
+        let raw_on_disk = std::fs::read_to_string(super::pending_launches_path(&paths)).unwrap();
+        assert!(!raw_on_disk.contains(PTRACK_KEY), "{raw_on_disk}");
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]")
+        );
+        assert_eq!(
+            prepared.prepare(&paths, &connected, || {
+                Ok(Some(format!(
+                    "Prepare failed: setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"
+                )))
+            }),
+            Ok(())
+        );
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("Prepare failed: setup rejected [REDACTED] in [REDACTED]")
+        );
+
+        // F15/F18: A `list_again` warning naming a key-derived host worktree
+        // path (including one whose `shown_path` had URL credentials stripped)
+        // is redacted via `shown_error`.
+        let relist_warning = format!(
+            "The branch of {} is not shown for now, as box could not list its worktrees: \
+             rejected {PTRACK_KEY}",
+            slug_wt.worktree_path
+        );
+        assert_eq!(
+            slug_wt.shown_error(&connected, &relist_warning),
+            "The branch of [REDACTED] is not shown for now, as box could not list its worktrees: \
+             rejected [REDACTED]"
+        );
+
+        // F19/F21: `save_images` and `shown_prompt` hide a key-derived worktree
+        // folder in both rebuilt attachment paths and unsaved-image warnings
+        // before writing to disk.
+        let img_worktree = dir.path().join("pt-9-ptrack-secretkey98765");
+        std::fs::create_dir_all(&img_worktree).unwrap();
+        let img_path = img_worktree.to_string_lossy().into_owned();
+        let mut img_launch = make(IssueTracker::Ptrack, "PT-9", "Task");
+        img_launch.worktree_path = img_path.clone();
+        let img_issue = ticket("PT-9", "me/task");
+        let img_settings = super::PromptSettings::default();
+        let make_images = || {
+            super::DownloadedImages::fetch(
+                std::time::Instant::now(),
+                [(
+                    "/files/1".to_owned(),
+                    tempest_core::issue::images::IssueImage {
+                        name: "shot".into(),
+                        url: "/files/1".into(),
+                    },
+                )],
+                |_| Ok(PNG.to_vec()),
+            )
+        };
+        img_launch.prompt_without_images(&img_issue, &make_images(), &img_settings);
+        img_launch.record_new(&paths).unwrap();
+        img_launch.save_images(
+            &paths,
+            &connected,
+            &img_issue,
+            make_images(),
+            &img_settings,
+            |images| Err(images.unsaved(&format!("could not create {img_path}/.tempest"))),
+        );
+        let warn = img_launch.images_warning.as_deref().unwrap_or_default();
+        assert!(!warn.contains("secretkey98765"), "{warn}");
+        assert!(warn.contains("could not create [REDACTED]/.tempest"), "{warn}");
+        assert!(!img_launch.prompt.contains("secretkey98765"), "{}", img_launch.prompt);
+        assert!(
+            img_launch.prompt.contains("could not create [REDACTED]/.tempest"),
+            "{}",
+            img_launch.prompt
+        );
+
+        img_launch.save_images(
+            &paths,
+            &connected,
+            &img_issue,
+            make_images(),
+            &img_settings,
+            |images| Ok(images.save(&img_worktree, None)),
+        );
+        assert!(!img_launch.prompt.contains("secretkey98765"), "{}", img_launch.prompt);
+        assert!(
+            img_launch.prompt.contains("- @[REDACTED]/.tempest/issue-images/image-1.png (shot"),
+            "{}",
+            img_launch.prompt
+        );
+        let stored = super::load_pending_launches(&paths).remove(&img_path).unwrap();
+        assert!(!stored.prompt.contains("secretkey98765"), "{}", stored.prompt);
+    }
+
+    #[gpui_kit::test]
+    fn a_saved_launch_does_not_show_the_trackers_key_when_resumed_or_failing(
+        cx: &mut TestAppContext,
+    ) {
+        const LINEAR_KEY: &str = "lin_api_SecretKey12345";
+        const PTRACK_KEY: &str = "ptrack_SecretKey98765";
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let linear_fake = FakeLinear::start();
+        linear_fake.accept_api_key(LINEAR_KEY);
+        let ptrack_fake = FakeLinear::start_ptrack();
+        ptrack_fake.accept_api_key(PTRACK_KEY);
+        let (repo, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let linear_auth = Auth::new(
+                    Arc::new(MemoryStore::with(Saved {
+                        credentials: Credentials::ApiKey { key: LINEAR_KEY.into() },
+                        account: None,
+                    })),
+                    linear_fake.endpoints.clone(),
+                );
+                let ptrack_auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+                    credentials: Credentials::Ptrack {
+                        address: ptrack_fake.address(),
+                        key: PTRACK_KEY.into(),
+                        can_write: true,
+                    },
+                    account: None,
+                })));
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(linear_auth));
+                core.trackers.ptrack = LinearIssueProvider::new(LinearClient::new(ptrack_auth));
+                (core.repos[0].clone(), core.paths.clone())
+            })
+        });
+        let file = super::pending_launches_path(&paths);
+        let pending = |tracker: &str, path: &str, label: &str, title: &str, cleaned: bool| {
+            let mut entry = json!({
+                "tracker": tracker, "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": path, "issueLabel": label, "issueTitle": title,
+                "agentKind": "claude", "prompt": "Go on with it",
+            });
+            if cleaned {
+                entry["answersCleaned"] = json!(true);
+            }
+            entry
+        };
+
+        // 1. Saved host launches that cannot be resumed (including a fourth so
+        //    the notice has "Also failed:", and a ptrack launch on a repo now
+        //    on Linear) never expose the key in the notice or in Settings /
+        //    the title bar tooltip (`error_text`).
+        let left = json!({
+            "ssh://box/home/me/wt-1": pending(
+                "linear",
+                "ssh://box/home/me/wt-1",
+                &format!("TEM-1 {LINEAR_KEY}"),
+                "Task",
+                true,
+            ),
+            "ssh://box/home/me/wt-2": pending(
+                "linear",
+                "ssh://box/home/me/wt-2",
+                &format!("TEM-2 {}", LINEAR_KEY.to_lowercase()),
+                "Task",
+                true,
+            ),
+            "ssh://box/home/me/wt-3": pending(
+                "ptrack",
+                "ssh://box/home/me/wt-3",
+                &format!("PT-3 {PTRACK_KEY}"),
+                "Task",
+                true,
+            ),
+            "ssh://box/home/me/wt-4": pending(
+                "linear",
+                "ssh://box/home/me/wt-4",
+                &format!("TEM-4 {LINEAR_KEY}"),
+                "Task",
+                true,
+            ),
+        });
+        std::fs::write(&file, left.to_string()).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("unreachable host launches fail");
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        for text in [&error, &notice] {
+            assert!(!text.contains(LINEAR_KEY), "{text}");
+            assert!(!text.contains(&LINEAR_KEY.to_lowercase()), "{text}");
+            assert!(!text.contains(PTRACK_KEY), "{text}");
+            assert!(text.contains("TEM-1 [REDACTED]: "), "{text}");
+            assert!(text.contains("TEM-2 [REDACTED]: "), "{text}");
+            assert!(text.contains("PT-3 [REDACTED]: "), "{text}");
+        }
+        assert!(error.contains("TEM-4 [REDACTED]: "), "{error}");
+        assert!(notice.contains("Also failed: TEM-4 [REDACTED]."), "{notice}");
+
+        // 2. Resuming a saved launch hides the key in its ticket ID, title,
+        //    saved prompt (F4/F6), saved prepare warning (F8), and saved image
+        //    warning — including when `one_line` had folded a newline inside
+        //    the key into a plain space (F1).
+        let mut resumed = pending(
+            "linear",
+            &scratch.worktree,
+            &format!("TEM-5 {LINEAR_KEY}"),
+            &format!("Fix {LINEAR_KEY}"),
+            true,
+        );
+        resumed["prompt"] = json!(format!("Work on TEM-5 {LINEAR_KEY}: Fix {LINEAR_KEY}"));
+        resumed["unprepared"] = json!(false);
+        resumed["prepareWarning"] = json!(format!("Prepare failed in /work/tem-5-{LINEAR_KEY}"));
+        resumed["imagesWarning"] = json!("Image of TEM-5 lin_api_ SecretKey12345 missing");
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.first_prompts.clear());
+        });
+        std::fs::write(&file, json!({ &scratch.worktree: resumed }).to_string()).unwrap();
+        assert_eq!(poll_for_error(&view, &repo, 1, cx).0, None);
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(LINEAR_KEY), "{notice}");
+        assert!(!notice.contains("SecretKey12345"), "{notice}");
+        assert!(
+            notice.contains("Resumed agent for Linear issue TEM-5 [REDACTED] (Fix [REDACTED]) in "),
+            "{notice}"
+        );
+        assert!(notice.contains("Prepare failed in /work/tem-5-[REDACTED]"), "{notice}");
+        assert!(notice.contains("Image of TEM-5 [REDACTED] missing"), "{notice}");
+        view.read_with(cx, |app, cx| {
+            let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();
+            assert!(!prompts.is_empty());
+            for prompt in prompts {
+                assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
+                assert_eq!(prompt, "Work on TEM-5 [REDACTED]: Fix [REDACTED]");
+            }
+        });
+
+        // 3. Re-fetching images for a saved launch hides the key in both its
+        //    `issueLabel` and its saved `imagesOf` reference when the fetch fails.
+        let mut with_images = pending(
+            "linear",
+            &scratch.worktree,
+            &format!("TEM-6 {LINEAR_KEY}"),
+            "Images task",
+            true,
+        );
+        with_images["imagesOf"] = json!({
+            "source": "linear",
+            "number": 6,
+            "title": "Images task",
+            "url": format!("https://linear.app/{LINEAR_KEY}/issue/TEM-6/images-task"),
+            "identifier": format!("TEM-6 {LINEAR_KEY}"),
+        });
+        std::fs::write(&file, json!({ &scratch.worktree: with_images }).to_string()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.linear_auto.recovered_on_startup.remove(&repo.path);
+            });
+        });
+        assert_eq!(poll_for_error(&view, &repo, 1, cx).0, None);
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(LINEAR_KEY), "{notice}");
+        assert!(!notice.contains(&LINEAR_KEY.to_lowercase()), "{notice}");
+        assert!(
+            notice.contains(
+                "The agent did not get the images of Linear issue TEM-6 [REDACTED]: \
+                 No Linear issue TEM-6 [REDACTED] found."
+            ),
+            "{notice}"
+        );
+
+        // 4. Legacy launches (without `answersCleaned`) are given up cleanly
+        //    instead of starting an agent with `"[REDACTED]"` (F10), never
+        //    refetch `imagesOf` (F11), and never expose an old key in notices
+        //    or Settings even after rotating keys or switching to Claude (F1/F2).
+        //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
+        //    recovery without invoking an external `claude` binary.
+        for credentials in [
+            Credentials::ApiKey { key: "lin_api_RotatedKey999".into() },
+            Credentials::Claude { mcp_server: None },
+        ] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.auto_pickup_disabled = Some(true);
+                    core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
+                        Arc::new(MemoryStore::with(Saved { credentials, account: None })),
+                        linear_fake.endpoints.clone(),
+                    )));
+                    core.linear_auto.recovered_on_startup.remove(&repo.path);
+                    core.linear_auto.status.remove(&repo.path);
+                    core.first_prompts.clear();
+                });
+            });
+            let mut legacy = pending(
+                "linear",
+                &scratch.worktree,
+                &format!("TEM-6 {LINEAR_KEY}"),
+                &format!("Fix {LINEAR_KEY}"),
+                false,
+            );
+            legacy["prompt"] = json!(format!("Legacy prompt with {LINEAR_KEY}"));
+            legacy["unprepared"] = json!(false);
+            legacy["prepareWarning"] = json!(format!("Prepare failed in /work/{LINEAR_KEY}"));
+            legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
+            std::fs::write(&file, json!({ &scratch.worktree: legacy }).to_string()).unwrap();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.linear_auto.last_poll.clear();
+                    core.poll_linear_auto(cx);
+                });
+            });
+            wait_for_poll(&view, &repo, cx);
+            let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+            let error = view
+                .read_with(cx, |app, cx| {
+                    app.core.read(cx).linear_auto.status[&repo.path].error_text()
+                })
+                .unwrap_or_default();
+            for text in [&notice, &error] {
+                assert!(!text.contains(LINEAR_KEY), "{text}");
+                assert!(!text.contains("SecretKey12345"), "{text}");
+                assert!(
+                    text.contains(
+                        "[REDACTED]: Its agent was not started: its saved launch came from an \
+                         older version of Tempest and was not resumed automatically."
+                    ),
+                    "{text}"
+                );
+            }
+            assert!(!file.exists(), "legacy launch is dropped once given up");
+            view.read_with(cx, |app, cx| {
+                assert!(
+                    app.core.read(cx).first_prompts.is_empty(),
+                    "legacy launch must not start an agent with [REDACTED]"
+                );
+            });
+        }
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.config.auto_pickup_disabled = None);
+        });
+
+        // 5. Signed out, a saved launch whose ID is not a bare identifier
+        //    shows `[REDACTED]`, while a bare identifier stays readable.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
+                    Arc::new(MemoryStore::default()),
+                    linear_fake.endpoints.clone(),
+                )));
+                core.linear_auto.recovered_on_startup.remove(&repo.path);
+            });
+        });
+        let left = json!({
+            "ssh://box/home/me/wt-poisoned": pending(
+                "linear",
+                "ssh://box/home/me/wt-poisoned",
+                &format!("TEM-7 {LINEAR_KEY}"),
+                "Task",
+                false,
+            ),
+            "ssh://box/home/me/wt-clean": pending(
+                "linear",
+                "ssh://box/home/me/wt-clean",
+                "TEM-8",
+                "Task",
+                false,
+            ),
+        });
+        std::fs::write(&file, left.to_string()).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("host launches fail");
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        for text in [&error, &notice] {
+            assert!(!text.contains(LINEAR_KEY), "{text}");
+            assert!(text.contains("[REDACTED]: "), "{text}");
+            assert!(text.contains("TEM-8: "), "{text}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_started_launch_that_cannot_be_listed_does_not_show_the_trackers_key(
+        cx: &mut TestAppContext,
+    ) {
+        const KEY: &str = "lin_api_SecretKey12345";
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tl", &scratch, &view, cx) else {
+            return;
+        };
+        let fake = FakeLinear::start();
+        fake.accept_api_key(KEY);
+        let (repo, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let auth = Auth::new(
+                    Arc::new(MemoryStore::with(Saved {
+                        credentials: Credentials::ApiKey { key: KEY.into() },
+                        account: None,
+                    })),
+                    fake.endpoints.clone(),
+                );
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(auth));
+                (core.repos[0].clone(), core.paths.clone())
+            })
+        });
+        let folder = format!("{home}/tem-9-lin-api-secretkey12345");
+        std::fs::create_dir_all(&folder).unwrap();
+        let host_path = format!("ssh://box{folder}");
+        let mark = super::mark_unstarted(&paths).unwrap();
+        std::fs::remove_file(super::unstarted_mark(&paths, &mark)).unwrap();
+        let launch = json!({
+            "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+            "worktreePath": host_path, "issueLabel": format!("TEM-9 {KEY}"),
+            "issueTitle": "Task", "agentKind": "claude", "prompt": "Go on",
+            "unstarted": mark.to_string(), "answersCleaned": true,
+        });
+        std::fs::write(
+            super::pending_launches_path(&paths),
+            json!({ &host_path: launch }).to_string(),
+        )
+        .unwrap();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.listed_started = None;
+                core.list_started_launches(cx);
+            });
+        });
+        eventually(cx, "started launch listing finishes", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).linear_auto.listing_started)
+        });
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(KEY), "{notice}");
+        assert!(!notice.contains("secretkey12345"), "{notice}");
+        assert_eq!(
+            notice,
+            "Could not list the worktree of TEM-9 [REDACTED]: [REDACTED] on box is no longer \
+             a worktree of this repository."
+        );
+
+        // Signed out, a poisoned ID and worktree folder both become `[REDACTED]`.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
+                    Arc::new(MemoryStore::default()),
+                    fake.endpoints.clone(),
+                )));
+                core.linear_auto.unlisted.clear();
+                core.notice.clear();
+            });
+        });
+        std::fs::write(
+            super::pending_launches_path(&paths),
+            json!({ &host_path: launch }).to_string(),
+        )
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.listed_started = None;
+                core.list_started_launches(cx);
+            });
+        });
+        eventually(cx, "started launch listing finishes while signed out", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).linear_auto.listing_started)
+        });
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(KEY), "{notice}");
+        assert!(!notice.contains("secretkey12345"), "{notice}");
+        assert_eq!(
+            notice,
+            "Could not list the worktree of [REDACTED]: [REDACTED] on box is no longer \
+             a worktree of this repository."
+        );
     }
 }

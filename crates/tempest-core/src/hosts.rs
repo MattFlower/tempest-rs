@@ -56,15 +56,28 @@ pub fn is_full_path_there(path: &str) -> bool {
     path.starts_with('/') || is_drive_path(path)
 }
 
+/// Whether `typed` is written as a path that only Windows understands: a
+/// drive (`C:/…`, `c:\…`) or a network share written with backslashes
+/// (`\\server\share`, `\\server\share\…`).
+pub fn is_windows_only_path(typed: &str) -> bool {
+    let forward = typed.replace('\\', "/");
+    is_drive_path(&forward) || (typed.starts_with("\\\\") && is_share_path(&forward))
+}
+
 /// A folder's full path there as someone typed it: `c:\Users\me` is
-/// `C:/Users/me`, as git would say it.
+/// `C:/Users/me` and `\\server\share\App` is `//server/share/App`, as git
+/// would say them. Paths that start with `/` (or `//`) keep any `\` as part
+/// of a folder's name.
 pub fn typed_path_there(typed: &str) -> String {
     let mut forward = typed.replace('\\', "/");
-    if !is_drive_path(&forward) {
-        return typed.to_owned();
+    if is_drive_path(&forward) {
+        forward[..1].make_ascii_uppercase();
+        return forward;
     }
-    forward[..1].make_ascii_uppercase();
-    forward
+    if typed.starts_with("\\\\") && is_share_path(&forward) {
+        return forward;
+    }
+    typed.to_owned()
 }
 
 /// A folder's full path without a `/` at its end, but for a root's (`/`,
@@ -88,11 +101,33 @@ pub fn is_git_shell_path(path: &str) -> bool {
     path.starts_with('/') && !path.starts_with("//")
 }
 
-/// Whether a path is `//server/share/…`, as one on a network share is written
-/// where Windows runs. Elsewhere it is the same as with one `/`.
-fn is_share_path(path: &str) -> bool {
-    path.strip_prefix("//").is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+/// The `//server/share` root of a network share path (`//server/share` or
+/// `//server/share/…`), where neither the server nor the share name is empty
+/// or `.`/`..`.
+pub fn share_root(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("//")?;
+    let (server, after_server) = rest.split_once('/')?;
+    if matches!(server, "" | "." | "..") {
+        return None;
+    }
+    let share = after_server.split_once('/').map_or(after_server, |(share, _)| share);
+    if matches!(share, "" | "." | "..") {
+        return None;
+    }
+    Some(&path[..2 + server.len() + 1 + share.len()])
 }
+
+/// Whether a path is `//server/share` or `//server/share/…`, as one on a
+/// network share is written where Windows runs. Elsewhere it is the same as
+/// with one `/`.
+fn is_share_path(path: &str) -> bool {
+    share_root(path).is_some()
+}
+
+/// Exit code of [`find_folder_line`] and [`LIST_FOLDERS_SCRIPT`] when the
+/// path is a Windows one (`C:/…`, or `\\server\share…` typed with backslashes)
+/// and the machine does not run Windows.
+pub const NOT_WINDOWS_PATH_EXIT: i32 = 22;
 
 /// Finds the folder `$1` (`C:/…`, `//server/share/…`) on a machine that runs
 /// Windows, and prints the path to keep it under. There a folder usually answers
@@ -117,7 +152,7 @@ const FIND_ON_WINDOWS_SCRIPT: &str = "\
 case $(uname -s) in
   MINGW*|MSYS*|CYGWIN*) ;;
   *)
-    case $1 in //*) ;; *) exit 1 ;; esac
+    case ${windows_only-0}:$1 in 0://*) ;; *) exit 22 ;; esac
     [ -d \"$1\" ] || exit 1
     printf '\\n%s/' \"$1\"
     exit 0
@@ -168,15 +203,17 @@ printf '\\n%s/' \"$folder_found\"";
 /// and `//server/share/…` it also prints the path to keep the folder under
 /// ([`found_folder`]): on Windows the one of `alike` ([`HostFolders::alike`]) that
 /// is this folder, or else this path in the capitals the folders really have.
-/// `C:/…` is a full path on Windows only: elsewhere it would be looked for in the
-/// folder the line is run in.
-pub fn find_folder_line(path: &str, alike: &[String]) -> String {
-    if !is_drive_path(path) && !is_share_path(path) {
+/// `C:/…` is a full path on Windows only, and so is a share typed with
+/// backslashes (`windows_only`): elsewhere the line exits with
+/// [`NOT_WINDOWS_PATH_EXIT`].
+pub fn find_folder_line(path: &str, alike: &[String], windows_only: bool) -> String {
+    if !windows_only && !is_drive_path(path) && !is_share_path(path) {
         return format!("test -d {}", shell_quote(path));
     }
     let paths = [without_last_slash(path)].into_iter().chain(alike.iter().map(String::as_str));
     let quoted: Vec<String> = paths.map(shell_quote).collect();
-    format!("set -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
+    let only = usize::from(windows_only);
+    format!("windows_only={only}\nset -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
 }
 
 /// The names in a path, in capitals. Not in small letters: `Σ` has another one
@@ -766,12 +803,17 @@ fi";
 pub const FOLDER_LIST_LIMIT: usize = 10;
 
 /// POSIX `/bin/sh` script (`$1` = folder, `$2` = a pattern from
-/// [`folder_glob`], `$3` = most to print) that prints the names of the
-/// folders in it that match (links to folders too), NUL-terminated, for the
-/// folder picker of Add a Folder on a host, then a lone `/` record if there
-/// were more. Exit codes: 2 not found, 3 not a folder, 4 not to be looked
-/// in (no permission to enter or to read it).
+/// [`folder_glob`], `$3` = most to print, optional `$4` = `"1"` when the path
+/// is Windows-only) that prints the names of the folders in it that match
+/// (links to folders too), NUL-terminated, for the folder picker of Add a
+/// Folder on a host, then a lone `/` record if there were more. Exit codes:
+/// 2 not found, 3 not a folder, 4 not to be looked in (no permission to enter
+/// or to read it), [`NOT_WINDOWS_PATH_EXIT`] (22) when `$4` is `"1"` and the
+/// host does not run Windows.
 pub const LIST_FOLDERS_SCRIPT: &str = "\
+if [ \"${4-0}\" = 1 ]; then
+  case $(uname -s) in MINGW*|MSYS*|CYGWIN*) ;; *) exit 22 ;; esac
+fi
 [ -e \"$1\" ] || exit 2
 [ -d \"$1\" ] || exit 3
 [ -r \"$1\" ] && [ -x \"$1\" ] || exit 4
@@ -835,12 +877,21 @@ pub fn parse_folder_names(raw: &[u8]) -> (Vec<String>, bool) {
 
 /// What is typed in a folder field, split into the folder to list (never
 /// ending in `/` unless it is a root) and the start of a name in it.
-/// `None` for anything that is not an absolute path.
+/// `None` for anything that is not an absolute path, or a network share
+/// path that has not reached `//server/share/`.
 pub fn folder_query(typed: &str) -> Option<(String, &str)> {
     if !is_full_path_there(typed) {
         return None;
     }
     let slash = typed.rfind('/')?;
+    // A network share's root is `//server/share`: neither `//` nor `//server`
+    // is a folder to list.
+    if typed.starts_with("//") && !typed.starts_with("///") {
+        let root = share_root(typed)?;
+        if slash < root.len() {
+            return None;
+        }
+    }
     Some((without_last_slash(&typed[..=slash]).to_owned(), &typed[slash + 1..]))
 }
 
@@ -2393,12 +2444,17 @@ impl HostFolders {
 
     /// The paths of the folders kept on `machine` that may be the one at `path`
     /// written in other capitals, `path` itself first. Which of them are is for
-    /// the machine to say, so this rather takes one too many.
+    /// the machine to say, so this rather takes one too many. Empty for paths
+    /// that are neither on a drive nor on a share, whose capitals are not
+    /// looked up on the host.
     pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
+        let Some(same_kind) = [is_drive_path, is_share_path].into_iter().find(|is| is(path)) else {
+            return Vec::new();
+        };
         let (given, wanted) = (without_last_slash(path), names_in_capitals(path));
         let mut alike: Vec<String> = self
             .of(machine)
-            .filter(|folder| names_in_capitals(&folder.path) == wanted)
+            .filter(|folder| same_kind(&folder.path) && names_in_capitals(&folder.path) == wanted)
             .map(|folder| folder.path.clone())
             .collect();
         alike.sort_by_key(|kept| kept != given);
@@ -5485,6 +5541,34 @@ mod tests {
 
         assert_eq!(typed_path_there("c:\\Users\\me\\"), "C:/Users/me/");
         assert_eq!(typed_path_there("/srv/a\\b"), "/srv/a\\b");
+        assert_eq!(typed_path_there("//srv/a\\b"), "//srv/a\\b");
+        assert_eq!(typed_path_there(r"\\server\share\App"), "//server/share/App");
+        assert_eq!(typed_path_there(r"\\server\share\App\"), "//server/share/App/");
+        assert_eq!(typed_path_there(r"\\server\share"), "//server/share");
+        assert_eq!(typed_path_there(r"\\server\share\"), "//server/share/");
+        assert_eq!(typed_path_there(r"\\server\share/App"), "//server/share/App");
+        assert_eq!(typed_path_there(r"\\wsl$\Ubuntu\home\me"), "//wsl$/Ubuntu/home/me");
+        for not_a_share in [
+            r"\\",
+            r"\\server",
+            r"\\server\",
+            r"\\\server\share",
+            r"\\/server/share",
+            r"\\server\\share",
+            r"\\.\share",
+            r"\\server\.",
+            r"\\server\..",
+        ] {
+            assert_eq!(typed_path_there(not_a_share), not_a_share, "{not_a_share}");
+            assert!(!is_windows_only_path(not_a_share), "{not_a_share}");
+        }
+        assert!(is_windows_only_path(r"c:\Users\me"));
+        assert!(is_windows_only_path("C:/Users/me"));
+        assert!(is_windows_only_path(r"\\server\share\App"));
+        assert!(is_windows_only_path(r"\\server\share"));
+        assert!(!is_windows_only_path("//server/share/App"));
+        assert!(!is_windows_only_path(r"/srv/a\b"));
+        assert!(!is_windows_only_path(r"//srv/a\b"));
 
         let mut folders = HostFolders::default();
         assert_eq!(folders.add("box", "C:/src/app/").as_deref(), Some("ssh://box/C:/src/app"));
@@ -5494,8 +5578,30 @@ mod tests {
         assert_eq!(folder_query("C:/Us"), Some(("C:/".to_owned(), "Us")));
         assert_eq!(folder_query("C:/Users/"), Some(("C:/Users".to_owned(), "")));
         assert_eq!(folder_query("C:"), None);
+        assert_eq!(folder_query("//"), None);
+        assert_eq!(folder_query("//server"), None);
+        assert_eq!(folder_query("//server/"), None);
+        assert_eq!(folder_query("//server/share"), None);
+        assert_eq!(folder_query("//server//share/App"), None);
+        assert_eq!(folder_query("//server/share/"), Some(("//server/share".to_owned(), "")));
+        assert_eq!(folder_query("//server/share//"), Some(("//server/share".to_owned(), "")));
+        assert_eq!(folder_query("//server/share/Ap"), Some(("//server/share".to_owned(), "Ap")));
+        assert_eq!(
+            folder_query("//server/share/App/"),
+            Some(("//server/share/App".to_owned(), ""))
+        );
         let names = ["Users".to_owned(), "Windows".to_owned()];
         assert_eq!(complete_folder("C:/U", &names).as_deref(), Some("C:/Users/"));
+        let share_names = ["App".to_owned(), "Api".to_owned()];
+        assert_eq!(
+            complete_folder("//server/share/a", &share_names).as_deref(),
+            Some("//server/share/Ap")
+        );
+        assert_eq!(
+            complete_folder("//server/share/App", &share_names).as_deref(),
+            Some("//server/share/App/")
+        );
+        assert_eq!(complete_folder("//server/share", &share_names), None);
     }
 
     #[test]
@@ -5507,13 +5613,19 @@ mod tests {
     /// What [`find_folder_line`] finds in `home`, on a machine whose `uname`
     /// says `system`; none if there is no folder.
     fn found_in(home: &Path, system: &str, path: &str, alike: &[&str]) -> Option<String> {
-        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike)
+        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike, false)
     }
 
     /// The same in a shell that has run `first`.
-    fn found_after(home: &Path, first: &str, path: &str, alike: &[&str]) -> Option<String> {
+    fn found_after(
+        home: &Path,
+        first: &str,
+        path: &str,
+        alike: &[&str],
+        windows_only: bool,
+    ) -> Option<String> {
         let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
-        let line = format!("{first}\n{}", find_folder_line(path, &alike));
+        let line = format!("{first}\n{}", find_folder_line(path, &alike, windows_only));
         let mut shell = std::process::Command::new("/bin/sh");
         for locale in ["LANG", "LC_ALL", "LC_CTYPE"] {
             shell.env_remove(locale);
@@ -5609,17 +5721,36 @@ mod tests {
         }
         // Nor is it replaced by what else is printed there.
         let greets = format!("uname() {{ echo Linux; }}; echo '{}/'", at("SRC/other"));
-        assert_eq!(found_after(home.path(), &greets, &twice, &[]), Some(twice.clone()));
+        assert_eq!(found_after(home.path(), &greets, &twice, &[], false), Some(twice.clone()));
+        // A share typed with backslashes is a full path on Windows only, even
+        // when `//…` names an existing folder on Linux or macOS.
+        for system in ["Linux", "Darwin"] {
+            let other_os = format!("uname() {{ echo {system}; }}");
+            assert_eq!(found_after(home.path(), &other_os, &app, &[], true), None);
+        }
+        assert_eq!(
+            found_after(
+                home.path(),
+                &format!("uname() {{ echo {WINDOWS_UNAME}; }}"),
+                &app,
+                &[],
+                true
+            ),
+            Some(app.clone())
+        );
         // One that is kept by the very path it is typed in is found before any
         // name is looked up.
         let stops = format!("uname() {{ echo {WINDOWS_UNAME}; }}; shopt() {{ exit 9; }}");
-        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app]);
+        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app], false);
         assert_eq!(at_once(&format!("{app}/")), Some(app.clone()));
         assert_eq!(at_once(&at("Src/Other")), None);
         // Also in a shell that takes a variable that is not set for an error.
         let strict = format!("uname() {{ echo {WINDOWS_UNAME}; }}; set -u");
         for alike in [&[][..], &[app.as_str()]] {
-            assert_eq!(found_after(home.path(), &strict, &twice, alike), Some(at("Src/Other")));
+            assert_eq!(
+                found_after(home.path(), &strict, &twice, alike, false),
+                Some(at("Src/Other"))
+            );
         }
         if !home.path().join("src").exists() {
             assert_eq!(find(&at("src/My [App]"), &[]), None);
@@ -5667,8 +5798,12 @@ mod tests {
         }
         assert!(folders.alike("box", "C:/src").is_empty());
         folders.add("box", "//server/share/App").unwrap();
+        folders.add("box", "/server/share/App").unwrap();
+        folders.add("box", "/srv/App").unwrap();
         assert_eq!(folders.alike("box", "//SERVER/Share/app/"), ["//server/share/App"]);
         assert!(folders.alike("box", "//server/other/App").is_empty());
+        assert!(folders.alike("box", "/srv/app").is_empty());
+        assert!(folders.alike("box", "/srv/App").is_empty());
     }
 
     #[test]

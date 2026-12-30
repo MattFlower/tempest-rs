@@ -2738,6 +2738,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let windows_only = hosts::is_windows_only_path(&path);
         let path = hosts::typed_path_there(&path);
         if hosts::host_path(&machine, &path).is_none() {
             return self.fail_dialog(
@@ -2750,27 +2751,35 @@ impl AppView {
         };
         // The machine the name leads to now, and any paths kept there, are for
         // that machine alone.
-        let bound = {
+        let (bound, alike, known, copies, allow_without_id) = {
             let core = self.core.read(cx);
-            BoundHcRunner::for_host(
+            let alike = core.host_folders.alike(&machine, &path);
+            let known: HashSet<String> =
+                core.host_folders.of(&machine).map(|f| f.path.clone()).collect();
+            // A main checkout before a worktree.
+            let mut copies: Vec<&HostFolder> =
+                core.host_folders.of(&machine).filter(|folder| folder.repo.is_some()).collect();
+            copies.sort_by_key(|folder| !folder.is_main_checkout());
+            let copies: Vec<String> = copies.iter().map(|folder| folder.path.clone()).collect();
+            let known_without_id =
+                core.machines.iter().find(|known| known.name == machine).is_some_and(|known| {
+                    known.id.is_empty() && core.host_folders.machine_identity(&machine).is_none()
+                });
+            let bound = BoundHcRunner::for_host(
                 HcRunner { host: host.clone(), machine: machine.clone() },
                 &core.machines,
                 &core.host_folders,
-            )
+            );
+            let allow_without_id = known_without_id && alike.is_empty();
+            (bound, alike, known, copies, allow_without_id)
         };
-        let bound = match bound {
-            Ok(bound) => bound,
-            Err(error) => return self.fail_dialog(error, cx),
-        };
-        let (bound_target, bound_id) = (bound.target.clone(), bound.id.clone());
-        let folders = &self.core.read(cx).host_folders;
-        let alike = folders.alike(&machine, &path);
-        let known: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
-        // A main checkout before a worktree.
-        let mut copies: Vec<&HostFolder> =
-            folders.of(&machine).filter(|folder| folder.repo.is_some()).collect();
-        copies.sort_by_key(|folder| !folder.is_main_checkout());
-        let copies: Vec<String> = copies.iter().map(|folder| folder.path.clone()).collect();
+        if let Err(error) = &bound
+            && !allow_without_id
+        {
+            return self.fail_dialog(error.clone(), cx);
+        }
+        let bound_identity =
+            bound.as_ref().ok().map(|bound| (bound.target.clone(), bound.id.clone()));
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -2781,9 +2790,14 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
-                    // Verify before sending `looked` or any saved `alike` paths.
-                    bound.verify()?;
-                    let line = hosts::find_folder_line(&looked, &alike);
+                    // Verify before sending `looked` or any saved `alike` paths
+                    // whenever the machine's identity is bound.
+                    if let Ok(bound) = bound.as_ref() {
+                        bound.verify()?;
+                    } else if !alike.is_empty() {
+                        bound.as_ref().map_err(Clone::clone)?.verify()?;
+                    }
+                    let line = hosts::find_folder_line(&looked, &alike, windows_only);
                     let client = host.client();
                     let ran = client
                         .exec(Some(&asked), &line, None, ASK_WITHIN)
@@ -2794,6 +2808,12 @@ impl AppView {
                             "{asked} runs Windows: give the folder's path from its drive, C:/…"
                         ));
                     }
+                    if ran.code == Some(hosts::NOT_WINDOWS_PATH_EXIT) {
+                        return Err(
+                            "Give the folder's full path on that machine, from / (or C:/ on Windows)"
+                                .to_owned(),
+                        );
+                    }
                     if !ran.succeeded() {
                         return Err(format!("{asked} has no folder {looked}"));
                     }
@@ -2802,15 +2822,20 @@ impl AppView {
                         return Ok((found.clone(), found));
                     }
                     // A working copy that is there by the path of a link to it.
-                    let kept = host_worktrees::kept_main(&bound, &copies, &found)?;
+                    let kept = host_worktrees::kept_main(&bound?, &copies, &found)?;
                     Ok((found, kept))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
                 Ok((found, kept)) => {
                     let added = this.core.update(cx, |core, cx| {
-                        if core.host_folders.is_another_machine(&machine, &bound_target, &bound_id)
-                        {
+                        let another = match &bound_identity {
+                            Some((target, id)) => {
+                                core.host_folders.is_another_machine(&machine, target, id)
+                            }
+                            None => core.host_is_another_machine(&machine),
+                        };
+                        if another {
                             return Err(format!(
                                 "{machine} is now the name of another machine, so nothing was added. Remove its old folders from the sidebar first."
                             ));
@@ -2824,7 +2849,9 @@ impl AppView {
                         let Some(worktree) = core.host_folders.add(&machine, path) else {
                             return Err("That folder cannot be added".to_owned());
                         };
-                        core.host_folders.bind_machine(&machine, &bound_target, &bound_id);
+                        if let Some((target, id)) = &bound_identity {
+                            core.host_folders.bind_machine(&machine, target, id);
+                        }
                         core.save_host_folders(cx);
                         cx.notify();
                         Ok(worktree)
@@ -4245,14 +4272,204 @@ mod tests {
             assert_eq!(add(typed, cx), (vec![old.into(), app.into()], app.into()), "{typed}");
         }
         assert_eq!(add("C:\\Users\\Me\\Old", cx), (vec![old.into(), app.into()], old.into()));
-        // On a network share: `//` is `/` on this Mac.
+        // On a network share: `//` is `/` on this Mac, and Windows-style `\\`
+        // backslashes are accepted too.
         let share = format!("/{}", there.path().display());
+        let share_backslashes = share.replace('/', "\\");
         let shared = format!("{share}/Shared/App");
-        for typed in ["shared/app", "Shared/App/", "SHARED/APP"] {
-            let (listed, gone_to) = add(&format!("{share}/{typed}"), cx);
+        for typed in [
+            format!("{share}/shared/app"),
+            format!("{share}/Shared/App/"),
+            format!("{share}/SHARED/APP"),
+            format!("{share_backslashes}\\shared\\app"),
+            format!("{share_backslashes}\\Shared\\App\\"),
+            format!("{share_backslashes}\\SHARED\\APP"),
+        ] {
+            let (listed, gone_to) = add(&typed, cx);
             assert_eq!(listed, [old, app, &shared], "{typed}");
             assert_eq!(gone_to, shared, "{typed}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn add_host_folder_checks_machine_before_sending_alike_paths(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("alike-bound") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let there = tempfile::tempdir().unwrap();
+        for folder in ["C:/Users/Me/Old", "C:/Users/Me/New", "Shared/App", "posix/App", "git/bin"] {
+            std::fs::create_dir_all(there.path().join(folder)).unwrap();
+        }
+        let ran_log = there.path().join("ran.log");
+        let shell = there.path().join("git/bin/sh.exe");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$TEMPEST_SH\" >> '{}'\nuname() {{ echo MINGW64_NT-10.0; }}\ncd '{}'\neval \"$2\"\n",
+            ran_log.display(),
+            there.path().display()
+        );
+        std::fs::write(&shell, script).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let windows = tempest_hc::WindowsMachine {
+            arch: "x86_64".into(),
+            home: "C:/Users/Me".into(),
+            git_root: Some(there.path().join("git").to_string_lossy().into_owned()),
+        };
+
+        let share = format!("/{}", there.path().display());
+        let saved_share = format!("{share}/shared/app");
+        let posix_app = there.path().join("posix/App").to_string_lossy().into_owned();
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines.clone();
+                core.host_folders.add(&host.machine, "C:/users/me/old").unwrap();
+                core.host_folders.add(&host.machine, &saved_share).unwrap();
+                core.host_folders.add(&host.machine, &posix_app).unwrap();
+            });
+        });
+
+        let submit = |typed: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let _ = std::fs::remove_file(&ran_log);
+            view.update_in(cx, |app, window, cx| {
+                app.open_add_host_folder(&host.machine, window, cx);
+                app.submit_add_host_folder(host.machine.clone(), typed.to_owned(), window, cx);
+            });
+            eventually(cx, "add folder finished", |cx| {
+                view.read_with(cx, |app, _| app.dialog.as_ref().is_none_or(|state| !state.busy))
+            });
+            view.read_with(cx, |app, _| app.dialog.as_ref().and_then(|state| state.error.clone()))
+        };
+        let sent = || std::fs::read_to_string(&ran_log).unwrap_or_default();
+
+        // POSIX paths do not send alike paths, so unknown machine id still works
+        // even when a POSIX folder matching in capitals is already saved.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines =
+                    vec![tempest_hc::Machine { id: String::new(), ..machines[0].clone() }];
+            });
+        });
+        assert_eq!(submit(&posix_app, cx), None);
+
+        // Another machine under the same name (by id or target) is never sent
+        // saved drive or share paths.
+        for changed in [
+            vec![tempest_hc::Machine { id: "another".into(), ..machines[0].clone() }],
+            vec![tempest_hc::Machine { target: "other@host".into(), ..machines[0].clone() }],
+        ] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| core.machines = changed);
+            });
+            for typed in ["C:\\Users\\Me\\Old".to_owned(), format!("{share}/Shared/App")] {
+                host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+                let error = submit(&typed, cx).expect("rebound machine should fail");
+                assert!(error.contains("another machine"), "{typed}: {error}");
+                let log = sent();
+                assert!(
+                    !log.contains("C:/users/me/old")
+                        && !log.contains(&saved_share)
+                        && !log.contains("look_up"),
+                    "{typed}: saved path or lookup script was sent to rebound machine:\n{log}"
+                );
+                view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+            }
+        }
+
+        // Unknown machine id refuses paths that have saved alike entries, but
+        // still allows adding a new folder with nothing alike.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines =
+                    vec![tempest_hc::Machine { id: String::new(), ..machines[0].clone() }];
+            });
+        });
+        host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+        let error = submit("C:\\Users\\Me\\Old", cx).expect("unknown id with alike should fail");
+        assert!(error.contains("did not say which machine"), "{error}");
+        let log = sent();
+        assert!(
+            !log.contains("C:/users/me/old") && !log.contains("look_up"),
+            "saved path or lookup script was sent with unknown id:\n{log}"
+        );
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+        assert_eq!(submit("C:\\Users\\Me\\New", cx), None);
+        let log = sent();
+        assert!(log.contains("C:/Users/Me/New"), "{log}");
+        assert!(!log.contains("C:/users/me/old"), "{log}");
+        view.read_with(cx, |app, cx| {
+            let paths: Vec<_> =
+                app.core.read(cx).host_folders.of(&host.machine).map(|f| f.path.as_str()).collect();
+            assert!(paths.contains(&"C:/Users/Me/New"), "{paths:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_backslash_share_is_refused_on_a_non_windows_host(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("nonwin-share") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let there = tempfile::tempdir().unwrap();
+        let there = there.path().canonicalize().unwrap();
+        let literal_backslash = there.join(r"a\b");
+        std::fs::create_dir(&literal_backslash).unwrap();
+        let sub = there.join("App");
+        std::fs::create_dir(&sub).unwrap();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+            });
+        });
+
+        // A path starting with `\\` is refused even when `//…` names an
+        // existing folder on this POSIX host.
+        let backslash_share = format!("\\{}", sub.display()).replace('/', "\\");
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder(&host.machine, window, cx);
+            app.submit_add_host_folder(host.machine.clone(), backslash_share, window, cx);
+        });
+        eventually(cx, "the machine has answered", |cx| {
+            view.read_with(cx, |app, _| app.dialog.as_ref().is_none_or(|state| !state.busy))
+        });
+        view.read_with(cx, |app, cx| {
+            let error = app.dialog.as_ref().and_then(|state| state.error.as_deref());
+            assert!(error.is_some_and(|e| e.contains("from / (or C:/ on Windows)")), "{error:?}");
+            assert_eq!(app.core.read(cx).host_folders.of(&host.machine).count(), 0);
+        });
+
+        // A folder whose name contains a literal `\` still works on POSIX.
+        let literal = literal_backslash.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.submit_add_host_folder(host.machine.clone(), literal.clone(), window, cx);
+        });
+        eventually(cx, "the literal backslash folder is added", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        view.read_with(cx, |app, cx| {
+            let paths: Vec<_> =
+                app.core.read(cx).host_folders.of(&host.machine).map(|f| f.path.clone()).collect();
+            assert_eq!(paths, [literal]);
+        });
     }
 
     #[gpui_kit::test]

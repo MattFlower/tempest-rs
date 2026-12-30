@@ -92,6 +92,15 @@ pub struct Watch {
     /// PR defaults are not for it until a worktree has it for its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub let_go: bool,
+    /// The head commit for which Tempest's Merge when ready succeeded
+    /// (`gh pr merge` returned success), awaiting confirmation that GitHub
+    /// transitioned the pull request to merged so the session can be informed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merged_head: Option<String>,
+    /// Whether the session has already been informed that this auto-merged
+    /// pull request was merged (or no live session could be informed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_notified: bool,
 }
 
 impl Watch {
@@ -109,6 +118,8 @@ impl Watch {
             && !self.dismissed
             && !self.finished
             && !self.defaults_opted_out
+            && !self.merge_notified
+            && self.auto_merged_head.is_none()
             && self.fix_since.is_none()
             && self.agent_id.is_none()
             && self.worktree_path.is_none()
@@ -237,13 +248,23 @@ impl Watch {
         };
         if defaults.auto_fix == Some(true) {
             watch.enable_auto_fix(agent_id, now_iso);
+        } else if watch.merge_when_ready {
+            watch.agent_id = agent_id;
         }
         watch
+    }
+
+    /// Record that the session has been informed of the auto-merge (or that no
+    /// live session was reachable) so it is not notified again.
+    pub fn mark_merge_notified(&mut self) {
+        self.merge_notified = true;
+        self.auto_merged_head = None;
     }
 
     /// Nothing more is to be done about it.
     pub fn finish(&mut self) {
         self.finished = true;
+        self.auto_merged_head = None;
         self.handled.clear();
     }
 }
@@ -341,6 +362,11 @@ fn merge_duplicate_watch(
         into.manually_sent_check_runs.insert(key);
         into.touch_check_run_head(&head);
     }
+    if other.merge_notified {
+        into.mark_merge_notified();
+    } else if into.auto_merged_head.is_none() && !into.merge_notified && into.merge_when_ready {
+        into.auto_merged_head = other.auto_merged_head;
+    }
     if defaults_opted_out {
         into.defaults_opted_out = true;
     }
@@ -350,6 +376,7 @@ fn merge_duplicate_watch(
         into.auto_fix = false;
         into.merge_when_ready = false;
         into.auto_archive = false;
+        into.auto_merged_head = None;
     }
 }
 
@@ -609,6 +636,10 @@ pub enum Action {
     /// Type this into the agent's terminal; once it is there, pass the
     /// delivery to [`Watch::delivered`]. Until then the news stays news.
     Tell { message: String, delivery: Delivery },
+    /// Inform the agent session that Tempest's auto-merge (`Merge when ready`)
+    /// merged the pull request; once delivered (or permanently unreachable),
+    /// call [`Watch::mark_merge_notified`].
+    NotifyMerged { message: String },
     /// Merge, if the head is still this commit.
     Merge { head_oid: String },
     /// Archive the worktree; delete its branch only after a merge. Once
@@ -649,6 +680,17 @@ fn clip(body: &str) -> String {
     format!("{clipped}…")
 }
 
+/// Format the message sent to an agent session once Tempest's auto-merge
+/// (`Merge when ready`) has merged its pull request.
+pub fn format_auto_merged_message(detail: &Detail) -> String {
+    let number = detail.number;
+    let url = checks::safe_http_url(&detail.url).unwrap_or("");
+    let url_part = if url.is_empty() { String::new() } else { format!(" ({url})") };
+    let base = checks::sanitize_inline(&detail.base_ref_name).replace('`', "");
+    let base_part = if base.is_empty() { String::new() } else { format!(" into `{base}`") };
+    format!("[Tempest auto-merge] Pull request #{number}{url_part} has been merged{base_part}.")
+}
+
 /// Decide what to do about a pull request now (`now_ms`, since the
 /// epoch), given what GitHub says about it and who `gh` is signed in as.
 /// Records what it decides in `watch`, so that the same news is not acted
@@ -666,12 +708,30 @@ pub fn decide(
         return actions;
     }
     if matches!(detail.state, DetailState::Merged | DetailState::Closed) {
+        if detail.state == DetailState::Merged
+            && !watch.merge_notified
+            && let Some(head) = watch.auto_merged_head.as_deref()
+        {
+            if detail.head_ref_oid.is_empty() {
+                return actions;
+            }
+            if head.eq_ignore_ascii_case(&detail.head_ref_oid) {
+                actions.push(Action::NotifyMerged { message: format_auto_merged_message(detail) });
+                return actions;
+            }
+        }
+        watch.auto_merged_head = None;
         if watch.auto_archive {
             actions.push(Action::Archive { delete_branch: detail.state == DetailState::Merged });
         } else {
             watch.finish();
         }
         return actions;
+    }
+    if watch.auto_merged_head.as_deref().is_some_and(|head| {
+        !detail.head_ref_oid.is_empty() && !head.eq_ignore_ascii_case(&detail.head_ref_oid)
+    }) {
+        watch.auto_merged_head = None;
     }
     let pending = detail.checks.iter().any(|check| check.state == CheckState::Pending);
     let failing: Vec<_> =
@@ -1899,5 +1959,189 @@ mod tests {
             poll(&mut watch, &resolved_on_base, None, Some("me")),
             [Action::Merge { head_oid: resolved_on_base.head_ref_oid }]
         );
+    }
+
+    #[test]
+    fn an_auto_merged_pull_request_informs_the_session_once() {
+        let mut watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        let merged = detail(DetailState::Merged, &[]);
+        let actions = poll(&mut watch, &merged, None, None);
+        assert_eq!(
+            actions,
+            [Action::NotifyMerged {
+                message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
+            }]
+        );
+        // Watch stays active until the notification is delivered or skipped.
+        assert!(watch.is_active());
+        assert!(!watch.finished);
+        assert!(!watch.merge_notified);
+
+        // Retries on subsequent polls until marked notified.
+        assert_eq!(poll(&mut watch, &merged, None, None), actions);
+
+        // Once notified, a follow-up poll finishes without notifying again.
+        watch.mark_merge_notified();
+        assert!(watch.merge_notified);
+        assert!(watch.auto_merged_head.is_none());
+        assert!(poll(&mut watch, &merged, None, None).is_empty());
+        assert!(!watch.is_active());
+        assert!(watch.finished);
+
+        // With auto-archive on, notify comes first and archiving follows on the next poll.
+        let mut archive_watch = Watch {
+            merge_when_ready: true,
+            auto_archive: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        assert_eq!(
+            poll(&mut archive_watch, &merged, None, None),
+            [Action::NotifyMerged {
+                message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
+            }]
+        );
+        archive_watch.mark_merge_notified();
+        assert_eq!(
+            poll(&mut archive_watch, &merged, None, None),
+            [Action::Archive { delete_branch: true }]
+        );
+
+        // Merge queue: stays armed while still open on the same head, clears if a
+        // new commit is pushed or if the PR is closed without merging.
+        let mut queued = Watch {
+            merge_when_ready: true,
+            merge_tried: Some("abcdef1234567".into()),
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        let open_same = detail(DetailState::Open, &[("build", CheckState::Success)]);
+        assert!(poll(&mut queued, &open_same, None, None).is_empty());
+        assert_eq!(queued.auto_merged_head.as_deref(), Some("abcdef1234567"));
+
+        let mut open_new_head = open_same.clone();
+        open_new_head.head_ref_oid = "9999999999999".into();
+        open_new_head.checks = vec![Check {
+            name: "build".into(),
+            workflow: None,
+            state: CheckState::Pending,
+            url: None,
+            started_at: None,
+            completed_at: None,
+            kind: review::CheckKind::Unknown,
+            database_id: None,
+            app_slug: None,
+        }];
+        assert!(poll(&mut queued, &open_new_head, None, None).is_empty());
+        assert!(queued.auto_merged_head.is_none());
+
+        let mut closed_watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        assert!(poll(&mut closed_watch, &detail(DetailState::Closed, &[]), None, None).is_empty());
+        assert!(closed_watch.auto_merged_head.is_none());
+        assert!(closed_watch.finished);
+
+        // If a different head commit is merged between polls (for example a
+        // replacement commit pushed and merged manually after being ejected
+        // from a merge queue), it is NOT credited as a Tempest auto-merge.
+        let mut wrong_head_watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        let mut merged_other_head = detail(DetailState::Merged, &[]);
+        merged_other_head.head_ref_oid = "9999999999999".into();
+        assert!(poll(&mut wrong_head_watch, &merged_other_head, None, None).is_empty());
+        assert!(wrong_head_watch.auto_merged_head.is_none());
+        assert!(!wrong_head_watch.merge_notified);
+        assert!(wrong_head_watch.finished);
+
+        // Hex case differences match the same commit OID, and an incomplete
+        // MERGED poll with an empty headRefOid keeps the receipt pending until
+        // a complete poll arrives.
+        let mut case_and_empty_watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("ABCDEF1234567".into()),
+            ..Watch::default()
+        };
+        let mut missing_oid = detail(DetailState::Merged, &[]);
+        missing_oid.head_ref_oid.clear();
+        assert!(poll(&mut case_and_empty_watch, &missing_oid, None, None).is_empty());
+        assert_eq!(case_and_empty_watch.auto_merged_head.as_deref(), Some("ABCDEF1234567"));
+        assert!(!case_and_empty_watch.finished);
+        assert_eq!(
+            poll(&mut case_and_empty_watch, &merged, None, None),
+            [Action::NotifyMerged {
+                message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
+            }]
+        );
+
+        // Message formatting sanitizes unsafe URLs, empty base refs, and control chars.
+        let mut odd = detail(DetailState::Merged, &[]);
+        odd.url = "javascript:alert(1)".into();
+        odd.base_ref_name = "release/`1`\nnext".into();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged into `release/1 next`."
+        );
+        odd.base_ref_name.clear();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged."
+        );
+
+        // `from_defaults` with merge-when-ready only still records the agent id.
+        let defaults = PrDefaultsConfig { merge_when_ready: Some(true), ..Default::default() };
+        let from_def = Watch::from_defaults(
+            &defaults,
+            Some("agent-m".into()),
+            Some("/wt/m".into()),
+            "2026-12-07T10:00:00Z".into(),
+        );
+        assert!(from_def.merge_when_ready && !from_def.auto_fix);
+        assert_eq!(from_def.agent_id.as_deref(), Some("agent-m"));
+        assert_eq!(from_def.worktree_path.as_deref(), Some("/wt/m"));
+
+        // Duplicate-key merge in WatchStore preserves merge_notified and auto_merged_head.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-watch.json");
+        std::fs::write(
+            &path,
+            json!({
+                "prs": {
+                    "https://github.com/O/R/pull/51": {
+                        "mergeWhenReady": true,
+                        "autoMergedHead": "abcdef1234567"
+                    },
+                    "https://github.com/o/r/pull/51": {
+                        "mergeWhenReady": true
+                    },
+                    "https://github.com/O/R/pull/52": {
+                        "mergeWhenReady": true,
+                        "mergeNotified": true
+                    },
+                    "https://github.com/o/r/pull/52": {
+                        "mergeWhenReady": true,
+                        "autoMergedHead": "abcdef1234567"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = WatchStore::load(path);
+        assert_eq!(
+            store.get("https://github.com/o/r/pull/51").auto_merged_head.as_deref(),
+            Some("abcdef1234567")
+        );
+        let w52 = store.get("https://github.com/o/r/pull/52");
+        assert!(w52.merge_notified && w52.auto_merged_head.is_none());
     }
 }

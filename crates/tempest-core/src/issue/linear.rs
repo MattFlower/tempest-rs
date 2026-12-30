@@ -41,7 +41,8 @@ pub fn parse_identifier(text: &str) -> Option<(String, u64)> {
 /// The workspace part of a Linear issue address (`acme` in
 /// `https://linear.app/acme/issue/TEM-9/…`), lowercase.
 pub fn linear_url_workspace(url: &str) -> Option<String> {
-    linear_url_parts(url.trim()).map(|(workspace, _)| workspace.to_ascii_lowercase())
+    linear_url_parts(url.trim())
+        .map(|(workspace, _)| workspace.to_ascii_lowercase().replace("[redacted]", "[REDACTED]"))
 }
 
 /// The workspace and identifier in a Linear issue address, unchecked.

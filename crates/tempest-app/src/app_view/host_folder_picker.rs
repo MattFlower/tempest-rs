@@ -11,7 +11,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
+use tempest_core::host_os::HostOs;
 use tempest_core::hosts;
 
 use super::AppView;
@@ -41,18 +42,29 @@ pub(super) struct HostFolderList {
     pub(super) more: bool,
     /// The number of the listing last asked for (see [`NEXT_LISTING`]).
     pub(super) asked: u64,
+    /// Whether this listing was checked as a Windows-only path (`C:/…` or
+    /// `\\server\share…`).
+    pub(super) windows_only: bool,
+    /// Set once the host itself reported that it does not run Windows.
+    pub(super) not_windows: bool,
+}
+
+enum FolderListing {
+    Listed(Vec<String>, bool),
+    Failed(String),
+    NotWindows,
 }
 
 impl HostFolderList {
     /// Whether what is asked for, or was listed, already has every folder of
     /// `dir` that begins with `fragment`: a complete listing of a shorter
     /// start of the same name is narrowed here rather than asked again.
-    fn covers(&self, dir: &str, fragment: &str) -> bool {
-        if self.dir.as_deref() != Some(dir) {
+    fn covers(&self, dir: &str, fragment: &str, windows_only: bool) -> bool {
+        if self.dir.as_deref() != Some(dir) || (windows_only && !self.windows_only) {
             return false;
         }
         match &self.names {
-            None => fragment == self.fragment,
+            None => fragment == self.fragment && windows_only == self.windows_only,
             Some(Err(_)) => false,
             Some(Ok(_)) => {
                 fragment == self.fragment
@@ -65,29 +77,73 @@ impl HostFolderList {
     }
 }
 
-/// The parent of a folder the list shows, `None` at the root.
+/// The parent of a folder the list shows, `None` at the root (`/`, `C:/`, or
+/// a network share's `//server/share`).
 fn parent_of(dir: &str) -> Option<String> {
+    let trimmed = dir.trim_end_matches('/');
+    if hosts::share_root(trimmed) == Some(trimmed) {
+        return None;
+    }
     // A root (`/`, `C:/`) has no `/` but the one it ends in.
-    let slash = dir.trim_end_matches('/').rfind('/')?;
+    let slash = trimmed.rfind('/')?;
     Some(dir[..=slash].to_owned())
 }
 
 impl AppView {
+    /// Interpret what is typed in the folder field for `machine`, keeping
+    /// Windows-only spellings (`C:\…`, `\\server\share…`) as typed once the
+    /// machine is known not to run Windows. Also returns whether the typed
+    /// path is Windows-only.
+    fn typed_host_folder(
+        &self,
+        machine: &str,
+        raw: &str,
+        not_windows: bool,
+        cx: &App,
+    ) -> (String, bool) {
+        let windows_only = hosts::is_windows_only_path(raw);
+        let known_non_windows = not_windows
+            || self
+                .core
+                .read(cx)
+                .host_helpers
+                .get(machine)
+                .and_then(|state| state.os())
+                .is_some_and(|os| os != HostOs::Windows);
+        let typed = if windows_only && known_non_windows {
+            raw.to_owned()
+        } else {
+            hosts::typed_path_there(raw)
+        };
+        (typed, windows_only)
+    }
+
     /// Ask the host for the folders the path field now names, unless what
     /// was listed (or is being listed) already has them. What could not be
     /// listed is asked for again.
     pub(super) fn follow_host_folder_field(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::AddHostFolder { machine, path, folders }) =
-            self.dialog.as_mut().map(|state| &mut state.dialog)
+        let Some((machine, raw, not_windows)) =
+            self.dialog.as_ref().and_then(|state| match &state.dialog {
+                Dialog::AddHostFolder { machine, path, folders } => {
+                    Some((machine.clone(), path.read(cx).value().to_string(), folders.not_windows))
+                }
+                _ => None,
+            })
         else {
             return;
         };
         // Spaces at the end may be part of a name; at the start they are not.
-        let typed = hosts::typed_path_there(path.read(cx).value().trim_start());
+        let (typed, windows_only) =
+            self.typed_host_folder(&machine, raw.trim_start(), not_windows, cx);
         let Some((dir, fragment)) = hosts::folder_query(&typed) else {
             return cx.notify();
         };
-        if folders.covers(&dir, fragment) {
+        let Some(Dialog::AddHostFolder { folders, .. }) =
+            self.dialog.as_mut().map(|state| &mut state.dialog)
+        else {
+            return;
+        };
+        if folders.covers(&dir, fragment, windows_only) {
             return cx.notify();
         }
         let asked = NEXT_LISTING.fetch_add(1, Ordering::Relaxed);
@@ -97,7 +153,7 @@ impl AppView {
         folders.names = None;
         folders.more = false;
         folders.asked = asked;
-        let machine = machine.clone();
+        folders.windows_only = windows_only;
         cx.notify();
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.show_host_folders(asked, Err("herdr-core is not running".to_owned()), cx);
@@ -113,28 +169,77 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let limit = hosts::FOLDER_LIST_LIMIT.to_string();
-                    let argv =
-                        ["/bin/sh", "-c", hosts::LIST_FOLDERS_SCRIPT, "_", &dir, &glob, &limit];
-                    let ran = host
-                        .client()
-                        .exec_argv(Some(&machine), &argv, None, &BTreeMap::new(), None, LIST_WITHIN)
-                        .map_err(|error| error.to_string())?;
+                    let only_windows = if windows_only { "1" } else { "0" };
+                    let argv = [
+                        "/bin/sh",
+                        "-c",
+                        hosts::LIST_FOLDERS_SCRIPT,
+                        "_",
+                        &dir,
+                        &glob,
+                        &limit,
+                        only_windows,
+                    ];
+                    let ran = match host.client().exec_argv(
+                        Some(&machine),
+                        &argv,
+                        None,
+                        &BTreeMap::new(),
+                        None,
+                        LIST_WITHIN,
+                    ) {
+                        Ok(ran) => ran,
+                        Err(error) => return FolderListing::Failed(error.to_string()),
+                    };
                     if ran.timed_out {
-                        return Err(format!("{machine} took too long to answer"));
+                        return FolderListing::Failed(format!("{machine} took too long to answer"));
                     }
                     match ran.code {
-                        Some(0) if !ran.truncated => Ok(hosts::parse_folder_names(&ran.stdout)),
-                        Some(0) => Err(format!("{machine} said too much about {dir}")),
-                        Some(2) => Err(format!("{machine} has no folder {dir}")),
-                        Some(3) => Err(format!("{dir} on {machine} is not a folder")),
-                        Some(4) => Err(format!("You may not look in {dir} on {machine}")),
-                        _ => Err(format!("{dir} could not be listed on {machine}")),
+                        Some(0) if !ran.truncated => {
+                            let (names, more) = hosts::parse_folder_names(&ran.stdout);
+                            FolderListing::Listed(names, more)
+                        }
+                        Some(0) => {
+                            FolderListing::Failed(format!("{machine} said too much about {dir}"))
+                        }
+                        Some(2) => FolderListing::Failed(format!("{machine} has no folder {dir}")),
+                        Some(3) => {
+                            FolderListing::Failed(format!("{dir} on {machine} is not a folder"))
+                        }
+                        Some(4) => {
+                            FolderListing::Failed(format!("You may not look in {dir} on {machine}"))
+                        }
+                        Some(hosts::NOT_WINDOWS_PATH_EXIT) => FolderListing::NotWindows,
+                        _ => {
+                            FolderListing::Failed(format!("{dir} could not be listed on {machine}"))
+                        }
                     }
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.show_host_folders(asked, listed, cx));
+            let _ = this.update(cx, |this, cx| match listed {
+                FolderListing::Listed(names, more) => {
+                    this.show_host_folders(asked, Ok((names, more)), cx)
+                }
+                FolderListing::Failed(reason) => this.show_host_folders(asked, Err(reason), cx),
+                FolderListing::NotWindows => this.mark_host_folders_not_windows(asked, cx),
+            });
         })
         .detach();
+    }
+
+    /// The host answered that it does not run Windows, so Windows-only
+    /// spellings (`C:\…`, `\\server\share…`) are not listed there.
+    fn mark_host_folders_not_windows(&mut self, asked: u64, cx: &mut Context<Self>) {
+        if let Some(Dialog::AddHostFolder { folders, .. }) =
+            self.dialog.as_mut().map(|state| &mut state.dialog)
+            && folders.asked == asked
+        {
+            folders.not_windows = true;
+            folders.dir = None;
+            folders.names = None;
+            folders.more = false;
+            cx.notify();
+        }
     }
 
     /// The number of the listing the open Add a Folder last asked for.
@@ -196,8 +301,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(DialogState { dialog: Dialog::AddHostFolder { path, folders, .. }, busy, .. }) =
-            self.dialog.as_ref()
+        let Some(DialogState {
+            dialog: Dialog::AddHostFolder { machine, path, folders },
+            busy,
+            ..
+        }) = self.dialog.as_ref()
         else {
             return false;
         };
@@ -210,14 +318,15 @@ impl AppView {
         if *busy || !caret.is_empty() || caret.end != value.len() {
             return true;
         }
-        let typed = hosts::typed_path_there(value.trim_start());
+        let (typed, windows_only) =
+            self.typed_host_folder(machine, value.trim_start(), folders.not_windows, cx);
         let Some((dir, fragment)) = hosts::folder_query(&typed) else {
             return true;
         };
         let Some(Ok(names)) = folders.names.as_ref() else {
             return true;
         };
-        if folders.more || !folders.covers(&dir, fragment) {
+        if folders.more || !folders.covers(&dir, fragment, windows_only) {
             return true;
         }
         if let Some(completed) = hosts::complete_folder(&typed, names) {
@@ -230,6 +339,7 @@ impl AppView {
     /// The list under the path field.
     pub(super) fn render_host_folder_list(
         &self,
+        machine: &str,
         path: &Entity<InputState>,
         folders: &HostFolderList,
         cx: &mut Context<Self>,
@@ -237,7 +347,12 @@ impl AppView {
         let note = |text: String| {
             div().px_2().py_1().text_size(px(11.)).text_color(theme::overlay()).child(text)
         };
-        let typed = hosts::typed_path_there(path.read(cx).value().trim_start());
+        let (typed, _) = self.typed_host_folder(
+            machine,
+            path.read(cx).value().trim_start(),
+            folders.not_windows,
+            cx,
+        );
         let (Some(dir), Some((_, fragment))) =
             (folders.dir.as_deref(), hosts::folder_query(&typed))
         else {
@@ -347,6 +462,10 @@ mod tests {
         assert_eq!(parent_of("/"), None);
         assert_eq!(parent_of("C:/Users").as_deref(), Some("C:/"));
         assert_eq!(parent_of("C:/"), None);
+        assert_eq!(parent_of("//server/share/App/sub").as_deref(), Some("//server/share/App/"));
+        assert_eq!(parent_of("//server/share/App").as_deref(), Some("//server/share/"));
+        assert_eq!(parent_of("//server/share"), None);
+        assert_eq!(parent_of("//server/share/"), None);
     }
 
     #[test]
@@ -357,21 +476,37 @@ mod tests {
             names: Some(Ok(names(&["code"]))),
             more,
             asked: 1,
+            windows_only: false,
+            not_windows: false,
         };
-        assert!(listed("co", false).covers("/srv", "co"));
-        assert!(listed("co", false).covers("/srv", "cod"));
-        assert!(listed("", false).covers("/srv", "anything"));
-        assert!(!listed("", false).covers("/srv", ".c"), "hidden ones were left out");
-        assert!(listed(".", false).covers("/srv", ".c"));
-        assert!(!listed("co", false).covers("/srv", "c"), "a shorter start");
-        assert!(!listed("co", false).covers("/elsewhere", "co"));
-        assert!(listed("co", true).covers("/srv", "co"));
-        assert!(!listed("co", true).covers("/srv", "cod"), "there were more");
+        assert!(listed("co", false).covers("/srv", "co", false));
+        assert!(listed("co", false).covers("/srv", "cod", false));
+        assert!(listed("", false).covers("/srv", "anything", false));
+        assert!(!listed("", false).covers("/srv", ".c", false), "hidden ones were left out");
+        assert!(listed(".", false).covers("/srv", ".c", false));
+        assert!(!listed("co", false).covers("/srv", "c", false), "a shorter start");
+        assert!(!listed("co", false).covers("/elsewhere", "co", false));
+        assert!(listed("co", true).covers("/srv", "co", false));
+        assert!(!listed("co", true).covers("/srv", "cod", false), "there were more");
+        assert!(
+            !listed("co", false).covers("/srv", "co", true),
+            "a POSIX listing must not satisfy a Windows-only path"
+        );
+        let windows_listed = HostFolderList { windows_only: true, ..listed("co", false) };
+        assert!(windows_listed.covers("/srv", "co", true));
+        assert!(windows_listed.covers("/srv", "co", false));
         let failed = HostFolderList { names: Some(Err("no".to_owned())), ..listed("co", false) };
-        assert!(!failed.covers("/srv", "co"));
+        assert!(!failed.covers("/srv", "co", false));
         let asking = HostFolderList { names: None, ..listed("co", false) };
-        assert!(asking.covers("/srv", "co"));
-        assert!(!asking.covers("/srv", "cod"));
+        assert!(asking.covers("/srv", "co", false));
+        assert!(!asking.covers("/srv", "cod", false));
+        let asking_windows =
+            HostFolderList { names: None, windows_only: true, ..listed("co", false) };
+        assert!(asking_windows.covers("/srv", "co", true));
+        assert!(
+            !asking_windows.covers("/srv", "co", false),
+            "a pending Windows-only lookup must not swallow a POSIX lookup"
+        );
     }
 
     #[gpui_kit::test]
@@ -547,6 +682,73 @@ mod tests {
         // A file is not a folder to look in.
         let (failed, _) = ask(format!("{}/readme/", there.display()), cx);
         assert!(failed.is_err_and(|reason| reason.contains("is not a folder")));
+
+        // A Windows-style `\\…` share path is not listed on a non-Windows host,
+        // even when `//…` names an existing folder there.
+        let backslash_share = format!("\\{}\\a", there.display()).replace('/', "\\");
+        view.update_in(cx, |app, window, cx| {
+            let path = app.host_folder_field();
+            app.set_host_folder_field(&path, backslash_share, window, cx);
+        });
+        cx.executor().advance_clock(PAUSE);
+        eventually(cx, "the machine refuses the Windows-only share", |cx| {
+            view.read_with(cx, |app, _| app.host_folder_list().not_windows)
+        });
+        view.read_with(cx, |app, _| {
+            assert!(app.host_folder_list().dir.is_none());
+            assert!(app.host_folder_list().names.is_none());
+        });
+        // Normal POSIX paths still list afterwards.
+        assert_eq!(ask(format!("{}/a", there.display()), cx), (Ok(names(&["Api", "app"])), false));
+    }
+
+    #[gpui_kit::test]
+    fn share_paths_with_backslashes_list_and_complete_and_stop_at_the_share_root(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::app_on_repo;
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder("box", window, cx);
+            let path = app.host_folder_field();
+
+            // Incomplete share paths do not list `/` or `//server`.
+            for incomplete in [r"\\", r"\\server", r"\\server\", r"\\server\share"] {
+                app.set_host_folder_field(&path, incomplete.to_owned(), window, cx);
+                assert!(app.host_folder_list().dir.is_none(), "{incomplete}");
+            }
+
+            // Typing under `\\server\share\` lists `//server/share` and Tab completes.
+            app.set_host_folder_field(&path, r"\\server\share\a".to_owned(), window, cx);
+            assert_eq!(app.host_folder_list().dir.as_deref(), Some("//server/share"));
+            assert_eq!(app.host_folder_list().fragment, "a");
+            app.listed("//server/share", &["App"], false, cx);
+        });
+        // At the share root there is no `..` row.
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("host-folder-up").is_none());
+        assert!(cx.debug_bounds("host-folder-App").is_some());
+
+        // Tab completes to `//server/share/App/`, which does have `..` back to `//server/share/`.
+        view.update_in(cx, |app, window, cx| {
+            assert!(app.complete_host_folder(window, cx));
+            assert_eq!(app.host_folder_field().read(cx).value(), "//server/share/App/");
+            assert_eq!(app.host_folder_list().dir.as_deref(), Some("//server/share/App"));
+            app.listed("//server/share/App", &["src"], false, cx);
+        });
+        cx.run_until_parked();
+        let up = cx.debug_bounds("host-folder-up").expect("parent row inside share").center();
+        cx.simulate_click(up, Default::default());
+        assert_eq!(app_path(&view, cx), "//server/share/");
+
+        // On a host already known to run Linux, `\\server\share\a` is not listed at all.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.pretend_linux("box", "/home/me"));
+            app.open_add_host_folder("box", window, cx);
+            let path = app.host_folder_field();
+            app.set_host_folder_field(&path, r"\\server\share\a".to_owned(), window, cx);
+            assert!(app.host_folder_list().dir.is_none());
+        });
     }
 
     impl AppView {

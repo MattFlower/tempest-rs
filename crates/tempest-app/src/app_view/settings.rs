@@ -1926,7 +1926,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                             |config, on| set_pr_default(config, |d| &mut d.merge_when_ready, on),
                         ),
                     )
-                    .description("Merge once the checks pass and GitHub says it can be merged."),
+                    .description("Merge once the checks pass and GitHub says it can be merged, and inform the session."),
                 )
                 .item(
                     SettingItem::new(
@@ -4243,6 +4243,29 @@ mod tests {
                 disk_ok && mem_ok
             },
         );
+
+        // F17: if an unmigrated legacy plaintext `apiKey` is still on disk
+        // (e.g. startup Keychain migration failed), an unrelated Settings save
+        // must preserve it on disk rather than dropping the user's only credential.
+        let mut disk_with_legacy: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        disk_with_legacy["changeReviewLocalOmlx"]["apiKey"] =
+            serde_json::json!("unmigrated-key-must-survive-settings-save");
+        std::fs::write(&config_path, serde_json::to_string_pretty(&disk_with_legacy).unwrap())
+            .unwrap();
+        view.update(cx, |app, cx| {
+            app.change_config(|config| config.set_review_telemetry_enabled(true), cx);
+        });
+        eventually(cx, "unrelated Settings save preserves unmigrated legacy apiKey", |_| {
+            std::fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_some_and(|disk| {
+                    disk["reviewTelemetry"]["enabled"] == true
+                        && disk["changeReviewLocalOmlx"]["apiKey"]
+                            == "unmigrated-key-must-survive-settings-save"
+                })
+        });
     }
 
     #[gpui_kit::test]

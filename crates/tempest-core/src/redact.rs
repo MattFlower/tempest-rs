@@ -7,12 +7,43 @@
 //! headers, `Bearer` tokens, `NAME_TOKEN=value` / JSON secret fields,
 //! well-known provider token prefixes, JWTs, and PEM private key blocks).
 
-use std::borrow::Cow;
 use std::net::Ipv6Addr;
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+/// Text paired with the original byte index in the input for each byte (`None`
+/// for bytes of an inserted `…` placeholder), so callers can tell whether any
+/// byte of a match in the raw text survived [`without_secrets`].
+struct Tracked {
+    text: String,
+    origin: Vec<Option<usize>>,
+}
+
+impl Tracked {
+    fn new(text: &str, offset: usize) -> Self {
+        Self { text: text.to_owned(), origin: (offset..offset + text.len()).map(Some).collect() }
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        Self { text: String::with_capacity(cap), origin: Vec::with_capacity(cap) }
+    }
+
+    fn slice(&self, range: Range<usize>) -> Self {
+        Self { text: self.text[range.clone()].to_owned(), origin: self.origin[range].to_vec() }
+    }
+
+    fn push_slice(&mut self, from: &Self, range: Range<usize>) {
+        self.text.push_str(&from.text[range.clone()]);
+        self.origin.extend_from_slice(&from.origin[range]);
+    }
+
+    fn push_ellipsis(&mut self) {
+        self.text.push('…');
+        self.origin.extend(std::iter::repeat_n(None, '…'.len_utf8()));
+    }
+}
 
 /// What a machine or program said, to be shown: with `…` for the sign-in of
 /// any address in it ([`without_sign_ins`]), for its query and fragment, for
@@ -29,45 +60,71 @@ use regex::Regex;
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    let outside = redact_non_address_secrets(said, true);
-    let addresses = without_address_secrets(&outside);
-    redact_non_address_secrets(&addresses, false)
+    without_secrets_with_surviving(said).0
+}
+
+/// [`without_secrets`], alongside a per-byte mask over `said` marking which
+/// original bytes survived into the returned string (i.e. were not replaced by
+/// `…`).
+pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) {
+    let tracked = Tracked::new(said, 0);
+    let tracked = redact_non_address_secrets_tracked(tracked, true);
+    let tracked = without_address_secrets_tracked(tracked);
+    let tracked = redact_non_address_secrets_tracked(tracked, false);
+    let mut surviving = vec![false; said.len()];
+    for orig in tracked.origin.into_iter().flatten() {
+        surviving[orig] = true;
+    }
+    (tracked.text, surviving)
 }
 
 /// Address-only secret redaction (sign-ins, queries, fragments, token-like path
-/// segments).
+/// segments), preserving original-byte provenance across lines.
+fn without_address_secrets_tracked(src: Tracked) -> Tracked {
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut line_start = 0;
+    for line in src.text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let line_tracked = src.slice(line_start..line_end);
+        let line_tracked = without_sign_in_and_at_secrets_tracked(line_tracked, false);
+        let line_tracked = hide_queries_and_tokens_tracked(line_tracked, false);
+        dst.text.push_str(&line_tracked.text);
+        dst.origin.extend(line_tracked.origin);
+        line_start = line_end;
+    }
+    dst
+}
+
+/// Address-only secret redaction without provenance tracking.
 fn without_address_secrets(said: &str) -> String {
-    let said: String = said
-        .split_inclusive('\n')
-        .map(|line| without_sign_in_and_at_secrets(line, false))
-        .collect();
-    hide_queries_and_tokens(&said, false)
+    without_address_secrets_tracked(Tracked::new(said, 0)).text
 }
 
 /// [`without_secrets`], treating all of `path` as one path or name rather than
 /// prose: addresses do not end at spaces, quotes, angle brackets, backticks or
 /// line breaks.
 fn without_secrets_whole(path: &str) -> String {
-    let said = without_sign_in_and_at_secrets(path, true);
-    hide_queries_and_tokens(&said, true)
+    let tracked = Tracked::new(path, 0);
+    let tracked = without_sign_in_and_at_secrets_tracked(tracked, true);
+    hide_queries_and_tokens_tracked(tracked, true).text
 }
 
-fn hide_queries_and_tokens(said: &str, whole: bool) -> String {
-    let mut shown = String::with_capacity(said.len());
-    let mut left = said;
-    while let Some(start) = address_starts(left).next() {
-        let (before, after) = left.split_at(start.after);
-        shown.push_str(before);
-        left = after;
+fn hide_queries_and_tokens_tracked(src: Tracked, whole: bool) -> Tracked {
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut pos = 0;
+    while let Some(start) = address_starts(&src.text[pos..]).next() {
+        let after = pos + start.after;
+        dst.push_slice(&src, pos..after);
+        pos = after;
         if has_only_a_path(start.scheme) {
             continue;
         }
-        let end = if whole { after.len() } else { address_end(after) };
-        let (address, rest) = after.split_at(end);
-        left = rest;
-        shown.push_str(&without_query_and_tokens(address));
+        let end = if whole { src.text.len() - pos } else { address_end(&src.text[pos..]) };
+        push_without_query_and_tokens(&src, pos..pos + end, &mut dst);
+        pos += end;
     }
-    shown + left
+    dst.push_slice(&src, pos..src.text.len());
+    dst
 }
 
 /// Where an address starts in `text`: `scheme` is its scheme, `colon` is the
@@ -163,53 +220,56 @@ fn address_end(text: &str) -> usize {
 /// fragment or token-like path segment, or a query after an earlier `ssh://`)
 /// that would otherwise pass for a machine's name once everything before `@`
 /// is collapsed.
-fn without_sign_in_and_at_secrets(line: &str, whole: bool) -> Cow<'_, str> {
-    let Some((first, at)) = sign_in_at(line, whole) else {
-        return Cow::Borrowed(line);
+fn without_sign_in_and_at_secrets_tracked(src: Tracked, whole: bool) -> Tracked {
+    let found = sign_in_at(&src.text, whole).map(|(first, at)| (first.after, at));
+    let Some((first_after, at)) = found else {
+        return src;
     };
-    let (before, after) = (&line[..at], &line[at + 1..]);
+    let after_start = at + 1;
+    let (before, after) = (&src.text[..at], &src.text[after_start..]);
     let word =
         if whole { before } else { before.rsplit(char::is_whitespace).next().unwrap_or_default() };
     let end_of = |text: &str| if whole { text.len() } else { address_end(text) };
-    let cleaned_after = if let Some(address) = address_that_may_ask(word, whole) {
+    let mut dst = Tracked::with_capacity(src.text.len());
+    dst.push_slice(&src, 0..first_after);
+    dst.push_ellipsis();
+    dst.push_slice(&src, at..after_start);
+    if let Some(address) = address_that_may_ask(word, whole) {
         let after_end = end_of(after);
         if address.contains(['?', '#']) {
-            Cow::Owned(format!("…{}", &after[after_end..]))
-        } else {
-            let seg_end = after[..after_end].find(['/', '?', '#']).unwrap_or(after_end);
-            let is_token = address.rsplit_once('/').is_some_and(|(_, part)| {
-                looks_like_token(&format!("{part}@{}", &after[..seg_end]))
-            });
-            if is_token {
-                // If an earlier `ssh://` is on the line, collapsing across this
-                // address's scheme would hide its scheme, so clean its rest now.
-                let tail = without_query_and_tokens(&after[seg_end..after_end]);
-                Cow::Owned(format!("…{tail}{}", &after[after_end..]))
-            } else {
-                clean_after_sign_in(before, after, end_of)
-            }
+            dst.push_ellipsis();
+            dst.push_slice(&src, after_start + after_end..src.text.len());
+            return dst;
         }
-    } else {
-        clean_after_sign_in(before, after, end_of)
-    };
-    Cow::Owned(format!("{}…@{cleaned_after}", &line[..first.after]))
-}
-
-/// Clean what follows `@` when `@` ends a sign-in: collapsing puts what follows
-/// after the first scheme of the line, and if that is ssh, a query here would
-/// pass for a path.
-fn clean_after_sign_in<'a>(
-    before: &str,
-    after: &'a str,
-    end_of: impl Fn(&str) -> usize,
-) -> Cow<'a, str> {
+        let seg_end = after[..after_end].find(['/', '?', '#']).unwrap_or(after_end);
+        let is_token = address
+            .rsplit_once('/')
+            .is_some_and(|(_, part)| looks_like_token(&format!("{part}@{}", &after[..seg_end])));
+        if is_token {
+            // If an earlier `ssh://` is on the line, collapsing across this
+            // address's scheme would hide its scheme, so clean its rest now.
+            dst.push_ellipsis();
+            push_without_query_and_tokens(
+                &src,
+                after_start + seg_end..after_start + after_end,
+                &mut dst,
+            );
+            dst.push_slice(&src, after_start + after_end..src.text.len());
+            return dst;
+        }
+    }
+    // Clean what follows `@` when `@` ends a sign-in: collapsing puts what
+    // follows after the first scheme of the line, and if that is ssh, a query
+    // here would pass for a path.
     match address_starts(before).filter(|start| !start.is_single_slash_path()).last() {
         Some(start) if !has_only_a_path(start.scheme) => {
-            let (address, rest) = after.split_at(end_of(after));
-            Cow::Owned(format!("{}{rest}", without_query_and_tokens(address)))
+            let after_end = end_of(after);
+            push_without_query_and_tokens(&src, after_start..after_start + after_end, &mut dst);
+            dst.push_slice(&src, after_start + after_end..src.text.len());
         }
-        _ => Cow::Borrowed(after),
+        _ => dst.push_slice(&src, after_start..src.text.len()),
     }
+    dst
 }
 
 /// The first address in `word`, from after its `://` or `:/`. If that is only a
@@ -242,21 +302,47 @@ fn address_that_may_ask<'a>(word: &'a str, whole: bool) -> Option<&'a str> {
         .or_else(|| more_than_a_path(starts(word).last()?))
 }
 
+/// Append `src.text[range]` (an address from after its `://`, `:/` or sign-in)
+/// to `dst`, without its query and fragment and the parts of its path that look
+/// like a token.
+fn push_without_query_and_tokens(src: &Tracked, range: Range<usize>, dst: &mut Tracked) {
+    let address = &src.text[range.clone()];
+    let (path_len, asked_at) = match address.find(['?', '#']) {
+        Some(at) => (at, Some(range.start + at)),
+        None => (address.len(), None),
+    };
+    let path_end = range.start + path_len;
+    let path = &src.text[range.start..path_end];
+    let mut first = true;
+    let mut seg_start = range.start;
+    for part in path.split('/') {
+        let seg_end = seg_start + part.len();
+        if first {
+            first = false;
+            dst.push_slice(src, seg_start..seg_end);
+        } else {
+            dst.push_slice(src, seg_start - 1..seg_start);
+            if looks_like_token(part) {
+                dst.push_ellipsis();
+            } else {
+                dst.push_slice(src, seg_start..seg_end);
+            }
+        }
+        seg_start = seg_end + 1;
+    }
+    if let Some(at) = asked_at {
+        dst.push_slice(src, at..at + 1);
+        dst.push_ellipsis();
+    }
+}
+
 /// An address, from after its `://`, `:/` or sign-in, without its query and
 /// fragment and the parts of its path that look like a token.
 fn without_query_and_tokens(address: &str) -> String {
-    let (address, asked) = match address.find(['?', '#']) {
-        Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
-        Some(at) => (&address[..at], "?…"),
-        None => (address, ""),
-    };
-    let mut parts = address.split('/');
-    let mut shown = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
-        shown.push('/');
-        shown.push_str(if looks_like_token(part) { "…" } else { part });
-    }
-    shown + asked
+    let src = Tracked::new(address, 0);
+    let mut dst = Tracked::with_capacity(address.len());
+    push_without_query_and_tokens(&src, 0..address.len(), &mut dst);
+    dst.text
 }
 
 /// Where the `://` (or known `scheme:/`) at `colon` ends, its slashes escaped
@@ -894,13 +980,14 @@ fn build_views(text: &str) -> Vec<TextView<'_>> {
     views
 }
 
-/// Redact non-address secrets across `text`. When `skip_unclosed_address` is
-/// true, secrets sitting inside an unclosed address on the same line (such as
-/// `https://user:token=foo@host` or `https://a.test/?access_token=s3cret`) are
-/// deferred so address redaction handles the whole address first.
-fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String {
+/// Find merged non-address secret byte ranges across `text`. When
+/// `skip_unclosed_address` is true, secrets sitting inside an unclosed address
+/// on the same line (such as `https://user:token=foo@host` or
+/// `https://a.test/?access_token=s3cret`) are deferred so address redaction
+/// handles the whole address first.
+fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Vec<Range<usize>> {
     if text.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let views = build_views(text);
     let mut found: Vec<Range<usize>> = Vec::new();
@@ -937,7 +1024,7 @@ fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String
         }
     }
     if found.is_empty() {
-        return text.to_owned();
+        return found;
     }
     found.sort_by_key(|r| (r.start, r.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
@@ -946,6 +1033,15 @@ fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String
             Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
             _ => merged.push(range),
         }
+    }
+    merged
+}
+
+/// Redact non-address secrets across `text`.
+fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String {
+    let merged = find_non_address_secret_ranges(text, skip_unclosed_address);
+    if merged.is_empty() {
+        return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -956,6 +1052,23 @@ fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String
     }
     out.push_str(&text[at..]);
     out
+}
+
+/// Redact non-address secrets across `src`, preserving original-byte provenance.
+fn redact_non_address_secrets_tracked(src: Tracked, skip_unclosed_address: bool) -> Tracked {
+    let merged = find_non_address_secret_ranges(&src.text, skip_unclosed_address);
+    if merged.is_empty() {
+        return src;
+    }
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut at = 0;
+    for range in merged {
+        dst.push_slice(&src, at..range.start);
+        dst.push_ellipsis();
+        at = range.end;
+    }
+    dst.push_slice(&src, at..src.text.len());
+    dst
 }
 
 /// Whether `offset` sits inside an unclosed address on its line (e.g. between

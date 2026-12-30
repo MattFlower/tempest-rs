@@ -85,6 +85,24 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
+- **Bound to the machine the folders were saved for.** A host's saved
+  folders and repositories remember which machine its name led to
+  (`HostSettings::machine_identity`, saved as
+  `machineIdentity: { targetDigest, id }` in `hosts.json`, storing a SHA-256
+  digest of the target so a `via` command with credentials is never written in
+  plain text). `sync_host_repos`, `ask_for_worktrees_again`,
+  `remove_host_worktree`, `submit_add_host_folder`, `open_add_host_folder`,
+  `start_host_worktree`, sidebar timestamp probes (`core.rs`), pull-request
+  Git operations (`pr.rs`), branch PR scanning (`pr_watch.rs`), and ticket
+  placement all run through `BoundHcRunner::for_host`, which refuses when the
+  saved identity differs from herdr-core's current machine and verifies
+  `(target, id)` against local herdr-core (`machine.list`, local Unix socket
+  only) before each command. When a host's name now belongs to another
+  machine, `apply_machines_update` keeps the old identity, skips syncing or
+  retrying saved paths against the new machine, and the sidebar and host
+  toolbar flag the host as another machine (hiding Add a Folder / New
+  Worktree until the old folders and repositories are removed from the
+  sidebar, which clears the old identity).
 - **A listing can be out of date when it is used.** `list_worktrees`
   returns a `HostListing`, which says when git was asked and when it had
   answered. `HostFolders::seen` keeps when each worktree was last in an
@@ -332,16 +350,25 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     name unless that is a plain word such as `git` (`secret_values`, which
     looks for the sign-in before the path and before each `?` and `#` there,
     as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
-    trimmed (`failed_with` does). One of
-    under 8 characters counts only where it stands alone. After a failed fetch
+    trimmed (`failed_with` does). Secrets of any length are hidden even inside
+    another word, multiline secrets have each non-blank line matched so Git's
+    per-line `remote: ` prefix cannot break the match, and a secret only
+    partially redacted by `without_secrets` (such as a URL-shaped password whose
+    query became `?…`) still hides its line because its surviving raw bytes are
+    checked. After a failed fetch
     or clone, `failed_with` asks the host's Git
     for the address it went to (`git remote get-url` for a remote's name,
     `git ls-remote --get-url` for an address: both contact nothing and apply
     `insteadOf`, but the second takes the name of a remote that was removed since
-    for an address), and its last part counts too. When `git remote get-url`
+    for an address), and its last part counts too. Non-truncated lossy output
+    still hides secrets from an intact authority/query (plus token-like words),
+    and fails closed if a replacement character sits inside the scheme,
+    authority, query or fragment. When `git remote get-url`
     exits non-zero for a remote's name (no such remote, or removed since), it
     also asks `git ls-remote --get-url` and hides both what is secret in any
-    rewritten address and every word that looks like a token. If it cannot say,
+    rewritten address and every word that looks like a token; if that fallback
+    lookup cannot answer, the raw error is withheld rather than risking an
+    ordinary password. If the first lookup cannot say,
     or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
@@ -681,9 +708,17 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   asks the host (`find_folder_line`), which prints the path in the capitals the
   folders really have. The path is the folder's identity, so one kept in other
   capitals is not renamed: `HostFolders::alike` finds those, and the host says
-  whether one of them is the same folder. The same goes for a network share
-  (`//server/share/…`), but for the names of the server and the share, which stay
-  as typed: git prints those as they were first connected to. Do not go by `-ef`
+  whether one of them is the same folder. When `alike` has paths to send, Add a
+  Folder checks the machine with `BoundHcRunner` first, as those paths are for
+  that machine alone; when `alike` is empty and no machine identity is recorded
+  yet for the host, adding a folder still works without a known machine id. The
+  same goes for a network share (`//server/share/…`, or typed with backslashes
+  `\\server\share\…`), but for the names of the server and the share, which stay
+  as typed: git prints those as they were first connected to. Backslash share
+  paths are Windows-only (on other hosts `find_folder_line` and
+  `LIST_FOLDERS_SCRIPT` exit with `NOT_WINDOWS_PATH_EXIT` so `\\usr\bin` is
+  refused even though `//usr/bin` exists there, while `/srv/a\b` keeps its
+  backslash). Do not go by `-ef`
   alone there: on WSL's share (`//wsl$/…`), and others without Windows
   permissions, Git's shell compares the paths in capitals, and says that `App`
   and `app` are one folder where there are both.
@@ -1253,7 +1288,9 @@ Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` (asked
 as `printf %s/`, since herdr-core trims the end of what a program prints
 and a home may end in a space) and lists, under the field, folders there
 (`app_view/host_folder_picker.rs`). `hosts::folder_query` splits the field
-at its last `/` into the folder and the start of a name; the host is asked
+at its last `/` into the folder and the start of a name (for network shares,
+only once `//server/share/` is reached, and `parent_of` stops at the share
+root); the host is asked
 only for folders that begin with it (`folder_glob`: ASCII letters in either
 case, pattern characters quoted) and at most `FOLDER_LIST_LIMIT` (10) of
 them, then a `/` record if there were more (`LIST_FOLDERS_SCRIPT` over

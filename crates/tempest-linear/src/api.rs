@@ -680,7 +680,8 @@ impl Answer {
         let Some(secret) = secret_of(authorization) else {
             return self;
         };
-        let clean = |text: &str| redact(text, [secret]);
+        let (lower, upper) = (secret.to_lowercase(), secret.to_uppercase());
+        let clean = |text: &str| redact(text, [secret, &lower, &upper]);
         match self {
             Answer::Data(mut data) => {
                 claude::redact_json_strings(&mut data, &clean);
@@ -703,6 +704,15 @@ impl Answer {
 fn secret_of(authorization: &str) -> Option<&str> {
     let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
     (secret.len() >= 8).then_some(secret)
+}
+
+/// The secret part of a kept `Authorization` header for cleaning saved text
+/// (which is never parsed for error phrases like `"not found"`), so shorter
+/// self-hosted ptrack keys are redacted too. `redact` already disables fuzzy
+/// matching across line breaks and escape sequences below 8 characters.
+fn saved_secret_of(authorization: &str) -> Option<&str> {
+    let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization).trim();
+    (!secret.is_empty()).then_some(secret)
 }
 
 fn read_answer(tracker: IssueTracker, reply: &http::Reply) -> Answer {
@@ -857,7 +867,7 @@ impl LinearClient {
         let Some(kept) = kept else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
-        match secret_of(&kept.authorization()) {
+        match saved_secret_of(&kept.authorization()) {
             Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
             None => text.to_owned(),
         }
@@ -870,7 +880,7 @@ impl LinearClient {
         let Ok(Some(kept)) = self.auth.kept() else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
-        match secret_of(&kept.authorization()) {
+        match saved_secret_of(&kept.authorization()) {
             Some(secret) => {
                 redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
             }
@@ -885,8 +895,22 @@ impl LinearClient {
         let Ok(Some(kept)) = self.auth.kept() else {
             return text.to_owned();
         };
-        match secret_of(&kept.authorization()) {
+        match saved_secret_of(&kept.authorization()) {
             Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// where a line break used to be inside the key.
+    pub fn redact_kept_secret_folded(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
             None => text.to_owned(),
         }
     }
@@ -898,7 +922,7 @@ impl LinearClient {
         let Ok(Some(kept)) = self.auth.kept() else {
             return text.to_owned();
         };
-        match secret_of(&kept.authorization()) {
+        match saved_secret_of(&kept.authorization()) {
             Some(secret) => {
                 redact_prompt(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
             }
@@ -917,7 +941,7 @@ impl LinearClient {
             return true;
         };
         let authorization = kept.authorization();
-        let secret = secret_of(&authorization).unwrap_or_default();
+        let secret = saved_secret_of(&authorization).filter(|s| s.len() >= 4).unwrap_or_default();
         let (name, secret) = (issue_slug(name, usize::MAX), issue_slug(secret, usize::MAX));
         // Both are ASCII alone.
         let mut pieces = secret.as_bytes().windows(PIECE.min(secret.len()).max(1));

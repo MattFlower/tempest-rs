@@ -670,11 +670,13 @@ impl PendingLinearLaunch {
 
     /// Its ticket's identifier without the tracker's key, for when the launch
     /// was saved before answers were cleaned. For a legacy record without
-    /// `answersCleaned`, anything other than a bare identifier (`TEM-9`) is
-    /// hidden even if the user later rotated keys or switched to Claude.
+    /// `answersCleaned`, only a short alphabetic bare identifier (such as
+    /// `TEM-9`, never an 8+ character alphanumeric team prefix that could be a
+    /// key like `DEMO1234-7`) is shown, even after rotating keys or switching
+    /// to Claude.
     fn shown_label(&self, trackers: &Providers) -> String {
         let client = trackers[self.tracker].client();
-        if !self.answers_cleaned && parse_identifier(&self.issue_label).is_none() {
+        if !self.answers_cleaned && !is_safe_legacy_identifier(&self.issue_label) {
             return "[REDACTED]".to_owned();
         }
         client.without_secret(&self.issue_label)
@@ -688,21 +690,24 @@ impl PendingLinearLaunch {
         trackers[self.tracker].client().without_secret(&self.issue_title)
     }
 
-    /// `why` without the tracker's key, including where it appears in the
-    /// launch's own worktree path or folder name.
-    fn shown_error(&self, trackers: &Providers, why: &str) -> String {
+    /// `text` with this launch's worktree path and folder name replaced by
+    /// `[REDACTED]` when the launch is legacy or its folder name contains a
+    /// piece of the tracker's key.
+    fn hide_worktree_in(&self, trackers: &Providers, text: &str) -> String {
         let client = trackers[self.tracker].client();
         let folder = tempest_core::hosts::parse_host_path(&self.worktree_path)
             .map(|(_, folder)| folder)
             .unwrap_or(&self.worktree_path);
         let name = folder.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(folder);
-        let hide_worktree = !self.answers_cleaned || client.is_secret_in_name(name);
-        let mut out = why.to_owned();
-        if hide_worktree {
+        if !self.answers_cleaned || client.is_secret_in_name(name) {
+            let shown_path =
+                tempest_core::host_worktrees::without_secrets_in_path(&self.worktree_path);
             let shown_folder = tempest_core::host_worktrees::without_secrets_in_path(folder);
             let mut needles = [
                 self.worktree_path.clone(),
                 one_line(&self.worktree_path),
+                shown_path.clone(),
+                one_line(&shown_path),
                 folder.to_owned(),
                 one_line(folder),
                 shown_folder.clone(),
@@ -711,20 +716,32 @@ impl PendingLinearLaunch {
                 one_line(name),
             ];
             needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+            let mut out = text.to_owned();
             for needle in needles {
                 if !needle.is_empty() {
                     out = out.replace(&needle, "[REDACTED]");
                 }
             }
+            out
+        } else {
+            text.to_owned()
         }
-        client.redact_kept_secret(&out)
+    }
+
+    /// `why` without the tracker's key, including where it appears in the
+    /// launch's own worktree path or folder name.
+    fn shown_error(&self, trackers: &Providers, why: &str) -> String {
+        let out = self.hide_worktree_in(trackers, why);
+        trackers[self.tracker].client().redact_kept_secret_folded(&out)
     }
 
     /// Its prompt without the tracker's key, for when the launch was saved
-    /// before answers were cleaned.
+    /// before answers were cleaned or its worktree folder name contains a piece
+    /// of the key.
     fn shown_prompt(&self, trackers: &Providers, rebuilt: bool) -> String {
         if self.answers_cleaned || rebuilt {
-            trackers[self.tracker].client().redact_kept_secret_prompt(&self.prompt)
+            let prompt = trackers[self.tracker].client().redact_kept_secret_prompt(&self.prompt);
+            self.hide_worktree_in(trackers, &prompt)
         } else {
             "[REDACTED]".to_owned()
         }
@@ -741,7 +758,7 @@ impl PendingLinearLaunch {
         let cleaned = if from_disk {
             client.without_secret_folded(warning)
         } else {
-            client.redact_kept_secret(warning)
+            client.redact_kept_secret_folded(warning)
         };
         Some(self.shown_error(trackers, &cleaned))
     }
@@ -876,9 +893,16 @@ impl PendingLinearLaunch {
     fn prepare(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         run: impl FnOnce() -> Result<Option<String>, String>,
     ) -> Result<(), String> {
-        let result = run().map_err(|error| format!("The prepare script could not be run: {error}"));
+        let clean = |warning: String| {
+            let cleaned = trackers[self.tracker].client().redact_kept_secret_folded(&warning);
+            self.shown_error(trackers, &cleaned)
+        };
+        let result = run()
+            .map(|warning| warning.map(&clean))
+            .map_err(|error| clean(format!("The prepare script could not be run: {error}")));
         self.unprepared = result.is_err();
         self.prepare_warning = result.clone().unwrap_or_else(Some);
         // If this fails, what is on record still has it as to be run.
@@ -895,6 +919,7 @@ impl PendingLinearLaunch {
     fn save_images(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         issue: &IssueDetail,
         images: DownloadedImages,
         settings: &PromptSettings,
@@ -906,7 +931,10 @@ impl PendingLinearLaunch {
         let result = save(images);
         let (Ok(saved) | Err(saved)) = &result;
         self.prompt = settings.prompt(issue, saved, &self.worktree_path);
-        self.images_warning = saved.warning(self.tracker.name(), &issue.label());
+        self.prompt = self.shown_prompt(trackers, true);
+        self.images_warning = saved
+            .warning(self.tracker.name(), &issue.label())
+            .map(|warning| self.shown_error(trackers, &warning));
         if result.is_ok() {
             self.images_of = None;
         }
@@ -926,18 +954,19 @@ impl PendingLinearLaunch {
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) -> bool {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
-            if let Some(warning) = &mut self.images_warning {
-                *warning = if !self.answers_cleaned {
+            if let Some(warning) = self.images_warning.take() {
+                self.images_warning = Some(if !self.answers_cleaned {
                     "[REDACTED]".to_owned()
                 } else {
-                    trackers[self.tracker].client().without_secret_folded(warning)
-                };
+                    let cleaned = trackers[self.tracker].client().without_secret_folded(&warning);
+                    self.shown_error(trackers, &cleaned)
+                });
             }
             return false;
         };
         let tracker = self.tracker;
         if !self.answers_cleaned
-            && reference.identifier.as_deref().is_none_or(|id| parse_identifier(id).is_none())
+            && reference.identifier.as_deref().is_none_or(|id| !is_safe_legacy_identifier(id))
         {
             self.images_warning = Some(format!(
                 "The agent did not get the images of {tracker} issue {}.",
@@ -963,7 +992,7 @@ impl PendingLinearLaunch {
                 self.prompt_without_images(&issue, &images, settings);
                 // If this fails, the launch is still on record as it was read.
                 let _ = self.record(paths);
-                self.save_images(paths, &issue, images, settings, save);
+                self.save_images(paths, trackers, &issue, images, settings, save);
                 true
             }
             Err(mut error) => {
@@ -973,6 +1002,7 @@ impl PendingLinearLaunch {
                 {
                     error = error.replace(wanted, "[REDACTED]");
                 }
+                let error = self.shown_error(trackers, &error);
                 self.images_warning = Some(format!(
                     "The agent did not get the images of {tracker} issue {}: {error}",
                     one_line(&self.shown_label(trackers))
@@ -984,6 +1014,16 @@ impl PendingLinearLaunch {
 }
 
 static PENDING_LAUNCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Whether `text` is a bare ticket identifier whose team prefix is short and
+/// alphabetic (such as `TEM-9`), so a legacy record cannot smuggle an 8+
+/// character alphanumeric key in the team prefix (such as `DEMO1234-7`).
+fn is_safe_legacy_identifier(text: &str) -> bool {
+    parse_identifier(text).is_some()
+        && text.trim().split_once('-').is_some_and(|(team, _)| {
+            team.len() < 8 && team.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
 
 const PENDING_LAUNCHES_FILE: &str = "linear-pending-launches.json";
 const UNSTARTED_DIR: &str = "linear-unstarted-launches";
@@ -3225,6 +3265,18 @@ impl AppCore {
                                 }
                                 Ok(false) => {}
                             }
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
                             let refused = match &on_host {
                                 Some(KeptOnHost { repo, remote, .. }) => ticket_hosts
                                     .not_to_start_in(repo, remote.as_deref(), &entry.made_from),
@@ -3294,8 +3346,12 @@ impl AppCore {
                                 match &mut on_host {
                                     Some(kept) => may_start(&path).and_then(|()| {
                                         let run = || ticket_hosts.prepare(&path, true);
-                                        entry.prepare(&paths, run).map_err(unreachable)?;
-                                        notes.extend(ticket_hosts.list_again(&path, kept));
+                                        entry.prepare(&paths, &trackers, run).map_err(unreachable)?;
+                                        notes.extend(
+                                            ticket_hosts
+                                                .list_again(&path, kept)
+                                                .map(|warning| entry.shown_error(&trackers, &warning)),
+                                        );
                                         Ok(())
                                     }),
                                     None => {
@@ -3317,7 +3373,9 @@ impl AppCore {
                                                     true,
                                                 )
                                             };
-                                            entry.prepare(&paths, run).map_err(unreachable)
+                                            entry
+                                                .prepare(&paths, &trackers, run)
+                                                .map_err(unreachable)
                                         }
                                     }
                                 }
@@ -3364,7 +3422,12 @@ impl AppCore {
                                     notes.extend(
                                         entry.shown_prepare_warning(&trackers, prepare_from_disk),
                                     );
-                                    notes.extend(entry.images_warning);
+                                    notes.extend(
+                                        entry
+                                            .images_warning
+                                            .as_deref()
+                                            .map(|warning| entry.shown_error(&trackers, warning)),
+                                    );
                                     recovered.push(RecoveredLaunch {
                                         tracker: entry.tracker,
                                         worktree_path: entry.worktree_path,
@@ -3397,6 +3460,18 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
                             let prepare_from_disk = !(entry.unprepared && !there);
                             if entry.unprepared && !there {
                                 if !manager.lock().is_worktree_at(&repo.id, &entry.worktree_path) {
@@ -3412,7 +3487,7 @@ impl AppCore {
                                 }
                                 let wt_path = entry.worktree_path.clone();
                                 let jj_bookmark = entry.jj_bookmark.clone();
-                                let _ = entry.prepare(&paths, || {
+                                let _ = entry.prepare(&paths, &trackers, || {
                                     prepare_here(
                                         &paths,
                                         &manager,
@@ -3435,7 +3510,12 @@ impl AppCore {
                                 .shown_prepare_warning(&trackers, prepare_from_disk)
                                 .into_iter()
                                 .collect();
-                            warnings.extend(entry.images_warning);
+                            warnings.extend(
+                                entry
+                                    .images_warning
+                                    .as_deref()
+                                    .map(|warning| entry.shown_error(&trackers, warning)),
+                            );
                             recovered.push(RecoveredLaunch {
                                 tracker: entry.tracker,
                                 worktree_path: entry.worktree_path,
@@ -4210,9 +4290,12 @@ impl AppCore {
                             TicketWorktree::OnHost(made) => match &unrecorded {
                                 None => {
                                     let run = || ticket_hosts.prepare(&made.path, false);
-                                    let prepared = pending.prepare(&paths, run);
-                                    made.notes
-                                        .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                                    let prepared = pending.prepare(&paths, &trackers, run);
+                                    made.notes.extend(
+                                        ticket_hosts
+                                            .list_again(&made.path, &mut made.kept)
+                                            .map(|warning| pending.shown_error(&trackers, &warning)),
+                                    );
                                     prepared
                                 }
                                 Some(why) => {
@@ -4240,28 +4323,34 @@ impl AppCore {
                                         false,
                                     )
                                 };
-                                pending.prepare(&paths, run)
+                                pending.prepare(&paths, &trackers, run)
                             }
                         };
                         if prepared.is_ok() {
-                            pending.save_images(&paths, &detail, images, settings, |images| {
-                                match &unrecorded {
+                            pending.save_images(
+                                &paths,
+                                &trackers,
+                                &detail,
+                                images,
+                                settings,
+                                |images| match &unrecorded {
                                     None => Ok(save_images(&worktree_path, agent_kind, images)),
                                     // Its worktree could not be taken back. The
                                     // agent is started at once, without them.
                                     Some(why) => Err(images.unsaved(why)),
-                                }
-                            });
+                                },
+                            );
                         }
                         let prepared_ok = prepared.is_ok();
+                        let base_prompt = pending.shown_prompt(&trackers, true);
                         let launch_prompt = if skipped_prepare {
                             format!(
-                                "{}\n\nThe repository's prepare script was not run in this \
-                                 worktree, so dependencies or setup it handles may be missing.",
-                                pending.prompt
+                                "{base_prompt}\n\nThe repository's prepare script was not run in \
+                                 this worktree, so dependencies or setup it handles may be \
+                                 missing."
                             )
                         } else {
-                            pending.prompt.clone()
+                            base_prompt
                         };
                         let (tab, first_prompt, launch_warning) = if let Some(control) =
                             &mut control
@@ -4362,7 +4451,15 @@ impl AppCore {
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
                             (Some(tab), Some(launch_prompt), None)
                         };
-                        let PendingLinearLaunch { prepare_warning, images_warning, .. } = pending;
+                        let created_notice =
+                            created.notice().map(|notice| pending.shown_error(&trackers, &notice));
+                        let launch_warning = launch_warning
+                            .map(|warning| pending.shown_error(&trackers, &warning));
+                        let images_warning = pending
+                            .images_warning
+                            .as_deref()
+                            .map(|warning| pending.shown_error(&trackers, warning));
+                        let PendingLinearLaunch { prepare_warning, .. } = pending;
                         // Else it is why the agent could not be started.
                         let prepare_warning =
                             prepare_warning.filter(|_| prepared_ok).or(skipped_prepare_warning);
@@ -4375,7 +4472,7 @@ impl AppCore {
                         let warnings: Vec<String> = [
                             comments_warning,
                             images_warning,
-                            created.notice(),
+                            created_notice,
                             prepare_warning,
                             launch_warning,
                         ]
@@ -4844,11 +4941,23 @@ mod tests {
                 |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
             )
         };
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::with(Saved {
+                    credentials: Credentials::ApiKey { key: "lin_api_test_key_12345".into() },
+                    account: None,
+                })),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         // Its host could not be asked. An agent started now is told, and one
         // that has to wait gets them after all.
         launch.prompt_without_images(&issue, &images(), &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, images(), &settings, |images| {
+        launch.save_images(&paths, &trackers, &issue, images(), &settings, |images| {
             Err(images.unsaved("the host is away"))
         });
         assert!(launch.prompt.contains("/files/1: the host is away"), "{}", launch.prompt);
@@ -4865,7 +4974,7 @@ mod tests {
         // What the next run finds if this one ends while saving them.
         launch.prompt_without_images(&issue, &images(), &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, images(), &settings, |images| {
+        launch.save_images(&paths, &trackers, &issue, images(), &settings, |images| {
             let left = on_record();
             assert_eq!(left.images_of, Some(issue.to_linked()));
             let why = "- shot, shown as /files/1: Tempest ended before it was saved";
@@ -4888,7 +4997,8 @@ mod tests {
         let none = super::DownloadedImages::default();
         launch.prompt_without_images(&issue, &none, &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
+        launch
+            .save_images(&paths, &trackers, &issue, none, &settings, |_| panic!("nothing to save"));
         assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
         assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
 
@@ -5351,11 +5461,20 @@ mod tests {
             |_| Ok(PNG.to_vec()),
         );
         let issue = ticket("TEM-9", "me/task");
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::default()),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         launch.prompt_without_images(&issue, &images, &settings);
         launch.record_new(&paths).unwrap();
 
         // The line was lost: it is still to be run.
-        let lost = launch.prepare(&paths, || {
+        let lost = launch.prepare(&paths, &trackers, || {
             assert_eq!(on_record(), (true, None), "on record while it runs");
             Err("lost the line".into())
         });
@@ -5363,9 +5482,9 @@ mod tests {
         assert_eq!(lost, Err(why.to_owned()));
         assert_eq!(on_record(), (true, Some(why.to_owned())));
         // One that failed has ended, and is not run again.
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         assert_eq!(on_record(), (false, Some("It failed".to_owned())));
-        assert_eq!(launch.prepare(&paths, || Ok(None)), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(None)), Ok(()));
         assert_eq!(on_record(), (false, None));
 
         // One that is not on record is not put there without its mark.
@@ -5374,8 +5493,8 @@ mod tests {
             state: super::LaunchState::Unstarted,
             ..launch.clone()
         };
-        assert_eq!(unrecorded.prepare(&paths, || Ok(None)), Ok(()));
-        unrecorded.save_images(&paths, &issue, images, &settings, |images| {
+        assert_eq!(unrecorded.prepare(&paths, &trackers, || Ok(None)), Ok(()));
+        unrecorded.save_images(&paths, &trackers, &issue, images, &settings, |images| {
             Err(images.unsaved("the disk is full"))
         });
         assert_eq!(super::load_pending_launches(&paths).keys().collect::<Vec<_>>(), [path]);
@@ -5387,7 +5506,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         mode(0o000);
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         mode(0o600);
         assert_eq!(on_record(), (false, None));
 
@@ -6210,7 +6329,7 @@ mod tests {
                     json!({
                         "repoId": repo.id, "repoPath": repo.path, "worktreePath": path,
                         "issueLabel": id, "issueTitle": "Task", "agentKind": "claude",
-                        "prompt": "Go on with it",
+                        "prompt": "Go on with it", "answersCleaned": true,
                     })
                 };
                 let left = json!({
@@ -9921,7 +10040,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -10364,7 +10483,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -10538,7 +10657,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": spaced_path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made.made_from.remote,
             });
             std::fs::write(&file, json!({ &spaced_path: launch }).to_string()).unwrap();
@@ -13351,6 +13470,13 @@ mod tests {
             bare_legacy.answers_cleaned = false;
             assert_eq!(bare_legacy.failed(trackers, "no".into()).error(), "TEM-9: no");
             assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
+
+            // F11: An 8+ character alphanumeric team prefix (such as a former
+            // key like `DEMO1234-7`) is not treated as a safe legacy ID.
+            let mut key_prefix_legacy = make(IssueTracker::Ptrack, "DEMO1234-7", "Task");
+            key_prefix_legacy.answers_cleaned = false;
+            assert_eq!(key_prefix_legacy.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(key_prefix_legacy.shown_label(trackers), "[REDACTED]");
         }
 
         // F3/F5/F2/F7: A host error that repeats the tracker key through a
@@ -13387,6 +13513,120 @@ mod tests {
             formatted_prompt.shown_prompt(&connected, false),
             "Title: Fix [REDACTED]\n> [REDACTED]\n> ok"
         );
+
+        // F14: `prepare` redacts `prepareWarning` before writing it to disk so
+        // rotating keys before recovery cannot expose the earlier key.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let mut prepared = make(IssueTracker::Ptrack, "PT-9", "Task");
+        prepared.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
+        prepared.unprepared = true;
+        prepared.record_new(&paths).unwrap();
+        let err = prepared
+            .prepare(&paths, &connected, || {
+                Err(format!("setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"))
+            })
+            .unwrap_err();
+        assert!(!err.contains(PTRACK_KEY), "{err}");
+        assert!(!err.contains("secretkey98765"), "{err}");
+        assert_eq!(
+            err,
+            "The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]"
+        );
+        let raw_on_disk = std::fs::read_to_string(super::pending_launches_path(&paths)).unwrap();
+        assert!(!raw_on_disk.contains(PTRACK_KEY), "{raw_on_disk}");
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]")
+        );
+        assert_eq!(
+            prepared.prepare(&paths, &connected, || {
+                Ok(Some(format!(
+                    "Prepare failed: setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"
+                )))
+            }),
+            Ok(())
+        );
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("Prepare failed: setup rejected [REDACTED] in [REDACTED]")
+        );
+
+        // F15/F18: A `list_again` warning naming a key-derived host worktree
+        // path (including one whose `shown_path` had URL credentials stripped)
+        // is redacted via `shown_error`.
+        let relist_warning = format!(
+            "The branch of {} is not shown for now, as box could not list its worktrees: \
+             rejected {PTRACK_KEY}",
+            slug_wt.worktree_path
+        );
+        assert_eq!(
+            slug_wt.shown_error(&connected, &relist_warning),
+            "The branch of [REDACTED] is not shown for now, as box could not list its worktrees: \
+             rejected [REDACTED]"
+        );
+
+        // F19/F21: `save_images` and `shown_prompt` hide a key-derived worktree
+        // folder in both rebuilt attachment paths and unsaved-image warnings
+        // before writing to disk.
+        let img_worktree = dir.path().join("pt-9-ptrack-secretkey98765");
+        std::fs::create_dir_all(&img_worktree).unwrap();
+        let img_path = img_worktree.to_string_lossy().into_owned();
+        let mut img_launch = make(IssueTracker::Ptrack, "PT-9", "Task");
+        img_launch.worktree_path = img_path.clone();
+        let img_issue = ticket("PT-9", "me/task");
+        let img_settings = super::PromptSettings::default();
+        let make_images = || {
+            super::DownloadedImages::fetch(
+                std::time::Instant::now(),
+                [(
+                    "/files/1".to_owned(),
+                    tempest_core::issue::images::IssueImage {
+                        name: "shot".into(),
+                        url: "/files/1".into(),
+                    },
+                )],
+                |_| Ok(PNG.to_vec()),
+            )
+        };
+        img_launch.prompt_without_images(&img_issue, &make_images(), &img_settings);
+        img_launch.record_new(&paths).unwrap();
+        img_launch.save_images(
+            &paths,
+            &connected,
+            &img_issue,
+            make_images(),
+            &img_settings,
+            |images| Err(images.unsaved(&format!("could not create {img_path}/.tempest"))),
+        );
+        let warn = img_launch.images_warning.as_deref().unwrap_or_default();
+        assert!(!warn.contains("secretkey98765"), "{warn}");
+        assert!(warn.contains("could not create [REDACTED]/.tempest"), "{warn}");
+        assert!(!img_launch.prompt.contains("secretkey98765"), "{}", img_launch.prompt);
+        assert!(
+            img_launch.prompt.contains("could not create [REDACTED]/.tempest"),
+            "{}",
+            img_launch.prompt
+        );
+
+        img_launch.save_images(
+            &paths,
+            &connected,
+            &img_issue,
+            make_images(),
+            &img_settings,
+            |images| Ok(images.save(&img_worktree, None)),
+        );
+        assert!(!img_launch.prompt.contains("secretkey98765"), "{}", img_launch.prompt);
+        assert!(
+            img_launch.prompt.contains("- @[REDACTED]/.tempest/issue-images/image-1.png (shot"),
+            "{}",
+            img_launch.prompt
+        );
+        let stored = super::load_pending_launches(&paths).remove(&img_path).unwrap();
+        assert!(!stored.prompt.contains("secretkey98765"), "{}", stored.prompt);
     }
 
     #[gpui_kit::test]
@@ -13556,9 +13796,10 @@ mod tests {
             "{notice}"
         );
 
-        // 4. Legacy launches (without `answersCleaned`) never expose an old key
-        //    in notices, saved prepare/image warnings, or resumed prompts even
-        //    after rotating to another API key or switching to Claude (F1/F2/F4/F8).
+        // 4. Legacy launches (without `answersCleaned`) are given up cleanly
+        //    instead of starting an agent with `"[REDACTED]"` (F10), never
+        //    refetch `imagesOf` (F11), and never expose an old key in notices
+        //    or Settings even after rotating keys or switching to Claude (F1/F2).
         //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
         //    recovery without invoking an external `claude` binary.
         for credentials in [
@@ -13573,6 +13814,8 @@ mod tests {
                         linear_fake.endpoints.clone(),
                     )));
                     core.linear_auto.recovered_on_startup.remove(&repo.path);
+                    core.linear_auto.status.remove(&repo.path);
+                    core.first_prompts.clear();
                 });
             });
             let mut legacy = pending(
@@ -13586,9 +13829,6 @@ mod tests {
             legacy["unprepared"] = json!(false);
             legacy["prepareWarning"] = json!(format!("Prepare failed in /work/{LINEAR_KEY}"));
             legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
-            view.update(cx, |app, cx| {
-                app.core.update(cx, |core, _| core.first_prompts.clear());
-            });
             std::fs::write(&file, json!({ &scratch.worktree: legacy }).to_string()).unwrap();
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
@@ -13598,19 +13838,28 @@ mod tests {
             });
             wait_for_poll(&view, &repo, cx);
             let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
-            assert!(!notice.contains(LINEAR_KEY), "{notice}");
-            assert!(!notice.contains("SecretKey12345"), "{notice}");
-            assert!(
-                notice.contains("Resumed agent for Linear issue [REDACTED] ([REDACTED]) in "),
-                "{notice}"
-            );
+            let error = view
+                .read_with(cx, |app, cx| {
+                    app.core.read(cx).linear_auto.status[&repo.path].error_text()
+                })
+                .unwrap_or_default();
+            for text in [&notice, &error] {
+                assert!(!text.contains(LINEAR_KEY), "{text}");
+                assert!(!text.contains("SecretKey12345"), "{text}");
+                assert!(
+                    text.contains(
+                        "[REDACTED]: Its agent was not started: its saved launch came from an \
+                         older version of Tempest and was not resumed automatically."
+                    ),
+                    "{text}"
+                );
+            }
+            assert!(!file.exists(), "legacy launch is dropped once given up");
             view.read_with(cx, |app, cx| {
-                let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();
-                assert!(!prompts.is_empty());
-                for prompt in prompts {
-                    assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
-                    assert_eq!(prompt, "[REDACTED]");
-                }
+                assert!(
+                    app.core.read(cx).first_prompts.is_empty(),
+                    "legacy launch must not start an agent with [REDACTED]"
+                );
             });
         }
         view.update(cx, |app, cx| {

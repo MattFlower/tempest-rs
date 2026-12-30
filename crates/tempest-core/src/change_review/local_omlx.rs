@@ -199,11 +199,8 @@ impl LocalOmlxClient {
     /// Redact the bearer key from raw and JSON-unicode-escaped text BEFORE any
     /// truncation so neither partial prefixes nor `\uXXXX`-escaped forms leak,
     /// while leaving unrelated escape sequences untouched (F16).
-    fn redact(&self, text: &str) -> String {
-        let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) else {
-            return text.to_owned();
-        };
-        redact_preserving_unrelated_escapes(text, key)
+    pub(crate) fn redact(&self, text: &str) -> String {
+        redact_secret_from_text(text, self.api_key.as_deref())
     }
 
     fn http_agent(&self, timeout: Duration) -> ureq::Agent {
@@ -697,21 +694,18 @@ fn acquire_lock_file_at(
     Ok(())
 }
 
-/// Redact `key` from `text` while catching all RFC 8259 JSON string escape
-/// forms of `key` (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`,
-/// and UTF-16 surrogate pairs `\uD800..\uDBFF` + `\uDC00..\uDFFF`), without
-/// mutating unrelated escape sequences elsewhere in `text` (F16/F14/F15).
-fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
-    if key.is_empty() {
-        return text.to_owned();
-    }
+/// Decode one layer of RFC 8259 JSON string escapes (`\"`, `\\`, `\/`, `\b`,
+/// `\f`, `\n`, `\r`, `\t`, `\uXXXX`, and UTF-16 surrogate pairs), returning the
+/// decoded string and `(decoded_byte_start, input_byte_start, input_byte_end)`
+/// spans for each decoded character.
+fn decode_one_json_escape_layer(input: &str) -> (String, Vec<(usize, usize, usize)>) {
     let parse_hex_u16 = |bytes: &[u8], start: usize| -> Option<u16> {
         let hex_str = std::str::from_utf8(bytes.get(start..start + 4)?).ok()?;
         u16::from_str_radix(hex_str, 16).ok()
     };
-    let mut decoded = String::with_capacity(text.len());
-    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(text.len());
-    let bytes = text.as_bytes();
+    let mut decoded = String::with_capacity(input.len());
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(input.len());
+    let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let orig_start = i;
@@ -767,24 +761,24 @@ fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
                             i += 6;
                             c
                         } else {
-                            let c = text[i..].chars().next().unwrap();
+                            let c = input[i..].chars().next().unwrap();
                             i += c.len_utf8();
                             c
                         }
                     } else {
-                        let c = text[i..].chars().next().unwrap();
+                        let c = input[i..].chars().next().unwrap();
                         i += c.len_utf8();
                         c
                     }
                 }
                 _ => {
-                    let c = text[i..].chars().next().unwrap();
+                    let c = input[i..].chars().next().unwrap();
                     i += c.len_utf8();
                     c
                 }
             }
         } else {
-            let c = text[i..].chars().next().unwrap();
+            let c = input[i..].chars().next().unwrap();
             i += c.len_utf8();
             c
         };
@@ -792,36 +786,114 @@ fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
         decoded.push(ch);
         spans.push((dec_start, orig_start, i));
     }
+    (decoded, spans)
+}
 
-    let mut out = String::with_capacity(text.len());
-    let mut orig_cursor = 0usize;
-    let mut dec_search = 0usize;
-    let mut matched = false;
-    while let Some(rel) = decoded[dec_search..].find(key) {
-        matched = true;
-        let match_start = dec_search + rel;
-        let match_end = match_start + key.len();
-        let first_idx = spans
-            .binary_search_by_key(&match_start, |&(ds, _, _)| ds)
-            .unwrap_or_else(|idx| idx.saturating_sub(1));
-        let last_idx = spans
-            .binary_search_by_key(&match_end, |&(ds, _, _)| ds)
-            .unwrap_or_else(|idx| idx)
-            .saturating_sub(1);
-        let orig_match_start = spans[first_idx].1;
-        let orig_match_end = spans[last_idx].2;
-        if orig_match_start >= orig_cursor {
-            out.push_str(&text[orig_cursor..orig_match_start]);
-            out.push_str("[REDACTED]");
-            orig_cursor = orig_match_end;
+/// Map a byte range `[start, end)` in a decoded string back through its
+/// `(decoded_byte_start, prev_start, prev_end)` span table.
+fn map_byte_range_through_spans(
+    spans: &[(usize, usize, usize)],
+    start: usize,
+    end: usize,
+) -> (usize, usize) {
+    let first_idx = spans
+        .binary_search_by_key(&start, |&(ds, _, _)| ds)
+        .unwrap_or_else(|idx| idx.saturating_sub(1));
+    let last_idx = spans
+        .binary_search_by_key(&end, |&(ds, _, _)| ds)
+        .unwrap_or_else(|idx| idx)
+        .saturating_sub(1);
+    (spans[first_idx].1, spans[last_idx].2)
+}
+
+/// Redact a secret from raw and nested JSON-escaped text while preserving
+/// unrelated JSON escape sequences.
+pub(crate) fn redact_secret_from_text(text: &str, secret: Option<&str>) -> String {
+    let Some(key) = secret.filter(|k| !k.is_empty()) else {
+        return text.to_owned();
+    };
+    redact_preserving_unrelated_escapes(text, key)
+}
+
+/// Redact `key` from `text` while catching raw and up to 3 nested layers of
+/// RFC 8259 JSON string escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+/// `\t`, `\uXXXX`, and UTF-16 surrogate pairs, including doubly/triply escaped
+/// JSON-in-JSON diagnostics), without mutating unrelated escape sequences
+/// elsewhere in `text` (F16/F14/F15/F11).
+fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
+    if key.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let collect_raw =
+        |haystack: &str, spans: Option<&[(usize, usize, usize)]>, out: &mut Vec<(usize, usize)>| {
+            let mut search = 0usize;
+            while let Some(rel) = haystack[search..].find(key) {
+                let match_start = search + rel;
+                let match_end = match_start + key.len();
+                let (orig_start, orig_end) = match spans {
+                    Some(sp) => map_byte_range_through_spans(sp, match_start, match_end),
+                    None => (match_start, match_end),
+                };
+                out.push((orig_start, orig_end));
+                search = match_end;
+            }
+        };
+
+    // Layer 0: raw text matches.
+    collect_raw(text, None, &mut intervals);
+
+    // Layers 1..=3: iteratively decode nested RFC 8259 JSON escape layers and
+    // compose span mappings back to original byte offsets in `text`.
+    if text.contains('\\') {
+        let mut cur_text = text.to_owned();
+        let mut cur_to_orig: Vec<(usize, usize, usize)> =
+            text.char_indices().map(|(idx, ch)| (idx, idx, idx + ch.len_utf8())).collect();
+        for _ in 0..3 {
+            let (next_text, layer_spans) = decode_one_json_escape_layer(&cur_text);
+            if next_text == cur_text {
+                break;
+            }
+            let composed: Vec<(usize, usize, usize)> = layer_spans
+                .iter()
+                .map(|&(dec_start, cur_start, cur_end)| {
+                    let (orig_start, orig_end) =
+                        map_byte_range_through_spans(&cur_to_orig, cur_start, cur_end);
+                    (dec_start, orig_start, orig_end)
+                })
+                .collect();
+            collect_raw(&next_text, Some(&composed), &mut intervals);
+            cur_text = next_text;
+            cur_to_orig = composed;
+            if !cur_text.contains('\\') {
+                break;
+            }
         }
-        dec_search = match_end;
     }
-    if !matched {
-        return text.replace(key, "[REDACTED]");
+
+    if intervals.is_empty() {
+        return text.to_owned();
     }
-    out.push_str(&text[orig_cursor..]);
-    out.replace(key, "[REDACTED]")
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        out.push_str(&text[cursor..s]);
+        out.push_str("[REDACTED]");
+        cursor = e;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// Standalone loopback HTTP URL validator (keeps `local_omlx` a pure leaf
@@ -3500,6 +3572,29 @@ mod tests {
             LocalOmlxClient::new(&echo_url, "Qwen4".to_owned(), Some(r#"demo\key"#.to_owned()))
                 .unwrap();
         assert_eq!(slash_client.redact(r#"{"error":"demo\\key"}"#), r#"{"error":"[REDACTED]"}"#);
+
+        // F11: doubly and triply escaped keys inside JSON-serialized upstream
+        // diagnostics are redacted while preserving unrelated escapes.
+        let nested_client =
+            LocalOmlxClient::new(&echo_url, "Qwen4".to_owned(), Some("demo-key".to_owned()))
+                .unwrap();
+        assert_eq!(
+            nested_client
+                .redact(r#"{"detail":"upstream returned {\"token\":\"demo\\u002dkey\"}"}"#),
+            r#"{"detail":"upstream returned {\"token\":\"[REDACTED]\"}"}"#
+        );
+        assert_eq!(
+            nested_client.redact(r#"{"detail":"triple demo\\\\u002dkey and keep \\u0041"}"#),
+            r#"{"detail":"triple [REDACTED] and keep \\u0041"}"#
+        );
+        assert_eq!(
+            emoji_client.redact(r#"{"detail":"nested demo\\uD83D\\uDD11key"}"#),
+            r#"{"detail":"nested [REDACTED]"}"#
+        );
+        assert_eq!(
+            quoted_client.redact(r#"{"detail":"nested demo\\\"key"}"#),
+            r#"{"detail":"nested [REDACTED]"}"#
+        );
 
         // 3. Multi-turn Stage::Check: tool call turn -> tool result -> explicit user synthesis turn -> fixed-key JSON.
         let (dir, base) = test_repo();

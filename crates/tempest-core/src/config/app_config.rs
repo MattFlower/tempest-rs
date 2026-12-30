@@ -1819,21 +1819,39 @@ pub fn normalize_repo_paths(raw: &Value) -> Vec<String> {
 }
 
 impl AppConfig {
-    /// Load from a file. Missing or unparseable means defaults.
-    pub fn load_from(path: &Path) -> AppConfig {
-        let raw = read_json(path);
-        let mut config = raw.as_ref().map(normalize_config).unwrap_or_default();
-        // Where the file names no folder. Checked here, where the disk is
-        // already being read, and not in `Default`, which the main thread uses.
-        let names_root = |raw: &Value| {
-            ["worktreeRoot", "workspaceRoot"].iter().any(|key| {
-                raw.get(key).and_then(Value::as_str).is_some_and(|root| !root.trim().is_empty())
-            })
-        };
-        if !raw.as_ref().is_some_and(names_root) {
+    fn from_json_value(raw: &Value) -> AppConfig {
+        let mut config = normalize_config(raw);
+        let names_root = ["worktreeRoot", "workspaceRoot"].iter().any(|key| {
+            raw.get(key).and_then(Value::as_str).is_some_and(|root| !root.trim().is_empty())
+        });
+        if !names_root {
             config.worktree_root = default_worktree_root(&home_dir());
         }
         config
+    }
+
+    /// Load from a file. Missing or unparseable means defaults.
+    pub fn load_from(path: &Path) -> AppConfig {
+        match read_json(path) {
+            Some(raw) => Self::from_json_value(&raw),
+            None => {
+                // Where the file names no folder. Checked here, where the disk is
+                // already being read, and not in `Default`, which the main thread uses.
+                AppConfig {
+                    worktree_root: default_worktree_root(&home_dir()),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    /// Strictly load from a file, returning an error if the file cannot be read
+    /// or contains invalid JSON instead of substituting defaults.
+    pub fn try_load_from(path: &Path) -> std::io::Result<AppConfig> {
+        let bytes = std::fs::read(path)?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        Ok(Self::from_json_value(&raw))
     }
 
     pub fn load(paths: &Paths) -> AppConfig {

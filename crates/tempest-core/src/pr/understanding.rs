@@ -2264,38 +2264,75 @@ impl SecretStore for StaticSecretStore {
     }
 }
 
+/// Outcome of resolving and optionally migrating `OMLX_API_KEY`.
+pub(crate) struct OmlxKeyMigration {
+    pub(crate) key: Option<String>,
+    pub(crate) safe_to_scrub: bool,
+    pub(crate) wrote_new_entry: bool,
+}
+
 impl AgentContext<'_> {
     /// Resolve `OMLX_API_KEY` from the secret store, migrating a legacy
     /// plaintext `changeReviewLocalOmlx.apiKey` when the store is persistent
-    /// and holds no existing entry. Returns `(resolved_key, safe_to_scrub_config)`:
+    /// and holds no existing entry.
     ///
     /// - Propagates lookup errors without overwriting Keychain or selecting
     ///   the stale legacy key (F10).
     /// - Scrubs `config.json` when Keychain already holds a key (F2/F5), or
     ///   when a persistent write succeeds and reads back identically (F4).
+    /// - Reports `wrote_new_entry` so callers can roll back a freshly written
+    ///   key on CAS conflict (F7).
     pub(crate) fn resolve_and_migrate_omlx_api_key(
         &self,
         legacy_key: Option<&str>,
-    ) -> (Option<String>, bool) {
+    ) -> OmlxKeyMigration {
         let legacy =
             legacy_key.map(str::trim).filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
         let Some(store) = self.secrets else {
-            return (legacy.map(str::to_owned), false);
+            return OmlxKeyMigration {
+                key: legacy.map(str::to_owned),
+                safe_to_scrub: false,
+                wrote_new_entry: false,
+            };
         };
         match store.get("OMLX_API_KEY") {
-            Err(_) => (None, false),
-            Ok(Some(existing)) => (Some(existing), legacy.is_some() && store.is_persistent()),
+            Err(_) => OmlxKeyMigration { key: None, safe_to_scrub: false, wrote_new_entry: false },
+            Ok(Some(existing)) => OmlxKeyMigration {
+                key: Some(existing),
+                safe_to_scrub: legacy.is_some() && store.is_persistent(),
+                wrote_new_entry: false,
+            },
             Ok(None) => {
                 let Some(key) = legacy else {
-                    return (None, false);
+                    return OmlxKeyMigration {
+                        key: None,
+                        safe_to_scrub: false,
+                        wrote_new_entry: false,
+                    };
                 };
                 if !store.is_persistent() {
-                    return (Some(key.to_owned()), false);
+                    return OmlxKeyMigration {
+                        key: Some(key.to_owned()),
+                        safe_to_scrub: false,
+                        wrote_new_entry: false,
+                    };
                 }
                 let persisted = store.set("OMLX_API_KEY", key).is_ok()
                     && store.get("OMLX_API_KEY").ok().flatten().as_deref() == Some(key);
-                (Some(key.to_owned()), persisted)
+                OmlxKeyMigration {
+                    key: Some(key.to_owned()),
+                    safe_to_scrub: persisted,
+                    wrote_new_entry: persisted,
+                }
             }
+        }
+    }
+
+    /// Roll back a freshly written `OMLX_API_KEY` on CAS conflict if the store
+    /// still holds `expected_key` (F7).
+    pub(crate) fn rollback_omlx_api_key(&self, expected_key: &str) {
+        if let Some(store) = self.secrets {
+            crate::secrets::rollback_legacy_omlx_api_key(store, expected_key);
         }
     }
 

@@ -436,12 +436,13 @@ pub struct Check {
 /// persistent secret store and scrub it from `config.json` using a single-pass
 /// two-phase compare-and-swap (CAS) so:
 /// - Keychain I/O never runs while holding `config.json.lock` (F10),
-/// - a concurrently replaced key on disk is never erased unmigrated (F1/F7),
+/// - a concurrently replaced key on disk is never erased unmigrated, and any
+///   freshly written stale Keychain entry is rolled back on CAS conflict (F1/F7),
 /// - a damaged file is never overwritten (F6),
 /// - a freshly rejected/invalidated endpoint observed on CAS miss is respected
 ///   rather than overridden by the older snapshot (F4), and
-/// - client construction never falls back to a stale in-memory config after
-///   observing a CAS miss (F5).
+/// - client construction pairs the migrated key with its matching endpoint
+///   snapshot across the entire review (F5/F10/F12).
 fn maybe_migrate_and_scrub_legacy_omlx_api_key(
     context: &AgentContext<'_>,
     paths: &Paths,
@@ -460,16 +461,16 @@ fn maybe_migrate_and_scrub_legacy_omlx_api_key(
             // endpoint instead of redirecting to default port 8989 (F1/F4).
             // Only forward `snapshot` when it carries a valid-JSON rejection.
             let rejected = snapshot.change_review_local_omlx_endpoint_invalid().then_some(snapshot);
-            return (context.resolve_and_migrate_omlx_api_key(None).0, rejected);
+            return (context.resolve_and_migrate_omlx_api_key(None).key, rejected);
         };
-        let (keychain_key, safe_to_scrub) =
-            context.resolve_and_migrate_omlx_api_key(Some(candidate_key.as_str()));
-        if !safe_to_scrub {
-            return (keychain_key, Some(snapshot));
+        let migration = context.resolve_and_migrate_omlx_api_key(Some(candidate_key.as_str()));
+        if !migration.safe_to_scrub {
+            return (migration.key, Some(snapshot));
         }
         // Phase 2 (brief lock, zero Keychain I/O): CAS-clear `apiKey` only if
         // the file on disk still holds the exact `candidate_key` we just
-        // verified in Keychain. Never retry into erasing a replacement key (F7).
+        // verified in Keychain. On CAS conflict with a replacement key, roll
+        // back our stale Keychain write so the replacement key survives (F7).
         let cas = crate::config::AppConfig::update_locked(paths, |fresh| {
             if fresh.legacy_change_review_local_omlx_api_key.as_deref()
                 == Some(candidate_key.as_str())
@@ -481,18 +482,23 @@ fn maybe_migrate_and_scrub_legacy_omlx_api_key(
             }
         });
         return match cas {
-            Ok((updated_cfg, true)) => (keychain_key, Some(updated_cfg)),
+            Ok((updated_cfg, true)) => (migration.key, Some(updated_cfg)),
             Ok((fresh_cfg, false)) => {
+                if migration.wrote_new_entry
+                    && fresh_cfg.legacy_change_review_local_omlx_api_key.is_some()
+                {
+                    context.rollback_omlx_api_key(&candidate_key);
+                }
                 // Respect a freshly invalidated endpoint written while waiting
                 // on Keychain (F4); otherwise keep the snapshot that matches
-                // `keychain_key` so a new endpoint isn't paired with an old key.
+                // `migration.key` so a new endpoint isn't paired with an old key.
                 if fresh_cfg.change_review_local_omlx_endpoint_invalid() {
-                    (keychain_key, Some(fresh_cfg))
+                    (migration.key, Some(fresh_cfg))
                 } else {
-                    (keychain_key, Some(snapshot))
+                    (migration.key, Some(snapshot))
                 }
             }
-            Err(_) => (keychain_key, Some(snapshot)),
+            Err(_) => (migration.key, Some(snapshot)),
         };
     }
     (
@@ -500,7 +506,7 @@ fn maybe_migrate_and_scrub_legacy_omlx_api_key(
             .resolve_and_migrate_omlx_api_key(
                 context.config.legacy_change_review_local_omlx_api_key.as_deref(),
             )
-            .0,
+            .key,
         None,
     )
 }
@@ -509,29 +515,51 @@ fn maybe_migrate_and_scrub_legacy_omlx_api_key(
 /// config, refusing to silently fall back to default port 8989 when
 /// `config.json` specified an invalid endpoint. Migrates any legacy plaintext
 /// `changeReviewLocalOmlx.apiKey` into Keychain and scrubs `config.json` (F9),
-/// and uses a shared per-user lock directory across Tempest profiles (F14)
-/// plus a secondary profile-local lock directory for upgrade compatibility (F13).
+/// preserves any endpoint/model snapshot already migrated at review entry
+/// (F10/F12), and uses a shared per-user lock directory across Tempest profiles
+/// (F14) plus a secondary profile-local lock directory for upgrade compatibility (F13).
+#[cfg(test)]
 fn local_omlx_client_from_config(
     context: &AgentContext<'_>,
     paths: &Paths,
+    migrated_entry_cfg: Option<&crate::config::AppConfig>,
 ) -> Result<local_omlx::LocalOmlxClient, String> {
-    let config = context.config;
+    local_omlx_client_from_config_with_key(context, paths, migrated_entry_cfg)
+        .map_err(|(err, _)| err)
+}
+
+fn local_omlx_client_from_config_with_key(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    migrated_entry_cfg: Option<&crate::config::AppConfig>,
+) -> Result<local_omlx::LocalOmlxClient, (String, Option<String>)> {
+    let config = migrated_entry_cfg.unwrap_or(context.config);
     if config.change_review_local_omlx_endpoint_invalid() {
-        return Err(
+        return Err((
             "configured local oMLX endpoint is invalid (must be a loopback http:// URL with no path or credentials); refusing to contact default port 8989"
                 .to_owned(),
-        );
+            None,
+        ));
     }
-    let (keychain_key, fresh_cfg) = maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths);
+    let (keychain_key, fresh_cfg) = if migrated_entry_cfg.is_some()
+        && config.legacy_change_review_local_omlx_api_key.is_none()
+    {
+        // Entry migration already migrated & scrubbed the key and captured the
+        // matching endpoint/model snapshot (F10/F12).
+        (context.resolve_and_migrate_omlx_api_key(None).key, None)
+    } else {
+        maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths)
+    };
     // Pair the migrated key with the matching endpoint/model from the same
-    // locked config load so a replacement credential is never sent to an older
-    // snapshot endpoint (F1).
+    // config snapshot so a replacement credential is never sent to an older
+    // snapshot endpoint (F1/F10/F12).
     let effective = fresh_cfg.as_ref().unwrap_or(config);
     if effective.change_review_local_omlx_endpoint_invalid() {
-        return Err(
+        return Err((
             "configured local oMLX endpoint is invalid (must be a loopback http:// URL with no path or credentials); refusing to contact default port 8989"
                 .to_owned(),
-        );
+            keychain_key,
+        ));
     }
     let endpoint = effective.change_review_local_omlx_endpoint();
     let model = effective.change_review_local_omlx_model();
@@ -541,9 +569,50 @@ fn local_omlx_client_from_config(
         &home_dir(),
     );
     let shared_lock_dir = home_dir().join(".cache/tempest/omlx-locks");
-    Ok(local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)?
-        .with_lock_dir(shared_lock_dir)
-        .with_legacy_lock_dir(paths.root().join("locks")))
+    let client = local_omlx::LocalOmlxClient::new(&endpoint, model, api_key.clone())
+        .map_err(|err| (err, api_key))?;
+    Ok(client.with_lock_dir(shared_lock_dir).with_legacy_lock_dir(paths.root().join("locks")))
+}
+
+struct LocalOmlxPreflightError {
+    model: String,
+    endpoint: String,
+    reason: String,
+}
+
+fn preflight_local_omlx(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    migrated_entry_cfg: Option<&crate::config::AppConfig>,
+) -> Result<local_omlx::LocalOmlxClient, LocalOmlxPreflightError> {
+    match local_omlx_client_from_config_with_key(context, paths, migrated_entry_cfg) {
+        Ok(client) => match client.preflight() {
+            Ok(()) => Ok(client),
+            Err(reason) => Err(LocalOmlxPreflightError {
+                model: client.redact(client.model()),
+                endpoint: client.redact(client.endpoint()),
+                reason,
+            }),
+        },
+        Err((reason, already_resolved_key)) => {
+            // Do not trigger a Keychain lookup just to format a rejected-endpoint
+            // error; redact using only any key already resolved plus non-Keychain
+            // sources (env/legacy config).
+            let effective = migrated_entry_cfg.unwrap_or(context.config);
+            let env_key = std::env::var("OMLX_API_KEY").ok().map(|v| v.trim().to_owned());
+            let legacy_key = effective.legacy_change_review_local_omlx_api_key.as_deref();
+            let redact_all = |text: &str| {
+                let s = local_omlx::redact_secret_from_text(text, already_resolved_key.as_deref());
+                let s = local_omlx::redact_secret_from_text(&s, env_key.as_deref());
+                local_omlx::redact_secret_from_text(&s, legacy_key)
+            };
+            Err(LocalOmlxPreflightError {
+                model: redact_all(&effective.change_review_local_omlx_model()),
+                endpoint: redact_all(&effective.change_review_local_omlx_endpoint()),
+                reason: redact_all(&reason),
+            })
+        }
+    }
 }
 
 fn standing_from_local_answer(ans: local_omlx::LocalStandingAnswer) -> rereview::StandingAnswer {
@@ -1397,12 +1466,15 @@ fn run_review_inner(
             cb(label);
         }
     };
-    // F14/F11: migrate and scrub any legacy plaintext `changeReviewLocalOmlx.apiKey`
-    // at Change Review entry (before checking cancellation) so paid reviews,
-    // 0-finding local reviews, and already-cancelled reviews all scrub plaintext.
-    if context.config.legacy_change_review_local_omlx_api_key.is_some() {
-        let _ = maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths);
-    }
+    // F14/F11/F10/F12: migrate and scrub any legacy plaintext
+    // `changeReviewLocalOmlx.apiKey` at Change Review entry (before checking
+    // cancellation) and keep the matching disk config snapshot so later local
+    // preflight pairs the migrated key with its matching endpoint/model.
+    let migrated_entry_cfg = if context.config.legacy_change_review_local_omlx_api_key.is_some() {
+        maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths).1
+    } else {
+        None
+    };
     check_cancelled()?;
     if let Some(capture) = &request.eval_capture {
         capture.validate(paths.root(), worktree, request.full)?;
@@ -1528,17 +1600,14 @@ fn run_review_inner(
     };
     if !standing_prompts.is_empty() && effective_backend == ChangeReviewBackend::LocalOmlx {
         local_preflight_done = true;
-        match local_omlx_client_from_config(context, paths)
-            .and_then(|client| client.preflight().map(|()| client))
-        {
+        match preflight_local_omlx(context, paths, migrated_entry_cfg.as_ref()) {
             Ok(client) => local_client = Some(client),
-            Err(reason) => {
+            Err(err) => {
                 notes.push(format!(
-                    "Local oMLX ({} at {}) was unavailable ({reason}); fell back to paid frontier models for standing checks, Stage::Check, and Stage::Harm.",
-                    context.config.change_review_local_omlx_model(),
-                    context.config.change_review_local_omlx_endpoint(),
+                    "Local oMLX ({} at {}) was unavailable ({}); fell back to paid frontier models for standing checks, Stage::Check, and Stage::Harm.",
+                    err.model, err.endpoint, err.reason,
                 ));
-                local_fallback_reason = Some(reason);
+                local_fallback_reason = Some(err.reason);
             }
         }
     }
@@ -2171,17 +2240,14 @@ fn run_review_inner(
         // served, fall back cleanly to paid frontier models with an explicit
         // note in `review.notes`.
         if effective_backend == ChangeReviewBackend::LocalOmlx && !local_preflight_done {
-            match local_omlx_client_from_config(context, paths)
-                .and_then(|client| client.preflight().map(|()| client))
-            {
+            match preflight_local_omlx(context, paths, migrated_entry_cfg.as_ref()) {
                 Ok(client) => local_client = Some(client),
-                Err(reason) => {
+                Err(err) => {
                     notes.push(format!(
-                        "Local oMLX ({} at {}) was unavailable ({reason}); fell back to paid frontier models for Stage::Check and Stage::Harm.",
-                        context.config.change_review_local_omlx_model(),
-                        context.config.change_review_local_omlx_endpoint(),
+                        "Local oMLX ({} at {}) was unavailable ({}); fell back to paid frontier models for Stage::Check and Stage::Harm.",
+                        err.model, err.endpoint, err.reason,
                     ));
-                    local_fallback_reason = Some(reason);
+                    local_fallback_reason = Some(err.reason);
                 }
             }
         }

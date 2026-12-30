@@ -1,12 +1,17 @@
-//! Taking sign-ins and tokens out of what a program said, before it is shown to
-//! people or given to agents.
+//! Taking sign-ins, tokens, auth headers, private keys and secret assignments
+//! out of what a program said, before it is shown to people or given to agents.
 //!
-//! Only what is in an address is looked for (`https://user:password@host/`),
-//! wherever it stands in the text. Another secret, as in `Authorization: Bearer …`
-//! on a line of its own, is not found.
+//! Covers both secrets inside addresses (`https://user:password@host/`,
+//! queries, fragments and token-like path segments) and non-address secrets
+//! printed by scripts or tools (HTTP `Authorization` / `Cookie` / secret
+//! headers, `Bearer` tokens, `NAME_TOKEN=value` / JSON secret fields,
+//! well-known provider token prefixes, JWTs, and PEM private key blocks).
 
 use std::net::Ipv6Addr;
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// Text paired with the original byte index in the input for each byte (`None`
 /// for bytes of an inserted `…` placeholder), so callers can tell whether any
@@ -25,6 +30,10 @@ impl Tracked {
         Self { text: String::with_capacity(cap), origin: Vec::with_capacity(cap) }
     }
 
+    fn slice(&self, range: Range<usize>) -> Self {
+        Self { text: self.text[range.clone()].to_owned(), origin: self.origin[range].to_vec() }
+    }
+
     fn push_slice(&mut self, from: &Self, range: Range<usize>) {
         self.text.push_str(&from.text[range.clone()]);
         self.origin.extend_from_slice(&from.origin[range]);
@@ -36,28 +45,63 @@ impl Tracked {
     }
 }
 
-/// What a machine said, to be shown: with `…` for the sign-in of any address
-/// in it ([`without_sign_ins`]), for its query and fragment, and for each part
-/// of its path that looks like a token. The last part too, unlike in
-/// `host_worktrees::shown_address`: where an address in a message ends is a guess, and a
-/// name hidden there costs little. Over ssh, and in a `file:` address, the
-/// path is a path, and all after the sign-in is kept — except any address
-/// nested inside it. Known schemes are also matched with a single slash
-/// (`https:/…`), which POSIX path normalisation collapses `://` into.
+/// What a machine or program said, to be shown: with `…` for the sign-in of
+/// any address in it ([`without_sign_ins`]), for its query and fragment, for
+/// each part of its path that looks like a token, and for non-address secrets
+/// (auth headers, `Bearer` tokens, secret key-value assignments, well-known
+/// token prefixes, JWTs, and PEM private keys). The last path segment too,
+/// unlike in `host_worktrees::shown_address`: where an address in a message
+/// ends is a guess, and a name hidden there costs little. Over ssh, and in a
+/// `file:` address, the path is a path, and all after the sign-in is kept —
+/// except any address nested inside it. Known schemes are also matched with a
+/// single slash (`https:/…`), which POSIX path normalisation collapses `://`
+/// into.
 ///
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    let mut out = String::with_capacity(said.len());
-    for line in said.split_inclusive('\n') {
-        out.push_str(&without_secrets_line_tracked(Tracked::new(line, 0)).text);
-    }
-    out
+    without_secrets_with_surviving(said).0
 }
 
 fn without_secrets_line_tracked(tracked: Tracked) -> Tracked {
     let tracked = without_sign_in_and_at_secrets_tracked(tracked, false);
     hide_queries_and_tokens_tracked(tracked, false)
+}
+
+/// [`without_secrets`], alongside a per-byte mask over `said` marking which
+/// original bytes survived into the returned string (i.e. were not replaced by
+/// `…`).
+pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) {
+    let tracked = Tracked::new(said, 0);
+    let tracked = redact_non_address_secrets_tracked(tracked, true);
+    let tracked = without_address_secrets_tracked(tracked);
+    let tracked = redact_non_address_secrets_tracked(tracked, false);
+    let mut surviving = vec![false; said.len()];
+    for orig in tracked.origin.into_iter().flatten() {
+        surviving[orig] = true;
+    }
+    (tracked.text, surviving)
+}
+
+/// Address-only secret redaction (sign-ins, queries, fragments, token-like path
+/// segments), preserving original-byte provenance across lines.
+fn without_address_secrets_tracked(src: Tracked) -> Tracked {
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut line_start = 0;
+    for line in src.text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let line_tracked = src.slice(line_start..line_end);
+        let line_tracked = without_secrets_line_tracked(line_tracked);
+        dst.text.push_str(&line_tracked.text);
+        dst.origin.extend(line_tracked.origin);
+        line_start = line_end;
+    }
+    dst
+}
+
+/// Address-only secret redaction without provenance tracking.
+fn without_address_secrets(said: &str) -> String {
+    without_address_secrets_tracked(Tracked::new(said, 0)).text
 }
 
 /// Result of [`without_secrets_in_output_with_surviving`]: the redacted output,
@@ -73,61 +117,71 @@ pub(crate) struct RedactedOutput {
 /// [`without_secrets_in_output`], alongside surviving-byte masks for raw and
 /// (when used) slash-unescaped lines.
 pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
-    let mut clean = String::with_capacity(said.len());
-    let mut raw_surviving = vec![false; said.len()];
-    let mut unescaped_buf = String::with_capacity(said.len());
-    let mut unescaped_surviving = Vec::with_capacity(said.len());
+    let outside = redact_non_address_secrets_tracked(Tracked::new(said, 0), true);
+    let mut raw_stage = Tracked::with_capacity(outside.text.len());
+    let mut unescaped_buf = String::with_capacity(outside.text.len());
+    let mut unescaped_stage = Tracked::with_capacity(outside.text.len());
     let mut any_unescaped = false;
-    let mut line_offset = 0;
+    let mut line_start = 0;
     let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
-    for line in said.split_inclusive('\n') {
-        let written = without_secrets_line_tracked(Tracked::new(line, line_offset));
+    for line in outside.text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let line_tracked = outside.slice(line_start..line_end);
+        let written = without_secrets_line_tracked(line_tracked.slice(0..line.len()));
         let plain = unescape_addresses_tracked(&written, true);
         let plain_text = plain.text.clone();
         let hidden = without_secrets_line_tracked(plain);
-        let unescaped_raw = unescape_addresses_tracked(&Tracked::new(line, line_offset), true);
+        let unescaped_raw = unescape_addresses_tracked(&line_tracked, true);
         let unescaped_text = unescaped_raw.text.clone();
         let read_first_raw = without_secrets_line_tracked(unescaped_raw);
 
         let use_read_first = left(&read_first_raw.text) < left(&hidden.text);
         let best_text = if use_read_first { &read_first_raw.text } else { &hidden.text };
         if best_text == &plain_text {
-            clean.push_str(&written.text);
+            raw_stage.text.push_str(&written.text);
+            raw_stage.origin.extend(written.origin);
             let base_offset = unescaped_buf.len();
             unescaped_buf.push_str(line);
-            unescaped_surviving.resize(base_offset + line.len(), false);
-            for orig in written.origin.into_iter().flatten() {
-                raw_surviving[orig] = true;
-                unescaped_surviving[base_offset + (orig - line_offset)] = true;
-            }
+            let unesc_written = without_secrets_line_tracked(Tracked::new(line, base_offset));
+            unescaped_stage.text.push_str(&unesc_written.text);
+            unescaped_stage.origin.extend(unesc_written.origin);
         } else {
             any_unescaped = true;
             let chosen_raw = if use_read_first { &read_first_raw } else { &hidden };
-            clean.push_str(&chosen_raw.text);
-            for orig in chosen_raw.origin.iter().copied().flatten() {
-                raw_surviving[orig] = true;
-            }
+            raw_stage.text.push_str(&chosen_raw.text);
+            raw_stage.origin.extend(chosen_raw.origin.iter().copied());
             let base_offset = unescaped_buf.len();
             if use_read_first || read_first_raw.text == hidden.text {
-                let read_first_unesc =
-                    without_secrets_line_tracked(Tracked::new(&unescaped_text, 0));
                 unescaped_buf.push_str(&unescaped_text);
-                unescaped_surviving.resize(base_offset + unescaped_text.len(), false);
-                for orig in read_first_unesc.origin.into_iter().flatten() {
-                    unescaped_surviving[base_offset + orig] = true;
-                }
+                let read_first_unesc =
+                    without_secrets_line_tracked(Tracked::new(&unescaped_text, base_offset));
+                unescaped_stage.text.push_str(&read_first_unesc.text);
+                unescaped_stage.origin.extend(read_first_unesc.origin);
             } else {
                 unescaped_buf.push_str(line);
-                unescaped_surviving.resize(base_offset + line.len(), false);
-                for orig in hidden.origin.iter().copied().flatten() {
-                    unescaped_surviving[base_offset + (orig - line_offset)] = true;
-                }
+                let base_written = without_secrets_line_tracked(Tracked::new(line, base_offset));
+                let base_plain = unescape_addresses_tracked(&base_written, true);
+                let base_hidden = without_secrets_line_tracked(base_plain);
+                unescaped_stage.text.push_str(&base_hidden.text);
+                unescaped_stage.origin.extend(base_hidden.origin);
             }
         }
-        line_offset += line.len();
+        line_start = line_end;
     }
-    let unescaped = any_unescaped.then_some((unescaped_buf, unescaped_surviving));
-    RedactedOutput { clean, raw_surviving, unescaped }
+    let final_raw = redact_non_address_secrets_tracked(raw_stage, false);
+    let mut raw_surviving = vec![false; said.len()];
+    for orig in final_raw.origin.into_iter().flatten() {
+        raw_surviving[orig] = true;
+    }
+    let unescaped = any_unescaped.then(|| {
+        let final_unesc = redact_non_address_secrets_tracked(unescaped_stage, false);
+        let mut surv = vec![false; unescaped_buf.len()];
+        for orig in final_unesc.origin.into_iter().flatten() {
+            surv[orig] = true;
+        }
+        (unescaped_buf, surv)
+    });
+    RedactedOutput { clean: final_raw.text, raw_surviving, unescaped }
 }
 
 /// [`without_secrets`], treating all of `path` as one path or name rather than
@@ -498,9 +552,12 @@ pub fn page_without_secrets(url: &str) -> String {
 /// JSON may have it, which that would not know for one.
 /// One with nothing to hide stays as it was written.
 pub fn without_secrets_in_output(said: &str) -> String {
-    said.split_inclusive('\n')
-        .map(|line| hide_with_unescaped(line, true, without_secrets))
-        .collect()
+    let outside = redact_non_address_secrets(said, true);
+    let addresses: String = outside
+        .split_inclusive('\n')
+        .map(|line| hide_with_unescaped(line, true, without_address_secrets))
+        .collect();
+    redact_non_address_secrets(&addresses, false)
 }
 
 /// [`without_secrets`], for a standalone path or name that can be anything:
@@ -749,6 +806,1567 @@ pub fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&percent_decode_bytes(text)).into_owned()
 }
 
+/// How many times over JSON escaping is decoded when looking for non-address
+/// secrets (`{"a":"{\"Authorization\":\"Bearer ...\"}"}`).
+const JSON_DECODE_LEVELS: usize = 3;
+
+/// A view of the original text, either as-is or decoded/escape-stripped with a
+/// byte-exact mapping back to the original byte offsets.
+enum TextView<'a> {
+    Raw(&'a str),
+    Mapped { text: String, starts: Vec<usize>, ends: Vec<usize> },
+}
+
+impl<'a> TextView<'a> {
+    fn text(&self) -> &str {
+        match self {
+            TextView::Raw(s) => s,
+            TextView::Mapped { text, .. } => text,
+        }
+    }
+
+    fn origin_for_secret(&self, range: Range<usize>, raw: &str) -> Range<usize> {
+        if range.is_empty() {
+            return 0..0;
+        }
+        match self {
+            TextView::Raw(_) => range,
+            TextView::Mapped { starts, ends, .. } => {
+                let mut orig_start = starts[range.start];
+                let orig_end = ends[range.end - 1];
+                // If non-SGR escape bytes (such as a malformed CSI `\x1b[d`
+                // that consumed the secret's first character) sit between the
+                // previous kept character and `orig_start`, cover them too so
+                // the consumed byte cannot leak in raw/escaped output. Preserve
+                // valid leading SGR color codes (`\x1b[0-9;]*m`).
+                let prev_end = if range.start > 0 { ends[range.start - 1] } else { 0 };
+                if prev_end < orig_start {
+                    let mut gap = &raw[prev_end..orig_start];
+                    let mut after_sgr = prev_end;
+                    while let Some(rest) = strip_leading_sgr(gap) {
+                        after_sgr += gap.len() - rest.len();
+                        gap = rest;
+                    }
+                    if !gap.is_empty() {
+                        orig_start = after_sgr;
+                    }
+                }
+                orig_start..orig_end
+            }
+        }
+    }
+
+    fn byte_span(&self, at: usize, len: usize) -> (usize, usize) {
+        match self {
+            TextView::Raw(_) => (at, at + len),
+            TextView::Mapped { starts, ends, .. } => (starts[at], ends[at + len - 1]),
+        }
+    }
+
+    fn map_with(&self, next: fn(&str) -> (usize, Option<char>)) -> Option<TextView<'static>> {
+        let src = self.text();
+        let mut text = String::with_capacity(src.len());
+        let mut starts = Vec::with_capacity(src.len());
+        let mut ends = Vec::with_capacity(src.len());
+        let mut at = 0;
+        let mut changed = false;
+        while at < src.len() {
+            let first = src[at..].chars().next()?;
+            let (raw_len, kept) = next(&src[at..]);
+            let len = if raw_len == 0 { first.len_utf8() } else { raw_len };
+            if kept != Some(first) || len != first.len_utf8() {
+                changed = true;
+            }
+            if let Some(c) = kept {
+                let (orig_start, orig_end) = self.byte_span(at, len);
+                text.push(c);
+                let clen = c.len_utf8();
+                starts.resize(starts.len() + clen, orig_start);
+                ends.resize(ends.len() + clen, orig_end);
+            }
+            at += len;
+        }
+        changed.then_some(TextView::Mapped { text, starts, ends })
+    }
+
+    fn json_decoded(&self) -> Option<TextView<'static>> {
+        let src = self.text();
+        if !src.contains('\\') {
+            return None;
+        }
+        let mut text = String::with_capacity(src.len());
+        let mut starts = Vec::with_capacity(src.len());
+        let mut ends = Vec::with_capacity(src.len());
+        let mut at = 0;
+        let mut changed = false;
+        while let Some(first) = src[at..].chars().next() {
+            let (c, len) = match json_escape(&src[at..]) {
+                Some((decoded, len)) => {
+                    changed = true;
+                    (decoded, len)
+                }
+                None => (first, first.len_utf8()),
+            };
+            let (orig_start, orig_end) = self.byte_span(at, len);
+            text.push(c);
+            let clen = c.len_utf8();
+            starts.resize(starts.len() + clen, orig_start);
+            ends.resize(ends.len() + clen, orig_end);
+            at += len;
+        }
+        changed.then_some(TextView::Mapped { text, starts, ends })
+    }
+}
+
+/// `\n`, `\"`, `\/`, `\u001b` and others, as in a JSON string.
+fn json_escape(text: &str) -> Option<(char, usize)> {
+    let rest = text.strip_prefix('\\')?;
+    let c = match rest.chars().next()? {
+        c @ ('"' | '\\' | '/') => c,
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => {
+            let unit = |s: &str| {
+                let digits = s.strip_prefix("\\u")?.get(..4)?;
+                digits
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+                    .then(|| u16::from_str_radix(digits, 16).ok())?
+            };
+            let first = unit(text)?;
+            let units = [first, unit(&text[6..]).unwrap_or(0)];
+            let c = char::decode_utf16(units).next()?.ok()?;
+            return Some((c, 6 * c.len_utf16()));
+        }
+        _ => return None,
+    };
+    Some((c, 2))
+}
+
+/// Local terminal escape strippers matching Tempest's terminal/prompt/one-line
+/// sanitizers without importing from higher architectural layers (`arch-core`
+/// allows no crate-internal dependencies).
+fn strip_next(text: &str) -> (usize, Option<char>) {
+    let mut chars = text.chars();
+    let kind = match chars.next() {
+        Some('\x1b') => chars.next(),
+        Some('\u{90}') => Some('P'),
+        Some('\u{98}') => Some('X'),
+        Some('\u{9b}') => Some('['),
+        Some('\u{9d}') => Some(']'),
+        Some('\u{9e}') => Some('^'),
+        Some('\u{9f}') => Some('_'),
+        c => {
+            let kept = c.filter(|c| matches!(c, '\n' | '\t') || !c.is_control());
+            return (c.map_or(0, char::len_utf8), kept);
+        }
+    };
+    match kind {
+        Some('[') => {
+            chars.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+        }
+        Some(']' | 'P' | '_' | '^' | 'X') => {
+            while let Some(c) = chars.next() {
+                if matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a') {
+                    break;
+                }
+                if c == '\x1b' && chars.as_str().starts_with('\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    (text.len() - chars.as_str().len(), None)
+}
+
+fn sanitize_next(text: &str) -> (usize, Option<char>) {
+    let mut chars = text.chars();
+    let kind = match chars.next() {
+        Some('\x1b') => {
+            let c = chars.clone().next().filter(|c| (' '..='~').contains(c));
+            c.and_then(|_| chars.next())
+        }
+        Some('\u{90}') => Some('P'),
+        Some('\u{98}') => Some('X'),
+        Some('\u{9b}') => Some('['),
+        Some('\u{9d}') => Some(']'),
+        Some('\u{9e}') => Some('^'),
+        Some('\u{9f}') => Some('_'),
+        Some('\r') => return (if chars.as_str().starts_with('\n') { 2 } else { 1 }, Some('\n')),
+        c => {
+            let kept = c.filter(|c| matches!(c, '\n' | '\t') || !c.is_control());
+            return (c.map_or(0, char::len_utf8), kept);
+        }
+    };
+    match kind {
+        Some('[') => {
+            chars.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+        }
+        Some(']') => {
+            let end = chars.find(|c| matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a' | '\x1b'));
+            if end == Some('\x1b') && chars.as_str().starts_with('\\') {
+                chars.next();
+            }
+        }
+        Some('P' | 'X' | '^' | '_') => {
+            while let Some(c) = chars.next() {
+                if matches!(c, '\u{9c}' | '\x18' | '\x1a') {
+                    break;
+                }
+                if c == '\x1b' && chars.as_str().starts_with('\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        Some(' '..='/') => {
+            let end = chars.as_str().trim_start_matches(|c| (' '..='/').contains(&c));
+            chars = end.strip_prefix(|c| ('0'..='~').contains(&c)).unwrap_or(end).chars();
+        }
+        _ => {}
+    }
+    (text.len() - chars.as_str().len(), None)
+}
+
+fn one_line_next(text: &str) -> (usize, Option<char>) {
+    const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+    let break_len = |s: &str| match s.chars().next() {
+        Some('\x1b') if s.starts_with("\x1bE") => 2,
+        Some(c) if c == '\n' || OTHER_BREAKS.contains(&c) => c.len_utf8(),
+        _ => 0,
+    };
+    let cr = usize::from(text.starts_with('\r'));
+    match cr + break_len(&text[cr..]) {
+        0 => sanitize_next(text),
+        len => (len, Some('\n')),
+    }
+}
+
+fn strip_terminal_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let (raw_len, kept) = strip_next(rest);
+        out.extend(kept);
+        let len =
+            if raw_len == 0 { rest.chars().next().map_or(1, char::len_utf8) } else { raw_len };
+        rest = &rest[len..];
+    }
+    out
+}
+
+fn has_escapes_or_controls(text: &str) -> bool {
+    text.chars().any(|c| {
+        !matches!(c, '\n' | '\t') && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    })
+}
+
+fn build_views(text: &str) -> Vec<TextView<'_>> {
+    let mut views = vec![TextView::Raw(text)];
+    // Decode nested JSON strings (up to JSON_DECODE_LEVELS).
+    let mut last = 0;
+    for _ in 0..JSON_DECODE_LEVELS {
+        let Some(decoded) = views[last].json_decoded() else { break };
+        views.push(decoded);
+        last = views.len() - 1;
+    }
+    // Strip terminal escapes/controls under each sanitizer used across Tempest.
+    let base_count = views.len();
+    for i in 0..base_count {
+        if !has_escapes_or_controls(views[i].text()) {
+            continue;
+        }
+        for reader in
+            [strip_next as fn(&str) -> (usize, Option<char>), sanitize_next, one_line_next]
+        {
+            if let Some(stripped) = views[i].map_with(reader)
+                && !views.iter().any(|existing| existing.text() == stripped.text())
+            {
+                views.push(stripped);
+            }
+        }
+    }
+    views
+}
+
+/// Find merged non-address secret byte ranges across `text`. When
+/// `skip_unclosed_address` is true, secrets sitting inside an unclosed address
+/// on the same line (such as `https://user:token=foo@host` or
+/// `https://a.test/?access_token=s3cret`) are deferred so address redaction
+/// handles the whole address first.
+fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Vec<Range<usize>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let views = build_views(text);
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut local: Vec<Range<usize>> = Vec::new();
+    for view in &views {
+        local.clear();
+        let s = view.text();
+        find_pem_private_keys(s, &mut local);
+        find_secret_headers_and_json_fields(s, &mut local);
+        find_bearer_tokens(s, &mut local);
+        find_secret_assignments(s, &mut local);
+        find_known_tokens(s, &mut local);
+        for range in local.drain(..) {
+            if range.is_empty() {
+                continue;
+            }
+            let orig = view.origin_for_secret(range, text);
+            if orig.is_empty() {
+                continue;
+            }
+            // In the raw view, ignore matches that contain only terminal
+            // escape sequences (for example `NPM_TOKEN=\x1b[0m` or
+            // `Bearer \x1b[1m"..."`), leaving actual tokens to the stripped view.
+            if matches!(view, TextView::Raw(_))
+                && has_escapes_or_controls(&text[orig.clone()])
+                && strip_terminal_escapes(&text[orig.clone()]).trim().is_empty()
+            {
+                continue;
+            }
+            if skip_unclosed_address && in_unclosed_address(text, orig.start) {
+                continue;
+            }
+            found.push(orig);
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    found.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for range in found {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// Redact non-address secrets across `text`.
+fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String {
+    let merged = find_non_address_secret_ranges(text, skip_unclosed_address);
+    if merged.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for range in merged {
+        out.push_str(&text[at..range.start]);
+        out.push('…');
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Redact non-address secrets across `src`, preserving original-byte provenance.
+fn redact_non_address_secrets_tracked(src: Tracked, skip_unclosed_address: bool) -> Tracked {
+    let merged = find_non_address_secret_ranges(&src.text, skip_unclosed_address);
+    if merged.is_empty() {
+        return src;
+    }
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut at = 0;
+    for range in merged {
+        dst.push_slice(&src, at..range.start);
+        dst.push_ellipsis();
+        at = range.end;
+    }
+    dst.push_slice(&src, at..src.text.len());
+    dst
+}
+
+/// Whether `offset` sits inside an unclosed address on its line (e.g. between
+/// `https://` and `@`, or inside an address's path/query), including addresses
+/// written with JSON-escaped slashes (`https:\/\/`).
+fn in_unclosed_address(text: &str, offset: usize) -> bool {
+    let line_start = text[..offset].rfind('\n').map_or(0, |nl| nl + 1);
+    let prefix = &text[line_start..offset];
+    if !prefix.contains(':') {
+        return false;
+    }
+    let plain = unescape_addresses(prefix, true);
+    address_starts(&plain).any(|start| {
+        let tail = &plain[start.after..];
+        let closed = is_closed_before_secret(start.scheme, tail)
+            || tail
+                .match_indices('@')
+                .any(|(i, _)| is_closed_before_secret(start.scheme, &tail[i + 1..]));
+        !closed
+    })
+}
+
+/// Whether `tail` (from right after `scheme://`, `scheme:/`, or `@`) ends its
+/// address with a recognizable host before the end of `tail`.
+fn is_closed_before_secret(scheme: &str, tail: &str) -> bool {
+    let Some(end) = tail.find(ends_address) else {
+        return false;
+    };
+    starts_with_valid_host(scheme, &tail[..end])
+}
+
+/// Known single-word HTTP `Authorization` schemes preserved ahead of `…`.
+const AUTH_SCHEMES: &[&str] = &[
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "oauth",
+    "apikey",
+    "bot",
+    "aws4-hmac-sha256",
+    "negotiate",
+    "ntlm",
+    "hoba",
+    "mutual",
+];
+
+fn strip_auth_scheme_prefix(value: &str) -> Option<usize> {
+    let trimmed = value.trim();
+    if AUTH_SCHEMES.iter().any(|known| trimmed.eq_ignore_ascii_case(known)) {
+        // Bare auth scheme with no credential after it (e.g. `Authorization: Bearer `
+        // when the token env var was empty): keep it visible so the failure is clear.
+        return None;
+    }
+    let Some(ws) = value.find([' ', '\t']) else {
+        return Some(0);
+    };
+    let scheme = &value[..ws];
+    if !AUTH_SCHEMES.iter().any(|known| scheme.eq_ignore_ascii_case(known)) {
+        return Some(0);
+    }
+    let rest_start = ws + value[ws..].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    Some(if rest_start < value.len() { rest_start } else { 0 })
+}
+
+/// Whether the quote at `quote_pos` opens a quoted argument/string rather than
+/// closing an earlier one (`"hello"NPM_TOKEN=...`).
+fn is_opening_quote(text: &str, quote_pos: usize) -> bool {
+    quote_pos == 0 || !text.as_bytes()[quote_pos - 1].is_ascii_alphanumeric()
+}
+
+fn is_auth_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn is_cookie_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie")
+}
+
+fn is_secret_header_name(name: &str) -> bool {
+    is_auth_header(name)
+        || is_cookie_header(name)
+        || (name.contains('-') && (is_secret_key_name(name) || name.eq_ignore_ascii_case("x-auth")))
+}
+
+/// Whether `raw_name` (env var, config key, CLI flag, JSON field, or `.npmrc`
+/// key) names a credential/secret value rather than metadata (like
+/// `MAX_TOKENS`, `TOKEN_FILE`, `SSH_AUTH_SOCK`, `PUBLIC_KEY`, `CACHE_KEY`).
+fn is_secret_key_name(raw_name: &str) -> bool {
+    if raw_name.contains("://") {
+        return false;
+    }
+    let name = raw_name.trim_start_matches('-');
+    // `.npmrc` keys look like `//registry.npmjs.org/:_authToken` or `:_auth`.
+    let tail = name.rsplit_once(':').map_or(name, |(_, t)| t);
+    let lower = tail.to_ascii_lowercase();
+    if lower == "_auth" || lower.ends_with("__auth") {
+        return true;
+    }
+    if lower == "authorization" || lower == "proxy-authorization" || lower == "proxy_authorization"
+    {
+        return true;
+    }
+    let mut segs = split_key_segments(tail);
+    // Drop trailing pure-digit segments (`NPM_TOKEN_2`) and strip trailing
+    // digits from the final word (`TOKEN2`).
+    while segs.last().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+        segs.pop();
+    }
+    if let Some(last) = segs.last_mut() {
+        let trimmed = last.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !trimmed.is_empty() {
+            *last = trimmed.to_owned();
+        }
+    }
+    // `API_KEY_VALUE` / `TOKEN_VALUE` still hold the value itself.
+    if segs.len() >= 2 && segs.last().map(String::as_str) == Some("value") {
+        segs.pop();
+    }
+    let Some(last) = segs.last().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        last,
+        "token"
+            | "authtoken"
+            | "apikey"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "credential"
+            | "credentials"
+            | "cookie"
+            | "privatekey"
+            | "secretkey"
+            | "accesskey"
+            | "signingkey"
+            | "masterkey"
+            | "encryptionkey"
+            | "authkey"
+            | "sessionkey"
+            | "clientkey"
+            | "appkey"
+            | "licensekey"
+            | "servicekey"
+            | "sshkey"
+            | "pgpassword"
+    ) {
+        return true;
+    }
+    // Rails `SECRET_KEY_BASE`.
+    if segs.len() >= 3
+        && segs[segs.len() - 3] == "secret"
+        && segs[segs.len() - 2] == "key"
+        && last == "base"
+    {
+        return true;
+    }
+    if last == "key" && segs.len() >= 2 {
+        let prev = segs[segs.len() - 2].as_str();
+        return matches!(
+            prev,
+            "api"
+                | "secret"
+                | "access"
+                | "private"
+                | "signing"
+                | "master"
+                | "encryption"
+                | "encrypt"
+                | "decrypt"
+                | "decryption"
+                | "auth"
+                | "session"
+                | "client"
+                | "app"
+                | "service"
+                | "license"
+                | "token"
+                | "bearer"
+                | "oauth"
+                | "jwt"
+                | "hmac"
+                | "webhook"
+                | "ssh"
+                | "gpg"
+                | "pgp"
+                | "tls"
+                | "ssl"
+                | "pem"
+                | "rsa"
+                | "ed25519"
+                | "ecdsa"
+                | "consumer"
+                | "shared"
+                | "pat"
+                | "bot"
+                | "deploy"
+                | "admin"
+                | "root"
+                | "db"
+                | "database"
+                | "redis"
+                | "stripe"
+                | "openai"
+                | "anthropic"
+                | "cloudflare"
+                | "linear"
+                | "github"
+                | "gitlab"
+                | "aws"
+                | "gcp"
+                | "azure"
+        );
+    }
+    false
+}
+
+/// Split a key name on separators (`_`, `-`, `.`, `/`, `:`) and camelCase
+/// boundaries into lowercase segments.
+fn split_key_segments(name: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                segs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+        let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+        let prev_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
+        if c.is_ascii_uppercase()
+            && !current.is_empty()
+            && (prev_lower || (prev_upper && next_lower))
+        {
+            segs.push(std::mem::take(&mut current));
+        }
+        current.push(c.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        segs.push(current);
+    }
+    segs
+}
+
+/// Values that are clearly placeholders, booleans, empty, or already redacted.
+fn is_benign_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed == "…" {
+        return true;
+    }
+    // Shell variable references like `$NPM_TOKEN` or `${NPM_TOKEN}` (not
+    // `$'...'` ANSI-C strings or `${VAR:-literal}`).
+    if let Some(rest) = trimmed.strip_prefix('$') {
+        let var = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(rest);
+        if !var.is_empty()
+            && var.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return true;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "null"
+            | "none"
+            | "nil"
+            | "undefined"
+            | "0"
+            | "1"
+            | "[redacted]"
+            | "<redacted>"
+            | "redacted"
+            | "***"
+            | "****"
+    )
+}
+
+/// Detector 1: PEM private key blocks (whole or truncated before `END`).
+fn find_pem_private_keys(text: &str, out: &mut Vec<Range<usize>>) {
+    static BEGIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+    static END: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+    if !text.contains("-----") {
+        return;
+    }
+    let mut scan = 0;
+    while let Some(begin) = BEGIN.find_at(text, scan) {
+        let mut body_start = begin.end();
+        while let Some(b) = text.as_bytes().get(body_start) {
+            if matches!(b, b'\r' | b'\n') {
+                body_start += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(end) = END.find_at(text, begin.end()) {
+            let mut body_end = end.start();
+            while body_end > body_start && matches!(text.as_bytes()[body_end - 1], b'\r' | b'\n') {
+                body_end -= 1;
+            }
+            if body_start < body_end && text[body_start..body_end].trim() != "…" {
+                out.push(body_start..body_end);
+            }
+            scan = end.end();
+        } else {
+            // Truncated before the END line: hide all following PEM body lines.
+            let mut pos = body_start;
+            let mut body_end = body_start;
+            while pos < text.len() {
+                let line_end = text[pos..].find('\n').map_or(text.len(), |i| pos + i + 1);
+                let line = text[pos..line_end].trim_end_matches(['\r', '\n']);
+                // Stop before a closing quote if this PEM block sits inside a string.
+                let (content, closed_quote) = match line.find(['"', '\'']) {
+                    Some(q) => (&line[..q], true),
+                    None => (line, false),
+                };
+                let trimmed = content.trim();
+                let is_pem_line = trimmed.is_empty()
+                    || trimmed.starts_with("Proc-Type:")
+                    || trimmed.starts_with("DEK-Info:")
+                    || trimmed.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b' ' | b'\t')
+                    });
+                if !is_pem_line {
+                    break;
+                }
+                if !trimmed.is_empty() {
+                    body_end = pos + content.trim_end().len();
+                }
+                pos = line_end;
+                if closed_quote {
+                    break;
+                }
+            }
+            if body_start < body_end && text[body_start..body_end].trim() != "…" {
+                out.push(body_start..body_end);
+            }
+            scan = pos.max(begin.end());
+        }
+    }
+}
+
+/// Detector 2: HTTP auth/cookie/secret headers and quoted JSON/dict secret
+/// fields (`"npm_token": "..."`, `"Authorization": "Bearer ..."`,
+/// `"token": 834792`, `"Cookie": ["sid=...", "..."]`).
+fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) {
+    // 2a. Quoted key: value (JSON / Python / JS object literals), allowing
+    // arbitrary whitespace (including newlines) around `:`, quoted string
+    // values, bare numeric values, and JSON/list arrays of string/numeric values.
+    static QUOTED_FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(["'])([A-Za-z0-9_./:-]{2,80})["']\s*:\s*"#).unwrap());
+    for cap in QUOTED_FIELD.captures_iter(text) {
+        let Some(kq_m) = cap.get(1) else { continue };
+        let Some(name_m) = cap.get(2) else { continue };
+        let Some(full_m) = cap.get(0) else { continue };
+        let kq = kq_m.as_str().as_bytes()[0];
+        // Closing quote of the key must match its opening quote.
+        if text.as_bytes().get(name_m.end()) != Some(&kq) {
+            continue;
+        }
+        let name = name_m.as_str();
+        if !(is_secret_header_name(name) || is_secret_key_name(name)) {
+            continue;
+        }
+        let val_pos = full_m.end();
+        let Some(&first) = text.as_bytes().get(val_pos) else { continue };
+        match first {
+            b'"' | b'\'' => {
+                push_quoted_json_value(text, val_pos, first, is_auth_header(name), out);
+            }
+            b'[' => {
+                collect_secret_array_values(text, val_pos + 1, is_auth_header(name), out);
+            }
+            b'0'..=b'9' | b'-' => {
+                if let Some(num_end) = scan_json_number_end(text, val_pos)
+                    && !is_benign_value(&text[val_pos..num_end])
+                {
+                    out.push(val_pos..num_end);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2b. HTTP headers: `Authorization: ...`, `Proxy-Authorization: ...`,
+    // `Cookie: ...`, `Set-Cookie: ...`, `X-Api-Key: ...`, `Private-Token: ...`.
+    static HEADER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)([A-Za-z][A-Za-z0-9-]{1,63})[ \t]*(:)[ \t]*").unwrap());
+    for cap in HEADER.captures_iter(text) {
+        let Some(name_m) = cap.get(1) else { continue };
+        let Some(colon_m) = cap.get(2) else { continue };
+        let Some(full_m) = cap.get(0) else { continue };
+        let name = name_m.as_str();
+        if !is_secret_header_name(name) {
+            continue;
+        }
+        // Word boundary before header name (reject `Unauthorized:`, `foo.cookie:`, `https://.../x-api-key:`).
+        let before = name_m.start().checked_sub(1).map(|i| text.as_bytes()[i]);
+        if before.is_some_and(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.' | b':')
+        }) {
+            continue;
+        }
+        // Skip URL schemes (`foo://`), where `//` immediately follows `:` with
+        // no space, while still redacting header values like `X-Api-Key: //abc`.
+        if text[colon_m.end()..].starts_with("//") {
+            continue;
+        }
+        let outer_quote = name_m
+            .start()
+            .checked_sub(1)
+            .filter(|&i| matches!(text.as_bytes()[i], b'"' | b'\'') && is_opening_quote(text, i))
+            .map(|i| text.as_bytes()[i]);
+        if outer_quote.is_some() && text.as_bytes().get(name_m.end()) == outer_quote.as_ref() {
+            continue;
+        }
+        let mut val_start = full_m.end();
+        let val_end = match outer_quote {
+            Some(q) => scan_outer_quoted_end(text, val_start, q),
+            None => scan_unquoted_header_end(text, val_start),
+        };
+        let mut val_end = val_end;
+        while val_end > val_start && matches!(text.as_bytes()[val_end - 1], b' ' | b'\t') {
+            val_end -= 1;
+        }
+        if is_auth_header(name) {
+            let Some(skip) = strip_auth_scheme_prefix(&text[val_start..val_end]) else {
+                continue;
+            };
+            val_start += skip;
+        }
+        let val = &text[val_start..val_end];
+        if val.trim().is_empty() || val.trim() == "…" {
+            continue;
+        }
+        // For hyphenated custom headers (`api-token: missing`), avoid hiding
+        // benign error words; `Authorization:` and `Cookie:` are always hidden.
+        if !is_auth_header(name)
+            && !is_cookie_header(name)
+            && (is_benign_value(val)
+                || matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "missing" | "required" | "not set" | "empty" | "unset"
+                ))
+        {
+            continue;
+        }
+        out.push(val_start..val_end);
+    }
+}
+
+/// Push the value span of a quoted string starting at `quote_pos` (`"` or `'`)
+/// and return the byte index right after its closing quote.
+fn push_quoted_json_value(
+    text: &str,
+    quote_pos: usize,
+    quote: u8,
+    auth_header: bool,
+    out: &mut Vec<Range<usize>>,
+) -> usize {
+    let val_start_raw = quote_pos + 1;
+    let val_end = scan_quoted_string_end(text, val_start_raw, quote);
+    let mut val_start = val_start_raw;
+    let mut keep = true;
+    if auth_header {
+        match strip_auth_scheme_prefix(&text[val_start..val_end]) {
+            Some(skip) => val_start += skip,
+            None => keep = false,
+        }
+    }
+    if keep && !is_benign_value(&text[val_start..val_end]) {
+        out.push(val_start..val_end);
+    }
+    if text.as_bytes().get(val_end) == Some(&quote) { val_end + 1 } else { val_end }
+}
+
+/// Scan a JSON/list array body (starting right after `[`) for a secret header
+/// or field (`{"Cookie":["sid=...","..."]}`), redacting each string or numeric
+/// item until the closing `]`.
+fn collect_secret_array_values(
+    text: &str,
+    mut pos: usize,
+    auth_header: bool,
+    out: &mut Vec<Range<usize>>,
+) {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] == b']' {
+            break;
+        }
+        match bytes[pos] {
+            b'"' | b'\'' => {
+                let next = push_quoted_json_value(text, pos, bytes[pos], auth_header, out);
+                pos = next.max(pos + 1);
+            }
+            b'0'..=b'9' | b'-' => {
+                let Some(num_end) = scan_json_number_end(text, pos) else { break };
+                if !is_benign_value(&text[pos..num_end]) {
+                    out.push(pos..num_end);
+                }
+                pos = num_end;
+            }
+            _ if text[pos..].starts_with("null") => pos += 4,
+            _ if text[pos..].starts_with("true") => pos += 4,
+            _ if text[pos..].starts_with("false") => pos += 5,
+            _ => break,
+        }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Scan a JSON number starting at `start`, returning its end offset when
+/// followed by a JSON delimiter, whitespace, or end of text.
+fn scan_json_number_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        let frac_start = i + 1;
+        let mut j = frac_start;
+        while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        if j == frac_start {
+            return None;
+        }
+        i = j;
+    }
+    if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        let mut j = i + 1;
+        if bytes.get(j).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            j += 1;
+        }
+        let exp_start = j;
+        while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        if j == exp_start {
+            return None;
+        }
+        i = j;
+    }
+    match bytes.get(i) {
+        None => Some(i),
+        Some(&b) if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') => Some(i),
+        _ => None,
+    }
+}
+
+/// Advance past a backslash and the single UTF-8 character that follows it.
+fn advance_escaped_char(text: &str, backslash_pos: usize) -> usize {
+    let next = backslash_pos + 1;
+    match text.get(next..).and_then(|s| s.chars().next()) {
+        Some(ch) => next + ch.len_utf8(),
+        None => next.min(text.len()),
+    }
+}
+
+/// Scan the end of a quoted string body starting at `start` (right after the
+/// opening quote `quote`), respecting `\` escapes and stopping at `\r`/`\n` if
+/// unclosed.
+fn scan_quoted_string_end(text: &str, start: usize, quote: u8) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return i;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i = advance_escaped_char(text, i);
+            continue;
+        }
+        if b == quote {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Like [`scan_quoted_string_end`], but allows a closed multiline quoted value
+/// (`PASSWORD="first\nsecond"` or `PASSWORD=$'first\nsecond'`) to span lines;
+/// if no closing quote exists before EOF, falls back to the first line break so
+/// an unclosed quote never swallows subsequent diagnostics.
+fn scan_quoted_string_end_multiline(text: &str, start: usize, quote: u8) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut first_break = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'\n' || b == b'\r') && first_break.is_none() {
+            first_break = Some(i);
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i = advance_escaped_char(text, i);
+            continue;
+        }
+        if b == quote {
+            return i;
+        }
+        i += 1;
+    }
+    first_break.unwrap_or(i)
+}
+
+/// Scan the end of a value inside an outer-quoted shell argument such as
+/// `-H 'Authorization: Bearer tok'` or `export 'NPM_TOKEN=a'\''b'`.
+fn scan_outer_quoted_end(text: &str, start: usize, quote: u8) -> usize {
+    scan_outer_quoted_end_inner(text, start, quote, false)
+}
+
+/// Like [`scan_outer_quoted_end`], allowing closed multiline shell-quoted
+/// assignments (`PASSWORD='first\nsecond'` or `+ export 'CLIENT_SECRET=first\nsecond'`)
+/// while falling back to the first line break if unclosed.
+fn scan_outer_quoted_end_multiline(text: &str, start: usize, quote: u8) -> usize {
+    scan_outer_quoted_end_inner(text, start, quote, true)
+}
+
+fn scan_outer_quoted_end_inner(text: &str, start: usize, quote: u8, multiline: bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut first_break = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            if !multiline {
+                return i;
+            }
+            if first_break.is_none() {
+                first_break = Some(i);
+            }
+        }
+        if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+            i = advance_escaped_char(text, i);
+            continue;
+        }
+        if b == quote {
+            // POSIX shell `set -x` encodes an embedded single quote as `'\''`
+            // (or adjacent quoted segments `'a'"'"'b'`). Keep scanning if
+            // immediately continued without whitespace/delimiter.
+            if quote == b'\'' && text[i..].starts_with(r"'\''") {
+                i += 4;
+                continue;
+            }
+            if quote == b'\'' && text[i..].starts_with("'\"'\"'") {
+                i += 5;
+                continue;
+            }
+            return i;
+        }
+        i += 1;
+    }
+    first_break.unwrap_or(i)
+}
+
+/// Scan the end of an unquoted HTTP header value, stopping at EOL, literal
+/// JSON `\n`/`\r`, or an unmatched outer JSON closing `"` (preserving in-value
+/// quoted parameters such as `Digest username="Mufasa", response="..."`).
+fn scan_unquoted_header_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return i;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'n' | b'r') {
+                return i;
+            }
+            i = advance_escaped_char(text, i);
+            continue;
+        }
+        if b == b'"' {
+            if !in_double {
+                let after = bytes.get(i + 1).copied();
+                let closes_outer_json = after.is_none()
+                    || after.is_some_and(|c| matches!(c, b',' | b'}' | b']' | b':'));
+                if closes_outer_json {
+                    return i;
+                }
+                in_double = true;
+            } else {
+                in_double = false;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Words that commonly follow `bearer` in English error prose (`missing bearer
+/// token`, `bearer authentication required`) and are never real credentials.
+fn is_bearer_prose_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "token"
+            | "tokens"
+            | "auth"
+            | "authentication"
+            | "authorization"
+            | "header"
+            | "headers"
+            | "scheme"
+            | "credential"
+            | "credentials"
+            | "required"
+            | "missing"
+            | "invalid"
+            | "expired"
+            | "expected"
+            | "failed"
+            | "format"
+            | "prefix"
+            | "type"
+            | "mode"
+            | "only"
+            | "is"
+            | "was"
+            | "not"
+            | "for"
+            | "of"
+            | "to"
+            | "in"
+            | "from"
+            | "or"
+            | "and"
+    )
+}
+
+fn looks_like_bearer_token(tok: &str) -> bool {
+    let has_digit = tok.contains(|c: char| c.is_ascii_digit());
+    (has_digit && tok.len() >= 8 || tok.len() >= 20)
+        && !tok.contains("://")
+        && !tok.contains(':')
+        && !tok.trim_end_matches('=').contains('=')
+}
+
+/// Whether a short standalone line right after a wrapped Bearer token looks
+/// like its final wrapped fragment (such as `Z9q` or `aB==`), rather than a
+/// plain English word (`failed`, `not found`).
+fn looks_like_wrapped_bearer_tail(tok: &str, after: &str) -> bool {
+    if tok.is_empty()
+        || tok == "…"
+        || tok.contains("://")
+        || tok.contains(':')
+        || tok.trim_end_matches('=').contains('=')
+    {
+        return false;
+    }
+    let rest = after.trim_start_matches([' ', '\t']);
+    let alone_on_line = rest.is_empty() || rest.starts_with(['\r', '\n']);
+    if !alone_on_line {
+        return false;
+    }
+    if !tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+    has_digit || (has_upper && has_lower) || tok.ends_with('=') || tok.contains(['+', '/'])
+}
+
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Detector 3: standalone `Bearer <token>` (in quotes, across wrapped lines,
+/// or in JSON/colored output via `TextView`).
+fn find_bearer_tokens(text: &str, out: &mut Vec<Range<usize>>) {
+    static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)bearer").unwrap());
+    let mut last_end = 0usize;
+    for m in BEARER.find_iter(text) {
+        if m.start() < last_end {
+            continue;
+        }
+        // Word boundary before `Bearer`.
+        if let Some(prev) = text[..m.start()].chars().next_back()
+            && (prev.is_ascii_alphanumeric() || prev == '_')
+        {
+            continue;
+        }
+        let (gap_len, has_break) = scan_whitespace(&text[m.end()..]);
+        if gap_len == 0 {
+            continue;
+        }
+        let quotes_at = m.end() + gap_len;
+        let open_len = opening_quotes_len(&text[quotes_at..]);
+        let start = quotes_at + open_len;
+        let tok_len = scan_bearer_token_len(&text[start..]);
+        if tok_len == 0 {
+            continue;
+        }
+        let token = &text[start..start + tok_len];
+        let mut at = start + tok_len;
+        let after_quote_prose = start > quotes_at
+            && (!token.contains(char::is_alphanumeric)
+                || text[at..].starts_with(char::is_whitespace) && !looks_like_bearer_token(token));
+        if token == "…"
+            || after_quote_prose
+            || (has_break && !looks_like_bearer_token(token))
+            || (!has_break && start == quotes_at && is_bearer_prose_word(token))
+        {
+            continue;
+        }
+        // Wrapped multi-line token continuation (including a short final
+        // wrapped line such as `Z9q` when it stands alone on its line).
+        let mut current = token;
+        while looks_like_bearer_token(current) {
+            let (next_gap, next_break) = scan_whitespace(&text[at..]);
+            if !next_break {
+                break;
+            }
+            let next_start = at + next_gap;
+            let next_len = scan_bearer_token_len(&text[next_start..]);
+            let next_tok = &text[next_start..next_start + next_len];
+            if looks_like_bearer_token(next_tok) {
+                at = next_start + next_len;
+                current = next_tok;
+            } else if looks_like_wrapped_bearer_tail(next_tok, &text[next_start + next_len..]) {
+                at = next_start + next_len;
+                break;
+            } else {
+                break;
+            }
+        }
+        out.push(start..at);
+        last_end = at;
+    }
+}
+
+fn scan_whitespace(text: &str) -> (usize, bool) {
+    let mut len = 0;
+    let mut has_break = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            len += c.len_utf8();
+            has_break |= is_line_break(c);
+        } else {
+            break;
+        }
+    }
+    (len, has_break)
+}
+
+fn opening_quotes_len(text: &str) -> usize {
+    let mut len = 0;
+    let mut at = 0;
+    for c in text.chars() {
+        at += c.len_utf8();
+        match c {
+            '"' | '\'' => len = at,
+            '\\' | '(' | '[' | '{' | '<' => {}
+            _ => break,
+        }
+    }
+    len
+}
+
+fn scan_bearer_token_len(text: &str) -> usize {
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let Some(c) = rest.chars().next() else { break };
+        if c == '\\' {
+            let after_slashes = rest.trim_start_matches('\\');
+            if after_slashes.starts_with(['"', '\'', 'n', 'r']) {
+                break;
+            }
+            at = text.len() - after_slashes.len();
+            continue;
+        }
+        if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ']' | ';' | '>') {
+            break;
+        }
+        at += c.len_utf8();
+    }
+    at
+}
+
+/// Detector 4: `SECRET_NAME=value` assignments (env dumps, `set -x`, `.npmrc`,
+/// TOML/INI `api_key = "..."`, `--api-key=...`).
+fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
+    static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[\s\x22'(\[{,;>&|?])((?:--)?[A-Za-z0-9_./:-]{2,120})([ \t]*=)").unwrap()
+    });
+    for cap in ASSIGN.captures_iter(text) {
+        let Some(key_m) = cap.get(1) else { continue };
+        let Some(eq_m) = cap.get(2) else { continue };
+        // Ignore comparisons (`==`, `===`).
+        if text[eq_m.end()..].starts_with('=') {
+            continue;
+        }
+        let key = key_m.as_str();
+        if !is_secret_key_name(key) {
+            continue;
+        }
+        // Only allow whitespace after `=` when there was whitespace before `=`
+        // (`api_key = "val"`). Without leading space (`NPM_TOKEN= npm install`),
+        // a space after `=` means an empty env var followed by a command.
+        let mut val_start = eq_m.end();
+        if eq_m.as_str().len() > 1 {
+            while let Some(&b) = text.as_bytes().get(val_start) {
+                if matches!(b, b' ' | b'\t') {
+                    val_start += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if val_start >= text.len() {
+            continue;
+        }
+        let val_has_own_quote = text[val_start..].starts_with(['\'', '"'])
+            || text[val_start..].starts_with("$'")
+            || text[val_start..].starts_with(r#"\""#)
+            || text[val_start..].starts_with(r"\'");
+        let outer_quote = (!val_has_own_quote)
+            .then(|| {
+                key_m
+                    .start()
+                    .checked_sub(1)
+                    .filter(|&i| {
+                        matches!(text.as_bytes()[i], b'\'' | b'"') && is_opening_quote(text, i)
+                    })
+                    .map(|i| text.as_bytes()[i])
+            })
+            .flatten();
+        let (redact_start, redact_end) = if let Some(q) = outer_quote {
+            let end = scan_outer_quoted_end_multiline(text, val_start, q);
+            (val_start, end)
+        } else {
+            scan_assignment_value(text, val_start)
+        };
+        if redact_start >= redact_end {
+            continue;
+        }
+        let val = &text[redact_start..redact_end];
+        if is_benign_value(val) {
+            continue;
+        }
+        out.push(redact_start..redact_end);
+    }
+}
+
+/// Scan the value span of an assignment starting at `start` (after `=`).
+/// Returns `(redact_start, redact_end)` keeping outer quotes (`'…'`, `"…"`,
+/// `$'…'`) when cleanly quoted, and continuing across adjacent POSIX shell
+/// word segments (`'a'\''b'`, `foo\ bar`).
+fn scan_assignment_value(text: &str, start: usize) -> (usize, usize) {
+    let rest = &text[start..];
+    if rest.starts_with("$'") {
+        let content_start = start + 2;
+        let close = scan_quoted_string_end_multiline(text, content_start, b'\'');
+        let after_close =
+            if text.as_bytes().get(close) == Some(&b'\'') { close + 1 } else { close };
+        let word_end = scan_shell_word_tail(text, after_close);
+        if word_end > after_close {
+            return (start, word_end);
+        }
+        return (content_start, close);
+    }
+    if let Some(&q @ (b'\'' | b'"')) = rest.as_bytes().first() {
+        let content_start = start + 1;
+        let close = if q == b'\'' {
+            scan_outer_quoted_end_multiline(text, content_start, b'\'')
+        } else {
+            scan_quoted_string_end_multiline(text, content_start, b'"')
+        };
+        let after_close = if text.as_bytes().get(close) == Some(&q) { close + 1 } else { close };
+        let word_end = scan_shell_word_tail(text, after_close);
+        if word_end > after_close {
+            // If the continuation ends in the same quote (`'a'"'"'b'`), keep
+            // the outer quotes; otherwise redact the whole compound word.
+            if text.as_bytes().get(word_end - 1) == Some(&q) {
+                return (content_start, word_end - 1);
+            }
+            return (start, word_end);
+        }
+        return (content_start, close);
+    }
+    // Unquoted value: scan until unescaped whitespace or delimiter.
+    let end = scan_unquoted_assignment_end(text, start);
+    (start, end)
+}
+
+/// Continue past any immediately adjacent POSIX shell word segments (no
+/// intervening whitespace or delimiter), e.g. `'a'\''b'` or `"a"'b'`.
+fn scan_shell_word_tail(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace()
+            || matches!(b, b',' | b';' | b'&' | b')' | b'}' | b']' | b'`' | b'<' | b'>')
+        {
+            break;
+        }
+        if b == b'\\' && pos + 1 < bytes.len() {
+            if matches!(bytes[pos + 1], b'n' | b'r' | b'\n' | b'\r') {
+                break;
+            }
+            pos = advance_escaped_char(text, pos);
+            continue;
+        }
+        if text[pos..].starts_with("$'") {
+            let close = scan_quoted_string_end_multiline(text, pos + 2, b'\'');
+            pos = if bytes.get(close) == Some(&b'\'') { close + 1 } else { close };
+            continue;
+        }
+        if b == b'\'' {
+            let close = scan_outer_quoted_end_multiline(text, pos + 1, b'\'');
+            pos = if bytes.get(close) == Some(&b'\'') { close + 1 } else { close };
+            continue;
+        }
+        if b == b'"' {
+            let close = scan_quoted_string_end_multiline(text, pos + 1, b'"');
+            pos = if bytes.get(close) == Some(&b'"') { close + 1 } else { close };
+            continue;
+        }
+        let ch = text[pos..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    pos
+}
+
+fn scan_unquoted_assignment_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    // Keep `${VAR}` / `${VAR:-...}` intact as one token so `$VAR` / `${VAR}`
+    // variable references are not split before `}`.
+    if text[start..].starts_with("${") {
+        let mut j = start + 2;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b == b'}' {
+                return j + 1;
+            }
+            if b.is_ascii_whitespace()
+                || matches!(b, b'\'' | b'"' | b';' | b',' | b'&' | b')' | b']')
+            {
+                break;
+            }
+            j += 1;
+        }
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            // Stop before JSON-escaped newline/quote (`\n`, `\r`, `\"`).
+            if matches!(next, b'n' | b'r' | b'"' | b'\n' | b'\r') {
+                break;
+            }
+            // Otherwise treat as shell escape (e.g. `\ ` or `\'`), advancing
+            // across full UTF-8 characters so `\é` stays on a char boundary.
+            i = advance_escaped_char(text, i);
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | '}' | ']' | '`' | '<' | '>') {
+            break;
+        }
+        if matches!(ch, '\'' | '"') {
+            let after = &text[i + 1..];
+            // A quote followed by an alphanumeric char inside an unquoted
+            // assignment value (such as `env` printing `NPM_TOKEN=abc'def`) is
+            // part of the secret, not a closing quote.
+            let closes_outer = after.is_empty()
+                || after.starts_with(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '&' | ')' | '}' | ']' | '>')
+                });
+            if closes_outer {
+                break;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    i
+}
+
+/// Detector 5: well-known provider token prefixes and JWTs.
+fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:",
+            r"github_pat_[A-Za-z0-9_]{12,}",
+            r"|gh[pousr]_[A-Za-z0-9]{16,}",
+            r"|gl(?:pat|ptt|dt|rt|oas)-[A-Za-z0-9_-]{12,}",
+            r"|npm_[A-Za-z0-9]{16,}",
+            r"|pypi-[A-Za-z0-9_-]{16,}",
+            r"|sk-(?:ant|proj|svcacct|admin|live|test)-[A-Za-z0-9_-]{12,}",
+            r"|sk-[A-Za-z0-9]{20,}",
+            r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
+            r"|whsec_[A-Za-z0-9]{16,}",
+            r"|xox[baprs]-[A-Za-z0-9-]{16,}",
+            r"|(?:AKIA|ASIA)[A-Z0-9]{16}",
+            r"|AIza[0-9A-Za-z_-]{35}",
+            r"|lin_(?:api|oauth)_[A-Za-z0-9]{16,}",
+            r"|ptk_[A-Za-z0-9_-]{8,}",
+            r"|hf_[A-Za-z0-9]{20,}",
+            r"|dckr_pat_[A-Za-z0-9_-]{16,}",
+            r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+            r"|hvs\.[A-Za-z0-9_-]{20,}",
+            r"|rubygems_[a-fA-F0-9]{32,}",
+            r"|do[po]_v1_[a-f0-9]{64}",
+            r"|dapi[a-f0-9]{32}",
+            r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+            r")"
+        ))
+        .unwrap()
+    });
+    for m in TOKEN.find_iter(text) {
+        let tok = m.as_str();
+        // Enforce token boundaries so prefixes inside larger words or
+        // identifiers (`my_ghp_...`, `npm_foo_bar`, `AKIA...extra`) are ignored.
+        if let Some(prev) = m.start().checked_sub(1).map(|i| text.as_bytes()[i])
+            && (prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+        {
+            continue;
+        }
+        if let Some(&next) = text.as_bytes().get(m.end())
+            && (next.is_ascii_alphanumeric() || next == b'_')
+        {
+            continue;
+        }
+        // Require at least one digit for generic prefixes that could resemble
+        // camelCase identifiers (`npm_...`, `hf_...`, `ptk_...`, bare `sk-...`).
+        let needs_digit = tok.starts_with("npm_")
+            || tok.starts_with("hf_")
+            || tok.starts_with("ptk_")
+            || (tok.starts_with("sk-")
+                && !tok.starts_with("sk-ant-")
+                && !tok.starts_with("sk-proj-")
+                && !tok.starts_with("sk-svcacct-")
+                && !tok.starts_with("sk-admin-")
+                && !tok.starts_with("sk-live-")
+                && !tok.starts_with("sk-test-"));
+        if needs_digit && !tok.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        out.push(m.start()..m.end());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +2397,275 @@ mod tests {
         ] {
             assert_eq!(page_without_secrets(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn non_address_secrets_are_redacted_while_keeping_failure_context() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let ghp = "ghp_0123456789abcdef0123456789abcdef0123";
+        let npm_tok = "npm_0123456789abcdef0123456789abcdef0123";
+        let cases: &[(&str, &str)] = &[
+            // HTTP Authorization, Proxy-Authorization, Cookie, and secret headers
+            ("Authorization: Bearer demo-token-12345", "Authorization: Bearer …"),
+            ("> Authorization: Bearer demo-token-12345", "> Authorization: Bearer …"),
+            ("> Authorization: Basic dXNlcjpwYXNz", "> Authorization: Basic …"),
+            ("> Authorization: Token demo-token-12345", "> Authorization: Token …"),
+            (
+                "> Authorization: Digest username=\"Mufasa\", response=\"6629fae49393a05397450978507c4ef1\"",
+                "> Authorization: Digest …",
+            ),
+            (
+                "> Authorization: AWS4-HMAC-SHA256 Credential=AKIA0123456789ABCDEF/20261230/us-east-1/s3/aws4_request, Signature=abcdef",
+                "> Authorization: AWS4-HMAC-SHA256 …",
+            ),
+            ("> Authorization: raw-api-key-12345", "> Authorization: …"),
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz", "Proxy-Authorization: Basic …"),
+            ("> Cookie: session=abc123; csrf=xyz", "> Cookie: …"),
+            ("< Set-Cookie: session=abc123; HttpOnly; Path=/", "< Set-Cookie: …"),
+            ("> X-Api-Key: secret-key-12345", "> X-Api-Key: …"),
+            ("> Private-Token: demo-token-12345", "> Private-Token: …"),
+            ("> X-Auth-Token: demo-token-12345", "> X-Auth-Token: …"),
+            ("> X-Amz-Security-Token: demo-token-12345", "> X-Amz-Security-Token: …"),
+            (
+                "+ curl -v -H 'Authorization: Bearer demo-token-12345' https://api.example/v1",
+                "+ curl -v -H 'Authorization: Bearer …' https://api.example/v1",
+            ),
+            (
+                "+ curl -v -H \"Authorization: Basic dXNlcjpwYXNz\" https://api.example/v1",
+                "+ curl -v -H \"Authorization: Basic …\" https://api.example/v1",
+            ),
+            (
+                "+ curl -H 'X-Api-Key: demo-key-123' https://api.example/v1",
+                "+ curl -H 'X-Api-Key: …' https://api.example/v1",
+            ),
+            // Empty auth scheme stays visible so an unset variable is obvious
+            ("> Authorization: Bearer ", "> Authorization: Bearer "),
+            (r#"{"Authorization":"Bearer "}"#, r#"{"Authorization":"Bearer "}"#),
+            // Standalone Bearer tokens (quotes, color codes, multi-line)
+            ("Bearer demo-token-12345", "Bearer …"),
+            ("Bearer \"demo-token-12345\" failed", "Bearer \"…\" failed"),
+            ("Bearer 'demo-token-12345', failed", "Bearer '…', failed"),
+            ("Bea\x1b[0mrer demo-token-12345 failed", "Bea\x1b[0mrer … failed"),
+            (
+                "\x1b[1mBearer\x1b[0m \x1b[31mdemo-token-12345\x1b[0m failed",
+                "\x1b[1mBearer\x1b[0m \x1b[31m…\x1b[0m failed",
+            ),
+            (
+                "Bearer \x1b[1m\"\x1b[2mabc\x1b[0m\" failed",
+                "Bearer \x1b[1m\"\x1b[2m…\x1b[0m\" failed",
+            ),
+            ("Bearer \x1b[abcdef failed", "Bearer … failed"),
+            ("Bearer\nabcdefgh1234\nijklmnop5678\nfailed", "Bearer\n…\nfailed"),
+            // Environment variable and key-value assignments (env, set -x, .npmrc, CLI flags, TOML)
+            ("NPM_TOKEN=demo-token-12345", "NPM_TOKEN=…"),
+            ("+ export NPM_TOKEN=demo-token-12345", "+ export NPM_TOKEN=…"),
+            ("+ NPM_TOKEN=demo-token-12345 npm install", "+ NPM_TOKEN=… npm install"),
+            ("+ export 'NPM_TOKEN=demo token 12345'", "+ export 'NPM_TOKEN=…'"),
+            ("+ export 'NPM_TOKEN=a'\\''b' next", "+ export 'NPM_TOKEN=…' next"),
+            ("+ NPM_TOKEN='demo token 12345' npm install", "+ NPM_TOKEN='…' npm install"),
+            ("+ NPM_TOKEN='a'\\''b' npm install", "+ NPM_TOKEN='…' npm install"),
+            ("+ NPM_TOKEN=$'demo\\ntoken' npm install", "+ NPM_TOKEN=$'…' npm install"),
+            (r"+ NPM_TOKEN=demo\ secret npm install", "+ NPM_TOKEN=… npm install"),
+            ("CLIENT_SECRET=\"sample word\"", "CLIENT_SECRET=\"…\""),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "AWS_SECRET_ACCESS_KEY=…",
+            ),
+            ("DATABASE_PASSWORD=s3cret", "DATABASE_PASSWORD=…"),
+            ("SSH_PASSPHRASE=s3cret", "SSH_PASSPHRASE=…"),
+            ("SECRET_KEY_BASE=deadbeef12345678", "SECRET_KEY_BASE=…"),
+            ("api_key = \"demo-123\"", "api_key = \"…\""),
+            ("--api-key=demo-123 --verbose", "--api-key=… --verbose"),
+            ("a=1&access_token=demo-123&b=2", "a=1&access_token=…&b=2"),
+            (
+                "//registry.npmjs.org/:_authToken=npm_0123456789abcdef0123456789abcdef0123",
+                "//registry.npmjs.org/:_authToken=…",
+            ),
+            ("//private.registry.test/:_auth=dXNlcjpwYXNz", "//private.registry.test/:_auth=…"),
+            // Colored / split assignments and malformed CSI at start of secret
+            (
+                "\x1b[32mNPM_TOKEN\x1b[0m=\x1b[33mdemo-token-12345\x1b[0m",
+                "\x1b[32mNPM_TOKEN\x1b[0m=\x1b[33m…\x1b[0m",
+            ),
+            ("NPM_\x1b[31mTOKEN\x1b[0m=demo-token-12345", "NPM_\x1b[31mTOKEN\x1b[0m=…"),
+            ("NPM_\x1b[31mTOKEN=\x1b[demo-token-12345", "NPM_\x1b[31mTOKEN=…"),
+            ("Au\x1b[31mthorization: Basic \x1b[dXNlcjpwYXNz", "Au\x1b[31mthorization: Basic …"),
+            ("NPM_TOKEN=abc\x1b]0;a title\x07def next", "NPM_TOKEN=… next"),
+            ("Bearer abc\x1b]0;a title\x07def next", "Bearer … next"),
+            ("NPM_TOKEN=abc'def next", "NPM_TOKEN=… next"),
+            ("NPM_TOKEN=abc\"def next", "NPM_TOKEN=… next"),
+            ("echo 'error: NPM_TOKEN=demo'", "echo 'error: NPM_TOKEN=…'"),
+            (
+                r#"{"msg":"NPM_TOKEN=\"demo token 12345\" failed"}"#,
+                r#"{"msg":"NPM_TOKEN=\"…\" failed"}"#,
+            ),
+            (r#"{"msg":"error: NPM_TOKEN=demo-token-12345"}"#, r#"{"msg":"error: NPM_TOKEN=…"}"#),
+            // JSON and nested JSON fields
+            (
+                r#"{"headers":{"Authorization":"Bearer demo-token-12345","Accept":"*/*"}}"#,
+                r#"{"headers":{"Authorization":"Bearer …","Accept":"*/*"}}"#,
+            ),
+            (
+                r#"{"npm_token":"demo-token-12345","apiKey":"secret-123","ok":false}"#,
+                r#"{"npm_token":"…","apiKey":"…","ok":false}"#,
+            ),
+            (
+                r#""{\"Authorization\":\"Basic dXNlcjpwYXNz\",\"npm_token\":\"demo-123\"}""#,
+                r#""{\"Authorization\":\"Basic …\",\"npm_token\":\"…\"}""#,
+            ),
+            (
+                r#"{"log":"> Authorization: Bearer demo-123\n> Host: api.example"}"#,
+                r#"{"log":"> Authorization: Bearer …\n> Host: api.example"}"#,
+            ),
+            (
+                r#"{"a":"line1\nAuthorization: Bearer demo-123","b":"ok"}"#,
+                r#"{"a":"line1\nAuthorization: Bearer …","b":"ok"}"#,
+            ),
+            // Well-known token prefixes & JWTs
+            ("failed with AKIA0123456789ABCDEF in aws", "failed with … in aws"),
+            ("key sk-ant-api03-abcdef1234567890 rejected", "key … rejected"),
+            ("key sk-proj-abcdef1234567890 rejected", "key … rejected"),
+            ("key sk_live_0123456789abcdef0123 rejected", "key … rejected"),
+            ("token xoxb-1234567890-abcdef123456 rejected", "token … rejected"),
+            ("token lin_api_0123456789abcdef0123 rejected", "token … rejected"),
+            ("token ptk_demo1234 rejected", "token … rejected"),
+            ("token glpat-Ab1234567890 rejected", "token … rejected"),
+            ("token github_pat_11ABCDEF0123456789 rejected", "token … rejected"),
+            ("token pypi-AgEIcHlwaS5vcmc1234567890 rejected", "token … rejected"),
+            // Interaction with URLs (address + non-address on the same line)
+            ("https://user:token=foo@forge.test/app.git", "https://…@forge.test/app.git"),
+            ("https://user:Bearer secret@forge.test/app.git", "https://…@forge.test/app.git"),
+            (
+                "GET https://api.example/v1 failed; NPM_TOKEN=part1@part2",
+                "GET https://api.example/v1 failed; NPM_TOKEN=…",
+            ),
+            (
+                "https://user:s3cret@forge.test/app.git; Authorization: Bearer part1@part2",
+                "https://…@forge.test/app.git; Authorization: Bearer …",
+            ),
+            (
+                "DATABASE_URL=postgres://admin:s3cret@db.example/app?sslmode=require",
+                "DATABASE_URL=postgres://…@db.example/app?…",
+            ),
+            (
+                "TOKEN_URL=https://api.example/oauth/token?client_secret=abc",
+                "TOKEN_URL=https://api.example/oauth/token?…",
+            ),
+            (
+                r#"{"url":"https:\/\/build:s3cret@forge.test\/app.git","auth":"Bearer demo-token-12345"}"#,
+                r#"{"url":"https://…@forge.test/app.git","auth":"Bearer …"}"#,
+            ),
+            (
+                r#"{"url":"https:\/\/user:token=foo@forge.test\/app.git"}"#,
+                r#"{"url":"https://…@forge.test/app.git"}"#,
+            ),
+            (
+                r#"{"a":"ssh:\/\/a.test","b":"NPM_TOKEN=part1@part2"}"#,
+                r#"{"a":"ssh:\/\/a.test","b":"NPM_TOKEN=…"}"#,
+            ),
+            // Multiline JSON fields, numeric JSON tokens, structured header arrays,
+            // header values starting with `//`, multiline quoted assignments,
+            // short wrapped Bearer tails, and escaped non-ASCII characters.
+            ("{\"client_secret\":\n\"demo-pass\"}", "{\"client_secret\":\n\"…\"}"),
+            (r#"{"token":834792}"#, r#"{"token":…}"#),
+            (r#"{"Cookie":["sid=sample-session","theme=dark"]}"#, r#"{"Cookie":["…","…"]}"#),
+            (
+                r#"{"Authorization":["Bearer demo-token-12345","Basic dXNlcjpwYXNz"]}"#,
+                r#"{"Authorization":["Bearer …","Basic …"]}"#,
+            ),
+            ("X-Api-Key: //abc123xyz", "X-Api-Key: …"),
+            ("PASSWORD='first\nsecond'", "PASSWORD='…'"),
+            ("+ export 'CLIENT_SECRET=first line\nsecond line'", "+ export 'CLIENT_SECRET=…'"),
+            ("PASSWORD=\"first\nsecond\"", "PASSWORD=\"…\""),
+            ("Bearer abcdefgh1234\nZ9q\n", "Bearer …\n"),
+            ("API_KEY=café\\été next", "API_KEY=… next"),
+            ("API_KEY='café'\\été next", "API_KEY=… next"),
+        ];
+        for &(said, shown) in cases {
+            assert_eq!(without_secrets_in_output(said), shown, "in_output: {said:?}");
+            assert_eq!(without_secrets_in_output(shown), shown, "idempotent: {shown:?}");
+        }
+        // Raw JWT, GitHub PAT, and npm token
+        for tok in [jwt, ghp, npm_tok] {
+            let line = format!("error: rejected {tok} from registry");
+            assert_eq!(without_secrets_in_output(&line), "error: rejected … from registry");
+            assert_eq!(without_secrets(&line), "error: rejected … from registry");
+        }
+    }
+
+    #[test]
+    fn pem_private_keys_are_redacted_but_public_keys_and_certs_stay() {
+        let whole = "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\nQyNTUxOQAAACB\n-----END OPENSSH PRIVATE KEY-----\ndone";
+        assert_eq!(
+            without_secrets_in_output(whole),
+            "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----\ndone"
+        );
+        let truncated = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n5678abcd";
+        assert_eq!(without_secrets_in_output(truncated), "-----BEGIN RSA PRIVATE KEY-----\n…");
+        let public = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----";
+        assert_eq!(without_secrets_in_output(public), public);
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----";
+        assert_eq!(without_secrets_in_output(cert), cert);
+    }
+
+    #[test]
+    fn benign_failure_messages_are_not_over_redacted() {
+        for benign in [
+            "SyntaxError: Unexpected token: '}' at line 42",
+            "error: missing key: \"dependencies\" in package.json",
+            "npm ERR! 401 Unauthorized: missing bearer token",
+            "Error: bearer authentication required",
+            "Missing bearer\nIssue not found",
+            "No bearer\nhttps://example.test/1",
+            "No bearer \"not found\"",
+            "The Bearer \x1b[0m",
+            "MAX_TOKENS=4096",
+            "TOKEN_TYPE=Bearer",
+            "TOKEN_FILE=/tmp/token.txt",
+            "TOKEN_EXPIRES_IN=3600",
+            "SSH_AUTH_SOCK=/private/tmp/com.apple.launchd.abc/Listeners",
+            "TEMPEST_KEYCHAIN_SERVICE=tempest-pi-env",
+            "TEMPEST_AGENT_ENV_NAMES=OPENAI_API_KEY",
+            "CACHE_KEY=v1-darwin-arm64",
+            "PUBLIC_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
+            "PRIMARY_KEY=id",
+            "PASS=12 FAIL=0",
+            "GIT_AUTHOR_NAME=Alice",
+            "COOKIE_DOMAIN=.example.com",
+            "+ NPM_TOKEN= npm install",
+            "NPM_TOKEN=",
+            "NPM_TOKEN=\"\"",
+            "NPM_TOKEN=''",
+            "NPM_TOKEN=\x1b[0m",
+            "NPM_TOKEN=$NPM_TOKEN",
+            "NPM_TOKEN=${NPM_TOKEN}",
+            "HAS_TOKEN=true",
+            "REQUIRE_PASSWORD=false",
+            "NPM_TOKEN=undefined",
+            "if (token == \"expected\") return 1;",
+            "X-Request-Id: req-1234567890abcdef",
+            "X-RateLimit-Remaining: 42",
+            "installing sk-learn and sk-spinner",
+            "npm_config_registry=https://registry.npmjs.org/",
+            "npm_package_version=1.2.3",
+            "api-token: missing",
+            "auth-token: not set",
+        ] {
+            assert_eq!(without_secrets_in_output(benign), benign, "in_output: {benign:?}");
+            assert_eq!(without_secrets(benign), benign, "without_secrets: {benign:?}");
+        }
+    }
+
+    #[test]
+    fn non_address_redaction_stays_linear_on_adversarial_input() {
+        let start = std::time::Instant::now();
+        for text in [
+            format!("Bearer {}", "\\".repeat(200_000)),
+            "aaaaaaaaaaaaaa1bearer\n".repeat(10_000),
+            format!("NPM_TOKEN={}", "a".repeat(200_000)),
+        ] {
+            let _ = without_secrets_in_output(&text);
+        }
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }

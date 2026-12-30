@@ -563,14 +563,20 @@ impl<'a> JjChanges<'a> {
         if output.code != 0 {
             let err = output.stderr.trim();
             return Err(if err.is_empty() {
-                format!("Could not resolve revision {revision}")
+                format!(
+                    "Could not resolve revision {}",
+                    crate::redact::without_secrets_in_path(revision)
+                )
             } else {
                 err.to_owned()
             });
         }
         let id = output.stdout.trim();
         if id.is_empty() {
-            return Err(format!("Revision {revision} matched no commit"));
+            return Err(format!(
+                "Revision {} matched no commit",
+                crate::redact::without_secrets_in_path(revision)
+            ));
         }
         Ok(id.to_owned())
     }
@@ -637,7 +643,11 @@ impl<'a> JjChanges<'a> {
             return Ok(String::new());
         }
         Err(if stderr.is_empty() {
-            format!("Could not read {file_path} at {revision}")
+            format!(
+                "Could not read {} at {}",
+                crate::redact::without_secrets_in_path(file_path),
+                crate::redact::without_secrets_in_path(revision)
+            )
         } else {
             stderr.to_owned()
         })
@@ -1210,5 +1220,42 @@ mod tests {
         // Failures carry jj's own words.
         assert!(changes.edit("no-such-revision").unwrap_err().contains("no-such-revision"));
         assert!(changes.log(Some("this is not a revset(")).is_err());
+    }
+
+    #[test]
+    fn silent_fallbacks_hide_sign_ins_in_operands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fail_shim = dir.path().join("jj-fail");
+        std::fs::write(&fail_shim, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let empty_shim = dir.path().join("jj-empty");
+        std::fs::write(&empty_shim, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&empty_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolver = crate::config::PathResolver::default();
+        let fail_tool = Tool::new("jj", Some(fail_shim.display().to_string()), resolver.clone());
+        let fail_changes = JjChanges::new(&fail_tool, dir.path());
+
+        let commit_err = fail_changes.commit_id("https://build:s3cret@forge.test/rev").unwrap_err();
+        assert!(!commit_err.contains("s3cret"), "{commit_err}");
+        assert!(commit_err.contains("https://…@forge.test/rev"), "{commit_err}");
+
+        let show_err = fail_changes
+            .show_checked(
+                "https://revu:revp@forge.test/rev",
+                "docs/https:/build:s3cret@forge.test/a.txt",
+            )
+            .unwrap_err();
+        assert!(!show_err.contains("s3cret"), "{show_err}");
+        assert!(!show_err.contains("revp"), "{show_err}");
+        assert!(show_err.contains("https:/…@forge.test/a.txt"), "{show_err}");
+        assert!(show_err.contains("https://…@forge.test/rev"), "{show_err}");
+
+        let empty_tool = Tool::new("jj", Some(empty_shim.display().to_string()), resolver);
+        let empty_changes = JjChanges::new(&empty_tool, dir.path());
+        let empty_err = empty_changes.commit_id("https://build:s3cret@forge.test/rev").unwrap_err();
+        assert!(!empty_err.contains("s3cret"), "{empty_err}");
+        assert!(empty_err.contains("https://…@forge.test/rev"), "{empty_err}");
     }
 }

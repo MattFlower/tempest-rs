@@ -28,6 +28,7 @@ fn base_report(findings: Vec<Finding>) -> ReviewReport {
         }],
         focused: None,
         checker: Some("Claude".to_owned()),
+        stages: None,
         request: Some("Preserve compatibility.".to_owned()),
         invoked_by: Some("cli".to_owned()),
         reviewed_tree: None,

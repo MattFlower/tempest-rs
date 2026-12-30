@@ -158,14 +158,14 @@ pub(super) fn obligations(paths: &Paths, earlier: &Earlier) -> Obligations {
 #[serde(default)]
 pub(super) struct StandingAnswer {
     #[serde(deserialize_with = "lenient_text")]
-    key: String,
-    standing: Standing,
+    pub(super) key: String,
+    pub(super) standing: Standing,
     #[serde(deserialize_with = "lenient_text")]
-    quote: String,
+    pub(super) quote: String,
     #[serde(deserialize_with = "lenient_text")]
-    source: String,
+    pub(super) source: String,
     #[serde(deserialize_with = "lenient_text")]
-    why: String,
+    pub(super) why: String,
 }
 
 pub(super) fn parse_standings(raw: &str) -> Result<Vec<StandingAnswer>, String> {

@@ -504,6 +504,7 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
         ),
         format!("Reviewers: {}", page::reviewers_line(report, &reviewers)),
     ];
+    lines.extend(page::stages_text(report));
     lines.extend(page::round_text(report));
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();

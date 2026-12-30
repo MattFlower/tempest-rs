@@ -150,11 +150,21 @@ pub enum Command {
         request: Option<String>,
         request_file: Option<String>,
         agents: Vec<ReviewAgentKind>,
+        /// Optional per-run override for the Change Review backend (`paid` or `local-omlx`).
+        backend: Option<tempest_core::config::ChangeReviewBackend>,
         /// Also list what the review withheld.
         all: bool,
         /// Review the whole change, not only what was edited since the
         /// last review of it.
         full: bool,
+    },
+    /// Inspect or switch the persisted Change Review backend (`paid` or `local-omlx`).
+    ReviewBackend {
+        backend: Option<tempest_core::config::ChangeReviewBackend>,
+        endpoint: Option<String>,
+        clear_endpoint: bool,
+        model: Option<String>,
+        clear_model: bool,
     },
     /// Show a review that was run earlier.
     ReviewShow {
@@ -1276,6 +1286,55 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 }
             }
         }
+        ("review", Some("backend")) => {
+            let spec = [
+                Flag("endpoint", None, true),
+                Flag("clear-endpoint", None, false),
+                Flag("model", None, true),
+                Flag("clear-model", None, false),
+                JSON,
+            ];
+            let mut flags = parse_flags(rest, &spec)?;
+            let json = flags.has("json");
+            let backend = match flags.positionals.first() {
+                None => None,
+                Some(raw) => {
+                    let Some(parsed) = tempest_core::config::ChangeReviewBackend::from_cli_key(raw)
+                    else {
+                        return Err(ArgError {
+                            message: format!(
+                                "'{raw}' is not a valid Change Review backend. Expected: paid, local-omlx"
+                            ),
+                            json,
+                        });
+                    };
+                    Some(parsed)
+                }
+            };
+            if flags.positionals.len() > 1 {
+                no_extra(&flags.positionals[1..], json)?;
+            }
+            let endpoint = flags.take("endpoint");
+            let clear_endpoint = flags.has("clear-endpoint");
+            if endpoint.is_some() && clear_endpoint {
+                return Err(ArgError {
+                    message: "Use --endpoint or --clear-endpoint, not both.".into(),
+                    json,
+                });
+            }
+            let model = flags.take("model");
+            let clear_model = flags.has("clear-model");
+            if model.is_some() && clear_model {
+                return Err(ArgError {
+                    message: "Use --model or --clear-model, not both.".into(),
+                    json,
+                });
+            }
+            done(
+                Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model },
+                json,
+            )
+        }
         ("review", _) => {
             let spec = [
                 Flag("base", Some('b'), true),
@@ -1283,6 +1342,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("request", None, true),
                 Flag("request-file", None, true),
                 Flag("agent", Some('a'), true),
+                Flag("backend", None, true),
                 Flag("all", None, false),
                 Flag("full", None, false),
                 JSON,
@@ -1299,6 +1359,22 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     json,
                 });
             }
+            let backend = match flags.take("backend") {
+                None => None,
+                Some(raw) => {
+                    let Some(parsed) =
+                        tempest_core::config::ChangeReviewBackend::from_cli_key(&raw)
+                    else {
+                        return Err(ArgError {
+                            message: format!(
+                                "'{raw}' is not a valid Change Review backend. Expected: paid, local-omlx"
+                            ),
+                            json,
+                        });
+                    };
+                    Some(parsed)
+                }
+            };
             let mut agents = Vec::new();
             for raw in flags.take_all("agent") {
                 let name = raw.trim().to_ascii_lowercase();
@@ -1332,6 +1408,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     request,
                     request_file,
                     agents,
+                    backend,
                     all: flags.has("all"),
                     full: flags.has("full"),
                 },
@@ -2769,13 +2846,14 @@ mod tests {
                 request: None,
                 request_file: None,
                 agents: vec![],
+                backend: None,
                 all: false,
                 full: false,
             }
         );
         assert_eq!(
             command(
-                "review --base develop -w /repo --request-file - --agent codex -a agy --all --full"
+                "review --base develop -w /repo --request-file - --agent codex -a agy --backend local-omlx --all --full"
             ),
             Command::Review {
                 base: Some("develop".into()),
@@ -2783,6 +2861,7 @@ mod tests {
                 request: None,
                 request_file: Some("-".into()),
                 agents: vec![ReviewAgentKind::Codex, ReviewAgentKind::Antigravity],
+                backend: Some(tempest_core::config::ChangeReviewBackend::LocalOmlx),
                 all: true,
                 full: true,
             }
@@ -2795,8 +2874,41 @@ mod tests {
                 request: None,
                 request_file: None,
                 agents: vec![ReviewAgentKind::Vibe, ReviewAgentKind::Vibe],
+                backend: None,
                 all: false,
                 full: false,
+            }
+        );
+        assert_eq!(
+            command("review backend"),
+            Command::ReviewBackend {
+                backend: None,
+                endpoint: None,
+                clear_endpoint: false,
+                model: None,
+                clear_model: false,
+            }
+        );
+        assert_eq!(
+            command(
+                "review backend local-omlx --endpoint http://127.0.0.1:9000 --model Qwen4-35B-A3B-8bit --json"
+            ),
+            Command::ReviewBackend {
+                backend: Some(tempest_core::config::ChangeReviewBackend::LocalOmlx),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                clear_endpoint: false,
+                model: Some("Qwen4-35B-A3B-8bit".into()),
+                clear_model: false,
+            }
+        );
+        assert_eq!(
+            command("review backend paid --clear-endpoint --clear-model"),
+            Command::ReviewBackend {
+                backend: Some(tempest_core::config::ChangeReviewBackend::Paid),
+                endpoint: None,
+                clear_endpoint: true,
+                model: None,
+                clear_model: true,
             }
         );
         assert_eq!(

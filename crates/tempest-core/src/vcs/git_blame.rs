@@ -465,7 +465,7 @@ pub fn interpret_blame_error(code: i32, stderr: &str) -> BlameError {
     if trimmed.is_empty() {
         BlameError::Failed(format!("git blame failed (exit {code})."))
     } else {
-        BlameError::Failed(trimmed.to_owned())
+        BlameError::Failed(crate::redact::without_secrets_in_output(stderr).trim().to_owned())
     }
 }
 
@@ -605,6 +605,25 @@ filename \"caf\\303\\251.rs\"
             ),
             BlameError::NotAGitRepo
         );
+        assert_eq!(
+            interpret_blame_error(
+                128,
+                "fatal: no such path 'https://build:s3cret@forge.test/a.rs' in HEAD\n"
+            ),
+            BlameError::Untracked
+        );
+        let err = interpret_blame_error(
+            128,
+            "fatal: bad config line 2 in file /tmp/https://build:s3cret@forge.test/config?token=tok\n",
+        );
+        match err {
+            BlameError::Failed(msg) => {
+                assert!(!msg.contains("s3cret"), "{msg}");
+                assert!(!msg.contains("token=tok"), "{msg}");
+                assert!(msg.contains("https://…@forge.test/config?…"), "{msg}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 
     #[test]

@@ -5,10 +5,39 @@
 //! wherever it stands in the text. Another secret, as in `Authorization: Bearer …`
 //! on a line of its own, is not found.
 
-use std::borrow::Cow;
+use std::net::Ipv6Addr;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+/// Text paired with the original byte index in the input for each byte (`None`
+/// for bytes of an inserted `…` placeholder), so callers can tell whether any
+/// byte of a match in the raw text survived [`without_secrets`].
+struct Tracked {
+    text: String,
+    origin: Vec<Option<usize>>,
+}
+
+impl Tracked {
+    fn new(text: &str, offset: usize) -> Self {
+        Self { text: text.to_owned(), origin: (offset..offset + text.len()).map(Some).collect() }
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        Self { text: String::with_capacity(cap), origin: Vec::with_capacity(cap) }
+    }
+
+    fn push_slice(&mut self, from: &Self, range: Range<usize>) {
+        self.text.push_str(&from.text[range.clone()]);
+        self.origin.extend_from_slice(&from.origin[range]);
+    }
+
+    fn push_ellipsis(&mut self) {
+        self.text.push('…');
+        self.origin.extend(std::iter::repeat_n(None, '…'.len_utf8()));
+    }
+}
 
 /// What a machine said, to be shown: with `…` for the sign-in of any address
 /// in it ([`without_sign_ins`]), for its query and fragment, and for each part
@@ -22,37 +51,54 @@ use regex::Regex;
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    let said: String =
-        said.split_inclusive('\n').map(|line| without_secrets_at_sign(line, false)).collect();
-    let said = without_sign_ins(&said);
-    hide_queries_and_tokens(&said, false)
+    without_secrets_with_surviving(said).0
+}
+
+/// [`without_secrets`], alongside a per-byte mask over `said` marking which
+/// original bytes survived into the returned string (i.e. were not replaced by
+/// `…`).
+pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) {
+    let mut out = String::with_capacity(said.len());
+    let mut surviving = vec![false; said.len()];
+    let mut line_offset = 0;
+    for line in said.split_inclusive('\n') {
+        let tracked = Tracked::new(line, line_offset);
+        let tracked = without_sign_in_and_at_secrets_tracked(tracked, false);
+        let tracked = hide_queries_and_tokens_tracked(tracked, false);
+        out.push_str(&tracked.text);
+        for orig in tracked.origin.into_iter().flatten() {
+            surviving[orig] = true;
+        }
+        line_offset += line.len();
+    }
+    (out, surviving)
 }
 
 /// [`without_secrets`], treating all of `path` as one path or name rather than
 /// prose: addresses do not end at spaces, quotes, angle brackets, backticks or
 /// line breaks.
 fn without_secrets_whole(path: &str) -> String {
-    let said = without_secrets_at_sign(path, true);
-    let said = without_sign_ins_in_line(&said);
-    hide_queries_and_tokens(&said, true)
+    let tracked = Tracked::new(path, 0);
+    let tracked = without_sign_in_and_at_secrets_tracked(tracked, true);
+    hide_queries_and_tokens_tracked(tracked, true).text
 }
 
-fn hide_queries_and_tokens(said: &str, whole: bool) -> String {
-    let mut shown = String::with_capacity(said.len());
-    let mut left = said;
-    while let Some(start) = address_starts(left).next() {
-        let (before, after) = left.split_at(start.after);
-        shown.push_str(before);
-        left = after;
+fn hide_queries_and_tokens_tracked(src: Tracked, whole: bool) -> Tracked {
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut pos = 0;
+    while let Some(start) = address_starts(&src.text[pos..]).next() {
+        let after = pos + start.after;
+        dst.push_slice(&src, pos..after);
+        pos = after;
         if has_only_a_path(start.scheme) {
             continue;
         }
-        let end = if whole { after.len() } else { address_end(after) };
-        let (address, rest) = after.split_at(end);
-        left = rest;
-        shown.push_str(&without_query_and_tokens(address));
+        let end = if whole { src.text.len() - pos } else { address_end(&src.text[pos..]) };
+        push_without_query_and_tokens(&src, pos..pos + end, &mut dst);
+        pos += end;
     }
-    shown + left
+    dst.push_slice(&src, pos..src.text.len());
+    dst
 }
 
 /// Where an address starts in `text`: `scheme` is its scheme, `colon` is the
@@ -143,42 +189,61 @@ fn address_end(text: &str) -> usize {
     }
 }
 
-/// A line with `…` for what follows its last `@`, where that is in an address
-/// but does not end its sign-in: in its query or fragment, or in a part of its
-/// path that looks like a token. [`without_sign_ins`] leaves out all before that
-/// `@`, and what follows would then pass for the name of a machine.
-fn without_secrets_at_sign(line: &str, whole: bool) -> Cow<'_, str> {
-    let Some((before, after)) = line.rsplit_once('@') else {
-        return Cow::Borrowed(line);
+/// Hide the sign-in of the first address on `line` up to its matching `@`
+/// ([`sign_in_at`]), first replacing any secret after that `@` (in a query,
+/// fragment or token-like path segment, or a query after an earlier `ssh://`)
+/// that would otherwise pass for a machine's name once everything before `@`
+/// is collapsed.
+fn without_sign_in_and_at_secrets_tracked(src: Tracked, whole: bool) -> Tracked {
+    let found = sign_in_at(&src.text, whole).map(|(first, at)| (first.after, at));
+    let Some((first_after, at)) = found else {
+        return src;
     };
+    let after_start = at + 1;
+    let (before, after) = (&src.text[..at], &src.text[after_start..]);
     let word =
         if whole { before } else { before.rsplit(char::is_whitespace).next().unwrap_or_default() };
     let end_of = |text: &str| if whole { text.len() } else { address_end(text) };
+    let mut dst = Tracked::with_capacity(src.text.len());
+    dst.push_slice(&src, 0..first_after);
+    dst.push_ellipsis();
+    dst.push_slice(&src, at..after_start);
     if let Some(address) = address_that_may_ask(word, whole) {
         let after_end = end_of(after);
         if address.contains(['?', '#']) {
-            return Cow::Owned(format!("{before}@…{}", &after[after_end..]));
+            dst.push_ellipsis();
+            dst.push_slice(&src, after_start + after_end..src.text.len());
+            return dst;
         }
         let seg_end = after[..after_end].find(['/', '?', '#']).unwrap_or(after_end);
         let is_token = address
             .rsplit_once('/')
             .is_some_and(|(_, part)| looks_like_token(&format!("{part}@{}", &after[..seg_end])));
         if is_token {
-            // If an earlier `ssh://` is on the line, [`without_sign_ins`] will
-            // collapse across this address's scheme, so clean its rest now.
-            let tail = without_query_and_tokens(&after[seg_end..after_end]);
-            return Cow::Owned(format!("{before}@…{tail}{}", &after[after_end..]));
+            // If an earlier `ssh://` is on the line, collapsing across this
+            // address's scheme would hide its scheme, so clean its rest now.
+            dst.push_ellipsis();
+            push_without_query_and_tokens(
+                &src,
+                after_start + seg_end..after_start + after_end,
+                &mut dst,
+            );
+            dst.push_slice(&src, after_start + after_end..src.text.len());
+            return dst;
         }
     }
-    // It ends a sign-in. [`without_sign_ins`] puts what follows after the first
-    // scheme of the line, and if that is ssh, its query would pass for a path.
+    // Clean what follows `@` when `@` ends a sign-in: collapsing puts what
+    // follows after the first scheme of the line, and if that is ssh, a query
+    // here would pass for a path.
     match address_starts(before).filter(|start| !start.is_single_slash_path()).last() {
         Some(start) if !has_only_a_path(start.scheme) => {
-            let (address, rest) = after.split_at(end_of(after));
-            Cow::Owned(format!("{before}@{}{rest}", without_query_and_tokens(address)))
+            let after_end = end_of(after);
+            push_without_query_and_tokens(&src, after_start..after_start + after_end, &mut dst);
+            dst.push_slice(&src, after_start + after_end..src.text.len());
         }
-        _ => Cow::Borrowed(line),
+        _ => dst.push_slice(&src, after_start..src.text.len()),
     }
+    dst
 }
 
 /// The first address in `word`, from after its `://` or `:/`. If that is only a
@@ -211,21 +276,47 @@ fn address_that_may_ask<'a>(word: &'a str, whole: bool) -> Option<&'a str> {
         .or_else(|| more_than_a_path(starts(word).last()?))
 }
 
+/// Append `src.text[range]` (an address from after its `://`, `:/` or sign-in)
+/// to `dst`, without its query and fragment and the parts of its path that look
+/// like a token.
+fn push_without_query_and_tokens(src: &Tracked, range: Range<usize>, dst: &mut Tracked) {
+    let address = &src.text[range.clone()];
+    let (path_len, asked_at) = match address.find(['?', '#']) {
+        Some(at) => (at, Some(range.start + at)),
+        None => (address.len(), None),
+    };
+    let path_end = range.start + path_len;
+    let path = &src.text[range.start..path_end];
+    let mut first = true;
+    let mut seg_start = range.start;
+    for part in path.split('/') {
+        let seg_end = seg_start + part.len();
+        if first {
+            first = false;
+            dst.push_slice(src, seg_start..seg_end);
+        } else {
+            dst.push_slice(src, seg_start - 1..seg_start);
+            if looks_like_token(part) {
+                dst.push_ellipsis();
+            } else {
+                dst.push_slice(src, seg_start..seg_end);
+            }
+        }
+        seg_start = seg_end + 1;
+    }
+    if let Some(at) = asked_at {
+        dst.push_slice(src, at..at + 1);
+        dst.push_ellipsis();
+    }
+}
+
 /// An address, from after its `://`, `:/` or sign-in, without its query and
 /// fragment and the parts of its path that look like a token.
 fn without_query_and_tokens(address: &str) -> String {
-    let (address, asked) = match address.find(['?', '#']) {
-        Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
-        Some(at) => (&address[..at], "?…"),
-        None => (address, ""),
-    };
-    let mut parts = address.split('/');
-    let mut shown = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
-        shown.push('/');
-        shown.push_str(if looks_like_token(part) { "…" } else { part });
-    }
-    shown + asked
+    let src = Tracked::new(address, 0);
+    let mut dst = Tracked::with_capacity(address.len());
+    push_without_query_and_tokens(&src, 0..address.len(), &mut dst);
+    dst.text
 }
 
 /// Where the `://` (or known `scheme:/`) at `colon` ends, its slashes escaped
@@ -291,6 +382,38 @@ fn hide_with_unescaped(
     if hidden == plain { written } else { hidden }
 }
 
+/// The address of a page, and nothing else, without its sign-in, its query and
+/// fragment, and the parts of its path that look like a token. Where its sign-in
+/// can be is known, so an `@` further on stays: `/package/@types/node`. Another
+/// address in its path (`web.archive.org/web/…/https://…`) loses its own too.
+pub fn page_without_secrets(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return without_secrets_in_output(url);
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (address, asked) = rest.split_at(end);
+    let mut address = address.to_owned();
+    // As a browser reads it: `\` is `/`, and more of them than two say nothing.
+    if ["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) {
+        address = address.replace('\\', "/").trim_start_matches('/').to_owned();
+    }
+    let mut parts = Vec::new();
+    // Whether a sign-in can be next: of this address, or of one within.
+    let mut is_start = true;
+    for (at, part) in address.split('/').enumerate() {
+        let read = percent_decode(part);
+        parts.push(match part.rsplit_once('@') {
+            _ if at > 0 && looks_like_token(part) => "…",
+            Some((_, host)) if is_start => host,
+            _ if read.contains('@') && (is_start || read.contains("://")) => "…",
+            _ => part,
+        });
+        // One slash can have been lost of an address within: `https:/name`.
+        is_start = part.ends_with(':') || part.is_empty() && is_start && at > 0;
+    }
+    format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
+}
+
 /// [`without_secrets`], for what a script printed, or a name that can be
 /// anything: also of an address written with `https:\/\/` (or `https:\/`), as
 /// JSON may have it, which that would not know for one.
@@ -310,19 +433,190 @@ pub fn without_secrets_in_path(path: &str) -> String {
 }
 
 /// What git said, with `…` for all between the start of an address and the
-/// last `@` of its line. That can be more than a sign-in, but a password
-/// someone typed in unescaped can have anything in it, spaces too.
+/// last `@` on its line that can end a sign-in ([`sign_in_at`]). That can be
+/// more than a sign-in, because a password typed in unescaped can have
+/// anything in it, spaces too; an `@` that starts a word (such as a scoped
+/// package name `@team/tool`) is skipped unless an earlier address on the line
+/// looks like an unclosed sign-in.
+#[cfg(test)]
 pub(crate) fn without_sign_ins(said: &str) -> String {
     said.split_inclusive('\n').map(without_sign_ins_in_line).collect()
 }
 
+#[cfg(test)]
 fn without_sign_ins_in_line(line: &str) -> String {
-    match (address_starts(line).next(), line.rfind('@')) {
-        (Some(start), Some(at)) if start.after <= at => {
-            format!("{}…{}", &line[..start.after], &line[at..])
-        }
-        _ => line.to_owned(),
+    match sign_in_at(line, false) {
+        Some((start, at)) => format!("{}…{}", &line[..start.after], &line[at..]),
+        None => line.to_owned(),
     }
+}
+
+/// The first address start and the last `@` on `line` that can end a sign-in.
+///
+/// In a standalone path (`whole`), any `@` after the first address counts.
+/// In prose, an `@` that starts a word (like ` @team/tool`, ` '@team/tool'`,
+/// or ` @team/tool@1.2.3`) does not, unless an earlier address on the line looks
+/// like an unclosed sign-in (such as `https://user:pass `) with no `@` before
+/// it to close it.
+fn sign_in_at(line: &str, whole: bool) -> Option<(AddressStart<'_>, usize)> {
+    let first = address_starts(line).next()?;
+    if whole {
+        let at = line.rfind('@').filter(|&at| first.after <= at)?;
+        return Some((first, at));
+    }
+    let at = line
+        .rmatch_indices('@')
+        .map(|(at, _)| at)
+        .take_while(|&at| first.after <= at)
+        .find(|&at| !is_word_at(line, at) || has_unclosed_sign_in(line, at))?;
+    Some((first, at))
+}
+
+/// Whether the `@` at `at` in `line` starts a whitespace-delimited word (with
+/// optional opening quotes, brackets, or ANSI SGR color codes, like
+/// ` @team/tool`, ` '@team/tool'`, or ` \x1b[36m@team/tool`), or is a later `@`
+/// inside such a word (like ` @team/tool@1.2.3`) with no address starting
+/// inside that word.
+fn is_word_at(line: &str, at: usize) -> bool {
+    let before = &line[..at];
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let word = strip_word_prefixes(word);
+    word.is_empty() || (word.starts_with('@') && address_starts(word).next().is_none())
+}
+
+/// Strip leading opening delimiters and ANSI SGR color sequences (`\x1b[...m`)
+/// from `text`.
+fn strip_word_prefixes(mut text: &str) -> &str {
+    loop {
+        let next = text.trim_start_matches(['\'', '"', '(', '[', '{', '`', '<']);
+        if let Some(after_sgr) = strip_leading_sgr(next) {
+            text = after_sgr;
+        } else {
+            return next;
+        }
+    }
+}
+
+/// Strip one leading ANSI SGR sequence (`\x1b[0-9;]*m`) from `text`.
+fn strip_leading_sgr(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("\x1b[")?;
+    let end = rest.bytes().position(|b| !(b.is_ascii_digit() || b == b';'))?;
+    (rest.as_bytes()[end] == b'm').then(|| &rest[end + 1..])
+}
+
+/// Whether `text` contains anything besides whitespace, opening delimiters, and
+/// ANSI SGR color sequences.
+fn has_non_delimiter_text(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c));
+        if let Some(after_sgr) = strip_leading_sgr(text) {
+            text = after_sgr;
+            continue;
+        }
+        return !text.is_empty();
+    }
+}
+
+/// Whether any address starting before `at` looks like an unclosed sign-in
+/// (for instance `https://user:pass `, `https://deploy:8080 `, a bare token
+/// ending in a space, or a password containing `@` and ending in a space) with
+/// no earlier `@` before `at` followed by a recognizable host and intervening
+/// words to close it.
+fn has_unclosed_sign_in(line: &str, at: usize) -> bool {
+    let before = &line[..at];
+    address_starts(before).any(|start| {
+        let tail = &before[start.after..];
+        let closed = is_closed_address(start.scheme, tail)
+            || tail
+                .match_indices('@')
+                .any(|(i, _)| is_closed_address(start.scheme, &tail[i + 1..]));
+        !closed
+    })
+}
+
+/// Whether `text` starts with a recognizable host (or `file:///`) followed by
+/// at least one non-delimiter word before the end of `text`.
+fn is_closed_address(scheme: &str, text: &str) -> bool {
+    let token = text.split(char::is_whitespace).next().unwrap_or_default();
+    let between = &text[token.len()..];
+    has_non_delimiter_text(between) && starts_with_valid_host(scheme, token)
+}
+
+/// Whether `token` (the first non-whitespace run right after `scheme://` or
+/// `scheme:/`) begins with a recognizable host (and optional port) before its
+/// path, query, fragment or end.
+fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
+    if scheme.eq_ignore_ascii_case("file") && token.starts_with('/') {
+        return true;
+    }
+    let mut end = token.find(['/', '?', '#']).unwrap_or(token.len());
+    for (i, c) in token[..end].char_indices() {
+        let rest = &token[i + c.len_utf8()..end];
+        let closes_address = match c {
+            '\'' | '"' | '`' | '>' => !rest.starts_with(char::is_alphanumeric),
+            '<' => rest.starts_with('/'),
+            '\x1b' => strip_leading_sgr(&token[i..end])
+                .is_some_and(|after| !after.starts_with(char::is_alphanumeric)),
+            _ => false,
+        };
+        if closes_address {
+            end = i;
+            break;
+        }
+    }
+    let mut authority = &token[..end];
+    while let Some(last) = authority.chars().next_back() {
+        let strip = matches!(last, ',' | ';' | ')' | '}')
+            || (last == ']' && !authority.starts_with('['))
+            || (last == '.' && !authority.ends_with(".."));
+        if !strip {
+            break;
+        }
+        authority = &authority[..authority.len() - last.len_utf8()];
+    }
+    authority == "…" || is_valid_host_port(authority)
+}
+
+/// Whether `authority` is a recognizable `host` or `host:port` (bracketed IPv6,
+/// `localhost`, or a dotted hostname/IPv4 without token-like labels) rather
+/// than a `user:password` or bare token.
+fn is_valid_host_port(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match after.strip_prefix(':') {
+            Some(port) => is_valid_port(port),
+            None => after.is_empty(),
+        };
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) if is_valid_port(port) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && !looks_like_token(label)
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 pub(crate) fn is_over_ssh(scheme: &str) -> bool {
@@ -367,4 +661,37 @@ pub fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pages_address_is_shown_without_what_gives_access() {
+        for (url, shown) in [
+            ("https://u:pw@x.test/a?k=demo#top", "https://x.test/a?…"),
+            ("https://u:p@w@x.test", "https://x.test"),
+            ("https://x.test?next=a@b.c", "https://x.test?…"),
+            ("https://x.test/a#key=demo", "https://x.test/a#…"),
+            ("https://hooks.test/T0/a1b2c3d4e5f6a7b8c9d0", "https://hooks.test/T0/…"),
+            ("https://npm.test/package/@types/node", "https://npm.test/package/@types/node"),
+            ("http://localhost:5173/", "http://localhost:5173/"),
+            ("not a url", "not a url"),
+            ("app:///a1b2c3d4e5f6a7b8", "app:///…"),
+            ("https://x.test/invite:access@abc12345", "https://x.test/…"),
+            ("https://wiki.test/wiki/User:al@x.test", "https://wiki.test/wiki/User:al@x.test"),
+            ("https:///sam:pw@x.test/a", "https://x.test/a"),
+            (r"https://x.test\a1b2c3d4e5f6a7b8c9d0", "https://x.test/…"),
+            (r"https://sam:pw@x.test\a", "https://x.test/a"),
+            (
+                "https://web.test/2020/https://sam:pw@x.test/a",
+                "https://web.test/2020/https://x.test/a",
+            ),
+            ("https://web.test/https:/token@x.test/a", "https://web.test/https:/x.test/a"),
+            ("https://web.test/https%3A%2F%2Fsam%3Apw%40x.test", "https://web.test/…"),
+        ] {
+            assert_eq!(page_without_secrets(url), shown, "{url}");
+        }
+    }
 }

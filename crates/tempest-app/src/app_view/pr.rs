@@ -37,19 +37,38 @@ use super::AppView;
 use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::diff_comments::hosted_matches_worktree_agent;
-use super::host_repos::HcRunner;
+use super::host_repos::BoundHcRunner;
 use super::pr_auto_review::{InProgressRun, QueuedAutoReview};
 use crate::browser_view::PickAgent;
 use crate::pr_review_view::{
     CheckAgentTarget, InProgressReviewInfo, PrAutoReviewSnapshot, PrReviewView,
 };
 
+/// Said instead of showing the pull request that a branch of the same name has.
+const PUSHED_ELSEWHERE: &str =
+    "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
+
+/// Whether `found`, a pull request into `origin` from a branch of this one's name,
+/// is from this one, which is pushed to `pushed_to` if that is known. One from
+/// a fork is only when that is where it goes.
+fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
+    pushed_to.is_none_or(|slugs| {
+        if !found.is_cross_repository {
+            return slugs.contains(&origin.to_lowercase());
+        }
+        slugs
+            .iter()
+            .filter_map(|slug| slug.split_once('/'))
+            .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
+    })
+}
+
 /// Where a worktree's own git is asked about its pull request: here, or
 /// on the host its folder is on. `gh` always runs here, told which
 /// repository: see `tempest_core::pr::host`.
 pub(super) enum PrPlace {
     Here,
-    Host { runner: HcRunner, folder: String },
+    Host { runner: BoundHcRunner, folder: String },
 }
 
 /// Where `gh` runs for a folder on another machine. Any directory here
@@ -68,13 +87,8 @@ impl AppCore {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(PrPlace::Here);
         };
-        let host = self.host.clone().ok_or_else(|| {
-            "Tempest is running without herdr-core, so it cannot reach other machines.".to_owned()
-        })?;
-        Ok(PrPlace::Host {
-            runner: HcRunner { host, machine: machine.to_owned() },
-            folder: folder.to_owned(),
-        })
+        let runner = self.bound_host_runner(machine)?;
+        Ok(PrPlace::Host { runner, folder: folder.to_owned() })
     }
 
     pub(super) fn worktree_pr_state(&self, worktree_path: &str) -> Option<&OpenPrState> {
@@ -203,7 +217,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
+        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone(), linked: true };
         let key = super::pr_watch::pr_key(&url);
         self.core.update(cx, |core, cx| {
             core.remember_pr(worktree_path, pr, cx);
@@ -504,7 +518,11 @@ impl AppView {
                                 },
                             );
                         }
-                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        core.remember_pr(
+                            &worktree.path,
+                            OpenPrState { bookmark_name, pr_url, linked: true },
+                            cx,
+                        );
                         // Asked about now, so that what Settings has new pull
                         // requests watched for starts at once.
                         core.poll_pr_or_queue(url, cx);
@@ -552,7 +570,12 @@ impl AppView {
                         ),
                         Ok(PrPlace::Here) => for_head_still_there(
                             || pr::current_head(&tools, &path, vcs),
-                            |head| pr::detail::fetch(&tools, &repo, head),
+                            |head| {
+                                let slug = pr::origin_slug(&tools, &repo)?;
+                                let found = pr::detail::fetch_in(&tools, &slug, head, &repo)?;
+                                let slugs = review::branch_slugs(&tools, &path, head);
+                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
+                            },
                         ),
                         Err(_) => Ok(None),
                     }
@@ -578,7 +601,11 @@ impl AppView {
                         && known.as_deref().is_none_or(|url| core.pr_is_done(url))
                     {
                         let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
-                        let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
+                        let pr = OpenPrState {
+                            bookmark_name,
+                            pr_url: detail.url.clone(),
+                            linked: false,
+                        };
                         core.remember_pr(&worktree.path, pr, cx);
                     }
                     if !core.pr_watch.get(&key).dismissed
@@ -623,6 +650,16 @@ impl AppView {
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
                     let url = pr::lookup_pr_url(&tools, &repo, &head)?;
+                    let slugs = review::branch_slugs(&tools, &path, &head);
+                    if let Some(slug) = pr::origin_slug(&tools, &repo)
+                        && slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase()))
+                    {
+                        let found = pr::detail::fetch_in(&tools, &slug, &head, &repo)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?;
+                        if !is_of_branch(&found, &slug, slugs.as_deref()) {
+                            return Err(PUSHED_ELSEWHERE.to_owned());
+                        }
+                    }
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
@@ -631,7 +668,11 @@ impl AppView {
                     this.open_in_browser_tab(&pr_url, window, cx);
                     let key = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
-                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        core.remember_pr(
+                            &worktree.path,
+                            OpenPrState { bookmark_name, pr_url, linked: false },
+                            cx,
+                        );
                         if !core.pr_statuses.contains_key(&key) && !core.pr_work.is_polling(&key) {
                             core.poll_pr_or_queue(key, cx);
                         }
@@ -3412,6 +3453,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
+        let found = |is_cross_repository: bool, owner: &str| {
+            let raw = serde_json::json!({
+                "headRepositoryOwner": { "login": owner },
+                "isCrossRepository": is_cross_repository,
+            });
+            pr::detail::transform(&raw, Default::default())
+        };
+        let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
+        assert!(is_its(found(false, "Acme"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme"), "me/demo"));
+        assert!(is_its(found(true, "Me"), "me/demo"));
+        assert!(!is_its(found(true, "Alice"), "me/demo"));
+        assert!(!is_its(found(true, "Alice"), "acme/demo"), "into it, not from it");
+        assert!(!is_of_branch(&found(true, "Me"), "acme/demo", Some(&[])), "not known");
+        assert!(is_of_branch(&found(true, "Me"), "acme/demo", None), "could not be read");
+    }
+
+    #[test]
     fn a_pull_request_found_for_a_branch_left_meanwhile_is_dropped() {
         // Still on the branch: what was found is kept, with the branch.
         let found = for_head_still_there(|| Some("topic".to_owned()), |head| Some(head.len()));
@@ -3438,6 +3498,93 @@ mod tests {
         // On no branch, or nothing found for the one it is still on: nothing.
         assert_eq!(for_head_still_there(|| None, |_| Some(1)), Ok(None));
         assert_eq!(for_head_still_there(|| Some("x".into()), |_| None::<u8>), Ok(None));
+    }
+
+    /// The branch of a fork is not looked up in `origin`, where one of the same
+    /// name has a pull request.
+    #[gpui_kit::test]
+    fn a_branch_pushed_to_a_fork_is_not_looked_up_in_origin(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        git(&scratch.repo, &["checkout", "-q", "-b", "topic"]);
+        for (name, url) in [
+            ("origin", "https://github.com/acme/demo.git"),
+            ("fork", "https://github.com/me/demo.git"),
+        ] {
+            git(&scratch.repo, &["remote", "add", name, url]);
+        }
+        let gh = scratch.config.join("gh-same-name");
+        let answer = r#"{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": false}"#;
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+        });
+        let known = |cx: &mut gpui_kit::VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                core.worktree_pr_state(&scratch.worktree).map(|known| known.pr_url.clone())
+            })
+        };
+
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "fork"]);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it says why there is none", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        let ask = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| core.pr_details.remove(&scratch.worktree));
+            view.update(cx, |app, cx| app.refresh_pr_detail(cx));
+            // Noted as it is asked, and again with the answer.
+            let noted = |core: &AppCore| core.pr_details.get(&scratch.worktree).map(|(at, _)| *at);
+            let asked = core.read_with(cx, |core, _| noted(core));
+            assert!(asked.is_some());
+            eventually(cx, "the lookup is done", |cx| {
+                core.read_with(cx, |core, _| noted(core) != asked)
+            });
+        };
+        ask(cx);
+        assert_eq!(known(cx), None);
+
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "origin"]);
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
+
+        // One from the fork's branch into `origin` is this branch's.
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "fork"]);
+        let from_fork = std::fs::read_to_string(&gh).unwrap().replace(": false}", ": true}");
+        std::fs::write(&gh, from_fork.replace("Me", "Another")).unwrap();
+        let forget = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                core.discovered_pr_states.remove(&scratch.worktree);
+                if let Some(session) = &mut core.session {
+                    session.save_pr_state(&scratch.worktree, None);
+                }
+            });
+            assert_eq!(known(cx), None);
+        };
+        forget(cx);
+        ask(cx);
+        assert_eq!(known(cx), None, "from somebody else's fork");
+        std::fs::write(&gh, &from_fork).unwrap();
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
+        forget(cx);
+        // GitHub not answering is not the same as there being none.
+        std::fs::write(&gh, "#!/bin/sh\necho 'HTTP 401: Bad credentials' >&2\nexit 1\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it says what went wrong", |cx| {
+            core.read_with(cx, |core, _| {
+                core.notice.as_deref().is_some_and(|text| text.contains("Bad credentials"))
+            })
+        });
+        std::fs::write(&gh, &from_fork).unwrap();
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
     }
 
     #[gpui_kit::test]
@@ -4399,6 +4546,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 12,
             deletions: 3,
             changed_files: 2,

@@ -462,6 +462,106 @@ fn without_tokens_of(url: &str, said: &str) -> String {
     without_these_with_raw(&token_parts(url), &secret_values(url), said, None)
 }
 
+/// Strip leading and trailing whitespace from a raw percent-encoded value,
+/// whether written literally or as `%XX` UTF-8 escapes (such as `%20` or `%09`).
+fn trim_encoded_whitespace(mut s: &str) -> &str {
+    fn hex_byte(s: &str, at: usize) -> Option<u8> {
+        let hex = s.get(at..at + 2)?;
+        hex.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u8::from_str_radix(hex, 16).ok())?
+    }
+    fn leading_percent_ws(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && bytes.get(n * 3) == Some(&b'%') {
+            buf[n] = hex_byte(s, n * 3 + 1)?;
+            n += 1;
+            if let Ok(ch) = std::str::from_utf8(&buf[..n]) {
+                return ch.chars().next().filter(|c| c.is_whitespace()).map(|_| n * 3);
+            }
+        }
+        None
+    }
+    fn trailing_percent_ws(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && bytes.len() >= (n + 1) * 3 {
+            let start = bytes.len() - (n + 1) * 3;
+            if bytes[start] != b'%' {
+                break;
+            }
+            let byte = hex_byte(s, start + 1)?;
+            buf.copy_within(0..n, 1);
+            buf[0] = byte;
+            n += 1;
+            if let Ok(ch) = std::str::from_utf8(&buf[..n]) {
+                return ch.chars().next().filter(|c| c.is_whitespace()).map(|_| n * 3);
+            }
+        }
+        None
+    }
+    loop {
+        let trimmed = s.trim_start();
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(len) = leading_percent_ws(s) {
+            s = &s[len..];
+            continue;
+        }
+        break;
+    }
+    loop {
+        let trimmed = s.trim_end();
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(len) = trailing_percent_ws(s) {
+            s = &s[..s.len() - len];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+/// Replace raw literal spaces and `%20` escapes with `+`, preserving other
+/// `%XX` escapes (so `%2520` is never misread as `%20`).
+fn form_encode_raw_spaces(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            out.push('+');
+            changed = true;
+            i += 1;
+        } else if bytes.get(i..i + 3) == Some(b"%20") {
+            out.push('+');
+            changed = true;
+            i += 3;
+        } else if bytes[i] == b'%'
+            && i + 3 <= bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&s[i..i + 3]);
+            i += 3;
+        } else {
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    changed.then_some(out)
+}
+
 /// [`without_tokens_of`] for these parts of an address's path, and these
 /// values. When `raw` is given (the text before [`without_secrets`] and the
 /// mask of raw bytes that survived into `said`), any secret value that matched
@@ -481,32 +581,66 @@ fn without_these_with_raw(
     let either_way = |c: char| {
         let plain = c.to_string();
         let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
-        format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
+        let mut forms = vec![regex::escape(&plain), format!("(?i:{escaped})")];
+        // A server can repeat a token inside JSON or another escaped string,
+        // and Git's sideband pads lines (8 spaces or `\x1b[K`) and prefixes
+        // each line of a multiline remote message with `remote: `.
+        match c {
+            '"' => forms.push(r#"\\""#.to_owned()),
+            '\\' => forms.push(r"\\\\".to_owned()),
+            '/' => forms.push(r"\\/".to_owned()),
+            '\'' => forms.push(r"\\'".to_owned()),
+            '\x08' => forms.push(r"\\b".to_owned()),
+            '\x0c' => forms.push(r"\\f".to_owned()),
+            '\n' => {
+                forms[0] = r"(?: *|\x1b\[K)\r?\n(?:remote: ?)?".to_owned();
+                forms.push(r"\\n".to_owned());
+            }
+            '\r' => {
+                forms[0] = r"(?: *|\x1b\[K)\r(?:remote: ?)?".to_owned();
+                forms.push(r"\\r".to_owned());
+            }
+            '\t' => forms.push(r"\\t".to_owned()),
+            _ => {}
+        }
+        let mut utf16 = [0u16; 2];
+        let unicode: String =
+            c.encode_utf16(&mut utf16).iter().map(|unit| format!(r"\\u(?i:{unit:04x})")).collect();
+        forms.push(unicode);
+        format!("(?:{})", forms.join("|"))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
     let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
     let mut read_values: BTreeSet<String> =
         values.iter().map(|value| percent_decode(value)).collect();
     // A server can trim spaces from a value's ends (including a `+` in a query)
-    // before repeating it. Keep the untrimmed form too, and skip shorter trimmed
-    // values that would match unrelated lines.
+    // before repeating it, and may re-encode interior spaces as `+`. Keep the
+    // untrimmed form too, and skip shorter trimmed values that would match
+    // unrelated lines.
     let trimmed_read: Vec<String> = read_values
         .iter()
         .filter_map(|value| {
             let trimmed = value.trim();
-            (trimmed.len() != value.len() && trimmed.chars().count() >= 8)
-                .then(|| trimmed.to_owned())
+            (trimmed.len() != value.len() && trimmed.chars().count() >= 8).then_some(trimmed)
+        })
+        .flat_map(|trimmed| {
+            let plus = trimmed.contains(' ').then(|| trimmed.replace(' ', "+"));
+            [Some(trimmed.to_owned()), plus].into_iter().flatten()
         })
         .collect();
     read_values.extend(trimmed_read);
-    let raw_values: BTreeSet<&str> = values
+    let raw_values: BTreeSet<Cow<'_, str>> = values
         .iter()
         .flat_map(|value| {
             let raw = value.as_ref();
-            let trimmed = raw.trim();
+            let trimmed = trim_encoded_whitespace(raw);
             let keep_trimmed =
                 trimmed.len() != raw.len() && percent_decode(trimmed).trim().chars().count() >= 8;
-            [Some(raw), keep_trimmed.then_some(trimmed)].into_iter().flatten()
+            let trimmed_plus =
+                keep_trimmed.then(|| form_encode_raw_spaces(trimmed)).flatten().map(Cow::Owned);
+            [Some(Cow::Borrowed(raw)), keep_trimmed.then_some(Cow::Borrowed(trimmed)), trimmed_plus]
+                .into_iter()
+                .flatten()
         })
         .collect();
     // Multiline secrets can be split across Git's per-line prefixes (such as `remote: `).
@@ -516,50 +650,62 @@ fn without_these_with_raw(
         .flat_map(|value| value.split(['\n', '\r']))
         .filter(|line| !line.trim().is_empty())
         .collect();
+    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
+    let part_pieces: Vec<String> = runs.into_iter().map(way).collect();
     let value_pieces: Vec<String> = read_values
         .iter()
         .map(|value| way(value))
         .chain(value_lines.iter().map(|line| way(line)))
         .chain(raw_values.iter().map(|value| regex::escape(value)))
         .collect();
-    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
-    let pieces: Vec<String> =
-        runs.into_iter().map(way).chain(value_pieces.iter().cloned()).collect();
     let as_written = parts.iter().map(|part| regex::escape(part));
     let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
     let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
+    let part_piece = match part_pieces.is_empty() {
+        true => Ok(None),
+        false => Regex::new(&part_pieces.join("|")).map(Some),
+    };
     let value_piece = match value_pieces.is_empty() {
         true => Ok(None),
         false => Regex::new(&value_pieces.join("|")).map(Some),
     };
-    let (Ok(whole), Ok(piece), Ok(value_piece)) =
-        (whole, Regex::new(&pieces.join("|")), value_piece)
-    else {
+    let (Ok(whole), Ok(part_piece), Ok(value_piece)) = (whole, part_piece, value_piece) else {
         return "…".to_owned();
+    };
+    let redact = |text: &str| match text.ends_with('\n') {
+        true => "…\n".to_owned(),
+        false => "…".to_owned(),
     };
     let survives_in_raw = |raw_slice: &str, surviving: &[bool]| -> bool {
         value_piece.as_ref().is_some_and(|re| {
             re.find_iter(raw_slice).any(|m| surviving[m.start()..m.end()].iter().any(|&kept| kept))
         })
     };
+    let has_value = |line: &str, raw_line: Option<(&str, &[bool])>| {
+        value_piece.as_ref().is_some_and(|re| re.is_match(line))
+            || raw_line.is_some_and(|(raw_slice, surv)| survives_in_raw(raw_slice, surv))
+    };
+    let has_part = |line: &str| part_piece.as_ref().is_some_and(|re| re.is_match(line));
+    // Check values against the unmasked text first so replacing a path token
+    // with `/…/` cannot hide part of a password or query value that overlaps it.
+    let mask_whole = !parts.is_empty() && !read_parts.iter().any(|part| part.contains('/'));
     let redact_line = |line: &str, raw_line: Option<(&str, &[bool])>| {
-        let hit = piece.is_match(line)
-            || raw_line.is_some_and(|(raw_slice, surv)| survives_in_raw(raw_slice, surv));
-        match hit {
-            true if line.ends_with('\n') => "…\n".to_owned(),
-            true => "…".to_owned(),
-            false => line.to_owned(),
+        if has_value(line, raw_line) {
+            return redact(line);
+        }
+        let line = match mask_whole {
+            true => whole.replace_all(line, "/…/"),
+            false => Cow::Borrowed(line),
+        };
+        match has_part(&line) {
+            true => redact(&line),
+            false => line.into_owned(),
         }
     };
     // One can have a line break in it, escaped, and so go on in the next line.
     if read_parts.iter().chain(&read_values).any(|text| text.contains(['\n', '\r'])) {
         return redact_line(said, raw);
     }
-    // One with a `/` of its own, escaped, can go on where another one ends.
-    let said = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
-        true => Cow::Borrowed(said),
-        false => whole.replace_all(said, "/…/"),
-    };
     if let Some((raw_text, surviving)) = raw
         && raw_text.bytes().filter(|&b| b == b'\n').count()
             == said.bytes().filter(|&b| b == b'\n').count()
@@ -5235,8 +5381,33 @@ mod tests {
             ("token=%2520%2520%2520+", "remote:   three spaces", "remote:   three spaces"),
             ("token=%2520%2520%2520+", "remote: rejected '%20%20%20'", "…"),
             ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=+swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=%20blue%20bird%FF%20", "remote: rejected 'blue+bird%FF'", "…"),
+            ("token=+blue+bird+", "remote: rejected 'blue+bird'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue+river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue%20river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue%22river+", r#"remote: {"rejected":"blue\"river"}"#, "…"),
+            ("token=blue%22river+", r#"remote: {"rejected":"blue\u0022river"}"#, "…"),
+            ("token=blue%5Criver+", r#"remote: {"rejected":"blue\\river"}"#, "…"),
+            ("token=blue%2Friver+", r#"remote: {"rejected":"blue\/river"}"#, "…"),
+            ("token=blue%3Criver+", r#"remote: {"rejected":"blue\u003criver"}"#, "…"),
+            ("token=bluecaf%C3%A9", r#"remote: {"rejected":"bluecaf\u00e9"}"#, "…"),
+            (
+                "token=blue%F0%9F%98%80river+",
+                r#"remote: {"rejected":"blue\ud83d\ude00river"}"#,
+                "…",
+            ),
+            ("token=blue%0Ariver+", r#"remote: {"rejected":"blue\nriver"}"#, "…"),
+            ("token=blue%0Ariver+", "remote: blue\nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Ariver+", "remote: blue        \nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Ariver+", "remote: blue\x1b[K\nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Ariver+", "remote: blue\r\nremote: river\r\nfatal: 403", "…"),
+            ("token=blue%0A%0Ariver+", "remote: blue\nremote:\nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Driver+", "remote: blue\rremote: river", "…"),
+            ("token=a", r#"remote: {"reason":"\u0061\u0020failed"}"#, "…"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
             ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
@@ -5248,6 +5419,8 @@ mod tests {
         // However long it is, what does not name it is shown.
         let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
         assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
+        assert_eq!(trim_encoded_whitespace("%+9swordfish%FF"), "%+9swordfish%FF");
+        assert_eq!(trim_encoded_whitespace(" %20swordfish%FF%C2%A0"), "swordfish%FF");
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
         // Where the path ends, a token in it does too.
         for (end, shown) in [("?ref=x/app.git", "?…"), ("#mirror/app.git", "#…")] {
@@ -5701,6 +5874,21 @@ mod tests {
                 "https://me:p?x=1@forge.example/app.git?token=+abc?defg+",
                 "remote: rejected 'abc?defg'\nfatal: 403",
                 "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=blue%22river+",
+                r#"remote: {"rejected":"blue\"river"}"#,
+                "…",
+            ),
+            (
+                "https://forge.example/app.git?token=blue%0Ariver+",
+                "remote: blue\nremote: river\nfatal: 403",
+                "…",
+            ),
+            (
+                "https://me:enant1234567890%2Fswordfish@forge.test/tenant1234567890/app.git",
+                r#"remote: rejected /\u0074enant1234567890/swordfish"#,
+                "…",
             ),
             ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
             // A `+` is one in a password.

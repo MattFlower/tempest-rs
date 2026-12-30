@@ -687,6 +687,13 @@ impl AppConfig {
         self.change_review_local_omlx_raw_invalid_endpoint = None;
     }
 
+    /// Clear the legacy plaintext `changeReviewLocalOmlx.apiKey` after it has
+    /// been safely migrated into Keychain (or verified already present there)
+    /// so the next `on_disk()` write removes it from `config.json` (F17).
+    pub fn clear_legacy_change_review_local_omlx_api_key(&mut self) {
+        self.legacy_change_review_local_omlx_api_key = None;
+    }
+
     pub fn change_review_local_omlx_endpoint_invalid(&self) -> bool {
         self.change_review_local_omlx_endpoint_invalid
     }
@@ -1181,8 +1188,9 @@ pub struct AppConfig {
     #[serde(skip)]
     pub change_review_local_omlx_raw_invalid_endpoint: Option<Value>,
     /// Legacy plaintext `changeReviewLocalOmlx.apiKey` read from an older
-    /// `config.json` (only when the endpoint is valid). Never serialized back
-    /// to `config.json`; migrated to Keychain on startup, CLI update, or review.
+    /// `config.json`. Preserved on unrelated saves until explicitly cleared
+    /// after Keychain migration succeeds (F17), so a failed startup migration
+    /// never loses the user's only credential.
     #[serde(skip)]
     pub legacy_change_review_local_omlx_api_key: Option<String>,
     /// When this Mac counts as too busy for a new worktree, which then
@@ -1390,6 +1398,40 @@ fn normalize_mcp_tools(raw: &Map<String, Value>) -> Option<McpToolConfig> {
 fn normalize_omlx(raw: &Map<String, Value>) -> Option<OmlxConfig> {
     let port = raw.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
     OmlxConfig { host: string(raw, "host"), port, model: string(raw, "model") }.normalized()
+}
+
+/// Redact URL userinfo (`user:pass@`, including scheme-relative `//user:pass@`)
+/// and query/fragment payloads (`?...`, `#...`) embedded in a rejected endpoint
+/// value while preserving the invalid-endpoint rejection markers (F9/F2).
+fn redact_invalid_endpoint_userinfo(val: &Value) -> Value {
+    let Some(s) = val.as_str() else {
+        return val.clone();
+    };
+    let trimmed_start = s.len() - s.trim_start().len();
+    let scheme_end = if let Some(idx) = s[trimmed_start..].find("://") {
+        trimmed_start + idx + 3
+    } else if s[trimmed_start..].starts_with("//") {
+        trimmed_start + 2
+    } else {
+        trimmed_start
+    };
+    let authority_end =
+        s[scheme_end..].find(['/', '?', '#']).map(|i| scheme_end + i).unwrap_or(s.len());
+    let mut redacted = if let Some(at_rel) = s[scheme_end..authority_end].rfind('@') {
+        format!("{}[REDACTED]{}", &s[..scheme_end], &s[scheme_end + at_rel..])
+    } else {
+        s.to_owned()
+    };
+    // Strip query string / fragment values from rejected endpoints so tokens
+    // such as `?api_key=...` are never persisted or copied (F2), while keeping
+    // `?` / `#` so loopback validation continues to reject the endpoint.
+    if let Some(qf_idx) = redacted.find(['?', '#']) {
+        let delim = redacted.as_bytes()[qf_idx] as char;
+        redacted.truncate(qf_idx);
+        redacted.push(delim);
+        redacted.push_str("[REDACTED]");
+    }
+    Value::String(redacted)
 }
 
 fn normalize_change_review_local_omlx(
@@ -1672,19 +1714,17 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
             Some(s) => normalize_loopback_http_endpoint(s).is_none(),
             None => !val.is_null(),
         };
-        invalid.then(|| val.clone())
+        invalid.then(|| redact_invalid_endpoint_userinfo(val))
     });
     config.change_review_local_omlx_endpoint_invalid = raw_invalid_endpoint.is_some();
     config.change_review_local_omlx_raw_invalid_endpoint = raw_invalid_endpoint;
-    config.legacy_change_review_local_omlx_api_key =
-        if config.change_review_local_omlx_endpoint_invalid {
-            None
-        } else {
-            raw_local_omlx
-                .and_then(|obj| string(obj, "apiKey"))
-                .map(|k| k.trim().to_owned())
-                .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
-        };
+    // Capture legacy `apiKey` even when `endpoint` is invalid so fixing the
+    // endpoint migrates the credential instead of discarding it (F8). Local
+    // reviews still refuse invalid endpoints before reading any credentials.
+    config.legacy_change_review_local_omlx_api_key = raw_local_omlx
+        .and_then(|obj| string(obj, "apiKey"))
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
     config.change_review_local_omlx = raw_local_omlx.and_then(normalize_change_review_local_omlx);
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -1776,7 +1816,8 @@ impl AppConfig {
         }
         // Preserve a rejected invalid endpoint across unrelated saves so saving
         // another field (such as model or theme) never silently clears the
-        // rejection and falls back to default port 8989 (F18/F21).
+        // rejection and falls back to default port 8989 (F18/F21). Any URL
+        // userinfo was already redacted during normalization (F9).
         if self.change_review_local_omlx_endpoint_invalid
             && let Some(raw_ep) = &self.change_review_local_omlx_raw_invalid_endpoint
             && let Some(root) = saved.as_object_mut()
@@ -1785,7 +1826,19 @@ impl AppConfig {
                 .entry("changeReviewLocalOmlx".to_owned())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(local_obj) = local.as_object_mut() {
-                local_obj.insert("endpoint".to_owned(), raw_ep.clone());
+                local_obj.insert("endpoint".to_owned(), redact_invalid_endpoint_userinfo(raw_ep));
+            }
+        }
+        // Preserve an unmigrated legacy `apiKey` across unrelated saves until
+        // Keychain migration succeeds and explicitly clears it (F17).
+        if let Some(legacy_key) = &self.legacy_change_review_local_omlx_api_key
+            && let Some(root) = saved.as_object_mut()
+        {
+            let local = root
+                .entry("changeReviewLocalOmlx".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(local_obj) = local.as_object_mut() {
+                local_obj.insert("apiKey".to_owned(), Value::String(legacy_key.clone()));
             }
         }
         saved
@@ -1832,6 +1885,17 @@ pub fn copy_config_scrubbed(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     if let Some(local) = value.get_mut("changeReviewLocalOmlx").and_then(Value::as_object_mut) {
         local.remove("apiKey");
+        // Also redact credentials embedded in a rejected endpoint URL (F9).
+        if let Some(ep) = local.get_mut("endpoint") {
+            let is_invalid = match ep.as_str() {
+                Some(s) if s.trim().is_empty() => false,
+                Some(s) => normalize_loopback_http_endpoint(s).is_none(),
+                None => !ep.is_null(),
+            };
+            if is_invalid {
+                *ep = redact_invalid_endpoint_userinfo(ep);
+            }
+        }
     }
     // Always re-serialize the parsed Value so duplicate JSON sections (such as
     // an earlier `changeReviewLocalOmlx` block holding `apiKey`) cannot
@@ -2342,37 +2406,94 @@ mod tests {
         assert_eq!(invalid.change_review_local_omlx, None);
         assert!(invalid.change_review_local_omlx_endpoint_invalid());
 
-        // Plaintext `apiKey` from legacy config.json is retained in memory for
-        // Keychain migration (only when endpoint is valid), never written back.
-        let legacy = normalize_config(&json!({
+        // F17: plaintext `apiKey` from legacy config.json is retained in memory
+        // and preserved across unrelated saves until Keychain migration succeeds
+        // and explicitly calls `clear_legacy_change_review_local_omlx_api_key`.
+        let mut legacy = normalize_config(&json!({
             "changeReviewBackend": "localOmlx",
             "changeReviewLocalOmlx": {
                 "endpoint": "http://127.0.0.1:9001",
                 "model": "Qwen4-35B-A3B-8bit",
-                "apiKey": "legacy-secret-should-not-persist",
+                "apiKey": "legacy-secret-should-survive-until-migrated",
             }
         }));
         assert!(!legacy.change_review_local_omlx_endpoint_invalid());
         assert_eq!(
             legacy.legacy_change_review_local_omlx_api_key.as_deref(),
-            Some("legacy-secret-should-not-persist")
+            Some("legacy-secret-should-survive-until-migrated")
         );
-        let reserialized = legacy.on_disk();
-        assert!(reserialized["changeReviewLocalOmlx"].get("apiKey").is_none());
+        let preserved = legacy.on_disk();
+        assert_eq!(
+            preserved["changeReviewLocalOmlx"]["apiKey"],
+            json!("legacy-secret-should-survive-until-migrated")
+        );
+        legacy.clear_legacy_change_review_local_omlx_api_key();
+        let scrubbed = legacy.on_disk();
+        assert!(scrubbed["changeReviewLocalOmlx"].get("apiKey").is_none());
 
-        // F18 & F21: an invalid endpoint is preserved in `on_disk()` across
+        // F18 & F21 & F8: an invalid endpoint is preserved in `on_disk()` across
         // unrelated saves (e.g. model change or theme toggle) until explicitly
-        // fixed or cleared, so the next reload never silently authorizes port 8989.
+        // fixed or cleared, AND a legacy `apiKey` alongside an invalid endpoint
+        // is still captured for migration when the user fixes the endpoint.
         let mut rejected = normalize_config(&json!({
             "changeReviewBackend": "localOmlx",
             "changeReviewLocalOmlx": {
                 "endpoint": "https://localhost:9001",
                 "model": "Q1",
-                "apiKey": "ignored-when-invalid",
+                "apiKey": "preserved-when-invalid",
             }
         }));
         assert!(rejected.change_review_local_omlx_endpoint_invalid());
-        assert_eq!(rejected.legacy_change_review_local_omlx_api_key, None);
+        assert_eq!(
+            rejected.legacy_change_review_local_omlx_api_key.as_deref(),
+            Some("preserved-when-invalid")
+        );
+
+        // F9: credentials embedded in a rejected endpoint URL are redacted
+        // while keeping the invalid-endpoint rejection intact on reload.
+        let cred_endpoint = normalize_config(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://alice:demo-password@localhost:8989",
+                "model": "Q1",
+            }
+        }));
+        assert!(cred_endpoint.change_review_local_omlx_endpoint_invalid());
+        let saved_cred = cred_endpoint.on_disk();
+        let saved_ep_str = saved_cred["changeReviewLocalOmlx"]["endpoint"].as_str().unwrap();
+        assert!(!saved_ep_str.contains("alice") && !saved_ep_str.contains("demo-password"));
+        assert!(saved_ep_str.contains("[REDACTED]@localhost:8989"), "{saved_ep_str}");
+        assert!(normalize_config(&saved_cred).change_review_local_omlx_endpoint_invalid());
+
+        // F2: scheme-relative rejected endpoints (`//user:pass@host`) also redact userinfo.
+        let scheme_rel = normalize_config(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "//alice:demo-password@localhost:8989",
+                "model": "Q1",
+            }
+        }));
+        assert!(scheme_rel.change_review_local_omlx_endpoint_invalid());
+        let saved_scheme_rel = scheme_rel.on_disk();
+        let saved_sr_str = saved_scheme_rel["changeReviewLocalOmlx"]["endpoint"].as_str().unwrap();
+        assert!(!saved_sr_str.contains("alice") && !saved_sr_str.contains("demo-password"));
+        assert_eq!(saved_sr_str, "//[REDACTED]@localhost:8989");
+        assert!(normalize_config(&saved_scheme_rel).change_review_local_omlx_endpoint_invalid());
+
+        // F2: query-string credentials in a rejected endpoint are also redacted.
+        let query_cred = normalize_config(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://localhost:8989/?api_key=demo-private-key",
+                "model": "Q1",
+            }
+        }));
+        assert!(query_cred.change_review_local_omlx_endpoint_invalid());
+        let saved_query = query_cred.on_disk();
+        let saved_q_str = saved_query["changeReviewLocalOmlx"]["endpoint"].as_str().unwrap();
+        assert!(!saved_q_str.contains("demo-private-key") && !saved_q_str.contains("api_key"));
+        assert_eq!(saved_q_str, "http://localhost:8989/?[REDACTED]");
+        assert!(normalize_config(&saved_query).change_review_local_omlx_endpoint_invalid());
         rejected.change_review_local_omlx =
             ChangeReviewLocalOmlxConfig { endpoint: None, model: Some("Q2".into()) }.normalized();
         let saved_still_invalid = rejected.on_disk();
@@ -2442,6 +2563,25 @@ mod tests {
         copy_config_scrubbed(&dup_src, &dup_dst).unwrap();
         let dup_out = std::fs::read_to_string(&dup_dst).unwrap();
         assert!(!dup_out.contains("dup-secret") && !dup_out.contains("apiKey"), "{dup_out}");
+
+        // F9: copy_config_scrubbed also redacts credentials embedded in a rejected endpoint URL.
+        let cred_src = scrub_dir.path().join("cred.json");
+        let cred_dst = scrub_dir.path().join("cred-dst.json");
+        std::fs::write(
+            &cred_src,
+            json!({
+                "changeReviewLocalOmlx": {
+                    "endpoint": "http://alice:secret-pw@localhost:8989",
+                    "model": "Q1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        copy_config_scrubbed(&cred_src, &cred_dst).unwrap();
+        let cred_out = std::fs::read_to_string(&cred_dst).unwrap();
+        assert!(!cred_out.contains("alice") && !cred_out.contains("secret-pw"), "{cred_out}");
+        assert!(cred_out.contains("[REDACTED]@localhost:8989"), "{cred_out}");
     }
 
     #[test]

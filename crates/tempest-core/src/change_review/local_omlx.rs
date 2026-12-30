@@ -94,6 +94,7 @@ pub struct LocalOmlxClient {
     model: String,
     api_key: Option<String>,
     lock_dir: Option<PathBuf>,
+    legacy_lock_dir: Option<PathBuf>,
 }
 
 impl LocalOmlxClient {
@@ -109,13 +110,21 @@ impl LocalOmlxClient {
         let api_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
-        Ok(Self { endpoint, model, api_key, lock_dir: None })
+        Ok(Self { endpoint, model, api_key, lock_dir: None, legacy_lock_dir: None })
     }
 
     /// Configure a directory for cross-process advisory lock files enforcing
     /// `concurrency = 1` across simultaneous reviews targeting this endpoint.
     pub fn with_lock_dir(mut self, dir: PathBuf) -> Self {
         self.lock_dir = Some(dir);
+        self
+    }
+
+    /// Configure an optional secondary profile-local lock directory acquired
+    /// after the primary shared lock so newly installed binaries still
+    /// serialize against pre-upgrade binaries running on the same profile (F13).
+    pub fn with_legacy_lock_dir(mut self, dir: PathBuf) -> Self {
+        self.legacy_lock_dir = Some(dir);
         self
     }
 
@@ -138,8 +147,24 @@ impl LocalOmlxClient {
                 }
             }
         };
+        let primary_filename = canonical_lock_filename(&self.endpoint);
+        let primary_path = self.lock_dir.as_deref().map(|dir| dir.join(&primary_filename));
         let _file_guard = match self.lock_dir.as_deref() {
-            Some(dir) => Some(acquire_endpoint_file_lock(dir, &self.endpoint, cancel)?),
+            Some(dir) => Some(acquire_lock_file_at(dir, &primary_filename, cancel)?),
+            None => None,
+        };
+        // Acquire secondary legacy profile lock AFTER the primary shared lock
+        // (strict global lock ordering prevents deadlocks against both new and
+        // pre-upgrade processes, F13).
+        let _legacy_guard = match self.legacy_lock_dir.as_deref() {
+            Some(dir) => {
+                let legacy_filename = legacy_lock_filename(&self.endpoint);
+                if primary_path.as_deref() != Some(&dir.join(&legacy_filename)) {
+                    Some(acquire_lock_file_at(dir, &legacy_filename, cancel)?)
+                } else {
+                    None
+                }
+            }
             None => None,
         };
         if is_cancelled() {
@@ -157,17 +182,13 @@ impl LocalOmlxClient {
     }
 
     /// Redact the bearer key from raw and JSON-unicode-escaped text BEFORE any
-    /// truncation so neither partial prefixes nor `\uXXXX`-escaped forms leak.
+    /// truncation so neither partial prefixes nor `\uXXXX`-escaped forms leak,
+    /// while leaving unrelated escape sequences untouched (F16).
     fn redact(&self, text: &str) -> String {
         let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) else {
             return text.to_owned();
         };
-        let decoded = unescape_json_unicode_and_slashes(text);
-        let redacted_decoded = decoded.replace(key, "[REDACTED]");
-        if redacted_decoded != decoded {
-            return redacted_decoded;
-        }
-        text.replace(key, "[REDACTED]")
+        redact_preserving_unrelated_escapes(text, key)
     }
 
     fn http_agent(&self, timeout: Duration) -> ureq::Agent {
@@ -526,12 +547,35 @@ pub fn canonical_endpoint_lock_key(endpoint: &str) -> String {
             None => (authority.to_owned(), 80),
         }
     };
-    let canonical_host = if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
-        "loopback"
-    } else {
-        &host
-    };
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = bare_host.eq_ignore_ascii_case("localhost")
+        || bare_host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            ip.is_loopback()
+                || match ip {
+                    std::net::IpAddr::V6(v6) => {
+                        v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                    }
+                    std::net::IpAddr::V4(_) => false,
+                }
+        });
+    let canonical_host = if is_loopback { "loopback" } else { &host };
     format!("{canonical_host}:{port}")
+}
+
+fn canonical_lock_filename(endpoint: &str) -> String {
+    let key = canonical_endpoint_lock_key(endpoint);
+    let slug: String =
+        key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("omlx-{slug}.lock")
+}
+
+/// Legacy pre-upgrade lock filename (`omlx-<raw_endpoint_slug>.lock`) used in
+/// `<profile>/locks/` so new processes serialize against already-running older
+/// binaries during an upgrade window (F13).
+fn legacy_lock_filename(endpoint: &str) -> String {
+    let slug: String =
+        endpoint.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("omlx-{slug}.lock")
 }
 
 /// Process-wide per-endpoint mutex ensuring `concurrency = 1` across threads
@@ -549,9 +593,9 @@ fn endpoint_mutex(endpoint: &str) -> Arc<Mutex<()>> {
 /// local oMLX endpoint. Fails closed if the lock file cannot be created/locked,
 /// and observes `cancel` while waiting so cancelled reviews do not run.
 #[cfg(unix)]
-fn acquire_endpoint_file_lock(
+fn acquire_lock_file_at(
     lock_dir: &Path,
-    endpoint: &str,
+    filename: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
@@ -562,10 +606,7 @@ fn acquire_endpoint_file_lock(
         .mode(0o700)
         .create(lock_dir)
         .map_err(|e| format!("Failed to create local oMLX lock directory: {e}"))?;
-    let key = canonical_endpoint_lock_key(endpoint);
-    let slug: String =
-        key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let lock_path = lock_dir.join(format!("omlx-{slug}.lock"));
+    let lock_path = lock_dir.join(filename);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -594,9 +635,9 @@ fn acquire_endpoint_file_lock(
 }
 
 #[cfg(not(unix))]
-fn acquire_endpoint_file_lock(
+fn acquire_lock_file_at(
     _lock_dir: &Path,
-    _endpoint: &str,
+    _filename: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -605,35 +646,75 @@ fn acquire_endpoint_file_lock(
     Ok(())
 }
 
-/// Decode `\uXXXX` and `\/` JSON escape sequences in a string so secret
-/// redaction catches keys encoded with unicode escapes (e.g. `test\u002dkey`).
-fn unescape_json_unicode_and_slashes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
+/// Redact `key` from `text` while catching JSON `\uXXXX` and `\/` escaped
+/// occurrences of `key`, without mutating unrelated escape sequences elsewhere
+/// in `text` (F16).
+fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
+    if key.is_empty() {
+        return text.to_owned();
+    }
+    let mut decoded = String::with_capacity(text.len());
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(text.len());
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        let orig_start = i;
+        let ch = if bytes[i] == b'\\' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'/' {
-                out.push('/');
                 i += 2;
-                continue;
-            }
-            if bytes[i + 1] == b'u'
+                '/'
+            } else if bytes[i + 1] == b'u'
                 && i + 6 <= bytes.len()
                 && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6])
                 && let Ok(code) = u16::from_str_radix(hex_str, 16)
-                && let Some(ch) = char::from_u32(u32::from(code))
+                && let Some(c) = char::from_u32(u32::from(code))
             {
-                out.push(ch);
                 i += 6;
-                continue;
+                c
+            } else {
+                let c = text[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                c
             }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            c
+        };
+        let dec_start = decoded.len();
+        decoded.push(ch);
+        spans.push((dec_start, orig_start, i));
     }
-    out
+
+    let mut out = String::with_capacity(text.len());
+    let mut orig_cursor = 0usize;
+    let mut dec_search = 0usize;
+    let mut matched = false;
+    while let Some(rel) = decoded[dec_search..].find(key) {
+        matched = true;
+        let match_start = dec_search + rel;
+        let match_end = match_start + key.len();
+        let first_idx = spans
+            .binary_search_by_key(&match_start, |&(ds, _, _)| ds)
+            .unwrap_or_else(|idx| idx.saturating_sub(1));
+        let last_idx = spans
+            .binary_search_by_key(&match_end, |&(ds, _, _)| ds)
+            .unwrap_or_else(|idx| idx)
+            .saturating_sub(1);
+        let orig_match_start = spans[first_idx].1;
+        let orig_match_end = spans[last_idx].2;
+        if orig_match_start >= orig_cursor {
+            out.push_str(&text[orig_cursor..orig_match_start]);
+            out.push_str("[REDACTED]");
+            orig_cursor = orig_match_end;
+        }
+        dec_search = match_end;
+    }
+    if !matched {
+        return text.replace(key, "[REDACTED]");
+    }
+    out.push_str(&text[orig_cursor..]);
+    out.replace(key, "[REDACTED]")
 }
 
 /// Standalone loopback HTTP URL validator (keeps `local_omlx` a pure leaf
@@ -1056,19 +1137,22 @@ fn extract_json_object(raw: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut start = 0;
     let mut prose_fallback: Option<String> = None;
-    while let Some(rel) = raw[start..].find('{') {
+    while let Some(rel) = raw[start..].find(['{', '[']) {
         let open = start + rel;
-        // Skip braces inside already-inspected fenced blocks so a fenced array
-        // (e.g. ```json\n[{"findings":...}]\n```) is never unwrapped while an
-        // unrelated fenced scalar (e.g. ```json\n1\n```) never blocks a valid
-        // prose verdict that follows it (F16/F9).
+        // Skip delimiters inside already-inspected non-object fenced blocks so
+        // a fenced array (e.g. ```json\n[{"findings":...}]\n```) is never
+        // unwrapped while an unrelated fenced scalar (e.g. ```json\n1\n```)
+        // never blocks a valid prose verdict that follows it (F16/F9).
         if let Some(&(_, span_end)) = fenced_spans.iter().find(|&&(s, e)| open >= s && open < e) {
             start = span_end;
             continue;
         }
+        let open_byte = bytes[open];
+        let close_byte = if open_byte == b'{' { b'}' } else { b']' };
         let mut depth = 0usize;
         let mut in_string = false;
         let mut escape = false;
+        let mut matched_end = None;
         for (offset, &b) in bytes[open..].iter().enumerate() {
             if in_string {
                 if escape {
@@ -1078,26 +1162,38 @@ fn extract_json_object(raw: &str) -> Result<String, String> {
                 } else if b == b'"' {
                     in_string = false;
                 }
-            } else {
-                match b {
-                    b'"' => in_string = true,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            let candidate = &raw[open..=open + offset];
-                            if let Ok(parsed) = serde_json::from_str::<Value>(candidate) {
-                                if parsed.get("findings").is_some() {
-                                    return Ok(candidate.to_owned());
-                                }
-                                if prose_fallback.is_none() {
-                                    prose_fallback = Some(candidate.to_owned());
-                                }
-                            }
-                            break;
-                        }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == open_byte {
+                depth += 1;
+            } else if b == close_byte {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    matched_end = Some(open + offset);
+                    break;
+                }
+            }
+        }
+        if let Some(close) = matched_end {
+            let candidate = &raw[open..=close];
+            if let Ok(parsed) = serde_json::from_str::<Value>(candidate) {
+                if open_byte == b'[' {
+                    // Valid top-level JSON array in prose (e.g. `Result follows:
+                    // [{"findings":...}]` or `Note [1]: {...}`): skip past the
+                    // entire array so array-wrapped verdicts are rejected while
+                    // objects after unrelated arrays are still found (F12).
+                    start = close + 1;
+                    continue;
+                }
+                if parsed.is_object() {
+                    if parsed.get("findings").is_some() {
+                        return Ok(candidate.to_owned());
                     }
-                    _ => {}
+                    if prose_fallback.is_none() {
+                        prose_fallback = Some(candidate.to_owned());
+                    }
+                    start = close + 1;
+                    continue;
                 }
             }
         }
@@ -2923,6 +3019,14 @@ mod tests {
             })
         );
         assert_eq!(validate_harm_response(&backticks_in_json, &keys).unwrap().len(), 2);
+
+        // F12: prose preceding an unfenced array-wrapped verdict must still be
+        // rejected, while an unrelated prose bracket or array before a valid
+        // object must still succeed.
+        let prose_array = format!("Result follows: [{valid_standing}]");
+        assert!(validate_standing_response(&prose_array, &keys).is_err());
+        let prose_after_array = format!("Note [1] (see [docs]): {valid_harm}");
+        assert_eq!(validate_harm_response(&prose_after_array, &keys).unwrap().len(), 2);
         let array_wrapped_check = format!("[{valid}]");
         assert!(validate_check_response(&array_wrapped_check, &keys, false).is_err());
         let array_wrapped_harm = format!("[{valid_harm}]");
@@ -3252,6 +3356,20 @@ mod tests {
         assert!(!standing_out[0].why.contains(secret_key), "{:?}", standing_out[0].why);
         assert!(standing_out[0].why.contains("[REDACTED]"), "{:?}", standing_out[0].why);
 
+        // F16: redacting a bearer key inside decoded review evidence must NOT
+        // decode unrelated `\uXXXX` source escapes elsewhere in the same string.
+        let preserved = echo_client
+            .redact(r#"label = "\u0041"; token = "DEMO-1234567890-ABCDEFGHIJ"; path = "a\/b""#);
+        assert_eq!(preserved, r#"label = "\u0041"; token = "[REDACTED]"; path = "a\/b""#);
+        // Escaped form of the key itself is still caught without touching unrelated escapes.
+        let escaped_key_client =
+            LocalOmlxClient::new(&echo_url, "Qwen4".to_owned(), Some("test-key".to_owned()))
+                .unwrap();
+        assert_eq!(
+            escaped_key_client.redact(r#"keep = "\u0041"; leak = "test\u002dkey""#),
+            r#"keep = "\u0041"; leak = "[REDACTED]""#
+        );
+
         // 3. Multi-turn Stage::Check: tool call turn -> tool result -> explicit user synthesis turn -> fixed-key JSON.
         let (dir, base) = test_repo();
         let tools = LocalSnapshotTools::new(dir.path(), &base, None, Path::new("git")).unwrap();
@@ -3467,13 +3585,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(cancel_err, "Review cancelled.");
 
-        // F12/F15: equivalent loopback endpoint spellings collapse to the same canonical lock key.
+        // F12/F15/F18: equivalent loopback endpoint spellings (including all
+        // 127/8 IPv4 loopback addresses and IPv6 loopback) collapse to the same
+        // canonical lock key.
         assert_eq!(
             canonical_endpoint_lock_key("http://127.0.0.1"),
             canonical_endpoint_lock_key("http://127.0.0.1:80")
         );
         assert_eq!(
             canonical_endpoint_lock_key("http://localhost:8989"),
+            canonical_endpoint_lock_key("http://127.0.0.1:8989")
+        );
+        assert_eq!(
+            canonical_endpoint_lock_key("http://127.0.0.2:8989"),
             canonical_endpoint_lock_key("http://127.0.0.1:8989")
         );
         assert_eq!(
@@ -3484,6 +3608,33 @@ mod tests {
             canonical_endpoint_lock_key("http://127.0.0.1:8989"),
             canonical_endpoint_lock_key("http://127.0.0.1:9000")
         );
+
+        // F13: secondary legacy profile lock serializes against a pre-upgrade
+        // process holding the old raw-endpoint lock file in `<profile>/locks/`.
+        #[cfg(unix)]
+        {
+            let shared_dir = tempfile::tempdir().unwrap();
+            let legacy_dir = tempfile::tempdir().unwrap();
+            let ep = "http://127.0.0.1:18989";
+            // Simulate a pre-upgrade process holding the old lock file.
+            let old_guard =
+                acquire_lock_file_at(legacy_dir.path(), &legacy_lock_filename(ep), None).unwrap();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_bg = cancel_flag.clone();
+            let s_dir = shared_dir.path().to_path_buf();
+            let l_dir = legacy_dir.path().to_path_buf();
+            let waiter = std::thread::spawn(move || {
+                let c = LocalOmlxClient::new(ep, "Qwen4".to_owned(), None)
+                    .unwrap()
+                    .with_lock_dir(s_dir)
+                    .with_legacy_lock_dir(l_dir);
+                c.with_endpoint_lock(Some(cancel_bg.as_ref()), || Ok(()))
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(!waiter.is_finished(), "new client must wait for legacy profile lock");
+            drop(old_guard);
+            waiter.join().unwrap().unwrap();
+        }
     }
 
     #[test]

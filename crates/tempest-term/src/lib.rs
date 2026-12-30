@@ -212,11 +212,18 @@ struct Shared {
     /// When the oldest keystroke not yet reflected in a snapshot was sent.
     pending_input: Mutex<Option<Instant>>,
     output_since_input: AtomicBool,
+    /// Latest agent status reported by the program via OSC 7501 (`working`,
+    /// `blocked`, `idle`, etc.).
+    agent_status: Mutex<Option<String>>,
 }
 
 impl Shared {
     fn write(&self, bytes: &[u8]) {
         self.backend.write(bytes);
+    }
+
+    fn try_write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.backend.try_write(bytes)
     }
 
     fn wake(&self) {
@@ -328,6 +335,11 @@ pub struct Terminal {
 pub trait Backend: Send + Sync + 'static {
     /// Send bytes to the program, as typed.
     fn write(&self, bytes: &[u8]);
+    /// Send bytes to the program, reporting I/O errors or an exited backend.
+    fn try_write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(bytes);
+        Ok(())
+    }
     fn resize(&self, size: TermSize);
     /// Nobody holds the terminal any more. A PTY in this process ends its
     /// program, since nothing else could reach it; a daemon just stops
@@ -365,10 +377,19 @@ unsafe extern "C" {
 
 impl Backend for LocalPty {
     fn write(&self, bytes: &[u8]) {
-        let mut writer = self.writer.lock();
-        if writer.write_all(bytes).is_ok() {
-            let _ = writer.flush();
+        let _ = self.try_write(bytes);
+    }
+
+    fn try_write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.ended.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "terminal process has exited",
+            ));
         }
+        let mut writer = self.writer.lock();
+        writer.write_all(bytes)?;
+        writer.flush()
     }
 
     fn resize(&self, size: TermSize) {
@@ -532,17 +553,27 @@ impl DeferredPty {
 
 impl Backend for DeferredPty {
     fn write(&self, bytes: &[u8]) {
+        let _ = self.try_write(bytes);
+    }
+
+    fn try_write(&self, bytes: &[u8]) -> std::io::Result<()> {
         let pty = {
             let mut link = self.0.lock();
             if link.released {
-                return;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "terminal has been released",
+                ));
             }
             match &link.pty {
                 Some(pty) if !link.flushing => pty.clone(),
-                _ => return link.queued.extend_from_slice(bytes),
+                _ => {
+                    link.queued.extend_from_slice(bytes);
+                    return Ok(());
+                }
             }
         };
-        pty.write(bytes);
+        pty.try_write(bytes)
     }
 
     fn resize(&self, size: TermSize) {
@@ -712,15 +743,24 @@ impl Feeder {
         let mut osc_events = Vec::new();
         self.scanner.lock().feed(bytes, &mut osc_events);
         for event in osc_events {
-            let _ = self.shared.events.unbounded_send(match event {
-                osc::OscEvent::Cwd(path) => TerminalEvent::Cwd(path),
+            match event {
+                osc::OscEvent::AgentStatus(status) => {
+                    *self.shared.agent_status.lock() = status;
+                }
+                osc::OscEvent::Cwd(path) => {
+                    let _ = self.shared.events.unbounded_send(TerminalEvent::Cwd(path));
+                }
                 osc::OscEvent::Notification { title, body } => {
-                    TerminalEvent::Notification { title, body }
+                    let _ = self
+                        .shared
+                        .events
+                        .unbounded_send(TerminalEvent::Notification { title, body });
                 }
                 osc::OscEvent::Progress { state, value } => {
-                    TerminalEvent::Progress { state, value }
+                    let _ =
+                        self.shared.events.unbounded_send(TerminalEvent::Progress { state, value });
                 }
-            });
+            }
         }
         let deadline = {
             let mut processor = self.processor.lock();
@@ -779,6 +819,7 @@ impl Terminal {
             bytes_read: AtomicU64::new(0),
             pending_input: Mutex::new(None),
             output_since_input: AtomicBool::new(false),
+            agent_status: Mutex::new(None),
         });
         let config = Config {
             scrolling_history: if scrollback_lines == 0 { 10_000 } else { scrollback_lines },
@@ -880,8 +921,20 @@ impl Terminal {
         self.shared.bytes_read.load(Ordering::Relaxed)
     }
 
+    /// Latest agent status reported by the program via OSC 7501 (`working`,
+    /// `blocked`, `idle`, etc.).
+    pub fn agent_status(&self) -> Option<String> {
+        self.shared.agent_status.lock().clone()
+    }
+
     /// Send bytes to the program as if typed, and return to the live screen.
     pub fn write(&self, bytes: &[u8]) {
+        let _ = self.try_write(bytes);
+    }
+
+    /// Send bytes to the program as if typed, reporting I/O errors or an exited
+    /// local backend.
+    pub fn try_write(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.scroll(ScrollAmount::Bottom);
         {
             let mut pending = self.shared.pending_input.lock();
@@ -890,7 +943,7 @@ impl Terminal {
                 self.shared.output_since_input.store(false, Ordering::Release);
             }
         }
-        self.shared.write(bytes);
+        self.shared.try_write(bytes)
     }
 
     /// Encode and send a key press. Returns false if the key is not for the terminal.
@@ -913,11 +966,17 @@ impl Terminal {
 
     /// Send pasted text, bracketed if the program asked for that.
     pub fn paste(&self, text: &str) {
+        let _ = self.try_paste(text);
+    }
+
+    /// Send pasted text, bracketed if the program asked for that, reporting
+    /// write errors from the backend.
+    pub fn try_paste(&self, text: &str) -> std::io::Result<()> {
         if self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             let cleaned = text.replace('\x1b', "");
-            self.write(format!("\x1b[200~{cleaned}\x1b[201~").as_bytes());
+            self.try_write(format!("\x1b[200~{cleaned}\x1b[201~").as_bytes())
         } else {
-            self.write(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+            self.try_write(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes())
         }
     }
 

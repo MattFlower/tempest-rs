@@ -26,6 +26,9 @@ pub enum OscEvent {
         state: ProgressState,
         value: u8,
     },
+    /// Agent status reported via OSC 7501 (`state=working|blocked|idle|clear`).
+    /// `None` clears the status (`state=clear`).
+    AgentStatus(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +174,13 @@ fn parse(payload: &str) -> Option<OscEvent> {
                 OscEvent::Notification { title: text.to_owned(), body: None }
             })
         }
+        "7501" => {
+            let state = data.split(':').find_map(|field| field.strip_prefix("state="))?.trim();
+            if state.is_empty() {
+                return None;
+            }
+            Some(OscEvent::AgentStatus((state != "clear").then(|| state.to_owned())))
+        }
         _ => None,
     }
 }
@@ -200,6 +210,18 @@ mod tests {
         );
         assert_eq!(scan(&[b"\x1b]7;file:///tmp\x1b\\"]), [OscEvent::Cwd("/tmp".into())]);
         assert_eq!(scan(&[b"\x1b]7;/plain/path\x07"]), [OscEvent::Cwd("/plain/path".into())]);
+        assert_eq!(
+            scan(&[
+                b"\x1b]7501;state=blocked:kind=permission:app=claude\x1b\\",
+                b"\x1b]7501;state=working:app=claude\x1b\\",
+                b"\x1b]7501;state=clear\x1b\\",
+            ]),
+            [
+                OscEvent::AgentStatus(Some("blocked".into())),
+                OscEvent::AgentStatus(Some("working".into())),
+                OscEvent::AgentStatus(None),
+            ]
+        );
         assert_eq!(scan(&[b"\x1b]7;relative\x07", b"\x1b]7;file://hostonly\x07"]), []);
     }
 

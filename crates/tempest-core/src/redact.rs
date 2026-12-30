@@ -60,45 +60,74 @@ fn without_secrets_line_tracked(tracked: Tracked) -> Tracked {
     hide_queries_and_tokens_tracked(tracked, false)
 }
 
-/// [`without_secrets_in_output`], alongside the pre-redaction text (`basis`,
-/// unescaped on lines where JSON-escaped addresses hid more) and a per-byte
-/// mask over `basis` marking which bytes survived into the returned string
-/// (i.e. were not replaced by `…`).
-pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> (String, String, Vec<bool>) {
-    let mut out = String::with_capacity(said.len());
-    let mut basis = String::with_capacity(said.len());
-    let mut surviving = Vec::with_capacity(said.len());
+/// Result of [`without_secrets_in_output_with_surviving`]: the redacted output,
+/// the per-byte surviving mask over the raw input, and (when any line needed
+/// `\/` unescaping) the per-line unescaped text with its own surviving mask so
+/// known-secret matchers see both literal backslashes and unescaped URLs.
+pub(crate) struct RedactedOutput {
+    pub clean: String,
+    pub raw_surviving: Vec<bool>,
+    pub unescaped: Option<(String, Vec<bool>)>,
+}
+
+/// [`without_secrets_in_output`], alongside surviving-byte masks for raw and
+/// (when used) slash-unescaped lines.
+pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
+    let mut clean = String::with_capacity(said.len());
+    let mut raw_surviving = vec![false; said.len()];
+    let mut unescaped_buf = String::with_capacity(said.len());
+    let mut unescaped_surviving = Vec::with_capacity(said.len());
+    let mut any_unescaped = false;
+    let mut line_offset = 0;
+    let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
     for line in said.split_inclusive('\n') {
-        let written = without_secrets_line_tracked(Tracked::new(line, 0));
+        let written = without_secrets_line_tracked(Tracked::new(line, line_offset));
         let plain = unescape_addresses_tracked(&written, true);
         let plain_text = plain.text.clone();
         let hidden = without_secrets_line_tracked(plain);
-        let unescaped = unescape_addresses(line, true);
-        let read_first = without_secrets_line_tracked(Tracked::new(&unescaped, 0));
-        let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
-        let (chosen_text, chosen_basis, chosen_origins, chosen_len) =
-            if left(&read_first.text) < left(&hidden.text) {
-                if read_first.text == plain_text {
-                    (written.text, line, written.origin, line.len())
-                } else {
-                    (read_first.text, unescaped.as_str(), read_first.origin, unescaped.len())
+        let unescaped_raw = unescape_addresses_tracked(&Tracked::new(line, line_offset), true);
+        let unescaped_text = unescaped_raw.text.clone();
+        let read_first_raw = without_secrets_line_tracked(unescaped_raw);
+
+        let use_read_first = left(&read_first_raw.text) < left(&hidden.text);
+        let best_text = if use_read_first { &read_first_raw.text } else { &hidden.text };
+        if best_text == &plain_text {
+            clean.push_str(&written.text);
+            let base_offset = unescaped_buf.len();
+            unescaped_buf.push_str(line);
+            unescaped_surviving.resize(base_offset + line.len(), false);
+            for orig in written.origin.into_iter().flatten() {
+                raw_surviving[orig] = true;
+                unescaped_surviving[base_offset + (orig - line_offset)] = true;
+            }
+        } else {
+            any_unescaped = true;
+            let chosen_raw = if use_read_first { &read_first_raw } else { &hidden };
+            clean.push_str(&chosen_raw.text);
+            for orig in chosen_raw.origin.iter().copied().flatten() {
+                raw_surviving[orig] = true;
+            }
+            let base_offset = unescaped_buf.len();
+            if use_read_first || read_first_raw.text == hidden.text {
+                let read_first_unesc =
+                    without_secrets_line_tracked(Tracked::new(&unescaped_text, 0));
+                unescaped_buf.push_str(&unescaped_text);
+                unescaped_surviving.resize(base_offset + unescaped_text.len(), false);
+                for orig in read_first_unesc.origin.into_iter().flatten() {
+                    unescaped_surviving[base_offset + orig] = true;
                 }
-            } else if hidden.text == plain_text {
-                (written.text, line, written.origin, line.len())
-            } else if read_first.text == hidden.text {
-                (read_first.text, unescaped.as_str(), read_first.origin, unescaped.len())
             } else {
-                (hidden.text, line, hidden.origin, line.len())
-            };
-        out.push_str(&chosen_text);
-        let base_offset = basis.len();
-        basis.push_str(chosen_basis);
-        surviving.resize(base_offset + chosen_len, false);
-        for orig in chosen_origins.into_iter().flatten() {
-            surviving[base_offset + orig] = true;
+                unescaped_buf.push_str(line);
+                unescaped_surviving.resize(base_offset + line.len(), false);
+                for orig in hidden.origin.iter().copied().flatten() {
+                    unescaped_surviving[base_offset + (orig - line_offset)] = true;
+                }
+            }
         }
+        line_offset += line.len();
     }
-    (out, basis, surviving)
+    let unescaped = any_unescaped.then_some((unescaped_buf, unescaped_surviving));
+    RedactedOutput { clean, raw_surviving, unescaped }
 }
 
 /// [`without_secrets`], treating all of `path` as one path or name rather than
@@ -698,6 +727,7 @@ pub(crate) fn percent_decode_bytes(text: &str) -> Vec<u8> {
         let escaped = (bytes[at] == b'%')
             .then(|| text.get(at + 1..at + 3))
             .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
         match escaped {
             Some(byte) => {

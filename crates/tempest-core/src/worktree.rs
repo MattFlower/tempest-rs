@@ -807,19 +807,27 @@ pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
     slugs
 }
 
+/// Build the login-shell [`Command`] for a prepare or archive script, removing
+/// Tempest's internal browser capability tokens so scripts never inherit or
+/// print them.
+fn script_command(script: &str, cwd: &Path) -> Command {
+    let mut cmd = Command::new(crate::shell::login_shell());
+    cmd.args(["-l", "-c", script])
+        .current_dir(cwd)
+        .env_remove("TEMPEST_BROWSER_TOKEN")
+        .env_remove("TEMPEST_BROWSER_CLI_TOKEN")
+        .stdin(Stdio::null());
+    cmd
+}
+
 /// Run a script with the user's login shell and collect what it printed.
 pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
     let run = || {
         // One pipe for both: an address can be written partly to each, and its
         // sign-in is only found in the whole.
         let (mut said, to_us) = io::pipe()?;
-        let mut child = Command::new(crate::shell::login_shell())
-            .args(["-l", "-c", script])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(to_us.try_clone()?)
-            .stderr(to_us)
-            .spawn()?;
+        let mut child =
+            script_command(script, cwd).stdout(to_us.try_clone()?).stderr(to_us).spawn()?;
         let mut output = Vec::new();
         let read = said.read_to_end(&mut output);
         let status = child.wait()?;
@@ -1085,13 +1093,8 @@ pub fn prepare_worktree_exclusive(
 
         let run = || -> io::Result<(std::process::ExitStatus, Vec<u8>, i32)> {
             let (mut said, to_us) = io::pipe()?;
-            let mut cmd = Command::new(crate::shell::login_shell());
-            cmd.args(["-l", "-c", script])
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(to_us.try_clone()?)
-                .stderr(to_us)
-                .process_group(0);
+            let mut cmd = script_command(script, cwd);
+            cmd.stdout(to_us.try_clone()?).stderr(to_us).process_group(0);
             unsafe {
                 cmd.pre_exec(move || {
                     // Inherit the locked file description across exec so the
@@ -3961,6 +3964,39 @@ mod tests {
         ] {
             assert_eq!(without_secrets_in_output(said), shown);
         }
+
+        // Non-address secrets printed by prepare or archive scripts (verbose
+        // HTTP headers, `set -x` / `env` assignments, provider tokens) are
+        // hidden too, while the failure reason stays visible.
+        let script = r#"
+            echo "> Authorization: Bearer demo-token-12345" >&2
+            echo "+ export NPM_TOKEN=demo-token-12345" >&2
+            echo "error: 403 Forbidden from https://registry.example/pkg (ghp_0123456789abcdef0123456789abcdef0123)" >&2
+            exit 7
+        "#;
+        let failed = script_failure("Prepare", &run_script(script, &fixture.root));
+        assert_eq!(
+            failed,
+            "Prepare script failed (exit 7):\n\
+             > Authorization: Bearer …\n\
+             + export NPM_TOKEN=…\n\
+             error: 403 Forbidden from https://registry.example/pkg (…)"
+        );
+        let archive_failed = script_failure("Archive", &run_script(script, &fixture.root));
+        assert_eq!(
+            archive_failed,
+            "Archive script failed (exit 7):\n\
+             > Authorization: Bearer …\n\
+             + export NPM_TOKEN=…\n\
+             error: 403 Forbidden from https://registry.example/pkg (…)"
+        );
+
+        // Internal browser capability tokens are removed from the script's environment.
+        let cmd = script_command("env", &fixture.root);
+        let removed: Vec<&OsStr> =
+            cmd.get_envs().filter_map(|(k, v)| v.is_none().then_some(k)).collect();
+        assert!(removed.contains(&OsStr::new("TEMPEST_BROWSER_TOKEN")));
+        assert!(removed.contains(&OsStr::new("TEMPEST_BROWSER_CLI_TOKEN")));
     }
 
     #[test]

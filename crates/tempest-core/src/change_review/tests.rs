@@ -5873,4 +5873,218 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
         "fallback note must redact bearer key from model ID and reason: {:?}",
         report_c.notes
     );
+
+    // F10: if Keychain read fails so the legacy config key is un-scrubbed and
+    // the client holds no key (or a different key), preflight failure still
+    // redacts the legacy key from fallback notes and stage metadata.
+    let listener_f10 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_f10 = listener_f10.local_addr().unwrap();
+    listener_f10.set_nonblocking(true).unwrap();
+    let stop_f10 = Arc::new(AtomicBool::new(false));
+    let stop_f10_bg = stop_f10.clone();
+    let handle_f10 = std::thread::spawn(move || {
+        while !stop_f10_bg.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut stream, _)) = listener_f10.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"models":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let f10_paths = Paths::new(agents.dir.path().join("data-f10-locked-keychain"));
+    std::fs::create_dir_all(f10_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        f10_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_f10}"),
+                "model": "Qwen4-locked-legacy-secret",
+                "apiKey": "locked-legacy-secret"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_f10 = AppConfig::load(&f10_paths);
+    let f10_store = crate::pr::understanding::StaticSecretStore::failing_get(
+        "OMLX_API_KEY",
+        "existing-kc-secret",
+    );
+    let ctx_f10 = AgentContext {
+        config: &cfg_f10,
+        resolver: &agents.resolver,
+        secrets: Some(&f10_store),
+        runner: &agents,
+    };
+    let report_f10 = run_review(
+        &ctx_f10,
+        &f10_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_f10.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_f10.join();
+    assert!(
+        report_f10.notes.iter().all(|n| !n.contains("locked-legacy-secret")),
+        "fallback note must redact un-scrubbed legacy key even when Keychain fails: {:?}",
+        report_f10.notes
+    );
+    let f10_reason = report_f10
+        .stages
+        .as_ref()
+        .and_then(|s| s.check.as_ref())
+        .and_then(|c| c.fallback_reason.as_deref())
+        .unwrap_or("");
+    assert!(
+        !f10_reason.contains("locked-legacy-secret"),
+        "stage fallback_reason must not leak legacy key: {f10_reason}"
+    );
+
+    // F11/F12: HTTP 401 with a bearer key that is a substring of the preflight
+    // URL must be redacted from both `report.notes` and stage `fallback_reason`.
+    let listener_401 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_401 = listener_401.local_addr().unwrap();
+    listener_401.set_nonblocking(true).unwrap();
+    let stop_401 = Arc::new(AtomicBool::new(false));
+    let stop_401_bg = stop_401.clone();
+    let handle_401 = std::thread::spawn(move || {
+        while !stop_401_bg.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut stream, _)) = listener_401.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let f12_paths = Paths::new(agents.dir.path().join("data-f12-401-url-key"));
+    std::fs::create_dir_all(f12_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        f12_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_401}"),
+                "model": "Qwen4-35B-A3B-8bit"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_f12 = AppConfig::load(&f12_paths);
+    let f12_store =
+        crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "models/status");
+    let ctx_f12 = AgentContext {
+        config: &cfg_f12,
+        resolver: &agents.resolver,
+        secrets: Some(&f12_store),
+        runner: &agents,
+    };
+    let report_f12 = run_review(
+        &ctx_f12,
+        &f12_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_401.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_401.join();
+    assert!(
+        report_f12.notes.iter().all(|n| !n.contains("models/status")),
+        "401 fallback note must redact URL-substring bearer key: {:?}",
+        report_f12.notes
+    );
+    let f12_check_reason = report_f12
+        .stages
+        .as_ref()
+        .and_then(|s| s.check.as_ref())
+        .and_then(|c| c.fallback_reason.as_deref())
+        .unwrap_or("");
+    assert!(
+        !f12_check_reason.contains("models/status") && f12_check_reason.contains("[REDACTED]"),
+        "stage fallback_reason must redact URL-substring bearer key: {f12_check_reason}"
+    );
+
+    // F3 & F5/F8: (1) if another process already switched disk to endpoint B and
+    // scrubbed `apiKey` while Keychain holds key B, entry migration retains the
+    // valid disk snapshot for endpoint B rather than pairing key B with stale
+    // in-memory endpoint A; (2) reusing `EntryOmlxSnapshot` keeps key A paired
+    // with endpoint A even if Keychain rotates to key B before preflight.
+    let f3_paths = Paths::new(agents.dir.path().join("data-f3-already-scrubbed"));
+    std::fs::create_dir_all(f3_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        f3_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18311",
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-a"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_f3_stale_a = AppConfig::load(&f3_paths);
+    // Another process updates disk to endpoint B and scrubs apiKey after migrating key-b.
+    std::fs::write(
+        f3_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18322",
+                "model": "Qwen4-35B-A3B-8bit"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let f3_store = crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "key-b");
+    let ctx_f3 = AgentContext {
+        config: &cfg_f3_stale_a,
+        resolver: &agents.resolver,
+        secrets: Some(&f3_store),
+        runner: &agents,
+    };
+    let (f3_key, f3_cfg) = maybe_migrate_and_scrub_legacy_omlx_api_key(&ctx_f3, &f3_paths);
+    assert_eq!(f3_key.as_deref(), Some("key-b"));
+    assert_eq!(
+        f3_cfg.as_ref().map(|c| c.change_review_local_omlx_endpoint()),
+        Some("http://127.0.0.1:18322".to_owned()),
+        "already-scrubbed valid disk snapshot must be retained instead of falling back to stale A"
+    );
+
+    // F5/F8: entry snapshot freezes (key-b, endpoint B); rotating Keychain to
+    // key-c later must not send key-c to endpoint B.
+    let entry_snapshot = EntryOmlxSnapshot { key: f3_key, config: f3_cfg.unwrap() };
+    let f5_rotated_store =
+        crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "key-c");
+    let ctx_f5 = AgentContext {
+        config: &cfg_f3_stale_a,
+        resolver: &agents.resolver,
+        secrets: Some(&f5_rotated_store),
+        runner: &agents,
+    };
+    let (client_f5, _) =
+        local_omlx_client_from_config_with_key(&ctx_f5, &f3_paths, Some(&entry_snapshot)).unwrap();
+    assert_eq!(client_f5.endpoint(), "http://127.0.0.1:18322");
+    assert_eq!(client_f5.redact("header key-b and key-c"), "header [REDACTED] and key-c");
 }

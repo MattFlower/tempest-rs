@@ -88,13 +88,27 @@ pub struct LocalStandingAnswer {
 }
 
 /// Resolved loopback oMLX client for local Change Review stages.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalOmlxClient {
     endpoint: String,
     model: String,
     api_key: Option<String>,
+    extra_redaction_keys: Vec<String>,
     lock_dir: Option<PathBuf>,
     legacy_lock_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for LocalOmlxClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalOmlxClient")
+            .field("endpoint", &self.redact(&self.endpoint))
+            .field("model", &self.redact(&self.model))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("extra_redaction_keys_count", &self.extra_redaction_keys.len())
+            .field("lock_dir", &self.lock_dir)
+            .field("legacy_lock_dir", &self.legacy_lock_dir)
+            .finish()
+    }
 }
 
 impl LocalOmlxClient {
@@ -110,7 +124,33 @@ impl LocalOmlxClient {
         let api_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
-        Ok(Self { endpoint, model, api_key, lock_dir: None, legacy_lock_dir: None })
+        Ok(Self {
+            endpoint,
+            model,
+            api_key,
+            extra_redaction_keys: Vec::new(),
+            lock_dir: None,
+            legacy_lock_dir: None,
+        })
+    }
+
+    /// Register additional secret values (e.g. un-scrubbed legacy config,
+    /// environment, or `~/.omlx` settings-file keys) to redact alongside the
+    /// active bearer key in a single merged pass BEFORE diagnostic truncation.
+    pub(crate) fn with_extra_redaction_keys(
+        mut self,
+        keys: impl IntoIterator<Item = String>,
+    ) -> Self {
+        for key in keys {
+            let trimmed = key.trim();
+            if !trimmed.is_empty()
+                && self.api_key.as_deref() != Some(trimmed)
+                && !self.extra_redaction_keys.iter().any(|existing| existing == trimmed)
+            {
+                self.extra_redaction_keys.push(trimmed.to_owned());
+            }
+        }
+        self
     }
 
     /// Configure a directory for cross-process advisory lock files enforcing
@@ -196,11 +236,21 @@ impl LocalOmlxClient {
         &self.model
     }
 
-    /// Redact the bearer key from raw and JSON-unicode-escaped text BEFORE any
-    /// truncation so neither partial prefixes nor `\uXXXX`-escaped forms leak,
-    /// while leaving unrelated escape sequences untouched (F16).
+    /// Redact the bearer key (and any registered secondary credentials) from
+    /// raw and nested JSON-escaped text in a single merged pass BEFORE any
+    /// truncation so overlapping keys never expose tails and no key can
+    /// straddle a truncation boundary, while leaving unrelated escapes intact.
     pub(crate) fn redact(&self, text: &str) -> String {
-        redact_secret_from_text(text, self.api_key.as_deref())
+        let mut secrets: Vec<&str> = Vec::with_capacity(1 + self.extra_redaction_keys.len());
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            secrets.push(key);
+        }
+        for key in &self.extra_redaction_keys {
+            if !key.is_empty() {
+                secrets.push(key.as_str());
+            }
+        }
+        redact_secrets_from_text(text, &secrets)
     }
 
     fn http_agent(&self, timeout: Duration) -> ureq::Agent {
@@ -250,21 +300,21 @@ impl LocalOmlxClient {
     ) -> Result<Value, String> {
         let status = response.status().as_u16();
         if (300..=399).contains(&status) {
-            return Err(format!("refused HTTP {status} redirect from {url}"));
+            return Err(self.redact(&format!("refused HTTP {status} redirect from {url}")));
         }
         let body =
             response.body_mut().with_config().limit(MAX_HTTP_BODY_BYTES).read_to_string().map_err(
                 |err| self.redact(&format!("failed to read response from {url}: {err}")),
             )?;
         if status == 401 || status == 403 {
-            return Err(format!("authentication rejected (HTTP {status}) by {url}"));
+            return Err(self.redact(&format!("authentication rejected (HTTP {status}) by {url}")));
         }
         if !(200..300).contains(&status) {
             // Redact the full body (including JSON-unescaped error strings) BEFORE
             // truncating so a key can never straddle the truncation boundary.
             let redacted_body = self.redact(body.trim());
             let snippet = truncate_chars(&redacted_body, 240);
-            return Err(format!("HTTP {status} from {url}: {snippet}"));
+            return Err(self.redact(&format!("HTTP {status} from {url}: {snippet}")));
         }
         serde_json::from_str(&body)
             .map_err(|err| self.redact(&format!("invalid JSON from {url}: {err}")))
@@ -806,50 +856,46 @@ fn map_byte_range_through_spans(
     (spans[first_idx].1, spans[last_idx].2)
 }
 
-/// Redact a secret from raw and nested JSON-escaped text while preserving
-/// unrelated JSON escape sequences.
-pub(crate) fn redact_secret_from_text(text: &str, secret: Option<&str>) -> String {
-    let Some(key) = secret.filter(|k| !k.is_empty()) else {
-        return text.to_owned();
-    };
-    redact_preserving_unrelated_escapes(text, key)
-}
-
-/// Redact `key` from `text` while catching raw and up to 3 nested layers of
-/// RFC 8259 JSON string escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
-/// `\t`, `\uXXXX`, and UTF-16 surrogate pairs, including doubly/triply escaped
-/// JSON-in-JSON diagnostics), without mutating unrelated escape sequences
-/// elsewhere in `text` (F16/F14/F15/F11).
-fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
-    if key.is_empty() || text.is_empty() {
+/// Redact one or more secrets from raw and up to 8 nested layers of RFC 8259
+/// JSON string escapes in a single merged pass so a shorter overlapping secret
+/// can never split a longer secret and leave its tail exposed, while preserving
+/// unrelated JSON escape sequences elsewhere in `text`.
+pub(crate) fn redact_secrets_from_text(text: &str, secrets: &[&str]) -> String {
+    const MAX_JSON_ESCAPE_DECODE_LAYERS: usize = 8;
+    let keys: Vec<&str> = secrets.iter().copied().filter(|k| !k.is_empty()).collect();
+    if keys.is_empty() || text.is_empty() {
         return text.to_owned();
     }
     let mut intervals: Vec<(usize, usize)> = Vec::new();
     let collect_raw =
         |haystack: &str, spans: Option<&[(usize, usize, usize)]>, out: &mut Vec<(usize, usize)>| {
-            let mut search = 0usize;
-            while let Some(rel) = haystack[search..].find(key) {
-                let match_start = search + rel;
-                let match_end = match_start + key.len();
-                let (orig_start, orig_end) = match spans {
-                    Some(sp) => map_byte_range_through_spans(sp, match_start, match_end),
-                    None => (match_start, match_end),
-                };
-                out.push((orig_start, orig_end));
-                search = match_end;
+            for &key in &keys {
+                let mut search = 0usize;
+                while let Some(rel) = haystack[search..].find(key) {
+                    let match_start = search + rel;
+                    let match_end = match_start + key.len();
+                    let (orig_start, orig_end) = match spans {
+                        Some(sp) => map_byte_range_through_spans(sp, match_start, match_end),
+                        None => (match_start, match_end),
+                    };
+                    out.push((orig_start, orig_end));
+                    search = match_start
+                        + haystack[match_start..].chars().next().map_or(1, char::len_utf8);
+                }
             }
         };
 
     // Layer 0: raw text matches.
     collect_raw(text, None, &mut intervals);
 
-    // Layers 1..=3: iteratively decode nested RFC 8259 JSON escape layers and
+    // Layers 1..=MAX_JSON_ESCAPE_DECODE_LAYERS: iteratively decode nested
+    // RFC 8259 JSON escape layers until fixpoint (bounded by the cap) and
     // compose span mappings back to original byte offsets in `text`.
     if text.contains('\\') {
         let mut cur_text = text.to_owned();
         let mut cur_to_orig: Vec<(usize, usize, usize)> =
             text.char_indices().map(|(idx, ch)| (idx, idx, idx + ch.len_utf8())).collect();
-        for _ in 0..3 {
+        for _ in 0..MAX_JSON_ESCAPE_DECODE_LAYERS {
             let (next_text, layer_spans) = decode_one_json_escape_layer(&cur_text);
             if next_text == cur_text {
                 break;
@@ -3594,6 +3640,90 @@ mod tests {
         assert_eq!(
             quoted_client.redact(r#"{"detail":"nested demo\\\"key"}"#),
             r#"{"detail":"nested [REDACTED]"}"#
+        );
+        // F7: deeper nested JSON escape layers (e.g. 4 layers: eight backslashes)
+        // are decoded until fixpoint up to the cap while keeping unrelated escapes.
+        assert_eq!(
+            nested_client.redact(r#"{"detail":"quad demo\\\\\\\\u002dkey and keep \\u0041"}"#),
+            r#"{"detail":"quad [REDACTED] and keep \\u0041"}"#
+        );
+
+        // F11/F12: HTTP 401/3xx/5xx error messages redact any bearer key that
+        // matches a substring of the request URL (e.g. path or port).
+        let (unauth_url, _) = start_fake_server(vec![
+            (401, String::new()),
+            (401, String::new()),
+            (302, String::new()),
+        ]);
+        let path_key_client =
+            LocalOmlxClient::new(&unauth_url, "Qwen4".to_owned(), Some("models/status".to_owned()))
+                .unwrap();
+        let err_401_path = path_key_client.preflight().unwrap_err();
+        assert!(
+            !err_401_path.contains("models/status"),
+            "401 leaked URL-substring key: {err_401_path}"
+        );
+        assert!(err_401_path.contains("[REDACTED]"), "{err_401_path}");
+
+        let port_key = unauth_url.rsplit(':').next().unwrap().to_owned();
+        let port_key_client =
+            LocalOmlxClient::new(&unauth_url, "Qwen4".to_owned(), Some(port_key.clone())).unwrap();
+        let err_401_port = port_key_client.preflight().unwrap_err();
+        assert!(!err_401_port.contains(&port_key), "401 leaked port key: {err_401_port}");
+        assert!(err_401_port.contains("[REDACTED]"), "{err_401_port}");
+
+        let err_302_port = port_key_client.preflight().unwrap_err();
+        assert!(!err_302_port.contains(&port_key), "302 leaked port key: {err_302_port}");
+        assert!(err_302_port.contains("[REDACTED]"), "{err_302_port}");
+
+        // F1/F4: overlapping active + secondary secrets must be redacted in a
+        // single merged pass so the shorter prefix never leaves the longer tail.
+        let overlap_client =
+            LocalOmlxClient::new(&unauth_url, "Qwen4".to_owned(), Some("demo-key".to_owned()))
+                .unwrap()
+                .with_extra_redaction_keys(vec!["demo-key-archive-42".to_owned()]);
+        assert_eq!(
+            overlap_client.redact("model=demo-key-archive-42 other=demo-key"),
+            "model=[REDACTED] other=[REDACTED]"
+        );
+        // Debug formatting must never expose active or extra redaction keys.
+        let dbg = format!("{overlap_client:?}");
+        assert!(
+            !dbg.contains("demo-key") && !dbg.contains("archive-42") && dbg.contains("[REDACTED]"),
+            "Debug output leaked credentials: {dbg}"
+        );
+
+        // F3/F5: secondary credentials registered on the client are redacted
+        // BEFORE HTTP 500 (240-char) and model-status (120-char) truncation.
+        let pad_220 = "x".repeat(220);
+        let pad_100 = "y".repeat(100);
+        let (trunc_url, _) = start_fake_server(vec![
+            (500, format!("{pad_220}archive-token-1234{}", "z".repeat(30))),
+            (
+                200,
+                json!({
+                    "models": [{
+                        "id": "Qwen4",
+                        "status": "error",
+                        "error": format!("{pad_100}archive-token-1234{}", "z".repeat(30))
+                    }]
+                })
+                .to_string(),
+            ),
+        ]);
+        let trunc_client =
+            LocalOmlxClient::new(&trunc_url, "Qwen4".to_owned(), Some("active-A".to_owned()))
+                .unwrap()
+                .with_extra_redaction_keys(vec!["archive-token-1234".to_owned()]);
+        let err_500_trunc = trunc_client.preflight().unwrap_err();
+        assert!(
+            !err_500_trunc.contains("arch") && err_500_trunc.contains("[RED"),
+            "secondary key prefix leaked across 240-char HTTP error truncation: {err_500_trunc}"
+        );
+        let err_status_trunc = trunc_client.preflight().unwrap_err();
+        assert!(
+            !err_status_trunc.contains("arch") && err_status_trunc.contains("[RED"),
+            "secondary key prefix leaked across 120-char model error truncation: {err_status_trunc}"
         );
 
         // 3. Multi-turn Stage::Check: tool call turn -> tool result -> explicit user synthesis turn -> fixed-key JSON.

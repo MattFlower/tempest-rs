@@ -85,6 +85,24 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
+- **Bound to the machine the folders were saved for.** A host's saved
+  folders and repositories remember which machine its name led to
+  (`HostSettings::machine_identity`, saved as
+  `machineIdentity: { targetDigest, id }` in `hosts.json`, storing a SHA-256
+  digest of the target so a `via` command with credentials is never written in
+  plain text). `sync_host_repos`, `ask_for_worktrees_again`,
+  `remove_host_worktree`, `submit_add_host_folder`, `open_add_host_folder`,
+  `start_host_worktree`, sidebar timestamp probes (`core.rs`), pull-request
+  Git operations (`pr.rs`), branch PR scanning (`pr_watch.rs`), and ticket
+  placement all run through `BoundHcRunner::for_host`, which refuses when the
+  saved identity differs from herdr-core's current machine and verifies
+  `(target, id)` against local herdr-core (`machine.list`, local Unix socket
+  only) before each command. When a host's name now belongs to another
+  machine, `apply_machines_update` keeps the old identity, skips syncing or
+  retrying saved paths against the new machine, and the sidebar and host
+  toolbar flag the host as another machine (hiding Add a Folder / New
+  Worktree until the old folders and repositories are removed from the
+  sidebar, which clears the old identity).
 - **A listing can be out of date when it is used.** `list_worktrees`
   returns a `HostListing`, which says when git was asked and when it had
   answered. `HostFolders::seen` keeps when each worktree was last in an

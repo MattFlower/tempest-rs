@@ -850,13 +850,24 @@ impl AppCore {
         // Add the listed worktrees to the EXISTING linked host repo without re-adding a removed
         // link, and persist both `host_folders` and `moved_worktrees`. Ones that are gone are
         // left to `sync_host_repos`, which also closes what is open in them.
-        let changed = self.host_folders.add_listed(
+        if !self.host_folders.is_another_machine(
             &outcome.binding.machine,
-            &outcome.binding.host_repo,
-            &outcome.setup.listed,
-        );
-        if changed {
-            self.save_host_folders(cx);
+            &outcome.binding.target,
+            &outcome.binding.machine_id,
+        ) {
+            let bound = self.host_folders.bind_machine(
+                &outcome.binding.machine,
+                &outcome.binding.target,
+                &outcome.binding.machine_id,
+            );
+            let changed = self.host_folders.add_listed(
+                &outcome.binding.machine,
+                &outcome.binding.host_repo,
+                &outcome.setup.listed,
+            ) || bound;
+            if changed {
+                self.save_host_folders(cx);
+            }
         }
         self.moved_worktrees.set(record);
         self.save_moved_worktrees(cx);
@@ -3674,18 +3685,21 @@ fn build_move_host_candidates(local_repo: &str, core: &AppCore) -> Vec<HostCandi
     }
     let mut candidates: Vec<HostCandidate> = machines
         .into_iter()
-        .map(|machine| {
+        .filter_map(|machine| {
             let live = core.machines.iter().find(|m| m.name == machine);
             let connected = live.is_some_and(|m| m.is_connected());
             let machine_id = live.map(|m| m.id.clone()).unwrap_or_default();
             let target = live.map(|m| m.target.clone()).unwrap_or_default();
+            if core.host_folders.is_another_machine(&machine, &target, &machine_id) {
+                return None;
+            }
             let takes_work = core.host_folders.takes_work(&machine);
             let linked_repo = core
                 .host_folders
                 .repos_linked_to(local_repo)
                 .find(|r| r.machine == machine)
                 .map(|r| r.path.clone());
-            HostCandidate { machine, machine_id, target, connected, takes_work, linked_repo }
+            Some(HostCandidate { machine, machine_id, target, connected, takes_work, linked_repo })
         })
         .collect();
     candidates
@@ -5972,6 +5986,43 @@ mod tests {
                 "failed ordinary-provider retry tab must be retired from saved pane tree"
             );
             assert!(!core.first_prompts.contains_key(&(host_wt.clone(), retry_term_id)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn move_to_host_candidates_exclude_a_host_whose_name_belongs_to_another_machine(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::app_on_repo;
+        use tempest_core::hosts::HostRepo;
+        use tempest_hc::Machine;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let repo_path = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].path.clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: "/srv/client-alpha".into(),
+                    name: "client-alpha".into(),
+                    local_repo: Some(repo_path.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                assert!(core.host_folders.bind_machine("box", "host-a", "core-a"));
+                core.machines.push(Machine {
+                    name: "box".into(),
+                    target: "host-b".into(),
+                    id: "core-b".into(),
+                    state: "connected".into(),
+                    ..Default::default()
+                });
+                let candidates = build_move_host_candidates(&repo_path, core);
+                assert!(
+                    !candidates.iter().any(|c| c.machine == "box"),
+                    "reassigned host must not be offered with the old machine's linked repo"
+                );
+            });
         });
     }
 }

@@ -116,7 +116,10 @@ pub fn candidates_in(
 ) -> (Vec<String>, bool) {
     let may_take = |machine: &str| host_folders.takes_work(machine) && allowed.allows(machine);
     let could_be = |machine: &str| may_take(machine) && eligible(machine);
-    let connected = listed.machines.iter().filter(|machine| machine.is_connected());
+    let connected = listed.machines.iter().filter(|machine| {
+        machine.is_connected()
+            && !host_folders.is_another_machine(&machine.name, &machine.target, &machine.id)
+    });
     let found = connected.map(|machine| machine.name.clone()).filter(|name| could_be(name));
     let mut unsure = listed.machines.iter().filter(|machine| machine.connection().is_none());
     let more = listed.unread.iter().any(|name| name.as_deref().is_none_or(could_be))
@@ -343,6 +346,17 @@ impl<'a> ContestantPlacer<'a> {
     fn clone_on_checked(&self, machine: &str) -> Result<Option<hosts::HostRepo>, String> {
         if let Some(known) = self.asked.borrow().get(machine) {
             return Ok(known.clone());
+        }
+        let listed = self
+            .client
+            .machine_list()
+            .map_err(|error| host_worktrees::without_secrets(&error.to_string()))?;
+        let known_machine = listed
+            .named(machine)
+            .map_err(|error| host_worktrees::without_secrets(&error.to_string()))?
+            .ok_or_else(|| format!("{machine} is no longer one of the hosts"))?;
+        if self.host_folders.is_another_machine(machine, &known_machine.target, &known_machine.id) {
+            return Err(format!("{machine} is now the name of another machine"));
         }
         let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
         let known = tempest_core::host_worktrees::clone_to_use(

@@ -637,9 +637,9 @@ pub enum Action {
     /// delivery to [`Watch::delivered`]. Until then the news stays news.
     Tell { message: String, delivery: Delivery },
     /// Inform the agent session that Tempest's auto-merge (`Merge when ready`)
-    /// merged the pull request. Persist [`Watch::mark_merge_notified`] before
-    /// submitting the message so a crash after delivery cannot resend it
-    /// (restoring `auto_merged_head` if a retryable send error occurs).
+    /// merged the pull request. Once delivered (or found already recorded in
+    /// the target's scoped inbox after a restart, or permanently unreachable),
+    /// call [`Watch::mark_merge_notified`].
     NotifyMerged { message: String },
     /// Merge, if the head is still this commit.
     Merge { head_oid: String },
@@ -732,6 +732,7 @@ pub fn decide(
     }
     if matches!(detail.state, DetailState::Merged | DetailState::Closed) {
         if detail.state == DetailState::Merged
+            && watch.merge_when_ready
             && !watch.merge_notified
             && let Some(head) = watch.auto_merged_head.as_deref()
         {
@@ -2105,6 +2106,21 @@ mod tests {
                 message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
             }]
         );
+
+        // If Merge when ready was turned off, a leftover `auto_merged_head`
+        // is cleared instead of emitting `NotifyMerged`, and `auto_archive`
+        // proceeds directly.
+        let mut disabled_merge_watch = Watch {
+            merge_when_ready: false,
+            auto_archive: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        assert_eq!(
+            poll(&mut disabled_merge_watch, &merged, None, None),
+            [Action::Archive { delete_branch: true }]
+        );
+        assert!(disabled_merge_watch.auto_merged_head.is_none());
 
         // Message formatting omits unsafe or credential-bearing URLs, preserves
         // literal backticks in base refs with safe CommonMark fences, and omits

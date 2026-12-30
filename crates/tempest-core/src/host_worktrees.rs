@@ -3618,8 +3618,9 @@ pub fn prepare_worktree(runner: &dyn HostRunner, script: &str, worktree: &str) -
     if script.trim().is_empty() {
         return None;
     }
-    run_prepare_script(runner, script, worktree)
-        .unwrap_or_else(|error| Some(format!("The prepare script could not be run: {error}")))
+    run_prepare_script(runner, script, worktree).unwrap_or_else(|error| {
+        Some(format!("The prepare script could not be run: {}", without_secrets_in_output(&error)))
+    })
 }
 
 /// A worktree to start on a machine, for a repository that may not be
@@ -5939,6 +5940,8 @@ mod tests {
         assert_eq!(failed_with(&Went(None), "/r", given, &out), "…");
         assert_eq!(failed_with(&Went(None), "/r", origin, &out), "no private");
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
+        assert_eq!(shown(None, Some(128), said), "fatal: token=…, (…)");
+        let said = "fatal: id=a1b2c3d4e5f6a7b8/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
         assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
@@ -6997,6 +7000,16 @@ mod tests {
             run_prepare_script(&runner, script, &home).unwrap().unwrap(),
             "Prepare script failed (exit 1):\n\
              GET https://registry.example/pkg returned 403 while installing @team/tool"
+        );
+        // Non-address secrets (verbose Authorization headers, `set -x` / `env`
+        // assignments) are also redacted on SSH hosts.
+        let script = "echo '> Authorization: Bearer demo-token-12345' >&2; \
+                      echo 'NPM_TOKEN=demo-token-12345' >&2; exit 1";
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\n\
+             > Authorization: Bearer …\n\
+             NPM_TOKEN=…"
         );
 
         // An address over ssh before it does not keep a query from being hidden.

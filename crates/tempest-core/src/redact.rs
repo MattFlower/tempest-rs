@@ -63,6 +63,11 @@ pub fn without_secrets(said: &str) -> String {
     without_secrets_with_surviving(said).0
 }
 
+fn without_secrets_line_tracked(tracked: Tracked) -> Tracked {
+    let tracked = without_sign_in_and_at_secrets_tracked(tracked, false);
+    hide_queries_and_tokens_tracked(tracked, false)
+}
+
 /// [`without_secrets`], alongside a per-byte mask over `said` marking which
 /// original bytes survived into the returned string (i.e. were not replaced by
 /// `…`).
@@ -86,8 +91,7 @@ fn without_address_secrets_tracked(src: Tracked) -> Tracked {
     for line in src.text.split_inclusive('\n') {
         let line_end = line_start + line.len();
         let line_tracked = src.slice(line_start..line_end);
-        let line_tracked = without_sign_in_and_at_secrets_tracked(line_tracked, false);
-        let line_tracked = hide_queries_and_tokens_tracked(line_tracked, false);
+        let line_tracked = without_secrets_line_tracked(line_tracked);
         dst.text.push_str(&line_tracked.text);
         dst.origin.extend(line_tracked.origin);
         line_start = line_end;
@@ -98,6 +102,86 @@ fn without_address_secrets_tracked(src: Tracked) -> Tracked {
 /// Address-only secret redaction without provenance tracking.
 fn without_address_secrets(said: &str) -> String {
     without_address_secrets_tracked(Tracked::new(said, 0)).text
+}
+
+/// Result of [`without_secrets_in_output_with_surviving`]: the redacted output,
+/// the per-byte surviving mask over the raw input, and (when any line needed
+/// `\/` unescaping) the per-line unescaped text with its own surviving mask so
+/// known-secret matchers see both literal backslashes and unescaped URLs.
+pub(crate) struct RedactedOutput {
+    pub clean: String,
+    pub raw_surviving: Vec<bool>,
+    pub unescaped: Option<(String, Vec<bool>)>,
+}
+
+/// [`without_secrets_in_output`], alongside surviving-byte masks for raw and
+/// (when used) slash-unescaped lines.
+pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
+    let outside = redact_non_address_secrets_tracked(Tracked::new(said, 0), true);
+    let mut raw_stage = Tracked::with_capacity(outside.text.len());
+    let mut unescaped_buf = String::with_capacity(outside.text.len());
+    let mut unescaped_stage = Tracked::with_capacity(outside.text.len());
+    let mut any_unescaped = false;
+    let mut line_start = 0;
+    let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
+    for line in outside.text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let line_tracked = outside.slice(line_start..line_end);
+        let written = without_secrets_line_tracked(line_tracked.slice(0..line.len()));
+        let plain = unescape_addresses_tracked(&written, true);
+        let plain_text = plain.text.clone();
+        let hidden = without_secrets_line_tracked(plain);
+        let unescaped_raw = unescape_addresses_tracked(&line_tracked, true);
+        let unescaped_text = unescaped_raw.text.clone();
+        let read_first_raw = without_secrets_line_tracked(unescaped_raw);
+
+        let use_read_first = left(&read_first_raw.text) < left(&hidden.text);
+        let best_text = if use_read_first { &read_first_raw.text } else { &hidden.text };
+        if best_text == &plain_text {
+            raw_stage.text.push_str(&written.text);
+            raw_stage.origin.extend(written.origin);
+            let base_offset = unescaped_buf.len();
+            unescaped_buf.push_str(line);
+            let unesc_written = without_secrets_line_tracked(Tracked::new(line, base_offset));
+            unescaped_stage.text.push_str(&unesc_written.text);
+            unescaped_stage.origin.extend(unesc_written.origin);
+        } else {
+            any_unescaped = true;
+            let chosen_raw = if use_read_first { &read_first_raw } else { &hidden };
+            raw_stage.text.push_str(&chosen_raw.text);
+            raw_stage.origin.extend(chosen_raw.origin.iter().copied());
+            let base_offset = unescaped_buf.len();
+            if use_read_first || read_first_raw.text == hidden.text {
+                unescaped_buf.push_str(&unescaped_text);
+                let read_first_unesc =
+                    without_secrets_line_tracked(Tracked::new(&unescaped_text, base_offset));
+                unescaped_stage.text.push_str(&read_first_unesc.text);
+                unescaped_stage.origin.extend(read_first_unesc.origin);
+            } else {
+                unescaped_buf.push_str(line);
+                let base_written = without_secrets_line_tracked(Tracked::new(line, base_offset));
+                let base_plain = unescape_addresses_tracked(&base_written, true);
+                let base_hidden = without_secrets_line_tracked(base_plain);
+                unescaped_stage.text.push_str(&base_hidden.text);
+                unescaped_stage.origin.extend(base_hidden.origin);
+            }
+        }
+        line_start = line_end;
+    }
+    let final_raw = redact_non_address_secrets_tracked(raw_stage, false);
+    let mut raw_surviving = vec![false; said.len()];
+    for orig in final_raw.origin.into_iter().flatten() {
+        raw_surviving[orig] = true;
+    }
+    let unescaped = any_unescaped.then(|| {
+        let final_unesc = redact_non_address_secrets_tracked(unescaped_stage, false);
+        let mut surv = vec![false; unescaped_buf.len()];
+        for orig in final_unesc.origin.into_iter().flatten() {
+            surv[orig] = true;
+        }
+        (unescaped_buf, surv)
+    });
+    RedactedOutput { clean: final_raw.text, raw_surviving, unescaped }
 }
 
 /// [`without_secrets`], treating all of `path` as one path or name rather than
@@ -366,8 +450,12 @@ pub fn first_address_prefix_end(text: &str) -> Option<usize> {
 /// address ends where one in prose does; otherwise it runs to the end of
 /// `text`, for a standalone path.
 fn unescape_addresses(text: &str, stop_at_text_end: bool) -> String {
-    static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
-    let mut out = String::with_capacity(text.len());
+    unescape_addresses_tracked(&Tracked::new(text, 0), stop_at_text_end).text
+}
+
+fn unescape_addresses_tracked(src: &Tracked, stop_at_text_end: bool) -> Tracked {
+    let text = &src.text;
+    let mut dst = Tracked::with_capacity(text.len());
     let mut pushed = 0;
     let mut scan = 0;
     while let Some(rel) = text[scan..].find(':') {
@@ -381,13 +469,32 @@ fn unescape_addresses(text: &str, stop_at_text_end: bool) -> String {
         } else {
             text.len()
         };
-        out.push_str(&text[pushed..colon]);
-        out.push_str(&SLASH.replace_all(&text[colon..end], "/"));
+        dst.push_slice(src, pushed..colon);
+        let mut cur = colon;
+        while cur < end {
+            if text.as_bytes()[cur] == b'\\' {
+                let mut slash = cur;
+                while slash < end && text.as_bytes()[slash] == b'\\' {
+                    slash += 1;
+                }
+                if slash < end && text.as_bytes()[slash] == b'/' {
+                    dst.push_slice(src, slash..slash + 1);
+                    cur = slash + 1;
+                    continue;
+                }
+                dst.push_slice(src, cur..slash);
+                cur = slash;
+            } else {
+                let next = text[cur..end].find('\\').map_or(end, |i| cur + i);
+                dst.push_slice(src, cur..next);
+                cur = next;
+            }
+        }
         pushed = end;
         scan = end;
     }
-    out.push_str(&text[pushed..]);
-    out
+    dst.push_slice(src, pushed..text.len());
+    dst
 }
 
 /// Apply `hide` to `text` as written and after unescaping `\\+/` inside
@@ -667,9 +774,9 @@ pub(crate) fn looks_like_token(part: &str) -> bool {
     part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some()
 }
 
-/// Text with its `%XX` escapes turned back into the bytes they stand
-/// for. A `%` that begins no escape is kept.
-pub fn percent_decode(text: &str) -> String {
+/// Text with its `%XX` escapes turned back into the raw bytes they stand for.
+/// A `%` that begins no escape is kept as-is.
+pub(crate) fn percent_decode_bytes(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -677,6 +784,7 @@ pub fn percent_decode(text: &str) -> String {
         let escaped = (bytes[at] == b'%')
             .then(|| text.get(at + 1..at + 3))
             .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
         match escaped {
             Some(byte) => {
@@ -689,7 +797,13 @@ pub fn percent_decode(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// Text with its `%XX` escapes turned back into the bytes they stand
+/// for. A `%` that begins no escape is kept.
+pub fn percent_decode(text: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(text)).into_owned()
 }
 
 /// How many times over JSON escaping is decoded when looking for non-address

@@ -31,7 +31,7 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode, without_secrets_with_surviving,
+    percent_decode, without_secrets_in_output_with_surviving,
 };
 use crate::types::VcsType;
 use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
@@ -101,8 +101,8 @@ impl RunOutput {
             return String::new();
         }
         let raw = said.trim_matches(['\n', '\r']);
-        let (clean, surviving) = without_secrets_with_surviving(raw);
-        hide(raw, &clean, &surviving).trim().to_owned()
+        let (clean, basis, surviving) = without_secrets_in_output_with_surviving(raw);
+        hide(&basis, &clean, &surviving).trim().to_owned()
     }
 }
 
@@ -1974,12 +1974,12 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
             let clone = ["git", "clone", "--", url, dest];
             // What kept it from being run at all can name the address too.
             let out = runner.run(&clone, Some(parent), NETWORK).map_err(|error| {
-                let (clean, surviving) = without_secrets_with_surviving(&error);
+                let (clean, basis, surviving) = without_secrets_in_output_with_surviving(&error);
                 without_these_with_raw(
                     &token_parts(url),
                     &secret_values(url),
                     &clean,
-                    Some((&error, &surviving)),
+                    Some((&basis, &surviving)),
                 )
             })?;
             if out.succeeded() {
@@ -5757,6 +5757,25 @@ mod tests {
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
         assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
+
+        // A JSON-escaped address in Git stderr hides its sign-in, query and tokens too.
+        assert_eq!(
+            shown(
+                Some("https://forge.example/repo"),
+                Some(128),
+                r#"remote: {"upstream":"https:\/\/me:orchard@mirror.example\/repo"}"#,
+            ),
+            r#"remote: {"upstream":"https://…@mirror.example/repo"}"#
+        );
+        // A JSON-escaped URL-shaped password echoed by the server still hides its line.
+        assert_eq!(
+            shown(
+                Some("https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo"),
+                Some(128),
+                r#"remote: {"err":"https:\/\/privatephrase?x"}"#,
+            ),
+            "…"
+        );
     }
 
     #[test]

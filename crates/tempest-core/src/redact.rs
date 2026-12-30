@@ -7,9 +7,6 @@
 
 use std::net::Ipv6Addr;
 use std::ops::Range;
-use std::sync::LazyLock;
-
-use regex::Regex;
 
 /// Text paired with the original byte index in the input for each byte (`None`
 /// for bytes of an inserted `…` placeholder), so callers can tell whether any
@@ -51,27 +48,57 @@ impl Tracked {
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    without_secrets_with_surviving(said).0
+    let mut out = String::with_capacity(said.len());
+    for line in said.split_inclusive('\n') {
+        out.push_str(&without_secrets_line_tracked(Tracked::new(line, 0)).text);
+    }
+    out
 }
 
-/// [`without_secrets`], alongside a per-byte mask over `said` marking which
-/// original bytes survived into the returned string (i.e. were not replaced by
-/// `…`).
-pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) {
+fn without_secrets_line_tracked(tracked: Tracked) -> Tracked {
+    let tracked = without_sign_in_and_at_secrets_tracked(tracked, false);
+    hide_queries_and_tokens_tracked(tracked, false)
+}
+
+/// [`without_secrets_in_output`], alongside the pre-redaction text (`basis`,
+/// unescaped on lines where JSON-escaped addresses hid more) and a per-byte
+/// mask over `basis` marking which bytes survived into the returned string
+/// (i.e. were not replaced by `…`).
+pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> (String, String, Vec<bool>) {
     let mut out = String::with_capacity(said.len());
-    let mut surviving = vec![false; said.len()];
-    let mut line_offset = 0;
+    let mut basis = String::with_capacity(said.len());
+    let mut surviving = Vec::with_capacity(said.len());
     for line in said.split_inclusive('\n') {
-        let tracked = Tracked::new(line, line_offset);
-        let tracked = without_sign_in_and_at_secrets_tracked(tracked, false);
-        let tracked = hide_queries_and_tokens_tracked(tracked, false);
-        out.push_str(&tracked.text);
-        for orig in tracked.origin.into_iter().flatten() {
-            surviving[orig] = true;
+        let written = without_secrets_line_tracked(Tracked::new(line, 0));
+        let plain = unescape_addresses_tracked(&written, true);
+        let plain_text = plain.text.clone();
+        let hidden = without_secrets_line_tracked(plain);
+        let unescaped = unescape_addresses(line, true);
+        let read_first = without_secrets_line_tracked(Tracked::new(&unescaped, 0));
+        let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
+        let (chosen_text, chosen_basis, chosen_origins, chosen_len) =
+            if left(&read_first.text) < left(&hidden.text) {
+                if read_first.text == plain_text {
+                    (written.text, line, written.origin, line.len())
+                } else {
+                    (read_first.text, unescaped.as_str(), read_first.origin, unescaped.len())
+                }
+            } else if hidden.text == plain_text {
+                (written.text, line, written.origin, line.len())
+            } else if read_first.text == hidden.text {
+                (read_first.text, unescaped.as_str(), read_first.origin, unescaped.len())
+            } else {
+                (hidden.text, line, hidden.origin, line.len())
+            };
+        out.push_str(&chosen_text);
+        let base_offset = basis.len();
+        basis.push_str(chosen_basis);
+        surviving.resize(base_offset + chosen_len, false);
+        for orig in chosen_origins.into_iter().flatten() {
+            surviving[base_offset + orig] = true;
         }
-        line_offset += line.len();
     }
-    (out, surviving)
+    (out, basis, surviving)
 }
 
 /// [`without_secrets`], treating all of `path` as one path or name rather than
@@ -340,8 +367,12 @@ pub fn first_address_prefix_end(text: &str) -> Option<usize> {
 /// address ends where one in prose does; otherwise it runs to the end of
 /// `text`, for a standalone path.
 fn unescape_addresses(text: &str, stop_at_text_end: bool) -> String {
-    static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
-    let mut out = String::with_capacity(text.len());
+    unescape_addresses_tracked(&Tracked::new(text, 0), stop_at_text_end).text
+}
+
+fn unescape_addresses_tracked(src: &Tracked, stop_at_text_end: bool) -> Tracked {
+    let text = &src.text;
+    let mut dst = Tracked::with_capacity(text.len());
     let mut pushed = 0;
     let mut scan = 0;
     while let Some(rel) = text[scan..].find(':') {
@@ -355,13 +386,32 @@ fn unescape_addresses(text: &str, stop_at_text_end: bool) -> String {
         } else {
             text.len()
         };
-        out.push_str(&text[pushed..colon]);
-        out.push_str(&SLASH.replace_all(&text[colon..end], "/"));
+        dst.push_slice(src, pushed..colon);
+        let mut cur = colon;
+        while cur < end {
+            if text.as_bytes()[cur] == b'\\' {
+                let mut slash = cur;
+                while slash < end && text.as_bytes()[slash] == b'\\' {
+                    slash += 1;
+                }
+                if slash < end && text.as_bytes()[slash] == b'/' {
+                    dst.push_slice(src, slash..slash + 1);
+                    cur = slash + 1;
+                    continue;
+                }
+                dst.push_slice(src, cur..slash);
+                cur = slash;
+            } else {
+                let next = text[cur..end].find('\\').map_or(end, |i| cur + i);
+                dst.push_slice(src, cur..next);
+                cur = next;
+            }
+        }
         pushed = end;
         scan = end;
     }
-    out.push_str(&text[pushed..]);
-    out
+    dst.push_slice(src, pushed..text.len());
+    dst
 }
 
 /// Apply `hide` to `text` as written and after unescaping `\\+/` inside

@@ -328,9 +328,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   - *What a host's Git says of a failure* can name an address from its
     settings, such as one `url.*.insteadOf` sent it to. Show it with
     `RunOutput::reason()`, never from `stderr` directly: it drops text that was
-    cut off and passes the rest through `without_secrets`, which leaves out the
-    sign-in, the query and fragment, and every part of the path that looks like
-    a token (the last one too) of each `scheme://` address it finds, and of
+    cut off and passes the rest through `without_secrets_in_output`, which
+    leaves out the sign-in, the query and fragment, and every part of the path
+    that looks like a token (the last one too) of each `scheme://` address it
+    finds, of JSON-escaped `https:\/\/` (or `https:\/`) addresses, and of
     known schemes with a single slash (`https:/…`, as POSIX path normalisation
     leaves one); over ssh and in `file:` addresses all after the sign-in is
     kept, as there the path is a path, except any address nested inside it. Git

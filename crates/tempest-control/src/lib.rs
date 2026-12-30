@@ -26,3 +26,20 @@ pub mod text;
 pub mod time;
 pub mod types;
 pub mod windows_agent;
+
+pub use inbox::{InboxScope, append as append_inbox, scoped_key as scoped_inbox_key};
+
+/// Whether the exact sanitized system message (`from_agent_id == None`) has
+/// already been recorded as delivered in `scope`'s scoped inbox.
+pub fn scoped_inbox_has_delivered_system_message(
+    paths: &tempest_core::config::Paths,
+    scope: &InboxScope<'_>,
+    message: &str,
+) -> bool {
+    let cleaned = text::sanitize_message(message);
+    inbox::read_scoped(paths, scope).iter().any(|entry| {
+        entry.from_agent_id.is_none()
+            && entry.status == types::InboxStatus::Delivered
+            && entry.text == cleaned
+    })
+}

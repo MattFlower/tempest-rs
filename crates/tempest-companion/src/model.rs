@@ -491,6 +491,7 @@ impl Model {
             exit_code: common.exit_code,
             reports_status: Some(common.reports_status),
             turn: Some(tracked.terminal.turn + tracked.extra_turns),
+            request_id: tracked.terminal.labels.get(labels::REQUEST).cloned(),
         }
     }
 

@@ -5,9 +5,10 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
 use crate::api::{
-    AgentHistory, AgentList, AgentScreen, ChallengeReply, ErrorReply, Event, Hello, InputReply,
-    InterruptRequest, KeyRequest, PairReply, PairRequest, PairingCode, SeenReply, SeenRequest,
-    SendRequest, SessionReply, SessionRequest, StreamMessage, TerminalList, WorktreeList,
+    AgentHistory, AgentList, AgentScreen, ChallengeReply, CreateWorktreeRequest, ErrorReply, Event,
+    Hello, InputReply, InterruptRequest, KeyRequest, LaunchOptions, LaunchRequest, PairReply,
+    PairRequest, PairingCode, SeenReply, SeenRequest, SendRequest, SessionReply, SessionRequest,
+    StartReply, StreamMessage, TerminalList, WorktreeList,
 };
 
 /// The whole `/v1` API: each request and reply type in `$defs`, and which
@@ -36,6 +37,10 @@ pub fn v1() -> Value {
     generator.subschema_for::<SeenRequest>();
     generator.subschema_for::<SeenReply>();
     generator.subschema_for::<StreamMessage>();
+    generator.subschema_for::<LaunchOptions>();
+    generator.subschema_for::<LaunchRequest>();
+    generator.subschema_for::<CreateWorktreeRequest>();
+    generator.subschema_for::<StartReply>();
     let defs: Map<String, Value> = generator.take_definitions(true).into_iter().collect();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -87,6 +92,17 @@ pub fn v1() -> Value {
             "POST /v1/agents/{id}/seen": {
                 "request": "#/$defs/SeenRequest",
                 "reply": "#/$defs/SeenReply",
+                "auth": true,
+            },
+            "GET /v1/launch-options": { "reply": "#/$defs/LaunchOptions", "auth": true },
+            "POST /v1/agents": {
+                "request": "#/$defs/LaunchRequest",
+                "reply": "#/$defs/StartReply",
+                "auth": true,
+            },
+            "POST /v1/worktrees": {
+                "request": "#/$defs/CreateWorktreeRequest",
+                "reply": "#/$defs/StartReply",
                 "auth": true,
             },
             "errors": { "reply": "#/$defs/ErrorReply" },

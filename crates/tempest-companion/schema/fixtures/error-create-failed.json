@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "create_failed",
+    "message": "git worktree add /Users/demo/worktrees/code-app/again old-work failed (exit 128): Preparing worktree (checking out 'old-work')\nfatal: 'old-work' is already used by worktree at '/Users/demo/worktrees/code-app/old'"
+  }
+}

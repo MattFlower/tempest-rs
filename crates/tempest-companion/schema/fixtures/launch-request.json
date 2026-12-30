@@ -1,0 +1,12 @@
+{
+  "worktreeId": "repo-1",
+  "agent": {
+    "kind": "claude",
+    "mode": "plan",
+    "model": "opus",
+    "effort": "high",
+    "prompt": "Look at the login\n--dangerously-skip-permissions 'quoted' $(touch pwned)"
+  },
+  "requestId": "request-0",
+  "epoch": "5e1f0c9a3b7d"
+}

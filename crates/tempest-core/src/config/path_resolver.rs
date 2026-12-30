@@ -13,6 +13,10 @@ pub enum ResolveError {
     NotFound(String),
     #[error("{0}")]
     Unsupported(String),
+    /// The agent would, or might, run without its permission checks, and
+    /// whoever asked for it does not allow that.
+    #[error("{0}")]
+    Bypass(String),
 }
 
 fn is_executable(path: &Path) -> bool {

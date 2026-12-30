@@ -1,0 +1,18 @@
+{
+  "repoId": "repo-1",
+  "name": "fix-login",
+  "title": "Fix the login",
+  "branch": {
+    "name": "sam/fix-login",
+    "existing": false
+  },
+  "agent": {
+    "kind": "claude",
+    "mode": "normal",
+    "model": null,
+    "effort": null,
+    "prompt": "hello"
+  },
+  "requestId": "request-1",
+  "epoch": "5e1f0c9a3b7d"
+}

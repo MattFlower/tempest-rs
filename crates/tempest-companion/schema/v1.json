@@ -71,6 +71,20 @@
       "reply": "#/$defs/SeenReply",
       "auth": true
     },
+    "GET /v1/launch-options": {
+      "reply": "#/$defs/LaunchOptions",
+      "auth": true
+    },
+    "POST /v1/agents": {
+      "request": "#/$defs/LaunchRequest",
+      "reply": "#/$defs/StartReply",
+      "auth": true
+    },
+    "POST /v1/worktrees": {
+      "request": "#/$defs/CreateWorktreeRequest",
+      "reply": "#/$defs/StartReply",
+      "auth": true
+    },
     "errors": {
       "reply": "#/$defs/ErrorReply"
     },
@@ -116,7 +130,7 @@
           "items": {
             "type": "string"
           },
-          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, `terminal-stream`\n(`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that\nstream), and later others. Unknown names are ignored."
+          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, `terminal-stream`\n(`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that\nstream), `launch` (`GET /v1/launch-options`, `POST /v1/agents`),\n`create-worktree` (`POST /v1/worktrees`), and later others. Unknown\nnames are ignored."
         },
         "shellInput": {
           "type": [
@@ -376,6 +390,14 @@
           "format": "uint64",
           "minimum": 0,
           "description": "How many turns it has finished. What `seen` takes, though the one\nin an `AgentScreen` is the one to send: it goes with what was read.\nNull from daemons older than Tempest 0.45.",
+          "default": null
+        },
+        "requestId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The `requestId` of the phone's request that started it, so that a\nphone can tell what came of one after the daemon has restarted. Null\nfor an agent no phone started, and from daemons without `launch`.",
           "default": null
         }
       },
@@ -734,7 +756,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`, and with reading and\nanswering an agent `agent_not_found`, `not_an_agent`,\n`agent_not_running`, `agent_changed`, `agent_needs_input`,\n`shell_input_off`, `screen_changed`, `epoch_changed`,\n`request_id_reused`, `delivery_unknown`, `multiline_unsafe`,\n`host_unreachable`, `herdr_core_too_old`. More kinds may be added;\ntreat an unknown one as `internal`."
+          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`, and with reading and\nanswering an agent `agent_not_found`, `not_an_agent`,\n`agent_not_running`, `agent_changed`, `agent_needs_input`,\n`shell_input_off`, `screen_changed`, `epoch_changed`,\n`request_id_reused`, `delivery_unknown`, `multiline_unsafe`,\n`host_unreachable`, `herdr_core_too_old`, and with starting work\n`repository_not_found`, `worktree_not_found`, `branch_not_found`,\n`worktree_exists`, `create_failed`, `agent_not_available`,\n`bypass_refused`, `launch_failed`, `host_not_supported`. More kinds\nmay be added; treat an unknown one as `internal`."
         },
         "message": {
           "type": "string"
@@ -1321,6 +1343,378 @@
         }
       ],
       "description": "Why a stream ended. A phone treats a value it does not know as\n`unavailable`."
+    },
+    "LaunchOptions": {
+      "type": "object",
+      "properties": {
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Repository"
+          },
+          "description": "Tempest's repositories, where worktrees can be made."
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentOption"
+          },
+          "description": "The agents installed on this Mac."
+        }
+      },
+      "required": [
+        "repositories",
+        "agents"
+      ],
+      "description": "`GET /v1/launch-options`: what there is to start work with."
+    },
+    "Repository": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The `repoId` of its worktrees."
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "vcs": {
+          "type": "string",
+          "description": "`git` or `jj`. Other words may appear."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "path",
+        "vcs"
+      ],
+      "description": "A repository Tempest has."
+    },
+    "AgentOption": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/AgentKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "refused": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it cannot be started from a phone, as the error kind that would\ngive (`bypass_refused`); null when it can. A value the phone does not\nknow means it cannot."
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The same for people."
+        },
+        "planMode": {
+          "type": "boolean",
+          "description": "Whether it takes the mode `plan`."
+        },
+        "efforts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The efforts it takes. Empty when it takes none."
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelOption"
+          },
+          "description": "Models to suggest. Another may be typed. Empty when the agent did\nnot say which it has."
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "planMode",
+        "efforts",
+        "models"
+      ],
+      "description": "An agent installed on this Mac."
+    },
+    "ModelOption": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "What `model` takes."
+        },
+        "name": {
+          "type": "string"
+        },
+        "efforts": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The efforts this model takes, when they are not the agent's; null\nwhen they are."
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "description": "A model to suggest."
+    },
+    "LaunchRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "As in `SendRequest`."
+        },
+        "epoch": {
+          "type": "string",
+          "description": "The daemon's run, from a `snapshot` or an `AgentScreen`."
+        },
+        "worktreeId": {
+          "type": "string",
+          "description": "The `id` of a `Worktree` on this Mac."
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentStart"
+        }
+      },
+      "required": [
+        "requestId",
+        "epoch",
+        "worktreeId",
+        "agent"
+      ],
+      "description": "The body of `POST /v1/agents`: start an agent in a worktree."
+    },
+    "AgentStart": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/AgentKind"
+        },
+        "mode": {
+          "$ref": "#/$defs/StartMode",
+          "description": "`normal` when absent.",
+          "default": "normal"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A `ModelOption`'s `id`, or another name; the agent's default when\nnull.",
+          "default": null
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "One of the `efforts` on offer; the agent's default when null.",
+          "default": null
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What to ask of it first, as if typed on the Mac.",
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "description": "An agent to start."
+    },
+    "StartMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "normal",
+          "description": "As the user's own settings have it, but never without permission\nchecks."
+        },
+        {
+          "type": "string",
+          "const": "plan",
+          "description": "Planning, for an agent with `planMode`."
+        }
+      ],
+      "description": "How an agent started from a phone begins. There is no other: any other\nword is refused as `bad_request`."
+    },
+    "CreateWorktreeRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "As in `SendRequest`."
+        },
+        "epoch": {
+          "type": "string",
+          "description": "As in `LaunchRequest`."
+        },
+        "repoId": {
+          "type": "string",
+          "description": "The `id` of a `Repository`."
+        },
+        "name": {
+          "type": "string",
+          "description": "Its folder's name: letters, digits, `-` and `_`."
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the sidebar calls it, if not its name.",
+          "default": null
+        },
+        "branch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The branch it has out; when null, a new one called what it is.",
+          "default": null
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "requestId",
+        "epoch",
+        "repoId",
+        "name"
+      ],
+      "description": "The body of `POST /v1/worktrees`: make a worktree, with an agent in it\nif `agent` is there."
+    },
+    "BranchChoice": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "existing": {
+          "type": "boolean",
+          "description": "Whether the repository has it already, here or on a remote.\nOtherwise it is made.",
+          "default": false
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "The branch of a new worktree."
+    },
+    "StartReply": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "repeated": {
+          "type": "boolean",
+          "description": "Whether an earlier request with this id began it. Nothing was\nstarted for this one."
+        },
+        "state": {
+          "$ref": "#/$defs/StartState"
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Worktree"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The worktree, as the list has it now; null while `working`, or when\nit has gone since."
+        },
+        "agentId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The agent's id, once it has been started."
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Agent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The agent, as the list has it now; null if the list has yet to hear\nof it."
+        },
+        "agentError": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApiError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the agent asked for did not start, though the worktree was made."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "For people: what did not go as it should, such as a prepare script\nthat failed."
+        }
+      },
+      "required": [
+        "requestId",
+        "repeated",
+        "state",
+        "notes"
+      ],
+      "description": "The reply to `POST /v1/agents` and `POST /v1/worktrees`. What failed\naltogether is an `ErrorReply` instead."
+    },
+    "StartState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "done"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "working",
+          "description": "Still going on: send the same request again to wait for it."
+        }
+      ],
+      "description": "How far a start has come. A phone treats a value it does not know as\n`working`."
     }
   }
 }

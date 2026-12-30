@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "worktree_exists",
+    "message": "This repository has a worktree with that name"
+  }
+}

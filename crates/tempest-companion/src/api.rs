@@ -22,6 +22,8 @@ pub const FEATURES: &[&str] = &[
     "seen",
     "terminal-stream",
     "terminal-input",
+    "launch",
+    "create-worktree",
 ];
 
 /// `GET /v1/hello`. Needs no session, so a phone can tell what a daemon
@@ -43,7 +45,9 @@ pub struct Hello {
     /// `read` (an agent's `screen` and `history`), `input` (its `send`,
     /// `keys` and `interrupt`), `seen`, `terminal-stream`
     /// (`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that
-    /// stream), and later others. Unknown names are ignored.
+    /// stream), `launch` (`GET /v1/launch-options`, `POST /v1/agents`),
+    /// `create-worktree` (`POST /v1/worktrees`), and later others. Unknown
+    /// names are ignored.
     pub features: Vec<String>,
     /// Whether the Mac's user has turned on "Allow typing into shells".
     /// While it is off, only agents take input. Given only to a caller
@@ -207,6 +211,11 @@ pub struct Agent {
     /// Null from daemons older than Tempest 0.45.
     #[serde(default)]
     pub turn: Option<u64>,
+    /// The `requestId` of the phone's request that started it, so that a
+    /// phone can tell what came of one after the daemon has restarted. Null
+    /// for an agent no phone started, and from daemons without `launch`.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// A terminal of Tempest's that runs no coding agent: a shell, or a kind
@@ -611,6 +620,176 @@ pub struct SeenReply {
     pub seen_turn: u64,
 }
 
+/// `GET /v1/launch-options`: what there is to start work with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchOptions {
+    /// Tempest's repositories, where worktrees can be made.
+    pub repositories: Vec<Repository>,
+    /// The agents installed on this Mac.
+    pub agents: Vec<AgentOption>,
+}
+
+/// A repository Tempest has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Repository {
+    /// The `repoId` of its worktrees.
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// `git` or `jj`. Other words may appear.
+    pub vcs: String,
+}
+
+/// An agent installed on this Mac.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOption {
+    pub kind: AgentKind,
+    pub name: String,
+    /// Why it cannot be started from a phone, as the error kind that would
+    /// give (`bypass_refused`); null when it can. A value the phone does not
+    /// know means it cannot.
+    pub refused: Option<String>,
+    /// The same for people.
+    pub message: Option<String>,
+    /// Whether it takes the mode `plan`.
+    pub plan_mode: bool,
+    /// The efforts it takes. Empty when it takes none.
+    pub efforts: Vec<String>,
+    /// Models to suggest. Another may be typed. Empty when the agent did
+    /// not say which it has.
+    pub models: Vec<ModelOption>,
+}
+
+/// A model to suggest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    /// What `model` takes.
+    pub id: String,
+    pub name: String,
+    /// The efforts this model takes, when they are not the agent's; null
+    /// when they are.
+    pub efforts: Option<Vec<String>>,
+}
+
+/// How an agent started from a phone begins. There is no other: any other
+/// word is refused as `bad_request`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StartMode {
+    /// As the user's own settings have it, but never without permission
+    /// checks.
+    #[default]
+    Normal,
+    /// Planning, for an agent with `planMode`.
+    Plan,
+}
+
+/// An agent to start.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStart {
+    pub kind: AgentKind,
+    /// `normal` when absent.
+    #[serde(default)]
+    pub mode: StartMode,
+    /// A `ModelOption`'s `id`, or another name; the agent's default when
+    /// null.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// One of the `efforts` on offer; the agent's default when null.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// What to ask of it first, as if typed on the Mac.
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// The body of `POST /v1/agents`: start an agent in a worktree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchRequest {
+    /// As in `SendRequest`.
+    pub request_id: String,
+    /// The daemon's run, from a `snapshot` or an `AgentScreen`.
+    pub epoch: String,
+    /// The `id` of a `Worktree` on this Mac.
+    pub worktree_id: String,
+    pub agent: AgentStart,
+}
+
+/// The body of `POST /v1/worktrees`: make a worktree, with an agent in it
+/// if `agent` is there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorktreeRequest {
+    /// As in `SendRequest`.
+    pub request_id: String,
+    /// As in `LaunchRequest`.
+    pub epoch: String,
+    /// The `id` of a `Repository`.
+    pub repo_id: String,
+    /// Its folder's name: letters, digits, `-` and `_`.
+    pub name: String,
+    /// What the sidebar calls it, if not its name.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The branch it has out; when null, a new one called what it is.
+    #[serde(default)]
+    pub branch: Option<BranchChoice>,
+    #[serde(default)]
+    pub agent: Option<AgentStart>,
+}
+
+/// The branch of a new worktree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchChoice {
+    pub name: String,
+    /// Whether the repository has it already, here or on a remote.
+    /// Otherwise it is made.
+    #[serde(default)]
+    pub existing: bool,
+}
+
+/// How far a start has come. A phone treats a value it does not know as
+/// `working`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StartState {
+    /// Still going on: send the same request again to wait for it.
+    Working,
+    Done,
+}
+
+/// The reply to `POST /v1/agents` and `POST /v1/worktrees`. What failed
+/// altogether is an `ErrorReply` instead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartReply {
+    pub request_id: String,
+    /// Whether an earlier request with this id began it. Nothing was
+    /// started for this one.
+    pub repeated: bool,
+    pub state: StartState,
+    /// The worktree, as the list has it now; null while `working`, or when
+    /// it has gone since.
+    pub worktree: Option<Worktree>,
+    /// The agent's id, once it has been started.
+    pub agent_id: Option<String>,
+    /// The agent, as the list has it now; null if the list has yet to hear
+    /// of it.
+    pub agent: Option<Agent>,
+    /// Why the agent asked for did not start, though the worktree was made.
+    pub agent_error: Option<ApiError>,
+    /// For people: what did not go as it should, such as a prepare script
+    /// that failed.
+    pub notes: Vec<String>,
+}
+
 /// The body of every error reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -630,8 +809,11 @@ pub struct ApiError {
     /// `agent_not_running`, `agent_changed`, `agent_needs_input`,
     /// `shell_input_off`, `screen_changed`, `epoch_changed`,
     /// `request_id_reused`, `delivery_unknown`, `multiline_unsafe`,
-    /// `host_unreachable`, `herdr_core_too_old`. More kinds may be added;
-    /// treat an unknown one as `internal`.
+    /// `host_unreachable`, `herdr_core_too_old`, and with starting work
+    /// `repository_not_found`, `worktree_not_found`, `branch_not_found`,
+    /// `worktree_exists`, `create_failed`, `agent_not_available`,
+    /// `bypass_refused`, `launch_failed`, `host_not_supported`. More kinds
+    /// may be added; treat an unknown one as `internal`.
     pub kind: String,
     pub message: String,
 }

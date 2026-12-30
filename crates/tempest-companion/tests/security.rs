@@ -95,6 +95,8 @@ async fn nothing_but_hello_without_a_session() {
             ("POST", "/v1/hello"),
             ("POST", "/v1/agents"),
             ("DELETE", "/v1/agents"),
+            ("GET", "/v1/launch-options"),
+            ("POST", "/v1/worktrees"),
             ("GET", "/v2/hello"),
             ("GET", "/v1/hello/"),
             ("GET", "/v1//agents"),
@@ -115,6 +117,153 @@ async fn nothing_but_hello_without_a_session() {
     let huge = json!({ "code": "x".repeat(64 * 1024) });
     let (status, _) = daemon.post("/v1/pair", &huge).await;
     assert_eq!(status, 413);
+}
+
+/// What a phone with a session cannot say when it starts work
+/// (docs/companion-api.md, "What a phone cannot say"). All of it is refused
+/// before herdr-core is asked, which these daemons do not have: what is
+/// allowed gets as far as [`LET_IN`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_a_phone_names_becomes_an_option_a_path_or_a_command() {
+    let daemon = Daemon::start(quick());
+    // A repository Tempest has, and so a worktree: itself.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("app");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git").args(args).current_dir(&repo).output();
+        assert!(done.unwrap().status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(&[&who[..], &["commit", "-q", "--allow-empty", "-m", "first"]].concat());
+    let paths = daemon.paths.clone();
+    let added = repo.to_string_lossy().into_owned();
+    let repo_id = tokio::task::spawn_blocking(move || {
+        let resolver = tempest_core::config::PathResolver::default();
+        let mut manager =
+            tempest_core::worktree::WorktreeManager::load(paths, resolver, &|_| false);
+        manager.add_repo(&added).unwrap();
+        manager.repos()[0].id.clone()
+    })
+    .await
+    .unwrap();
+    daemon.hub.look_for_worktrees(&daemon.paths);
+    let here = daemon.hub.worktrees()[0].clone();
+
+    let phone = Phone::new("Sam's iPhone");
+    daemon.pair(&phone).await;
+    let token = daemon.session(&phone).await.unwrap();
+    let mut next = 0;
+    let mut body = |mut more: Value| {
+        next += 1;
+        more["requestId"] = format!("request-{next}").into();
+        more["epoch"] = daemon.hub.epoch().into();
+        more
+    };
+    let set = |mut value: Value, pointer: &str, to: &Value| {
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        value.pointer_mut(parent).unwrap()[field] = to.clone();
+        value
+    };
+    let agent = json!({ "kind": "claude", "mode": "normal", "prompt": "hello" });
+    let launch = json!({ "worktreeId": here.id, "agent": agent });
+    let create = json!({
+        "repoId": repo_id, "name": "fix", "title": "Fix it", "branch": { "name": "sam/fix" },
+        "agent": agent,
+    });
+    for (path, fine) in [("/v1/agents", &launch), ("/v1/worktrees", &create)] {
+        let (status, reply) = daemon.say(path, &token, body(fine.clone())).await;
+        assert_eq!((status, kind(&reply)), (LET_IN, "herdr_core_unavailable"), "{path}");
+    }
+
+    let never = [
+        "-x",
+        "--upload-pack=touch pwned",
+        "/etc/passwd",
+        "../up",
+        "a/../b",
+        "a\nb",
+        "a\u{0}b",
+        "a\u{1b}[31m",
+        "$(touch pwned)",
+        "a;touch pwned",
+        "a'b",
+        "",
+    ];
+    let mut refused: Vec<(&str, Value, &str)> = Vec::new();
+    for bad in never {
+        refused.push(("/v1/worktrees", set(create.clone(), "/name", &bad.into()), "bad_request"));
+        for existing in [false, true] {
+            let branch = json!({ "name": bad, "existing": existing });
+            refused.push(("/v1/worktrees", set(create.clone(), "/branch", &branch), "bad_request"));
+        }
+        for (path, whole) in [("/v1/agents", &launch), ("/v1/worktrees", &create)] {
+            for field in ["/agent/model", "/agent/effort", "/agent/mode", "/agent/kind"] {
+                refused.push((path, set(whole.clone(), field, &bad.into()), "bad_request"));
+            }
+        }
+        // Named by the ids the daemon gave out, and nothing like them.
+        let to = bad.into();
+        refused.push(("/v1/agents", set(launch.clone(), "/worktreeId", &to), "worktree_not_found"));
+        refused.push((
+            "/v1/worktrees",
+            set(create.clone(), "/repoId", &to),
+            "repository_not_found",
+        ));
+    }
+    for title in ["-x", "--help", "two\nlines", "a\u{1b}[31m", "a\u{0}b", "a\u{202e}b"] {
+        let bad = set(create.clone(), "/title", &title.into());
+        refused.push(("/v1/worktrees", bad, "bad_request"));
+    }
+    // A real one's path, name, or part of its id.
+    for near in [here.path.as_str(), here.name.as_str(), "app", &here.id[..here.id.len() - 1]] {
+        let bad = set(launch.clone(), "/worktreeId", &near.into());
+        refused.push(("/v1/agents", bad, "worktree_not_found"));
+    }
+    for near in [repo.to_str().unwrap(), "app", &repo_id[..repo_id.len() - 1]] {
+        let bad = set(create.clone(), "/repoId", &near.into());
+        refused.push(("/v1/worktrees", bad, "repository_not_found"));
+    }
+    // Bypass, by any name.
+    for mode in ["bypass", "bypassPermissions", "auto", "acceptEdits", "Normal", "dontAsk"] {
+        for (path, whole) in [("/v1/agents", &launch), ("/v1/worktrees", &create)] {
+            refused.push((path, set(whole.clone(), "/agent/mode", &mode.into()), "bad_request"));
+        }
+    }
+    let codex = set(launch.clone(), "/agent/kind", &"codex".into());
+    refused.push(("/v1/agents", set(codex, "/agent/mode", &"plan".into()), "bad_request"));
+    // A prompt an agent would run in a shell.
+    for (path, whole) in [("/v1/agents", &launch), ("/v1/worktrees", &create)] {
+        let bad = set(whole.clone(), "/agent/prompt", &"look\n!touch pwned".into());
+        refused.push((path, bad, "shell_input_off"));
+    }
+    for (path, bad, expected) in refused {
+        let (status, reply) = daemon.say(path, &token, body(bad.clone())).await;
+        assert_eq!(kind(&reply), expected, "{path} {bad}: {reply}");
+        let meant = match expected {
+            "bad_request" => 400,
+            "shell_input_off" => 403,
+            _ => 404,
+        };
+        assert_eq!(status, meant, "{path} {bad}");
+    }
+
+    // One from an earlier run, and one without a usable id.
+    let mut stale = body(launch.clone());
+    stale["epoch"] = "an-earlier-run".into();
+    let (status, reply) = daemon.say("/v1/agents", &token, stale).await;
+    assert_eq!((status, kind(&reply)), (409, "epoch_changed"));
+    let mut unnamed = body(create.clone());
+    unnamed["requestId"] = "../../x".into();
+    let (status, reply) = daemon.say("/v1/worktrees", &token, unnamed).await;
+    assert_eq!((status, kind(&reply)), (400, "bad_request"));
+
+    // Nothing was made or run, and nothing of it is in the log.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&repo).unwrap().count(), 1, "only .git");
+    let log = std::fs::read_to_string(daemon.files.log()).unwrap_or_default();
+    assert!(!log.contains("touch") && !log.contains("hello"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

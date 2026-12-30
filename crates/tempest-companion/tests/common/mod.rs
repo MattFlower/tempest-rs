@@ -24,6 +24,7 @@ use tempest_companion::listen::{self, Open, Serving};
 use tempest_companion::net::{Network, Target};
 use tempest_companion::once::Once;
 use tempest_companion::server::Companion;
+use tempest_companion::start::{self, Programs, Starts};
 use tempest_companion::stream::{self, Streams};
 use tempest_companion::tls;
 use tempest_control::service::{Caller, Control};
@@ -100,6 +101,8 @@ pub struct Daemon {
     pub port: u16,
     pub fingerprint: String,
     pub serving: Arc<Serving>,
+    pub starts: Arc<Starts>,
+    pub paths: Paths,
     stop: Arc<AtomicBool>,
     _open: Open,
     _dir: Option<tempfile::TempDir>,
@@ -127,7 +130,12 @@ impl Scratch {
         let agent = dir.path().join("fake-agent");
         std::fs::write(&agent, agent_script).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = serde_json::json!({ "claudePath": agent, "claudeArgs": [] });
+        let config = serde_json::json!({
+            "claudePath": agent,
+            "claudeArgs": [],
+            // Not in the user's own.
+            "workspaceRoot": dir.path().canonicalize().unwrap().join("worktrees"),
+        });
         std::fs::write(data.join("config.json"), config.to_string()).unwrap();
         let repo = dir.path().join("app");
         std::fs::create_dir_all(&repo).unwrap();
@@ -212,17 +220,40 @@ impl Daemon {
         heartbeat: Duration,
         streams: stream::Limits,
     ) -> Daemon {
+        Daemon::waiting(files, hub, core, limits, heartbeat, streams, start::WAIT)
+    }
+
+    /// One that answers `working` after `start_wait`.
+    pub fn waiting(
+        files: Files,
+        hub: Arc<Hub>,
+        core: CoreAddress,
+        limits: Limits,
+        heartbeat: Duration,
+        streams: stream::Limits,
+        start_wait: Duration,
+    ) -> Daemon {
         let identity = tls::load_or_make(&files).unwrap();
         let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), limits));
         // Its files are in the data directory's `companion` folder.
         let paths = Paths::new(files.dir().parent().unwrap());
-        let agents = Agents::new(hub.clone(), core.clone(), paths);
+        let agents = Agents::new(hub.clone(), core.clone(), paths.clone());
+        let session = core.socket.file_stem().unwrap().to_string_lossy().into_owned();
+        let starts = Starts::new(
+            hub.clone(),
+            agents.clone(),
+            paths.clone(),
+            Programs::default(),
+            session,
+            start_wait,
+        );
         let companion = Arc::new(Companion {
             hub: hub.clone(),
             auth: auth.clone(),
             streams: Streams::new(agents.clone(), core, streams),
             agents,
             asked: Once::default(),
+            starts: starts.clone(),
             heartbeat,
         });
         let serving = Serving::new(companion, identity.config, tokio::runtime::Handle::current());
@@ -246,6 +277,8 @@ impl Daemon {
             port: open.address.port(),
             fingerprint: identity.fingerprint,
             serving,
+            starts,
+            paths,
             stop,
             _open: open,
             _dir: None,

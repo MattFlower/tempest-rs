@@ -267,6 +267,15 @@ pub struct LaunchAgentParams {
     /// Explicit permission mode for scheduled runs; `None` keeps interactive defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
+    /// Start the agent only if it keeps its permission checks, whatever the
+    /// user has set; else `bypass_refused`
+    /// (`tempest_core::agents::LaunchParams::refuse_bypass`). Not possible on
+    /// an SSH host, whose settings cannot be checked.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refuse_bypass: bool,
+    /// The phone's request that started it (`tempest.request` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub label: Option<String>,
     pub focus: bool,
     /// Whether Tempest notifies when this agent finishes a turn.

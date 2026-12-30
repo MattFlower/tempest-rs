@@ -20,6 +20,7 @@ use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_companion::listen::{Listeners, Serving};
 use tempest_companion::once::Once;
 use tempest_companion::server::{Companion, HEARTBEAT};
+use tempest_companion::start::{self, Programs, Starts};
 use tempest_companion::stream::{self, Streams};
 use tempest_companion::{net, tls};
 use tempest_core::companion::store::MIN_PORT;
@@ -30,6 +31,9 @@ use tempest_core::config::Paths;
 const TICK: Duration = Duration::from_millis(500);
 /// How often the network interfaces are looked at.
 const LOOK_AT_NETWORK: Duration = Duration::from_secs(3);
+/// How long what a phone started may take once the daemon is told to stop.
+/// launchd gives it 20 seconds in all.
+const FINISHES_WITHIN: Duration = Duration::from_secs(15);
 
 fn usage() -> ! {
     eprintln!("usage: tempest-companion [--port N] [--session S] [--print-schema]");
@@ -111,12 +115,22 @@ fn main() {
     let hub = Hub::new();
     let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), Limits::default()));
     let agents = Agents::new(hub.clone(), core.clone(), paths.clone());
+    let programs = std::env::current_exe().map(|exe| Programs::beside(&exe)).unwrap_or_default();
+    let starts = Starts::new(
+        hub.clone(),
+        agents.clone(),
+        paths.clone(),
+        programs,
+        session.clone(),
+        start::WAIT,
+    );
     let companion = Arc::new(Companion {
         hub: hub.clone(),
         auth: auth.clone(),
         streams: Streams::new(agents.clone(), core.clone(), stream::Limits::default()),
         agents,
         asked: Once::default(),
+        starts: starts.clone(),
         heartbeat: HEARTBEAT,
     });
     let serving = Serving::new(companion, identity.config, runtime.handle().clone());
@@ -217,7 +231,10 @@ fn main() {
             _ => std::future::pending().await,
         }
     });
+    starts.finish(FINISHES_WITHIN);
     log(&files, &format!("stopped by {signal}"));
+    // Not waiting for what is still under way.
+    runtime.shutdown_background();
 }
 
 /// Log when herdr-core comes and goes, which is most of what can go wrong.

@@ -27,7 +27,7 @@ use tempest_core::archive_request::{
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{
     AppConfig, AutomaticHosts, AutomaticHostsMode, ChangeReviewMode, McpToolConfig, PathResolver,
-    Paths,
+    Paths, ResolveError,
 };
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run, reserve_agent_slots,
@@ -907,6 +907,15 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
+/// `refuse_bypass` on an SSH host.
+fn cannot_check_on_host() -> ControlError {
+    ControlError::new(
+        409,
+        "unsupported_on_host",
+        "Whether an agent on an SSH host would keep its permission checks cannot be told from here",
+    )
+}
+
 /// Clean a message for display or agent delivery: hide secrets before
 /// stripping escape sequences and control characters, and hide secrets again
 /// before converting bare `\r` into `\n` so neither escape sequences inside a
@@ -1030,6 +1039,9 @@ pub struct Control {
     pub hook_binary: Option<PathBuf>,
     /// The `tempest` binary, which agents run as their MCP server.
     pub mcp_binary: Option<PathBuf>,
+    /// The herdr-core session agents are told they run in, when that is not
+    /// the one this process would use by itself.
+    pub hc_session: Option<String>,
     /// Whether agents have Tempest's MCP tools, which changes how a
     /// message tells them to reply.
     pub mcp_hint: bool,
@@ -1090,6 +1102,7 @@ impl Control {
             caller,
             hook_binary: None,
             mcp_binary: None,
+            hc_session: None,
             mcp_hint: false,
             serving_agent: false,
             wait_slice: Duration::from_secs(8),
@@ -2342,6 +2355,14 @@ impl Control {
         Ok(found.map(|index| here.swap_remove(index)))
     }
 
+    /// Whether the agent that asks was started with `refuse_bypass`. It has
+    /// Tempest's tools without being asked about them, so what it starts with
+    /// them must not have less to ask than it has itself.
+    fn caller_refuses_bypass(&self) -> Result<bool, ControlError> {
+        let own = self.own_terminal()?;
+        Ok(own.is_some_and(|own| own.labels.contains_key(labels::REFUSE_BYPASS)))
+    }
+
     /// Ask the app to archive the worktree the caller works in. Nothing is
     /// archived while other tabs there are busy or it has changes that are
     /// not committed, until asked again with those confirmed, once an answer
@@ -3017,6 +3038,7 @@ impl Control {
             mcp_binary: self.mcp_binary.as_deref(),
             secrets: Some(&keychain),
             codex_trust: Some(&probe),
+            codex_config: Some(&tempest_core::agents::codex_config),
             ..AgentLauncher::new(&config, &resolver, &self.paths)
         };
         match agent {
@@ -3027,6 +3049,9 @@ impl Control {
             AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
+            if let ResolveError::Bypass(why) = &error {
+                return ControlError::new(409, "bypass_refused", why.clone());
+            }
             ControlError::new(
                 500,
                 "command_build_failed",
@@ -3332,6 +3357,9 @@ impl Control {
         params: LaunchAgentParams,
         may_start: &dyn Fn(&str) -> Result<(), ControlError>,
     ) -> Result<LaunchAgentResult, ControlError> {
+        if params.refuse_bypass {
+            return Err(cannot_check_on_host());
+        }
         if params.omlx {
             return Err(ControlError::new(
                 400,
@@ -3553,8 +3581,18 @@ impl Control {
 
     /// Start an agent in a new terminal. The app, if it is open, gives the
     /// terminal a tab when it hears of it.
-    pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
+    pub fn launch(
+        &mut self,
+        mut params: LaunchAgentParams,
+    ) -> Result<LaunchAgentResult, ControlError> {
         let agent = Self::agent_to_launch(&params)?;
+        params.refuse_bypass |= self.caller_refuses_bypass()?;
+        let folder = params.worktree.as_deref().map(str::trim);
+        if params.refuse_bypass
+            && (self.caller.host.is_some() || folder.is_some_and(hosts::is_host_path))
+        {
+            return Err(cannot_check_on_host());
+        }
         if let Some(host) = self.caller.host.clone() {
             if params.omlx {
                 return Err(ControlError::new(
@@ -3646,7 +3684,8 @@ impl Control {
         env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
         // So the `tempest` command line inside finds the same data.
         env.insert("TEMPEST_CONFIG_DIR".into(), self.paths.root().to_string_lossy().into_owned());
-        env.insert("TEMPEST_HC_SESSION".into(), tempest_hc::session_name());
+        let session = self.hc_session.clone().unwrap_or_else(tempest_hc::session_name);
+        env.insert("TEMPEST_HC_SESSION".into(), session);
         let mcp_env: BTreeMap<String, String> = env
             .iter()
             .filter(|(k, _)| k.starts_with("TEMPEST_"))
@@ -3659,6 +3698,7 @@ impl Control {
                 terminal_id: Some(terminal_id.clone()),
                 plan_mode: params.plan_mode,
                 permission_mode: params.permission_mode,
+                refuse_bypass: params.refuse_bypass,
                 prompt,
                 model: params.model,
                 effort: params.effort,
@@ -3695,6 +3735,8 @@ impl Control {
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
             (labels::OMLX, params.omlx.then(|| "1".to_owned())),
+            (labels::REFUSE_BYPASS, params.refuse_bypass.then(|| "1".to_owned())),
+            (labels::REQUEST, params.request_id.clone()),
         ];
         for (name, value) in optional {
             if let Some(value) = value {

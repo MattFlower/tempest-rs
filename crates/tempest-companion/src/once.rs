@@ -71,6 +71,20 @@ impl<T: Clone + Send + Sync + 'static> Once<T> {
         asked: String,
         work: impl Future<Output = T> + Send + 'static,
     ) -> Result<(T, bool), Refusal> {
+        let (came_of_it, repeated) = self.run_within(phone, id, asked, work, Duration::MAX).await?;
+        came_of_it.map(|came_of_it| (came_of_it, repeated)).ok_or(Refusal::Unknown)
+    }
+
+    /// [`Self::run`], waiting no longer than `wait`: `None` when the work is
+    /// still going on then.
+    pub async fn run_within(
+        &self,
+        phone: &str,
+        id: &str,
+        asked: String,
+        work: impl Future<Output = T> + Send + 'static,
+        wait: Duration,
+    ) -> Result<(Option<T>, bool), Refusal> {
         let (mut outcome, repeated) = {
             let mut phones = self.phones.lock();
             let kept = phones.entry(phone.to_owned()).or_default();
@@ -95,10 +109,11 @@ impl<T: Clone + Send + Sync + 'static> Once<T> {
                 }
             }
         };
-        match outcome.wait_for(Option::is_some).await {
-            Ok(came_of_it) => Ok((came_of_it.clone().expect("it is some"), repeated)),
+        match tokio::time::timeout(wait, outcome.wait_for(Option::is_some)).await {
+            Ok(Ok(came_of_it)) => Ok((came_of_it.clone(), repeated)),
             // The work panicked.
-            Err(_) => Err(Refusal::Unknown),
+            Ok(Err(_)) => Err(Refusal::Unknown),
+            Err(_) => Ok((None, repeated)),
         }
     }
 }
@@ -140,6 +155,13 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(5), dropped).await.is_err());
         let retried = once.run("p", "request-2", "x".into(), counted(&count, quick)).await;
         assert_eq!(retried, Ok((3, true)));
+        // What takes longer than a caller waits is told of when asked again.
+        let slow = Duration::from_millis(200);
+        for (wait, told) in [(quick, None), (quick, None), (slow * 5, Some(4))] {
+            let work = counted(&count, slow);
+            let waited = once.run_within("p", "request-4", "x".into(), work, wait).await;
+            assert_eq!(waited.unwrap().0, told);
+        }
         // One that panics is never tried again.
         for _ in 0..2 {
             let broken = once.run("p", "request-3", "x".into(), async { panic!("expected") });

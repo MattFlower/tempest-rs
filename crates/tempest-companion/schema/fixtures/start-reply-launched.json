@@ -1,0 +1,39 @@
+{
+  "requestId": "request-0",
+  "repeated": false,
+  "state": "done",
+  "worktree": {
+    "id": "repo-1",
+    "name": "default",
+    "path": "/Users/demo/code/app",
+    "repoId": "repo-1",
+    "repoName": "app",
+    "status": "idle",
+    "dot": null,
+    "host": null,
+    "hidden": false,
+    "title": null
+  },
+  "agentId": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f81",
+  "agent": {
+    "id": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f81",
+    "kind": "claude",
+    "label": "Claude",
+    "status": "idle",
+    "needs": null,
+    "statusSince": 1796000000000,
+    "worktreePath": "/Users/demo/code/app",
+    "worktreeId": "repo-1",
+    "worktreeName": "default",
+    "host": null,
+    "parentId": null,
+    "createdAt": 1796000000000,
+    "placement": null,
+    "exitCode": null,
+    "reportsStatus": false,
+    "turn": 0,
+    "requestId": "request-0"
+  },
+  "agentError": null,
+  "notes": []
+}

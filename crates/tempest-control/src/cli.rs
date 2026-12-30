@@ -120,6 +120,8 @@ fn launch_params(
         plan_mode: launch.plan_mode,
         omlx: launch.omlx,
         permission_mode: None,
+        refuse_bypass: false,
+        request_id: None,
         label: launch.label.clone(),
         focus: launch.focus,
         notify_on_complete: launch.notify_on_complete,

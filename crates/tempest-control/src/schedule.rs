@@ -1250,6 +1250,8 @@ pub fn run_schedule_with_hooks(
         plan_mode: schedule.permission_mode == PermissionMode::Plan,
         omlx: false,
         permission_mode: Some(schedule.permission_mode),
+        refuse_bypass: false,
+        request_id: None,
         label: Some(schedule.name.clone()),
         focus: false,
         notify_on_complete: None,

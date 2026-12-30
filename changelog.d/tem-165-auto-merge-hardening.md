@@ -1,3 +1,0 @@
-### Fixed
-
-- **Hardened auto-merge session notifications and added local PTY delivery.** Pull request URLs containing embedded credentials or C1 control characters are now rejected before being included in auto-fix, check, or auto-merge messages, and base branch names containing backticks are preserved verbatim using safe inline code fences. Auto-merge notifications now also reach live local PTY agents when running without `herdr-core` (`TEMPEST_NO_DAEMON=1`) while respecting interactive prompt (`NeedsInput`) status and write failures, persist delivery receipts to `pr-watch.json` before submitting so restarts cannot send duplicates, and clear only their own notice banner when a merge is cancelled.

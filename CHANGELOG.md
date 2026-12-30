@@ -13,6 +13,52 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.61.0] - 2026-12-30
+
+### Added
+
+- **Inform the session when a pull request is auto-merged.** Once **Merge when ready** merges a pull request and GitHub confirms it is merged (including through a merge queue), Tempest sends a `[Tempest auto-merge]` message to the worktree's running agent session so it knows the pull request has landed. This also works for agents running without `herdr-core` (`TEMPEST_NO_DAEMON=1`), never interrupts an agent that is waiting for your answer, and is sent only once even if Tempest restarts. When **Auto-archive on merge or close** is also enabled, Tempest informs the session first and waits until the next check to archive so the agent has a chance to finish any post-merge wrap-up.
+
+### Fixed
+
+- Checking for updates no longer fails with "API rate limit exceeded" when
+  something else on your network has used up GitHub's hourly allowance of
+  anonymous requests. Tempest now reads a small file published with each
+  release, which that limit does not cover.
+- **Saved SSH host folders and repositories now remember the machine they were saved for.** Worktree sync, Add a Folder, worktree deletion, sidebar refreshes, pull request actions, and automatic placement verify that identity (the host's target and core ID) before sending saved paths. If a host name is reassigned to another machine, Tempest no longer sends the old machine's folder or repository paths to it, and flags the host in the sidebar until its old folders are removed. Add a Folder also checks the machine before asking whether a typed Windows drive or network share path matches an already-added folder that differs only in capitals.
+- **Network share paths typed with backslashes now work in Add Folder on a
+  Windows host.** Typing or pasting `\\server\share\App` failed as an incomplete
+  path, even though `C:\Users\me` and `//server/share/App` were accepted. Folder
+  suggestions and Tab completion now work under `\\server\share\` as well,
+  stopping at the share root, while paths with backslashes on Linux and macOS
+  hosts stay untouched.
+- **Errors from a failed fetch or clone on an SSH host now hide passwords and tokens in more of the forms a server or Git can repeat them.**
+  - Short passwords fused into identifiers, passwords shaped like URLs, and credentials in rewritten addresses or in JSON-escaped ones (`https:\/\/…`) are hidden.
+  - So are tokens repeated with JSON string escapes (such as `\"`), split across lines that Git prefixes with `remote: `, re-encoded with `+` or percent-encoded spaces, or containing non-UTF-8 bytes in either hex case (such as `%ff` for `%FF`).
+  - If the fallback lookup of a remote's address gets no answer, the error's details are withheld instead of risking a leak. Unrelated Git error lines stay visible when one line of a multiline password matches.
+- Failed prepare scripts (on this Mac and on SSH hosts) and archive scripts (on this Mac) now redact secrets printed outside URLs—such as `Authorization` and `Cookie` headers, `Bearer` tokens, secret environment variable assignments like `NPM_TOKEN=...`, well-known provider tokens, JWTs, and PEM private keys—before showing output or returning it to agents. Previously only credentials inside URLs were hidden.
+- Prepare-script warnings, host worktree relist and creation notices, and
+  rebuilt image prompts or warnings no longer keep or repeat your Linear or
+  ptrack key—or a worktree folder named after it—before saving to disk or
+  showing notices, even after rotating keys.
+- Tracker responses and saved issue links now redact case-normalized keys and
+  shorter self-hosted ptrack keys, and looking up a saved link through Linear's
+  Claude connector refuses non-identifier saved IDs without sending or echoing
+  them.
+- Automatic ticket pickup now gives up cleanly on waiting launches saved by an
+  older version of Tempest rather than starting an agent with `[REDACTED]` or
+  re-fetching their images, and no longer treats an 8+ character alphanumeric
+  prefix as a safe bare ticket ID in failure notices.
+- Pull request URLs containing embedded credentials or C1 control characters are now rejected before being included in auto-fix, check, or auto-merge messages to agents, and base branch names containing backticks are preserved verbatim.
+- **Hardened credentials, permissions, locking, and parsing for Change Review on a local oMLX server.**
+  - An API key left in `config.json` by an older version (`changeReviewLocalOmlx.apiKey`) is now kept across unrelated Settings saves until it has been moved to the Keychain, even when `changeReviewLocalOmlx.endpoint` is invalid. The move also happens when running `tempest review backend`, during paid Change Reviews, and when a Change Review is cancelled at entry, and a development build tries again on later launches if the Keychain was locked on the first.
+  - A Keychain unlock prompt during that move no longer blocks unrelated Settings or CLI saves.
+  - Saving `config.json` now preserves existing file permissions, and makes the file readable only by you (`0600`) while such a key remains in it.
+  - Credentials embedded in a rejected `changeReviewLocalOmlx.endpoint` are now redacted before saving `config.json` or its backups, including passwords containing `/`, `?`, or `#`, mistyped schemes, query and fragment values, and values that are not text. The endpoint is still refused as invalid.
+  - Reviews that reach the same local server through different loopback addresses (`127.0.0.0/8` or IPv6) now take turns, including with an older Tempest still running during an upgrade.
+  - Redacting the API key in review findings now catches JSON-escaped quotes, backslashes, and Unicode surrogate pairs, and leaves unrelated escape sequences in quoted code as they were.
+  - A reply from the local model that wraps its answer in a JSON array is now refused as malformed even when prose comes before it.
+
 ## [0.60.0] - 2026-12-29
 
 ### Added

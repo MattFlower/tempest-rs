@@ -568,10 +568,14 @@ fn without_these_with_raw(
     read_values.extend(trimmed_read);
     let trimmed_bytes: Vec<Vec<u8>> = decoded_values
         .iter()
-        .filter_map(|bytes| {
-            let trimmed = trim_unicode_whitespace_bytes(bytes);
-            (trimmed.len() != bytes.len() && String::from_utf8_lossy(trimmed).chars().count() >= 8)
-                .then(|| trimmed.to_vec())
+        .flat_map(|bytes| {
+            [bytes.trim_ascii(), trim_unicode_whitespace_bytes(bytes)]
+                .into_iter()
+                .filter(|trimmed| {
+                    trimmed.len() != bytes.len()
+                        && String::from_utf8_lossy(trimmed).chars().count() >= 8
+                })
+                .map(|trimmed| trimmed.to_vec())
         })
         .collect();
     decoded_values.extend(trimmed_bytes);
@@ -5909,12 +5913,28 @@ mod tests {
             ),
             "…\nfatal: 403"
         );
-        // Unicode whitespace trimmed from a password with a non-UTF-8 byte still matches case-insensitively.
+        // Unicode and ASCII whitespace trimmed from a password with a non-UTF-8 byte still match.
         assert_eq!(
             shown(
                 Some("https://me:swordfish%FF%C2%A0@forge.example/repo"),
                 Some(128),
                 "remote: rejected swordfish%ff\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            shown(
+                Some("https://me:orchid%FF%C2%A0%20@forge.example/repo"),
+                Some(128),
+                "remote: rejected orchid%ff%C2%A0\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            shown(
+                Some("https://me:%20orchard%C2%A0%20@forge.example/repo"),
+                Some(128),
+                "remote: rejected [orchard\u{00A0}]\nfatal: 403",
             ),
             "…\nfatal: 403"
         );

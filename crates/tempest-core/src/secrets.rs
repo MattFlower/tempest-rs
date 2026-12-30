@@ -123,6 +123,19 @@ pub fn migrate_legacy_omlx_api_key(
     Ok(true)
 }
 
+/// Roll back a freshly written `OMLX_API_KEY` after a compare-and-swap conflict
+/// on `config.json` (F3/F7), deleting the Keychain entry ONLY if it still
+/// holds `expected_key` so a concurrent writer's newer key is never deleted.
+pub fn rollback_legacy_omlx_api_key(store: &dyn SecretStore, expected_key: &str) {
+    let key = expected_key.trim();
+    if key.is_empty() || !store.is_persistent() {
+        return;
+    }
+    if store.get("OMLX_API_KEY").ok().flatten().as_deref() == Some(key) {
+        let _ = store.delete("OMLX_API_KEY");
+    }
+}
+
 /// The macOS login keychain, or on Linux the Secret Service. These calls
 /// run a subprocess, so keep them off the main thread.
 #[derive(Clone, Debug)]
@@ -405,6 +418,12 @@ mod tests {
             migrate_legacy_omlx_api_key(&NoOpStore, Some("legacy-key-3")),
             Err(SecretError::Unsupported)
         );
+
+        // F7: rollback deletes OMLX_API_KEY only when it still matches expected_key.
+        rollback_legacy_omlx_api_key(&store, "different-key");
+        assert_eq!(store.get("OMLX_API_KEY"), Ok(Some("legacy-key-1".to_owned())));
+        rollback_legacy_omlx_api_key(&store, "legacy-key-1");
+        assert_eq!(store.get("OMLX_API_KEY"), Ok(None));
     }
 
     /// Writes to the real login keychain, so it only runs when asked:

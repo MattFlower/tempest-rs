@@ -633,12 +633,12 @@ fn execute(
                 if let Err(err) = &update_res
                     && wrote_pre_key
                     && err.kind() == std::io::ErrorKind::AlreadyExists
+                    && let Some(stale_key) = pre_migrated_key.as_deref()
                     && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
                 {
-                    // Roll back our stale write when a concurrent replacement key
-                    // won disk so the next startup/CLI migrates the new key (F3).
-                    use tempest_core::secrets::SecretStore;
-                    let _ = keychain.delete("OMLX_API_KEY");
+                    // Roll back our stale write ONLY if Keychain still holds it
+                    // so a concurrent replacement key on disk can migrate cleanly (F3/F7).
+                    tempest_core::secrets::rollback_legacy_omlx_api_key(&keychain, stale_key);
                 }
                 update_res.map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?
             } else {
@@ -1789,9 +1789,9 @@ fn try_migrate_legacy_key_on_read<S: tempest_core::secrets::SecretStore>(
         Ok((updated, true)) => updated,
         Ok((fresh, false)) => {
             if wrote_new_entry && fresh.legacy_change_review_local_omlx_api_key.is_some() {
-                // Roll back our stale write so a subsequent read/startup migrates
-                // the replacement key on disk instead of erasing it (F3).
-                let _ = store.delete("OMLX_API_KEY");
+                // Roll back our stale write ONLY if Keychain still holds
+                // `candidate_key` so the replacement key on disk migrates cleanly (F3/F7).
+                tempest_core::secrets::rollback_legacy_omlx_api_key(&store, &candidate_key);
             }
             fresh
         }

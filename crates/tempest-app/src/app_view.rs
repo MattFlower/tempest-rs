@@ -366,6 +366,8 @@ pub(crate) struct Loaded {
 
 /// On first run of a development build, start from a copy of the installed
 /// Tempest's settings and repository list, never touching the originals.
+const PENDING_INSTALLED_OMLX_KEY_MARKER: &str = ".pending-installed-omlx-key-migration";
+
 fn seed_from_installed_tempest(paths: &Paths) {
     if tempest_core::config::is_release() {
         // The installed Tempest is this one: its files are used where
@@ -390,22 +392,103 @@ fn seed_from_installed_tempest(paths: &Paths) {
             // the installed profile into Keychain before copying the scrubbed
             // config into the development profile so the dev profile can
             // authenticate immediately without duplicating plaintext (F10/F15).
+            // If Keychain is locked on first launch, write a secret-free marker
+            // recording only the seeded endpoint so a later dev launch retries
+            // migration ONLY for this seeded profile & endpoint, never for
+            // independent dev profiles or after deliberate Keychain deletion (F6/F8).
             if src.is_file() {
                 let installed_cfg = tempest_core::config::AppConfig::load_from(&src);
                 if let Some(legacy_key) =
                     installed_cfg.legacy_change_review_local_omlx_api_key.as_deref()
-                    && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
                 {
-                    let _ = tempest_core::secrets::migrate_legacy_omlx_api_key(
-                        &keychain,
-                        Some(legacy_key),
-                    );
+                    let migrated = tempest_core::secrets::MacKeychain::from_env()
+                        .and_then(|keychain| {
+                            tempest_core::secrets::migrate_legacy_omlx_api_key(
+                                &keychain,
+                                Some(legacy_key),
+                            )
+                        })
+                        .is_ok();
+                    if !migrated && !installed_cfg.change_review_local_omlx_endpoint_invalid() {
+                        let marker = paths.root().join(PENDING_INSTALLED_OMLX_KEY_MARKER);
+                        let _ = tempest_core::config::write_atomic(
+                            &marker,
+                            installed_cfg.change_review_local_omlx_endpoint().as_bytes(),
+                        );
+                    }
                 }
             }
             let _ = tempest_core::config::copy_config_scrubbed(&src, &dst);
         } else {
             let _ = std::fs::copy(src, dst);
         }
+    }
+}
+
+/// Retry migrating a legacy plaintext `changeReviewLocalOmlx.apiKey` from the
+/// installed Tempest profile into Keychain ONLY when a first-launch dev seed
+/// wrote `marker_path` AND both the live dev config on disk and the installed
+/// config still point at the seeded endpoint.
+///
+/// Transient read/parse failures on the marker, dev config, or installed config
+/// leave the marker intact so a future launch can still complete migration
+/// instead of silently cancelling it after falling back to defaults.
+fn retry_pending_installed_omlx_key_migration(
+    dev_config_path: &std::path::Path,
+    marker_path: &std::path::Path,
+    installed_cfg_path: &std::path::Path,
+    store: &dyn tempest_core::secrets::SecretStore,
+) {
+    // Only open a genuine regular file so a FIFO, socket, or symlink at the
+    // marker path can never block development startup.
+    if !std::fs::symlink_metadata(marker_path).is_ok_and(|m| m.file_type().is_file()) {
+        return;
+    }
+    let seeded_endpoint = match std::fs::read_to_string(marker_path) {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                let _ = std::fs::remove_file(marker_path);
+                return;
+            }
+            trimmed
+        }
+        Err(_) => return,
+    };
+    let dev_cfg = match tempest_core::config::AppConfig::try_load_from(dev_config_path) {
+        Ok(cfg) => cfg,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(marker_path);
+            return;
+        }
+        Err(_) => return,
+    };
+    let dev_still_matches = !dev_cfg.change_review_local_omlx_endpoint_invalid()
+        && dev_cfg.change_review_local_omlx_endpoint() == seeded_endpoint;
+    if !dev_still_matches {
+        let _ = std::fs::remove_file(marker_path);
+        return;
+    }
+    let installed_cfg = match tempest_core::config::AppConfig::try_load_from(installed_cfg_path) {
+        Ok(cfg) => cfg,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(marker_path);
+            return;
+        }
+        Err(_) => return,
+    };
+    let installed_matches = !installed_cfg.change_review_local_omlx_endpoint_invalid()
+        && installed_cfg.change_review_local_omlx_endpoint() == seeded_endpoint;
+    if !installed_matches {
+        let _ = std::fs::remove_file(marker_path);
+        return;
+    }
+    if let Some(installed_key) = installed_cfg.legacy_change_review_local_omlx_api_key.as_deref() {
+        if tempest_core::secrets::migrate_legacy_omlx_api_key(store, Some(installed_key)).is_ok() {
+            let _ = std::fs::remove_file(marker_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(marker_path);
     }
 }
 
@@ -455,11 +538,13 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
                             if wrote_new_entry
                                 && fresh.legacy_change_review_local_omlx_api_key.is_some() =>
                         {
-                            // Roll back our stale write so a subsequent launch
-                            // migrates the replacement key on disk instead of
-                            // mistaking our stale write for a pre-existing key (F3).
-                            use tempest_core::secrets::SecretStore;
-                            let _ = keychain.delete("OMLX_API_KEY");
+                            // Roll back our stale write ONLY if Keychain still
+                            // holds `candidate_key` so a subsequent launch
+                            // migrates the replacement key on disk (F3/F7).
+                            tempest_core::secrets::rollback_legacy_omlx_api_key(
+                                &keychain,
+                                &candidate_key,
+                            );
                         }
                         _ => {}
                     }
@@ -468,26 +553,24 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
                 manager.clear_legacy_change_review_local_omlx_api_key();
             }
         }
-        // F9/F12: if a first-launch dev seed ran while Keychain was locked,
-        // retry migrating the installed profile's legacy `apiKey` into Keychain
-        // on subsequent dev launches without duplicating plaintext into the dev
-        // config or modifying the installed profile's file.
+        // F9/F12 & F6/F8: retry migrating the installed profile's legacy key
+        // ONLY when a first-launch dev seed actually failed to migrate (marker
+        // present) AND the dev profile still points at the seeded endpoint.
+        // Delete the marker once migration succeeds, the installed key is gone,
+        // or the dev endpoint changed so deliberate deletions and independent
+        // dev profiles are never affected.
+        let marker_path = load_paths.root().join(PENDING_INSTALLED_OMLX_KEY_MARKER);
         if !tempest_core::config::is_release()
             && std::env::var_os(tempest_core::config::CONFIG_DIR_ENV).is_none()
         {
             let installed_cfg_path =
                 tempest_core::config::home_dir().join(".config/tempest/config.json");
-            if installed_cfg_path.is_file() {
-                let installed_cfg = tempest_core::config::AppConfig::load_from(&installed_cfg_path);
-                if let Some(installed_key) =
-                    installed_cfg.legacy_change_review_local_omlx_api_key.as_deref()
-                {
-                    let _ = tempest_core::secrets::migrate_legacy_omlx_api_key(
-                        &keychain,
-                        Some(installed_key),
-                    );
-                }
-            }
+            retry_pending_installed_omlx_key_migration(
+                &load_paths.config_file(),
+                &marker_path,
+                &installed_cfg_path,
+                &keychain,
+            );
         }
     }
     // Saved contents for every terminal a saved tab refers to; files for
@@ -9690,5 +9773,113 @@ mod tests {
                 "navigating from another window dismisses the owning window's covering view"
             );
         });
+    }
+
+    #[test]
+    fn pending_installed_omlx_key_migration_checks_live_dev_config_and_survives_transient_read_errors()
+     {
+        struct MemStore(std::sync::Mutex<std::collections::HashMap<String, String>>);
+        impl tempest_core::secrets::SecretStore for MemStore {
+            fn get(
+                &self,
+                name: &str,
+            ) -> Result<Option<String>, tempest_core::secrets::SecretError> {
+                Ok(self.0.lock().unwrap().get(name).cloned())
+            }
+            fn set(
+                &self,
+                name: &str,
+                value: &str,
+            ) -> Result<(), tempest_core::secrets::SecretError> {
+                self.0.lock().unwrap().insert(name.to_owned(), value.to_owned());
+                Ok(())
+            }
+            fn delete(&self, name: &str) -> Result<(), tempest_core::secrets::SecretError> {
+                self.0.lock().unwrap().remove(name);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dev_cfg = dir.path().join("dev-config.json");
+        let marker = dir.path().join(super::PENDING_INSTALLED_OMLX_KEY_MARKER);
+        let installed_cfg = dir.path().join("installed-config.json");
+
+        // F1: if the dev config on disk moved to endpoint B before the retry runs,
+        // the marker must be cleared and endpoint A's installed key must NOT be imported.
+        std::fs::write(&marker, "http://127.0.0.1:9101").unwrap();
+        std::fs::write(
+            &dev_cfg,
+            r#"{"changeReviewLocalOmlx":{"endpoint":"http://127.0.0.1:9102"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &installed_cfg,
+            r#"{"changeReviewLocalOmlx":{"endpoint":"http://127.0.0.1:9101","apiKey":"key-a"}}"#,
+        )
+        .unwrap();
+        let store1 = MemStore(std::sync::Mutex::new(Default::default()));
+        super::retry_pending_installed_omlx_key_migration(
+            &dev_cfg,
+            &marker,
+            &installed_cfg,
+            &store1,
+        );
+        assert!(!marker.exists(), "marker must be cleared once dev endpoint diverges");
+        assert_eq!(
+            store1.0.lock().unwrap().get("OMLX_API_KEY"),
+            None,
+            "diverged dev config on disk must never import stale installed key"
+        );
+
+        // F2: if the installed config is transiently unreadable/malformed on one launch,
+        // the marker must NOT be deleted; once readable again, migration must succeed.
+        std::fs::write(&marker, "http://127.0.0.1:9101").unwrap();
+        std::fs::write(
+            &dev_cfg,
+            r#"{"changeReviewLocalOmlx":{"endpoint":"http://127.0.0.1:9101"}}"#,
+        )
+        .unwrap();
+        std::fs::write(&installed_cfg, "{truncated").unwrap();
+        let store2 = MemStore(std::sync::Mutex::new(Default::default()));
+        super::retry_pending_installed_omlx_key_migration(
+            &dev_cfg,
+            &marker,
+            &installed_cfg,
+            &store2,
+        );
+        assert!(
+            marker.exists(),
+            "transient installed-config parse/read error must keep marker for next launch"
+        );
+        assert_eq!(store2.0.lock().unwrap().get("OMLX_API_KEY"), None);
+
+        // Restore valid installed config -> retry migrates the key and clears the marker.
+        std::fs::write(
+            &installed_cfg,
+            r#"{"changeReviewLocalOmlx":{"endpoint":"http://127.0.0.1:9101","apiKey":"key-a"}}"#,
+        )
+        .unwrap();
+        super::retry_pending_installed_omlx_key_migration(
+            &dev_cfg,
+            &marker,
+            &installed_cfg,
+            &store2,
+        );
+        assert!(!marker.exists(), "marker must be removed after successful migration");
+        assert_eq!(store2.0.lock().unwrap().get("OMLX_API_KEY").map(String::as_str), Some("key-a"));
+
+        // Non-regular marker paths (e.g. a directory, FIFO, or symlink) must be
+        // skipped without opening them.
+        std::fs::create_dir(&marker).unwrap();
+        let store3 = MemStore(std::sync::Mutex::new(Default::default()));
+        super::retry_pending_installed_omlx_key_migration(
+            &dev_cfg,
+            &marker,
+            &installed_cfg,
+            &store3,
+        );
+        assert!(marker.is_dir(), "non-regular marker path must be left untouched");
+        assert_eq!(store3.0.lock().unwrap().get("OMLX_API_KEY"), None);
     }
 }

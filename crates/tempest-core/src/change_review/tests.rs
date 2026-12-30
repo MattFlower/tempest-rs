@@ -5389,7 +5389,7 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
         secrets: Some(&existing_store),
         runner: &agents,
     };
-    let _ = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
+    let _ = local_omlx_client_from_config(&ctx_existing, &paths, None).unwrap();
     assert_eq!(existing_store.stored().as_deref(), Some("existing-kc-key"));
     let scrubbed_again = std::fs::read_to_string(paths.config_file()).unwrap();
     assert!(!scrubbed_again.contains("stale-plaintext-key") && !scrubbed_again.contains("apiKey"));
@@ -5416,7 +5416,7 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
         secrets: Some(&noop_store),
         runner: &agents,
     };
-    let _ = local_omlx_client_from_config(&ctx_host, &paths).unwrap();
+    let _ = local_omlx_client_from_config(&ctx_host, &paths, None).unwrap();
     assert_eq!(noop_store.stored(), None);
     let preserved_host = std::fs::read_to_string(paths.config_file()).unwrap();
     assert!(preserved_host.contains("host-only-legacy-key"));
@@ -5430,7 +5430,7 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
         secrets: Some(&failing_store),
         runner: &agents,
     };
-    let _ = local_omlx_client_from_config(&ctx_fail, &paths).unwrap();
+    let _ = local_omlx_client_from_config(&ctx_fail, &paths, None).unwrap();
     assert_eq!(failing_store.stored().as_deref(), Some("current-kc-key"));
     let preserved_fail = std::fs::read_to_string(paths.config_file()).unwrap();
     assert!(preserved_fail.contains("host-only-legacy-key"));
@@ -5440,7 +5440,7 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
     // authenticated client to default port 8989.
     let damaged = r#"{"theme":"custom","worktreeRoot":"/work","#;
     std::fs::write(paths.config_file(), damaged).unwrap();
-    let damaged_client = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
+    let damaged_client = local_omlx_client_from_config(&ctx_existing, &paths, None).unwrap();
     assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), damaged);
     assert_eq!(damaged_client.endpoint(), format!("http://{addr}"));
 
@@ -5569,7 +5569,7 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
         secrets: Some(&ep_race_store),
         runner: &agents,
     };
-    let client_b = local_omlx_client_from_config(&ctx_ep_race, &ep_race_paths).unwrap();
+    let client_b = local_omlx_client_from_config(&ctx_ep_race, &ep_race_paths, None).unwrap();
     assert_eq!(client_b.endpoint(), "http://127.0.0.1:18222");
     assert_eq!(ep_race_store.stored().as_deref(), Some("key-for-b"));
 
@@ -5611,5 +5611,266 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
     assert!(
         !cancel_on_disk.contains("cancelled-review-migrates-me")
             && !cancel_on_disk.contains("apiKey")
+    );
+
+    // F10/F12: full `run_review` sequence where in-memory context holds
+    // (endpoint A, key A) and disk changes to (endpoint B, key B) BEFORE entry
+    // migration runs: entry migration stores key B + scrubs disk, and later
+    // local preflight must contact endpoint B (never sending key B to A).
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    listener_a.set_nonblocking(true).unwrap();
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let stop_ab = Arc::new(AtomicBool::new(false));
+    let a_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let b_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let stop_a = stop_ab.clone();
+    let a_hits_bg = a_hits.clone();
+    let handle_a = std::thread::spawn(move || {
+        while !stop_a.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut s, _)) = listener_a.accept() {
+                a_hits_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let stop_b = stop_ab.clone();
+    let b_auths_bg = b_auths.clone();
+    let handle_b = std::thread::spawn(move || {
+        while !stop_b.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener_b.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                b_auths_bg.lock().unwrap().push(v.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let req_body: Value = header_end
+                .and_then(|end| serde_json::from_slice(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({ "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }] })
+                    .to_string()
+            } else if req_body.get("tools").is_some() {
+                json!({ "choices": [{ "message": { "role": "assistant", "content": "Ready." } }] })
+                    .to_string()
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "holds": "yes", "cause": "new_path",
+                                    "intent": "none", "quote": "", "source": "",
+                                    "hand_off": "ask", "why": "Checked on endpoint B."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "harm": "limited", "reach": "ordinary",
+                                    "because": "Harm checked on endpoint B."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let ab_paths = Paths::new(agents.dir.path().join("data-ab-full-review"));
+    std::fs::create_dir_all(ab_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        ab_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_a}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-for-endpoint-a"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_mem_a = AppConfig::load(&ab_paths);
+    // Before `run_review` starts, disk switches to endpoint B + key B.
+    std::fs::write(
+        ab_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_b}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-for-endpoint-b"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ab_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_ab = AgentContext {
+        config: &cfg_mem_a,
+        resolver: &agents.resolver,
+        secrets: Some(&ab_store),
+        runner: &agents,
+    };
+    let report_ab = run_review(
+        &ctx_ab,
+        &ab_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_ab.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_a.join();
+    let _ = handle_b.join();
+
+    assert_eq!(a_hits.load(AtomicOrdering::SeqCst), 0, "endpoint A must never receive key B");
+    let b_seen = b_auths.lock().unwrap();
+    assert!(
+        b_seen.len() >= 3 && b_seen.iter().all(|h| h == "Bearer key-for-endpoint-b"),
+        "expected endpoint B to receive key B: {:?}",
+        *b_seen
+    );
+    assert_eq!(ab_store.stored().as_deref(), Some("key-for-endpoint-b"));
+    assert_eq!(report_ab.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+
+    // F3: when preflight fails with a model ID that embeds the bearer key,
+    // the fallback note must redact the key from both the model ID and reason.
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_c = listener_c.local_addr().unwrap();
+    listener_c.set_nonblocking(true).unwrap();
+    let stop_c = Arc::new(AtomicBool::new(false));
+    let stop_c_bg = stop_c.clone();
+    let handle_c = std::thread::spawn(move || {
+        while !stop_c_bg.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut stream, _)) = listener_c.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"models":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let c_paths = Paths::new(agents.dir.path().join("data-c-redacted-note"));
+    std::fs::create_dir_all(c_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        c_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_c}"),
+                "model": "Qwen4",
+                "apiKey": "demo-token"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_mem_c = AppConfig::load(&c_paths);
+    // Disk updates model to embed the synthetic key before review entry migration.
+    std::fs::write(
+        c_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_c}"),
+                "model": "Qwen4-demo-token",
+                "apiKey": "demo-token"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let c_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_c = AgentContext {
+        config: &cfg_mem_c,
+        resolver: &agents.resolver,
+        secrets: Some(&c_store),
+        runner: &agents,
+    };
+    let report_c = run_review(
+        &ctx_c,
+        &c_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_c.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_c.join();
+    assert!(
+        report_c.notes.iter().any(|n| n.contains("Local oMLX (") && n.contains("fell back")),
+        "expected fallback note in {:?}",
+        report_c.notes
+    );
+    assert!(
+        report_c.notes.iter().all(|n| !n.contains("demo-token")),
+        "fallback note must redact bearer key from model ID and reason: {:?}",
+        report_c.notes
     );
 }

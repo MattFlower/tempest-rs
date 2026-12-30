@@ -1400,38 +1400,105 @@ fn normalize_omlx(raw: &Map<String, Value>) -> Option<OmlxConfig> {
     OmlxConfig { host: string(raw, "host"), port, model: string(raw, "model") }.normalized()
 }
 
-/// Redact URL userinfo (`user:pass@`, including scheme-relative `//user:pass@`)
-/// and query/fragment payloads (`?...`, `#...`) embedded in a rejected endpoint
-/// value while preserving the invalid-endpoint rejection markers (F9/F2).
-fn redact_invalid_endpoint_userinfo(val: &Value) -> Value {
-    let Some(s) = val.as_str() else {
-        return val.clone();
-    };
-    let trimmed_start = s.len() - s.trim_start().len();
-    let scheme_end = if let Some(idx) = s[trimmed_start..].find("://") {
-        trimmed_start + idx + 3
-    } else if s[trimmed_start..].starts_with("//") {
-        trimmed_start + 2
-    } else {
-        trimmed_start
-    };
-    let authority_end =
-        s[scheme_end..].find(['/', '?', '#']).map(|i| scheme_end + i).unwrap_or(s.len());
-    let mut redacted = if let Some(at_rel) = s[scheme_end..authority_end].rfind('@') {
-        format!("{}[REDACTED]{}", &s[..scheme_end], &s[scheme_end + at_rel..])
-    } else {
-        s.to_owned()
-    };
-    // Strip query string / fragment values from rejected endpoints so tokens
-    // such as `?api_key=...` are never persisted or copied (F2), while keeping
-    // `?` / `#` so loopback validation continues to reject the endpoint.
-    if let Some(qf_idx) = redacted.find(['?', '#']) {
-        let delim = redacted.as_bytes()[qf_idx] as char;
-        redacted.truncate(qf_idx);
-        redacted.push(delim);
-        redacted.push_str("[REDACTED]");
+/// Length of an RFC 3986 scheme prefix anchored strictly at the start of `rest`
+/// (`<scheme>://`, mistyped `<scheme>:/`, or scheme-relative `//`), so `://`
+/// or `:/` substrings inside a password can never be mistaken for a scheme (F2/F6).
+fn anchored_scheme_prefix_len(rest: &str) -> usize {
+    if rest.starts_with("//") {
+        return 2;
     }
-    Value::String(redacted)
+    let bytes = rest.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        let mut i = 1;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.'))
+        {
+            i += 1;
+        }
+        if rest[i..].starts_with("://") {
+            return i + 3;
+        }
+        if rest[i..].starts_with(":/") {
+            return i + 2;
+        }
+    }
+    0
+}
+
+/// Sanitize a rejected invalid `changeReviewLocalOmlx.endpoint` JSON value so
+/// no credentials embedded in URL userinfo (`user:pass@`, including passwords
+/// containing `/`, `?`, `#`, `:/`, `://`, scheme-relative `//`, or mistyped
+/// `http:/`), query/fragment tails (`?...`, `#...`, even when the query itself
+/// contains `@`), or non-string containers (arrays or objects holding nested
+/// URLs/keys) are ever persisted or copied, while preserving invalid-endpoint
+/// rejection on reload (F9/F2/F3/F5/F6/F1/F8).
+fn redact_invalid_endpoint_userinfo(val: &Value) -> Value {
+    match val {
+        Value::String(s) => {
+            let trimmed_start = s.len() - s.trim_start().len();
+            let rest = &s[trimmed_start..];
+            let prefix_len = anchored_scheme_prefix_len(rest);
+            let prefix = &s[..trimmed_start + prefix_len];
+            let after_prefix = &rest[prefix_len..];
+
+            let first_qf = after_prefix.find(['?', '#']);
+            let last_at = after_prefix.rfind('@');
+
+            let redacted = match (first_qf, last_at) {
+                // Case 1: `@` appears AFTER `?` or `#` (either an `@` inside a
+                // query string like `localhost:8989/v1?user=me@ex&api_key=SECRET`,
+                // or a password containing `?`/`#` like `alice:p?w@localhost:8989`).
+                (Some(qf_rel), Some(at_rel)) if at_rel > qf_rel => {
+                    let before_qf = &after_prefix[..qf_rel];
+                    let after_at = &after_prefix[at_rel + 1..];
+                    let tail_is_bare_host_port = !after_at.is_empty()
+                        && after_at.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                        });
+                    if !before_qf.contains('/') && tail_is_bare_host_port {
+                        // Password contained `?` or `#` before `@host[:port]`.
+                        format!("{prefix}[REDACTED]@{after_at}")
+                    } else {
+                        // Ambiguous combination of `/` + `?`/`#` + `@` (such as
+                        // `@` inside a query string OR a password containing
+                        // both `/` and `?`/`#`): redact both sides while
+                        // keeping the `?`/`#` rejection marker (F1/F2/F5/F8).
+                        let delim = after_prefix.as_bytes()[qf_rel] as char;
+                        format!("{prefix}[REDACTED]{delim}[REDACTED]")
+                    }
+                }
+                // Case 2: `@` appears with no `?`/`#` before it (normal userinfo,
+                // or password containing `/`, `:/`, `://`, optionally followed by
+                // a query/fragment after `@`).
+                (_, Some(at_rel)) => {
+                    let mut out = format!("{prefix}[REDACTED]{}", &after_prefix[at_rel..]);
+                    if let Some(qf_idx) = out.find(['?', '#']) {
+                        let delim = out.as_bytes()[qf_idx] as char;
+                        out.truncate(qf_idx);
+                        out.push(delim);
+                        out.push_str("[REDACTED]");
+                    }
+                    out
+                }
+                // Case 3: no `@`, only query/fragment (`http://localhost:8989/?api_key=...`).
+                (Some(qf_rel), None) => {
+                    let delim = after_prefix.as_bytes()[qf_rel] as char;
+                    format!("{prefix}{}{delim}[REDACTED]", &after_prefix[..qf_rel])
+                }
+                // Case 4: no `@`, no `?`, no `#`.
+                (None, None) => s.clone(),
+            };
+            Value::String(redacted)
+        }
+        // Non-string containers (arrays or objects) could hold nested URLs or
+        // `apiKey` fields (F5/F6); replace them with an invalid-endpoint
+        // sentinel string that carries no secrets and still fails validation.
+        Value::Array(_) | Value::Object(_) => {
+            Value::String("[REDACTED-INVALID-ENDPOINT]".to_owned())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+    }
 }
 
 fn normalize_change_review_local_omlx(
@@ -1779,7 +1846,15 @@ impl AppConfig {
     }
 
     fn save_unlocked(&self, paths: &Paths) -> std::io::Result<()> {
-        write_atomic(&paths.config_file(), &to_pretty_json(&self.on_disk()))
+        // Force mode 0600 on Unix whenever an unmigrated legacy plaintext key
+        // is being written back, and otherwise preserve any existing restricted
+        // file permissions on `config.json` (F4/F7).
+        let force_mode = self.legacy_change_review_local_omlx_api_key.as_ref().map(|_| 0o600);
+        super::write_atomic_with_mode(
+            &paths.config_file(),
+            &to_pretty_json(&self.on_disk()),
+            force_mode,
+        )
     }
 
     /// Atomically load `config.json`, apply `mutator`, and write it back under
@@ -2494,6 +2569,142 @@ mod tests {
         assert!(!saved_q_str.contains("demo-private-key") && !saved_q_str.contains("api_key"));
         assert_eq!(saved_q_str, "http://localhost:8989/?[REDACTED]");
         assert!(normalize_config(&saved_query).change_review_local_omlx_endpoint_invalid());
+
+        // F3/F2/F6: passwords containing unencoded `/`, `?`, `#`, `:/`, `://`
+        // and mistyped schemes (`http:/alice:pw@localhost`) are also redacted while staying invalid.
+        for bad_cred in [
+            "http://alice:pa/ss@localhost:8989",
+            "http://alice:p?w@localhost:8989",
+            "http://alice:p#w@localhost:8989",
+            "http:/alice:pw@localhost:8989",
+            "//alice:p:/w@localhost:8989",
+            "alice:pa:/ss@localhost:8989",
+            "http:/alice:secret://suffix@localhost:8989",
+        ] {
+            let cfg = normalize_config(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": { "endpoint": bad_cred }
+            }));
+            assert!(cfg.change_review_local_omlx_endpoint_invalid(), "{bad_cred}");
+            let saved = cfg.on_disk();
+            let ep = saved["changeReviewLocalOmlx"]["endpoint"].as_str().unwrap();
+            assert!(
+                !ep.contains("alice")
+                    && !ep.contains("pa/ss")
+                    && !ep.contains("pw")
+                    && !ep.contains("secret")
+                    && !ep.contains("suffix"),
+                "{bad_cred} -> {ep}"
+            );
+            assert!(ep.contains("[REDACTED]@localhost:8989"), "{bad_cred} -> {ep}");
+            assert!(normalize_config(&saved).change_review_local_omlx_endpoint_invalid());
+        }
+
+        // F1/F8: `@` inside a query string must NOT swallow `?` and leave trailing tokens unredacted.
+        for query_with_at in [
+            "http://localhost:8989/v1?user=me@example.com&api_key=SECRET",
+            "http://localhost:8989/?email=a@example.test&token=demo-secret",
+            "http://localhost:8989?email=a@example.test&token=demo-secret",
+        ] {
+            let cfg = normalize_config(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": { "endpoint": query_with_at }
+            }));
+            assert!(cfg.change_review_local_omlx_endpoint_invalid(), "{query_with_at}");
+            let saved = cfg.on_disk();
+            let ep = saved["changeReviewLocalOmlx"]["endpoint"].as_str().unwrap();
+            assert!(
+                !ep.contains("SECRET")
+                    && !ep.contains("demo-secret")
+                    && !ep.contains("api_key")
+                    && !ep.contains("example.com")
+                    && !ep.contains("example.test"),
+                "{query_with_at} -> {ep}"
+            );
+            assert!(ep.ends_with("?[REDACTED]"), "{query_with_at} -> {ep}");
+            assert!(normalize_config(&saved).change_review_local_omlx_endpoint_invalid());
+        }
+
+        // F2/F5: passwords containing BOTH `/` and `?` or `#` must not leak the
+        // username or password prefix before `?`/`#`.
+        for slash_and_qf in [
+            "http://alice:p/ss?word@localhost:8989",
+            "http://alice:secret/part?rest@localhost:8989",
+            "http://alice:se/cret#x@localhost:8989",
+            "alice:p/w?x@localhost:8989",
+        ] {
+            let cfg = normalize_config(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": { "endpoint": slash_and_qf }
+            }));
+            assert!(cfg.change_review_local_omlx_endpoint_invalid(), "{slash_and_qf}");
+            let saved = cfg.on_disk();
+            let ep = saved["changeReviewLocalOmlx"]["endpoint"].as_str().unwrap();
+            assert!(
+                !ep.contains("alice")
+                    && !ep.contains("p/ss")
+                    && !ep.contains("secret")
+                    && !ep.contains("se/cret")
+                    && !ep.contains("p/w"),
+                "{slash_and_qf} -> {ep}"
+            );
+            assert!(normalize_config(&saved).change_review_local_omlx_endpoint_invalid());
+        }
+
+        // F5/F6: non-string rejected endpoints (arrays or objects containing
+        // nested URLs or apiKeys) are replaced with a secret-free invalid sentinel.
+        for non_string in [
+            json!(["http://alice:password@localhost:8989"]),
+            json!({"url": "http://alice:demo-password@localhost:8989", "apiKey": "demo-private-key"}),
+        ] {
+            let cfg = normalize_config(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": { "endpoint": non_string }
+            }));
+            assert!(cfg.change_review_local_omlx_endpoint_invalid());
+            let saved = cfg.on_disk();
+            let serialized = saved.to_string();
+            assert!(
+                !serialized.contains("alice")
+                    && !serialized.contains("password")
+                    && !serialized.contains("demo-private-key"),
+                "{serialized}"
+            );
+            assert_eq!(
+                saved["changeReviewLocalOmlx"]["endpoint"],
+                json!("[REDACTED-INVALID-ENDPOINT]")
+            );
+            assert!(normalize_config(&saved).change_review_local_omlx_endpoint_invalid());
+        }
+
+        // F4/F7: saving a config preserves 0600 mode and forces 0600 whenever
+        // an unmigrated legacy apiKey is present on disk.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_dir = tempfile::tempdir().unwrap();
+            let perm_paths = Paths::new(perm_dir.path());
+            let cfg_with_key = normalize_config(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": {
+                    "endpoint": "http://127.0.0.1:8989",
+                    "apiKey": "must-stay-private"
+                }
+            }));
+            cfg_with_key.save(&perm_paths).unwrap();
+            assert_eq!(
+                std::fs::metadata(perm_paths.config_file()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            // Subsequent save without legacy key still preserves existing 0600 mode.
+            let mut plain = AppConfig::load(&perm_paths);
+            plain.clear_legacy_change_review_local_omlx_api_key();
+            plain.save(&perm_paths).unwrap();
+            assert_eq!(
+                std::fs::metadata(perm_paths.config_file()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         rejected.change_review_local_omlx =
             ChangeReviewLocalOmlxConfig { endpoint: None, model: Some("Q2".into()) }.normalized();
         let saved_still_invalid = rejected.on_disk();

@@ -219,7 +219,11 @@ pub(super) fn base_tree(root: &Path, rev: &str) -> Result<tempfile::TempDir, Str
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().into());
+            return Err(crate::redact::without_secrets_in_output(&String::from_utf8_lossy(
+                &out.stderr,
+            ))
+            .trim()
+            .to_owned());
         }
         Ok(out.stdout)
     };
@@ -317,7 +321,9 @@ pub(crate) fn review_diff(
             .output()
             .map_err(|e| e.to_string())?;
         if !listed.status.success() {
-            return Err(String::from_utf8_lossy(&listed.stderr).into());
+            return Err(crate::redact::without_secrets_in_output(&String::from_utf8_lossy(
+                &listed.stderr,
+            )));
         }
         if listed.stdout.is_empty() {
             return Ok(vec![]);

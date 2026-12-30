@@ -15,11 +15,13 @@ use gpui_kit::{Anchor, AnyElement, App, Context, MouseButton, SharedString, Weak
 use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{
-    AppConfig, AutoReviewRepoPolicy, ChangeReviewMode, DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES,
-    DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_MAX_AUTO_REVIEWS,
-    DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS, IssueTracker,
-    MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig, PerformanceLoggingConfig,
-    PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
+    AppConfig, AutoReviewRepoPolicy, ChangeReviewBackend, ChangeReviewMode,
+    DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES, DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT,
+    DEFAULT_CHANGE_REVIEW_OMLX_MODEL, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS,
+    DEFAULT_MAX_AUTO_REVIEWS, DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS,
+    IssueTracker, MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig,
+    PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
+    normalize_loopback_http_endpoint,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -181,20 +183,116 @@ impl AppCore {
         let (Some(manager), config) = (self.manager.clone(), self.config.clone()) else {
             return;
         };
+        let baseline = self.synced_change_review_backend.clone();
+        let sent_backend = config.change_review_backend;
+        let sent_local_omlx = config.change_review_local_omlx.clone();
+        let sent_endpoint_invalid = config.change_review_local_omlx_endpoint_invalid;
+        let sent_raw_invalid_endpoint =
+            config.change_review_local_omlx_raw_invalid_endpoint.clone();
         let trace = self.perf_trace.clone();
         self.saving_config = true;
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    trace.measure_result("config.save", None, || manager.lock().save_config(config))
+                    trace.measure_result("config.save", None, || {
+                        let mut guard = manager.lock();
+                        guard.save_config_with_baseline(config, &baseline)?;
+                        Ok::<AppConfig, std::io::Error>(guard.config().clone())
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving_config = false;
-                if let Err(error) = saved {
-                    this.notice.set(format!("Could not save the settings: {error}"));
-                    cx.notify();
+                match saved {
+                    Ok(merged) => {
+                        this.synced_change_review_backend =
+                            tempest_core::config::ChangeReviewBackendBaseline::from_config(&merged);
+                        let sent_ep = sent_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                        let sent_model = sent_local_omlx.as_ref().and_then(|c| c.model.clone());
+                        let merged_ep = merged
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.endpoint.clone());
+                        let merged_model =
+                            merged.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+                        let prev_ep = sent_ep.clone().unwrap_or_default();
+                        let next_ep = merged_ep.clone().unwrap_or_default();
+                        let mut synced = false;
+                        let mut ep_synced = false;
+                        if this.config.change_review_backend == sent_backend
+                            && this.config.change_review_backend != merged.change_review_backend
+                        {
+                            this.config.change_review_backend = merged.change_review_backend;
+                            synced = true;
+                        }
+                        let cur_ep = this
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.endpoint.clone());
+                        let cur_model = this
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.model.clone());
+                        let mut updated_local =
+                            this.config.change_review_local_omlx.clone().unwrap_or_default();
+                        if cur_ep == sent_ep
+                            && this.config.change_review_local_omlx_endpoint_invalid
+                                == sent_endpoint_invalid
+                            && this.config.change_review_local_omlx_raw_invalid_endpoint
+                                == sent_raw_invalid_endpoint
+                            && (cur_ep != merged_ep
+                                || this.config.change_review_local_omlx_endpoint_invalid
+                                    != merged.change_review_local_omlx_endpoint_invalid
+                                || this.config.change_review_local_omlx_raw_invalid_endpoint
+                                    != merged.change_review_local_omlx_raw_invalid_endpoint)
+                        {
+                            updated_local.endpoint = merged_ep;
+                            this.config.change_review_local_omlx_endpoint_invalid =
+                                merged.change_review_local_omlx_endpoint_invalid;
+                            this.config.change_review_local_omlx_raw_invalid_endpoint =
+                                merged.change_review_local_omlx_raw_invalid_endpoint;
+                            synced = true;
+                            ep_synced = true;
+                        }
+                        if cur_model == sent_model && cur_model != merged_model {
+                            updated_local.model = merged_model;
+                            synced = true;
+                        }
+                        if synced {
+                            this.config.change_review_local_omlx = updated_local.normalized();
+                            if ep_synced && prev_ep != next_ep {
+                                let windows: Vec<_> = this
+                                    .windows
+                                    .iter()
+                                    .map(|w| (w.handle, w.view.clone()))
+                                    .collect();
+                                cx.defer(move |cx| {
+                                    for (handle, view) in windows {
+                                        let _ = handle.update(cx, |_, window, cx| {
+                                            if let Some(view) = view.upgrade() {
+                                                view.update(cx, |app, cx| {
+                                                    app.refresh_local_omlx_endpoint_input(
+                                                        Some(&prev_ep),
+                                                        &next_ep,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        this.notice.set(format!("Could not save the settings: {error}"));
+                        cx.notify();
+                    }
                 }
                 if std::mem::take(&mut this.config_changed_while_saving) {
                     this.save_config(cx);
@@ -244,6 +342,121 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.core.update(cx, |core, cx| core.change_config(change, cx));
+    }
+
+    /// Update the Settings local oMLX endpoint input when it has not diverged
+    /// from `expected_prev` (or unconditionally when `expected_prev` is `None`,
+    /// e.g. on reopening Settings).
+    pub(super) fn refresh_local_omlx_endpoint_input(
+        &mut self,
+        expected_prev: Option<&str>,
+        next_ep: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = self.argument_inputs.as_ref() else {
+            return;
+        };
+        let ep_input = inputs.local_omlx_endpoint();
+        let current = ep_input.read(cx).value().to_string();
+        if current.trim() == next_ep.trim() {
+            return;
+        }
+        if expected_prev.is_none_or(|prev| current.trim() == prev.trim()) {
+            let next = next_ep.to_owned();
+            ep_input.update(cx, |input, cx| {
+                input.set_value(next, window, cx);
+            });
+        }
+    }
+
+    /// Refresh Change Review backend settings from `config.json` off the main
+    /// thread so changes made via `tempest review backend` show up when
+    /// Settings opens (and subsequent saves preserve them).
+    pub(super) fn sync_change_review_backend_from_disk(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = self.core.read(cx).manager.clone() else {
+            return;
+        };
+        let before = tempest_core::config::ChangeReviewBackendBaseline::from_config(
+            &self.core.read(cx).config,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let disk = cx
+                .background_executor()
+                .spawn(async move { manager.lock().read_change_review_backend_from_disk() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let prev_ep =
+                    before.local_omlx.as_ref().and_then(|c| c.endpoint.clone()).unwrap_or_default();
+                let next_ep =
+                    disk.local_omlx.as_ref().and_then(|c| c.endpoint.clone()).unwrap_or_default();
+                let mut updated = false;
+                this.core.update(cx, |core, cx| {
+                    if core.config.change_review_backend == before.backend
+                        && core.config.change_review_backend != disk.backend
+                    {
+                        core.config.change_review_backend = disk.backend;
+                        core.synced_change_review_backend.backend = disk.backend;
+                        updated = true;
+                    }
+                    let before_ep = before.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                    let before_model = before.local_omlx.as_ref().and_then(|c| c.model.clone());
+                    let disk_ep = disk.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                    let disk_model = disk.local_omlx.as_ref().and_then(|c| c.model.clone());
+                    let cur_ep = core
+                        .config
+                        .change_review_local_omlx
+                        .as_ref()
+                        .and_then(|c| c.endpoint.clone());
+                    let cur_model =
+                        core.config.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+                    let mut next_local =
+                        core.config.change_review_local_omlx.clone().unwrap_or_default();
+                    let mut synced_local =
+                        core.synced_change_review_backend.local_omlx.clone().unwrap_or_default();
+                    if cur_ep == before_ep
+                        && core.config.change_review_local_omlx_endpoint_invalid
+                            == before.endpoint_invalid
+                        && core.config.change_review_local_omlx_raw_invalid_endpoint
+                            == before.raw_invalid_endpoint
+                        && (cur_ep != disk_ep
+                            || core.config.change_review_local_omlx_endpoint_invalid
+                                != disk.endpoint_invalid
+                            || core.config.change_review_local_omlx_raw_invalid_endpoint
+                                != disk.raw_invalid_endpoint)
+                    {
+                        next_local.endpoint = disk_ep.clone();
+                        synced_local.endpoint = disk_ep;
+                        core.config.change_review_local_omlx_endpoint_invalid =
+                            disk.endpoint_invalid;
+                        core.config.change_review_local_omlx_raw_invalid_endpoint =
+                            disk.raw_invalid_endpoint.clone();
+                        core.synced_change_review_backend.endpoint_invalid = disk.endpoint_invalid;
+                        core.synced_change_review_backend.raw_invalid_endpoint =
+                            disk.raw_invalid_endpoint;
+                        updated = true;
+                    }
+                    if cur_model == before_model && cur_model != disk_model {
+                        next_local.model = disk_model.clone();
+                        synced_local.model = disk_model;
+                        updated = true;
+                    }
+                    if updated {
+                        core.config.change_review_local_omlx = next_local.normalized();
+                        core.synced_change_review_backend.local_omlx = synced_local.normalized();
+                        cx.notify();
+                    }
+                });
+                if !disk.endpoint_invalid {
+                    this.refresh_local_omlx_endpoint_input(Some(&prev_ep), &next_ep, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Give a command a shortcut (`Some(Some(keys))`), take its shortcut
@@ -634,42 +847,149 @@ fn set_arguments(config: &mut AppConfig, program: &str, arguments: Vec<String>) 
     }
 }
 
-/// Where each agent's extra arguments are typed.
-pub(super) struct ArgumentInputs(Vec<(&'static str, Entity<InputState>)>);
+/// Notice prefix used when rejecting an invalid Local oMLX endpoint in Settings.
+const LOCAL_OMLX_ENDPOINT_NOTICE_PREFIX: &str = "Local oMLX endpoint not saved:";
+
+/// Where each agent's extra arguments (and validated text settings that must
+/// not snap back mid-typing) are typed.
+pub(super) struct ArgumentInputs {
+    programs: Vec<(&'static str, Entity<InputState>)>,
+    local_omlx_endpoint: Entity<InputState>,
+}
 
 impl ArgumentInputs {
     pub(super) fn new(config: &AppConfig, window: &mut Window, cx: &mut Context<AppView>) -> Self {
-        Self(
-            ARGUMENT_PROGRAMS
-                .into_iter()
-                .map(|program| {
-                    let shown = joined_arguments(&arguments_of(config, program));
-                    let input = cx.new(|cx| {
-                        let mut input = InputState::new(window, cx).placeholder("none");
-                        input.set_value(shown, window, cx);
-                        input
-                    });
-                    // Kept as they are typed.
-                    cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            let arguments = split_arguments(&input.read(cx).value());
-                            if arguments != arguments_of(&this.core.read(cx).config, program) {
-                                this.change_config(
-                                    |config| set_arguments(config, program, arguments),
-                                    cx,
-                                );
-                            }
+        let programs = ARGUMENT_PROGRAMS
+            .into_iter()
+            .map(|program| {
+                let shown = joined_arguments(&arguments_of(config, program));
+                let input = cx.new(|cx| {
+                    let mut input = InputState::new(window, cx).placeholder("none");
+                    input.set_value(shown, window, cx);
+                    input
+                });
+                // Kept as they are typed.
+                cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let arguments = split_arguments(&input.read(cx).value());
+                        if arguments != arguments_of(&this.core.read(cx).config, program) {
+                            this.change_config(
+                                |config| set_arguments(config, program, arguments),
+                                cx,
+                            );
                         }
-                    })
-                    .detach();
-                    (program, input)
+                    }
                 })
-                .collect(),
-        )
+                .detach();
+                (program, input)
+            })
+            .collect();
+
+        let shown_endpoint = config
+            .change_review_local_omlx
+            .as_ref()
+            .and_then(|c| c.endpoint.clone())
+            .unwrap_or_default();
+        let local_omlx_endpoint = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT);
+            input.set_value(shown_endpoint, window, cx);
+            input
+        });
+        cx.subscribe(&local_omlx_endpoint, move |this, input, event: &InputEvent, cx| {
+            let raw = input.read(cx).value();
+            let trimmed = raw.trim();
+            let clear_endpoint_notice = |this: &mut AppView| {
+                if this
+                    .notice
+                    .current()
+                    .is_some_and(|(msg, _)| msg.starts_with(LOCAL_OMLX_ENDPOINT_NOTICE_PREFIX))
+                {
+                    this.notice.clear();
+                }
+            };
+            match event {
+                InputEvent::Change => {
+                    if trimmed.is_empty() {
+                        clear_endpoint_notice(this);
+                        let has_endpoint = this
+                            .core
+                            .read(cx)
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .is_some_and(|c| c.endpoint.is_some())
+                            || this.core.read(cx).config.change_review_local_omlx_endpoint_invalid;
+                        if has_endpoint {
+                            this.change_config(
+                                |config| {
+                                    let mut local = config
+                                        .change_review_local_omlx
+                                        .clone()
+                                        .unwrap_or_default();
+                                    local.endpoint = None;
+                                    config.clear_invalid_change_review_local_omlx_endpoint();
+                                    config.change_review_local_omlx = local.normalized();
+                                },
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    } else if let Some(normalized) = normalize_loopback_http_endpoint(trimmed) {
+                        clear_endpoint_notice(this);
+                        let current = this
+                            .core
+                            .read(cx)
+                            .config
+                            .change_review_local_omlx
+                            .as_ref()
+                            .and_then(|c| c.endpoint.as_deref());
+                        if current != Some(normalized.as_str())
+                            || this.core.read(cx).config.change_review_local_omlx_endpoint_invalid
+                        {
+                            this.change_config(
+                                |config| {
+                                    let mut local = config
+                                        .change_review_local_omlx
+                                        .clone()
+                                        .unwrap_or_default();
+                                    local.endpoint = Some(normalized);
+                                    config.clear_invalid_change_review_local_omlx_endpoint();
+                                    config.change_review_local_omlx = local.normalized();
+                                },
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    if !trimmed.is_empty() && normalize_loopback_http_endpoint(trimmed).is_none() {
+                        this.notice.set(format!(
+                            "{LOCAL_OMLX_ENDPOINT_NOTICE_PREFIX} enter a loopback http:// URL with no path or credentials (for example {DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT})."
+                        ));
+                        cx.notify();
+                    } else {
+                        clear_endpoint_notice(this);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+        })
+        .detach();
+
+        Self { programs, local_omlx_endpoint }
     }
 
     pub(super) fn of(&self, program: &str) -> Option<Entity<InputState>> {
-        self.0.iter().find(|(name, _)| *name == program).map(|(_, input)| input.clone())
+        self.programs.iter().find(|(name, _)| *name == program).map(|(_, input)| input.clone())
+    }
+
+    pub(super) fn local_omlx_endpoint(&self) -> Entity<InputState> {
+        self.local_omlx_endpoint.clone()
     }
 }
 
@@ -1449,6 +1769,73 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                 )
                 .item(
                     SettingItem::new(
+                        "Verification & harm backend",
+                        choice(
+                            view,
+                            &ChangeReviewBackend::ALL
+                                .map(|backend| (backend.key(), backend.label())),
+                            |config| config.change_review_backend().key().into(),
+                            |config, key| {
+                                if let Some(backend) = ChangeReviewBackend::from_key(&key) {
+                                    config.set_change_review_backend(backend);
+                                }
+                            },
+                        ),
+                    )
+                    .description(
+                        "Paid frontier (default): runs every stage on existing paid models. Local oMLX (Qwen4 hybrid): shifts Stage::Check and Stage::Harm to local oMLX (~49% lower Claude spend) while keeping Discovery, Pairing, Reading, and second-opinion on paid models. Measured trade-off: local Stage::Check sends more debatable judgement calls into provisional Fix (70/104 vs. Opus 39–44/104) before paid Stage::Reading filters them. Falls back to paid models with a report note if oMLX is unavailable. Takes effect immediately without restarting.",
+                    ),
+                )
+                .item(
+                    SettingItem::new("Local oMLX endpoint", {
+                        let view = view.clone();
+                        SettingField::render(move |_, _, cx| {
+                            let input = view.upgrade().and_then(|app| {
+                                Some(app.read(cx).argument_inputs.as_ref()?.local_omlx_endpoint())
+                            });
+                            let Some(input) = input else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w(px(260.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::surface1())
+                                .child(Input::new(&input).appearance(false))
+                                .into_any_element()
+                        })
+                    })
+                    .description(format!(
+                        "Loopback http:// URL with no path or credentials (leave empty for {DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT})."
+                    )),
+                )
+                .item(
+                    SettingItem::new(
+                        "Local oMLX model",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .change_review_local_omlx
+                                    .as_ref()
+                                    .and_then(|c| c.model.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut local =
+                                    config.change_review_local_omlx.clone().unwrap_or_default();
+                                local.model = kept(value);
+                                config.change_review_local_omlx = local.normalized();
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Model ID served by oMLX for Stage::Check and Stage::Harm (leave empty for {DEFAULT_CHANGE_REVIEW_OMLX_MODEL})."
+                    )),
+                )
+                .item(
+                    SettingItem::new(
                         "Second-opinion shadow trial for follow-ups",
                         switch(
                             view,
@@ -1539,7 +1926,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                             |config, on| set_pr_default(config, |d| &mut d.merge_when_ready, on),
                         ),
                     )
-                    .description("Merge once the checks pass and GitHub says it can be merged."),
+                    .description("Merge once the checks pass and GitHub says it can be merged, and inform the session."),
                 )
                 .item(
                     SettingItem::new(
@@ -3684,7 +4071,7 @@ mod tests {
     #[gpui_kit::test]
     fn change_review_is_chosen_on_the_agents_page(cx: &mut TestAppContext) {
         use gpui_kit::component::setting::SelectIndex;
-        use tempest_core::config::ChangeReviewMode;
+        use tempest_core::config::{ChangeReviewBackend, ChangeReviewMode};
 
         let (scratch, view, cx) = app_on_repo(cx);
         let config_path = scratch.config.join("config.json");
@@ -3709,24 +4096,153 @@ mod tests {
         view.read_with(cx, |app, cx| {
             assert_eq!(app.core.read(cx).config.change_review, None);
             assert!(!app.core.read(cx).config.change_review_second_opinion_enabled());
+            assert_eq!(app.core.read(cx).config.change_review_backend(), ChangeReviewBackend::Paid);
         });
         view.update(cx, |app, cx| {
             app.change_config(
                 |config| {
                     config.change_review = ChangeReviewMode::from_key("off");
                     config.set_change_review_second_opinion_enabled(true);
+                    config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+                    config.change_review_local_omlx =
+                        tempest_core::config::ChangeReviewLocalOmlxConfig {
+                            endpoint: Some("http://127.0.0.1:9123".into()),
+                            model: Some("Qwen4-35B-A3B-8bit".into()),
+                        }
+                        .normalized();
                 },
                 cx,
             );
         });
-        eventually(cx, "changeReview and second-opinion toggle saved to config.json", |_| {
+        eventually(
+            cx,
+            "changeReview, backend, and second-opinion toggle saved to config.json",
+            |_| {
+                std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|disk| {
+                        disk["changeReview"] == "off"
+                            && disk["changeReviewSecondOpinion"] == true
+                            && disk["changeReviewBackend"] == "localOmlx"
+                            && disk["changeReviewLocalOmlx"]["endpoint"] == "http://127.0.0.1:9123"
+                            && disk["changeReviewLocalOmlx"]["model"] == "Qwen4-35B-A3B-8bit"
+                    })
+            },
+        );
+        // Toggle back to Paid without restarting.
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    config.set_change_review_backend(ChangeReviewBackend::Paid);
+                },
+                cx,
+            );
+        });
+        eventually(cx, "changeReviewBackend reverted to paid in config.json", |_| {
             std::fs::read_to_string(&config_path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .is_some_and(|disk| {
-                    disk["changeReview"] == "off" && disk["changeReviewSecondOpinion"] == true
-                })
+                .is_some_and(|disk| disk["changeReviewBackend"] == "paid")
         });
+
+        // External CLI change (`tempest review backend local-omlx`) while app is open
+        // must survive an unrelated Settings save in the app (F17).
+        let paths = tempest_core::config::Paths::new(scratch.config.clone());
+        tempest_core::config::AppConfig::update_locked(&paths, |cfg| {
+            cfg.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+            cfg.change_review_local_omlx = tempest_core::config::ChangeReviewLocalOmlxConfig {
+                endpoint: Some("http://127.0.0.1:9456".into()),
+                model: Some("Qwen4-35B-A3B-8bit".into()),
+            }
+            .normalized();
+            Ok::<_, std::io::Error>((true, ()))
+        })
+        .unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    config.change_review = ChangeReviewMode::from_key("always");
+                },
+                cx,
+            );
+        });
+        eventually(
+            cx,
+            "unrelated save preserves CLI changeReviewBackend and syncs in-memory config",
+            |cx| {
+                let disk_ok = std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|disk| {
+                        disk["changeReview"] == "always"
+                            && disk["changeReviewBackend"] == "localOmlx"
+                            && disk["changeReviewLocalOmlx"]["endpoint"] == "http://127.0.0.1:9456"
+                    });
+                let mem_ok = view.read_with(cx, |app, cx| {
+                    app.core.read(cx).config.change_review_backend()
+                        == ChangeReviewBackend::LocalOmlx
+                        && app.core.read(cx).config.change_review_local_omlx_endpoint()
+                            == "http://127.0.0.1:9456"
+                });
+                disk_ok && mem_ok
+            },
+        );
+        // F4: closing and reopening Settings refreshes the endpoint text field
+        // to match the synced CLI value even when core.config and disk already agree.
+        view.update_in(cx, |app, window, cx| {
+            app.close_settings(cx);
+            app.run_command("open-settings", window, cx);
+        });
+        eventually(cx, "reopened Settings displays synced CLI endpoint in text input", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.argument_inputs.as_ref().is_some_and(|i| {
+                    i.local_omlx_endpoint().read(cx).value().trim() == "http://127.0.0.1:9456"
+                })
+            })
+        });
+
+        // F11/F17: per-field merge preserves a concurrent CLI --model edit when
+        // Settings edits only the endpoint.
+        tempest_core::config::AppConfig::update_locked(&paths, |cfg| {
+            let mut local = cfg.change_review_local_omlx.clone().unwrap_or_default();
+            local.model = Some("Qwen4-CLI-Model".into());
+            cfg.change_review_local_omlx = local.normalized();
+            Ok::<_, std::io::Error>((true, ()))
+        })
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
+                    local.endpoint = Some("http://127.0.0.1:9555".into());
+                    config.clear_invalid_change_review_local_omlx_endpoint();
+                    config.change_review_local_omlx = local.normalized();
+                },
+                cx,
+            );
+        });
+        eventually(
+            cx,
+            "endpoint-only edit preserves concurrent CLI model change on disk and in memory",
+            |cx| {
+                let disk_ok = std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|disk| {
+                        disk["changeReviewLocalOmlx"]["endpoint"] == "http://127.0.0.1:9555"
+                            && disk["changeReviewLocalOmlx"]["model"] == "Qwen4-CLI-Model"
+                    });
+                let mem_ok = view.read_with(cx, |app, cx| {
+                    app.core.read(cx).config.change_review_local_omlx_endpoint()
+                        == "http://127.0.0.1:9555"
+                        && app.core.read(cx).config.change_review_local_omlx_model()
+                            == "Qwen4-CLI-Model"
+                });
+                disk_ok && mem_ok
+            },
+        );
     }
 
     #[gpui_kit::test]

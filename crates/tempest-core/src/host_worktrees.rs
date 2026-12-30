@@ -31,10 +31,10 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode,
+    percent_decode, without_secrets_with_surviving,
 };
 use crate::types::VcsType;
-use crate::vcs::{GITLINK_HISTORY, Head, LogText};
+use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -85,12 +85,14 @@ impl RunOutput {
     /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
     /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
-        self.reason_without(str::to_owned)
+        self.reason_without(|_, clean, _| clean.to_owned())
     }
 
     /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
-    /// the text with the spaces around it: they can be a part of a secret.
-    fn reason_without(&self, hide: impl FnOnce(&str) -> String) -> String {
+    /// the raw text (with the spaces around it: they can be a part of a secret),
+    /// the [`without_secrets`] text, and the mask of raw bytes that survived into
+    /// it.
+    fn reason_without(&self, hide: impl FnOnce(&str, &str, &[bool]) -> String) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
@@ -98,7 +100,9 @@ impl RunOutput {
         if said.trim().is_empty() {
             return String::new();
         }
-        hide(&without_secrets(said.trim_matches(['\n', '\r']))).trim().to_owned()
+        let raw = said.trim_matches(['\n', '\r']);
+        let (clean, surviving) = without_secrets_with_surviving(raw);
+        hide(raw, &clean, &surviving).trim().to_owned()
     }
 }
 
@@ -216,44 +220,148 @@ pub(crate) enum Source<'a> {
     Address(&'a str),
 }
 
+/// Shown instead of a fetch error when a fallback address lookup cannot tell
+/// where git went (or a secret-bearing part of the address was lossy), so an
+/// ordinary password repeated by the server cannot leak.
+const UNCHECKED_HOST_ADDRESS: &str = "the host could not say which address git went to";
+
+/// What a single git address lookup answered.
+enum AddressLookup {
+    /// Succeeded with a usable single-line UTF-8 address.
+    Found(String),
+    /// Succeeded with a single-line non-truncated address containing invalid
+    /// UTF-8 bytes replaced with U+FFFD.
+    Lossy(String),
+    /// Ran and exited non-zero (for example, no remote of that name).
+    Failed,
+    /// Could not be run, was stopped, was truncated, or returned empty/multiline output.
+    Unavailable,
+}
+
+fn address_lookup(runner: &dyn HostRunner, cwd: &str, source: Source) -> AddressLookup {
+    let ask = match source {
+        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => {
+            return AddressLookup::Unavailable;
+        }
+        Source::Remote(name) => ["git", "remote", "get-url", name],
+        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
+    };
+    let Ok(out) = runner.run(&ask, Some(cwd), QUICK) else {
+        return AddressLookup::Unavailable;
+    };
+    if !out.succeeded() {
+        return match out.code {
+            Some(_) => AddressLookup::Failed,
+            None => AddressLookup::Unavailable,
+        };
+    }
+    if out.truncated {
+        return AddressLookup::Unavailable;
+    }
+    let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+    if url.is_empty() || url.contains('\n') {
+        return AddressLookup::Unavailable;
+    }
+    match out.stdout_lossy {
+        false => AddressLookup::Found(url.to_owned()),
+        true => AddressLookup::Lossy(url.to_owned()),
+    }
+}
+
+/// Whether a lossy URL had a U+FFFD replacement inside a part that can carry
+/// non-token secrets (scheme, authority, or query/fragment), meaning those
+/// secret bytes can no longer be matched reliably.
+fn lossy_url_has_corrupted_secret(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.contains('\u{FFFD}') {
+        return true;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('\u{FFFD}') {
+        return true;
+    }
+    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme))
+        && rest[at..].contains('\u{FFFD}')
+    {
+        return true;
+    }
+    false
+}
+
 /// The address git on the machine goes to for `source`, after its own settings
 /// (`url.*.insteadOf`) have had their say: what it may name when that fails.
 /// Git contacts nothing to tell it. None when it cannot, or has no remote of
 /// that name (any more).
+#[cfg(test)]
 fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
-    let ask = match source {
-        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => return None,
-        Source::Remote(name) => ["git", "remote", "get-url", name],
-        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
-    };
-    let out = runner.run(&ask, Some(cwd), QUICK).ok()?;
-    if !out.succeeded() || !out.is_complete_utf8() {
-        return None;
+    match address_lookup(runner, cwd, source) {
+        AddressLookup::Found(url) | AddressLookup::Lossy(url) => Some(url),
+        AddressLookup::Failed | AddressLookup::Unavailable => None,
     }
-    let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
 /// What git said when talking to `source` failed, to be shown: without what
 /// may be secret in the address it went to, and in one that is given, however
-/// git or the server wrote it. [`RunOutput::reason`] hides that only where it finds an address. When the
-/// address cannot be had, without every word that looks like a token.
+/// git or the server wrote it. [`RunOutput::reason`] hides that only where it
+/// finds an address. When the address cannot be had, without every word that
+/// looks like a token. When a remote's name is unknown, git may have rewritten
+/// it as an address or the remote may have been removed since, so both what is
+/// secret in any rewritten address and words that look like tokens are hidden;
+/// if that fallback lookup itself cannot answer, the raw error is withheld.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
     source: Source,
     out: &RunOutput,
 ) -> String {
-    out.reason_without(|said| {
+    // Its last part too: the repository's name is not told from a token.
+    let without_of_url = |url: &str, raw: &str, clean: &str, surviving: &[bool]| {
+        without_these_with_raw(
+            &path_token_parts(url, true),
+            &secret_values(url),
+            clean,
+            Some((raw, surviving)),
+        )
+    };
+    out.reason_without(|raw, clean, surviving| {
         // One that was stopped is not asked about: the machine may be gone.
-        let said = match out.code.and_then(|_| address_there(runner, cwd, source)) {
-            // Its last part too: the repository's name is not told from a token.
-            Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), said),
-            None => without_token_like_words(said),
+        let said = match out.code.map(|_| address_lookup(runner, cwd, source)) {
+            Some(AddressLookup::Found(url)) => without_of_url(&url, raw, clean, surviving),
+            Some(AddressLookup::Lossy(url)) => {
+                if lossy_url_has_corrupted_secret(&url) {
+                    return UNCHECKED_HOST_ADDRESS.to_owned();
+                }
+                without_token_like_words(&without_of_url(&url, raw, clean, surviving))
+            }
+            Some(AddressLookup::Failed) => match source {
+                Source::Remote(name) => match address_lookup(runner, cwd, Source::Address(name)) {
+                    AddressLookup::Found(url) => {
+                        without_token_like_words(&without_of_url(&url, raw, clean, surviving))
+                    }
+                    AddressLookup::Lossy(url) => {
+                        if lossy_url_has_corrupted_secret(&url) {
+                            return UNCHECKED_HOST_ADDRESS.to_owned();
+                        }
+                        without_token_like_words(&without_of_url(&url, raw, clean, surviving))
+                    }
+                    AddressLookup::Failed | AddressLookup::Unavailable => {
+                        return UNCHECKED_HOST_ADDRESS.to_owned();
+                    }
+                },
+                Source::Address(_) => without_token_like_words(clean),
+            },
+            Some(AddressLookup::Unavailable) | None => without_token_like_words(clean),
         };
         match source {
             Source::Remote(_) => said,
-            Source::Address(url) => without_tokens_of(url, &said),
+            Source::Address(url) => without_these_with_raw(
+                &token_parts(url),
+                &secret_values(url),
+                &said,
+                Some((raw, surviving)),
+            ),
         }
     })
 }
@@ -299,15 +407,38 @@ fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
         }
         values.push(Cow::Borrowed(password));
     }
-    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
-        let given = rest[at..].split(['?', '#', '&', ';']);
-        for given in given {
-            let value = given.split_once('=').map_or(given, |(_, value)| value);
-            values.push(Cow::Borrowed(value));
-            let read = value.replace('+', " ");
-            // Nothing but spaces would be found in any message.
-            if read != value && !percent_decode(&read).trim().is_empty() {
-                values.push(Cow::Owned(read));
+    if !has_only_a_path(scheme) {
+        let mut seen = BTreeSet::new();
+        // A password can contain `?` or `#`, so the query may begin at the
+        // first `?`/`#` overall, after `/`, or after `@` in the authority.
+        let starts: BTreeSet<usize> = [
+            rest.find(['?', '#']),
+            rest.find('/').and_then(|slash| rest[slash..].find(['?', '#']).map(|i| slash + i)),
+            to_path
+                .rsplit_once('@')
+                .and_then(|(sign_in, host)| host.find(['?', '#']).map(|i| sign_in.len() + 1 + i)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for at in starts {
+            for section in rest[at + 1..].split('#') {
+                // `?` and `;` are literal inside a `&`-delimited query value on
+                // many servers, while others also split on `;` (and nested URLs
+                // contain `?`).
+                let given = section.split('&').chain(section.split(['?', '&', ';']));
+                for given in given {
+                    let value = given.split_once('=').map_or(given, |(_, value)| value);
+                    if !seen.insert(value) {
+                        continue;
+                    }
+                    values.push(Cow::Borrowed(value));
+                    let read = value.replace('+', " ");
+                    // Nothing but spaces would be found in any message.
+                    if read != value && !percent_decode(&read).trim().is_empty() {
+                        values.push(Cow::Owned(read));
+                    }
+                }
             }
         }
     }
@@ -326,12 +457,24 @@ pub fn may_hold_token(url: &str) -> bool {
 /// as the part between slashes that it is, and with all of a line that names a
 /// piece of it in another way, such as the value of `token=…` alone: where that
 /// ends cannot be told. So is a line that has one of its [`secret_values`].
+#[cfg(test)]
 fn without_tokens_of(url: &str, said: &str) -> String {
-    without_these(&token_parts(url), &secret_values(url), said)
+    without_these_with_raw(&token_parts(url), &secret_values(url), said, None)
 }
 
-/// [`without_tokens_of`] for these parts of an address's path, and these values.
-fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
+/// [`without_tokens_of`] for these parts of an address's path, and these
+/// values. When `raw` is given (the text before [`without_secrets`] and the
+/// mask of raw bytes that survived into `said`), any secret value that matched
+/// in `raw` and still has bytes surviving in `said` (such as a URL-shaped
+/// password whose query alone was turned into `?…`) also hides the line, while
+/// one replaced whole (such as a sign-in inside the remote's own address) does
+/// not.
+fn without_these_with_raw(
+    parts: &[&str],
+    values: &[Cow<'_, str>],
+    said: &str,
+    raw: Option<(&str, &[bool])>,
+) -> String {
     if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
@@ -342,49 +485,98 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
     let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
-    let read_values: BTreeSet<String> = values.iter().map(|value| percent_decode(value)).collect();
-    // A short value can be in a word that has nothing to do with it.
-    let alone = |value: &str, pattern: String| {
-        let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        let is_short = value.chars().count() < 8;
-        let start = match is_short && is_in_word(value.chars().next()) {
-            true => "(?:^|[^0-9A-Za-z]|%[0-9A-Fa-f]{2})",
-            false => "",
-        };
-        let end = match is_short && is_in_word(value.chars().next_back()) {
-            true => "(?:$|[^0-9A-Za-z])",
-            false => "",
-        };
-        format!("{start}{pattern}{end}")
-    };
-    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
-    let pieces: Vec<String> = runs
-        .into_iter()
-        .map(way)
-        .chain(read_values.iter().map(|value| alone(value, way(value))))
-        .chain(values.iter().map(|value| alone(value, regex::escape(value))))
+    let mut read_values: BTreeSet<String> =
+        values.iter().map(|value| percent_decode(value)).collect();
+    // A server can trim spaces from a value's ends (including a `+` in a query)
+    // before repeating it. Keep the untrimmed form too, and skip shorter trimmed
+    // values that would match unrelated lines.
+    let trimmed_read: Vec<String> = read_values
+        .iter()
+        .filter_map(|value| {
+            let trimmed = value.trim();
+            (trimmed.len() != value.len() && trimmed.chars().count() >= 8)
+                .then(|| trimmed.to_owned())
+        })
         .collect();
+    read_values.extend(trimmed_read);
+    let raw_values: BTreeSet<&str> = values
+        .iter()
+        .flat_map(|value| {
+            let raw = value.as_ref();
+            let trimmed = raw.trim();
+            let keep_trimmed =
+                trimmed.len() != raw.len() && percent_decode(trimmed).trim().chars().count() >= 8;
+            [Some(raw), keep_trimmed.then_some(trimmed)].into_iter().flatten()
+        })
+        .collect();
+    // Multiline secrets can be split across Git's per-line prefixes (such as `remote: `).
+    let value_lines: BTreeSet<&str> = read_values
+        .iter()
+        .filter(|value| value.contains(['\n', '\r']))
+        .flat_map(|value| value.split(['\n', '\r']))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let value_pieces: Vec<String> = read_values
+        .iter()
+        .map(|value| way(value))
+        .chain(value_lines.iter().map(|line| way(line)))
+        .chain(raw_values.iter().map(|value| regex::escape(value)))
+        .collect();
+    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
+    let pieces: Vec<String> =
+        runs.into_iter().map(way).chain(value_pieces.iter().cloned()).collect();
     let as_written = parts.iter().map(|part| regex::escape(part));
     let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
     let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
-    let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
+    let value_piece = match value_pieces.is_empty() {
+        true => Ok(None),
+        false => Regex::new(&value_pieces.join("|")).map(Some),
+    };
+    let (Ok(whole), Ok(piece), Ok(value_piece)) =
+        (whole, Regex::new(&pieces.join("|")), value_piece)
+    else {
         return "…".to_owned();
     };
-    let shown = |line: &str| match piece.is_match(line) {
-        true if line.ends_with('\n') => "…\n".to_owned(),
-        true => "…".to_owned(),
-        false => line.to_owned(),
+    let survives_in_raw = |raw_slice: &str, surviving: &[bool]| -> bool {
+        value_piece.as_ref().is_some_and(|re| {
+            re.find_iter(raw_slice).any(|m| surviving[m.start()..m.end()].iter().any(|&kept| kept))
+        })
+    };
+    let redact_line = |line: &str, raw_line: Option<(&str, &[bool])>| {
+        let hit = piece.is_match(line)
+            || raw_line.is_some_and(|(raw_slice, surv)| survives_in_raw(raw_slice, surv));
+        match hit {
+            true if line.ends_with('\n') => "…\n".to_owned(),
+            true => "…".to_owned(),
+            false => line.to_owned(),
+        }
     };
     // One can have a line break in it, escaped, and so go on in the next line.
-    if read_parts.iter().chain(&read_values).any(|text| text.contains('\n')) {
-        return shown(said);
+    if read_parts.iter().chain(&read_values).any(|text| text.contains(['\n', '\r'])) {
+        return redact_line(said, raw);
     }
     // One with a `/` of its own, escaped, can go on where another one ends.
     let said = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
         true => Cow::Borrowed(said),
         false => whole.replace_all(said, "/…/"),
     };
-    said.split_inclusive('\n').map(shown).collect()
+    if let Some((raw_text, surviving)) = raw
+        && raw_text.bytes().filter(|&b| b == b'\n').count()
+            == said.bytes().filter(|&b| b == b'\n').count()
+    {
+        let mut offset = 0;
+        return said
+            .split_inclusive('\n')
+            .zip(raw_text.split_inclusive('\n'))
+            .map(|(line, raw_line)| {
+                let end = offset + raw_line.len();
+                let surv = &surviving[offset..end];
+                offset = end;
+                redact_line(line, Some((raw_line, surv)))
+            })
+            .collect();
+    }
+    said.split_inclusive('\n').map(|line| redact_line(line, None)).collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -1778,9 +1970,15 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
             }
             let clone = ["git", "clone", "--", url, dest];
             // What kept it from being run at all can name the address too.
-            let out = runner
-                .run(&clone, Some(parent), NETWORK)
-                .map_err(|error| without_tokens_of(url, &without_secrets(&error)))?;
+            let out = runner.run(&clone, Some(parent), NETWORK).map_err(|error| {
+                let (clean, surviving) = without_secrets_with_surviving(&error);
+                without_these_with_raw(
+                    &token_parts(url),
+                    &secret_values(url),
+                    &clean,
+                    Some((&error, &surviving)),
+                )
+            })?;
             if out.succeeded() {
                 Ok(Cloned::New)
             } else {
@@ -1902,16 +2100,18 @@ pub fn create_worktree(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
 ) -> Result<CreatedHostWorktree, String> {
-    create_worktree_in(runner, new, None)
+    create_worktree_in(runner, new, None, |_| Ok(()))
 }
 
 /// [`create_worktree`], in the repository that `new.repo` was `found` to be.
 /// Another can be put at its path meanwhile, as fetching takes a while, so it is
-/// looked at again right before the worktree is made.
+/// looked at again right before the worktree is made. `before_add` runs right
+/// before `git worktree add` with the resolved path of the worktree to be made.
 fn create_worktree_in(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
     found: Option<&RepoProbe>,
+    mut before_add: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<CreatedHostWorktree, String> {
     if !is_valid_worktree_name(new.name) {
         return Err("Name contains invalid characters".to_owned());
@@ -1965,6 +2165,7 @@ fn create_worktree_in(
             one_line(new.repo)
         ));
     }
+    before_add(&dest)?;
     let add = match &base {
         // git makes a local branch that follows the remote's when only
         // the remote has it.
@@ -2063,6 +2264,28 @@ fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<boo
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
     Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The short name of the branch checked out in `folder`, or `None` if HEAD is
+/// detached. `Err` when git could not tell.
+pub fn current_branch(runner: &dyn HostRunner, folder: &str) -> Result<Option<String>, String> {
+    // Request the full ref instead of `--short`: when a tag shares the branch's
+    // name, `--short` disambiguates as `heads/<branch>`.
+    let out = git(runner, folder, &["symbolic-ref", "-q", "HEAD"], QUICK)?;
+    match out.code {
+        Some(0) => {
+            out.require_complete_utf8("git symbolic-ref")?;
+            let branch = printed_path(&out.stdout)
+                .strip_prefix("refs/heads/")
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned);
+            Ok(branch)
+        }
+        // 1 means HEAD is detached (not a symbolic ref).
+        Some(1) => Ok(None),
+        Some(_) => Err(out.reason()),
+        None => Err("git symbolic-ref took too long".to_owned()),
+    }
 }
 
 /// The one commit `git rev-parse` printed, by its full name.
@@ -2484,26 +2707,297 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
-/// Run at the top of a worktree: prints `G` and the folder of each repository its
-/// submodules have, also of those not checked out just now, and after it `A` and the
-/// folder of the one it is or was in, and of it and
-/// of each of its own worktrees `H` and the commit it is on, if any, and the log of
-/// `HEAD`: `L` and what is in the file, or `R` and what git makes of one that is in
-/// no file. `X`, also for the commit, says that this could not be read, or not all
-/// of it. Each ends in a NUL, as does the `.` that comes last. `!` stands for what could not be looked at, and
-/// `S` comes before the commits of submodules that a repository around them points
-/// to, a line for each, in its index and in its last commit.
+/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
+/// prints `G` and the folder of each repository its submodules have, also of those
+/// not checked out just now, and after it `A` and the folder of the one it is or
+/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
+/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
+/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
+/// git makes of one that is in no file. `X`, also for the commit, says that this
+/// could not be read, or not all of it. `U` says that an ignored repository in the
+/// worktree has uncommitted changes. Each ends in a NUL, as does the `.` that comes
+/// last. `!` stands for what could not be looked at, and `S` comes before the
+/// commits of submodules that a repository around them points to, a line for each,
+/// in its index and in its last commit.
 ///
 /// A submodule that was taken out of the index can still have its repository in its
 /// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked or ignored: of directories, `ls-files --others` lists no others.
-/// One of those with its repository elsewhere can be a worktree of another, which
-/// stays.
+/// that is untracked or ignored: of directories, `ls-files --others` lists no
+/// others, and bare repositories are found by their `HEAD` file (whether tracked,
+/// untracked, or ignored). One of those with its repository outside the worktree
+/// can be a worktree of another, which stays; one whose repository is inside the
+/// worktree goes with it.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
 /// as git does, for git to find them on Windows too.
 const SUBMODULES_SCRIPT: &str = r#"
+mode=${1:-all}
+need_commits=0
+need_uncommitted=0
+case $mode in
+  all) need_commits=1; need_uncommitted=1 ;;
+  commits) need_commits=1 ;;
+  uncommitted) need_uncommitted=1 ;;
+  *) exit 2 ;;
+esac
+nl='
+'
+is_inside() {
+  case $1 in
+    "$2" | "$2"/*) return 0 ;;
+  esac
+  [ "$2" = / ]
+}
+set_real() {
+  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
+  real=${real%"$nl."}
+}
+unquote() {
+  unquoted=$(printf '%s\n' "$1" | LC_ALL=C awk '
+    {
+      s = $0
+      if (length(s) < 2 || substr(s, 1, 1) != "\"" || substr(s, length(s), 1) != "\"") exit 1
+      s = substr(s, 2, length(s) - 2)
+      out = ""
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") { out = out c; i++; continue }
+        if (i == n) exit 1
+        e = substr(s, i + 1, 1)
+        if (e == "\\") { out = out "\\"; i += 2 }
+        else if (e == "\"") { out = out "\""; i += 2 }
+        else if (e == "a") { out = out "\a"; i += 2 }
+        else if (e == "b") { out = out "\b"; i += 2 }
+        else if (e == "f") { out = out "\f"; i += 2 }
+        else if (e == "n") { out = out "\n"; i += 2 }
+        else if (e == "r") { out = out "\r"; i += 2 }
+        else if (e == "t") { out = out "\t"; i += 2 }
+        else if (e == "v") { out = out "\v"; i += 2 }
+        else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+          v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
+          if (v == 0 || v > 255) exit 1
+          out = out sprintf("%c", v)
+          i += 4
+        } else { exit 1 }
+      }
+      printf "%s\n.", out
+    }
+  ') || return 1
+  unquoted=${unquoted%"$nl."}
+}
+# Scrub free-form text (subjects, clone/pull URLs, author names/emails, branch
+# names) from reflog entries on the host so credentials never leave the host.
+scrub_file_log() {
+  [ -s "$1" ] || return 0
+  missing_nl=0
+  if [ -n "$(tail -c 1 -- "$1")" ]; then missing_nl=1; fi
+  LC_ALL=C awk -v missing_nl="$missing_nl" '
+    function is_id(s) {
+      return (length(s) == 40 || length(s) == 64) && s ~ /^[0-9a-f]+$/
+    }
+    function is_when(w,   t, tz) {
+      t = index(w, "\t")
+      tz = t > 0 ? substr(w, 1, t - 1) : w
+      return tz ~ /^ [0-9]+ [+-][0-9][0-9][0-9][0-9]$/
+    }
+    function rindex(s, ch,   p, rem, pos) {
+      pos = 0
+      rem = s
+      while ((p = index(rem, ch)) > 0) {
+        pos += p
+        rem = substr(rem, p + 1)
+      }
+      return pos
+    }
+    function is_end(text,   gt) {
+      gt = rindex(text, ">")
+      return gt > 0 && is_when(substr(text, gt + 1))
+    }
+    function dummy_id(len, avoid,   ch, s) {
+      ch = (substr(avoid, 1, 1) == "0") ? "1" : "0"
+      s = ch ch ch ch ch ch ch ch ch ch
+      s = s s s s
+      if (len == 64) s = s ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch
+      return s
+    }
+    function scrub_msg(m, from,   c, act, rest, cmd, tok) {
+      if (m == "") return ""
+      c = index(m, ": ")
+      if (c > 0) {
+        act = substr(m, 1, c - 1)
+        rest = substr(m, c + 2)
+      } else {
+        act = m
+        rest = ""
+      }
+      cmd = act
+      sub(/ .*/, "", cmd)
+      if (cmd == "clone") return c > 0 ? "clone: " : "clone"
+      if (index(m, "commit (initial)") == 1) return "commit (initial)"
+      if (cmd == "reset") return "reset: "
+      if (cmd == "checkout") {
+        if (c > 0 && index(rest, "moving from ") == 1) {
+          tok = substr(rest, 13)
+          sub(/ .*/, "", tok)
+          if (tok == from && is_id(tok)) return "checkout: moving from " tok
+        }
+        return "checkout: "
+      }
+      if (cmd == "merge" || cmd == "pull" || cmd == "rebase") {
+        if (act ~ / \(start\)$/) return cmd " (start): "
+        if (tolower(rest) == "fast-forward") return cmd ": Fast-forward"
+        return "commit: "
+      }
+      return "commit: "
+    }
+    function valid_line(line,   gt, who, when, sp1, sp2, from, to, name, lt, n, parts, i, t, msg, c, act, cmd, has_subj, lt2, before, last, n2, bp, pre, nw, wp, w, to_len, can_name, has_other, sm, out_name) {
+      gt = index(line, ">")
+      if (gt == 0) return 0
+      who = substr(line, 1, gt - 1)
+      when = substr(line, gt + 1)
+      sp1 = index(who, " ")
+      if (sp1 == 0) return 0
+      from = substr(who, 1, sp1 - 1)
+      who = substr(who, sp1 + 1)
+      sp2 = index(who, " ")
+      if (sp2 == 0) return 0
+      to = substr(who, 1, sp2 - 1)
+      name = substr(who, sp2 + 1)
+      to_len = length(to)
+      if (!is_id(from) || !is_id(to) || length(from) != to_len) return 0
+      lt = index(name, "<")
+      if (lt == 0 || index(substr(name, lt + 1), "<") != 0) return 0
+      if (lt != 1 && substr(name, lt - 1, 1) != " ") return 0
+      n = split(name, parts, "[ ]")
+      for (i = 1; i <= n; i++) {
+        if (is_id(parts[i])) return 0
+      }
+      if (!is_when(when)) return 0
+      t = index(when, "\t")
+      msg = t > 0 ? substr(when, t + 1) : ""
+      # Mirror LogEntry::has_another and LogEntry::can_have_another.
+      has_other = 0
+      can_name = 0
+      pre = substr(name, 1, lt - 1)
+      sub(/[ \t]+$/, "", pre)
+      nw = split(pre, wp, "[ ]")
+      for (i = 1; i < nw; i++) {
+        w = wp[i]
+        if (length(w) >= to_len) {
+          if (substr(w, length(w) - to_len + 1) == to) has_other = 1
+          if (is_id(substr(w, length(w) - to_len + 1))) can_name = 1
+        }
+      }
+      has_subj = 0
+      c = index(msg, ": ")
+      if (c > 0) {
+        act = substr(msg, 1, c - 1)
+        cmd = act
+        sub(/ .*/, "", cmd)
+        if (cmd == "commit" || cmd == "cherry-pick" || cmd == "revert" || cmd == "am" || cmd == "rebase" || cmd == "pull") {
+          has_subj = 1
+        }
+      }
+      lt2 = rindex(msg, "\t")
+      if (lt2 > 0) {
+        before = substr(msg, 1, lt2 - 1)
+        last = substr(msg, lt2 + 1)
+        n2 = split(before, bp, "\t")
+        for (i = 1; i <= n2; i++) {
+          if (is_end(bp[i])) has_other = 1
+        }
+      } else {
+        last = msg
+      }
+      if (is_end(last) && !has_subj) has_other = 1
+      if (has_other) return 0
+      out_name = can_name ? ("x" dummy_id(to_len, to) " <>") : "<>"
+      scrubbed = from " " to " " out_name " 0 +0000"
+      if (t > 0) {
+        sm = scrub_msg(msg, from)
+        if (is_end(msg)) sm = sm " > 0 +0000"
+        scrubbed = scrubbed "\t" sm
+      }
+      return 1
+    }
+    {
+      if (NR > 1) printf "\n"
+      if (valid_line($0)) printf "%s", scrubbed
+      else printf "damaged"
+    }
+    END {
+      if (NR > 0 && missing_nl == 0) printf "\n"
+    }
+  ' < "$1"
+}
+scrub_reflog() {
+  LC_ALL=C awk '
+    function is_id(s) {
+      return (length(s) == 40 || length(s) == 64) && s ~ /^[0-9a-f]+$/
+    }
+    function repeat_f(n,   s) {
+      s = "ffffffffffffffffffffffffffffffffffffffff"
+      return (n == 64) ? (s "ffffffffffffffffffffffff") : s
+    }
+    function scrub_msg(m, prev_to, to_len,   c, act, rest, cmd, tok) {
+      if (m == "") return ""
+      c = index(m, ": ")
+      if (c > 0) {
+        act = substr(m, 1, c - 1)
+        rest = substr(m, c + 2)
+      } else {
+        act = m
+        rest = ""
+      }
+      cmd = act
+      sub(/ .*/, "", cmd)
+      if (cmd == "clone") return c > 0 ? "clone: " : "clone"
+      if (index(m, "commit (initial)") == 1) return "commit (initial)"
+      if (cmd == "reset") return "reset: "
+      if (cmd == "checkout") {
+        if (c > 0 && index(rest, "moving from ") == 1) {
+          tok = substr(rest, 13)
+          sub(/ .*/, "", tok)
+          if (is_id(tok)) {
+            if (tok == prev_to) return "checkout: moving from " prev_to
+            return "checkout: moving from " repeat_f(to_len)
+          }
+        }
+        return "checkout: "
+      }
+      if (cmd == "merge" || cmd == "pull" || cmd == "rebase") {
+        if (act ~ / \(start\)$/) return cmd " (start): "
+        if (tolower(rest) == "fast-forward") return cmd ": Fast-forward"
+        return "commit: "
+      }
+      return "commit: "
+    }
+    {
+      t1 = index($0, "\t")
+      if (t1 == 0) { count++; bad[count] = 1; next }
+      to = substr($0, 1, t1 - 1)
+      rest = substr($0, t1 + 1)
+      t2 = index(rest, "\t")
+      if (t2 == 0) { count++; bad[count] = 1; next }
+      at = substr(rest, 1, t2 - 1)
+      if (at !~ /^HEAD@\{[0-9]+\}$/) { count++; bad[count] = 1; next }
+      count++
+      tos[count] = to
+      ats[count] = at
+      msgs[count] = substr(rest, t2 + 1)
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        if (bad[i]) { printf "damaged\n"; continue }
+        prev_to = (i < count && !bad[i + 1]) ? tos[i + 1] : ""
+        printf "%s\t%s\t%s\n", tos[i], ats[i], scrub_msg(msgs[i], prev_to, length(tos[i]))
+      }
+    }
+  '
+}
 head_log() {
   on=$(git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD)
   case $? in
@@ -2515,7 +3009,14 @@ head_log() {
   esac
   printf 'H%s\0' "$on"
   if [ -f "$1/logs/HEAD" ]; then
-    printf L; cat -- "$1/logs/HEAD" || printf '\0X'
+    if [ ! -r "$1/logs/HEAD" ]; then
+      printf X
+    elif ! LC_ALL=C tr -d '\0' < "$1/logs/HEAD" | cmp -s - "$1/logs/HEAD"; then
+      printf '!\0'
+      return 0
+    else
+      printf L; scrub_file_log "$1/logs/HEAD" || printf '\0X'
+    fi
   elif [ -e "$1/logs/HEAD" ] || { [ -e "$1/logs" ] && [ ! -x "$1/logs/" ]; }; then
     printf X
   elif [ -d "$1/reftable" ]; then
@@ -2524,6 +3025,9 @@ head_log() {
     log=$(git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
       --format=%H%x09%gd%x09%gs HEAD --)
     shown=$?
+    if [ -n "$log" ]; then
+      log=$(printf '%s\n' "$log" | scrub_reflog) || shown=1
+    fi
     printf 'R%s' "$log"
     if [ $shown != 0 ] || [ -z "$log" ]; then
       git --git-dir "$1" --work-tree . reflog exists HEAD
@@ -2541,50 +3045,131 @@ tell() (
     if [ -d "$at" ]; then head_log "$at"; fi
   done
 )
+head_links() {
+  if git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
+    ids=$({
+      git --git-dir "$1" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
+    } | LC_ALL=C sed -n 's/^160000 commit \([0-9a-f!]*\).*/\1/p')
+    case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
+  fi
+}
 stored() (
+  [ -d "$1" ] || return 0
   for at in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     if [ -L "$at" ] || [ ! -d "$at" ]; then continue; fi
     if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
       stored "$at/modules" "$at"
       tell "$at" "$2"
-      if git --git-dir "$at" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
-        ids=$({
-          git --git-dir "$at" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
-        } | LC_ALL=C sed -n 's/^160000 commit \([0-9a-f!]*\).*/\1/p')
-        case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
-      fi
+      head_links "$at"
     else
       stored "$at" "$2"
     fi
   done
 )
+stored_if_new() {
+  [ -d "$2/modules" ] || return 0
+  if is_inside "$1" "$own_real/modules"; then return 0; fi
+  stored "$2/modules" "$2"
+}
 tab=$(printf '\t')
+cr=$(printf '\r')
 # Said outright, as one whose directory was renamed names the old one.
 in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
 checked_out() (
-  links=$({
-    in_it "$1" -c core.quotePath=false ls-files --stage || echo '160000 "'
+  tracked=$({
+    in_it "$1" -c core.quotePath=false ls-files --stage || printf '160000 %s"\n' "$tab"
     if in_it "$1" rev-parse --quiet --verify HEAD > /dev/null; then
-      in_it "$1" -c core.quotePath=false ls-tree -r HEAD || echo '160000 "'
+      in_it "$1" -c core.quotePath=false ls-tree -r HEAD || printf '160000 %s"\n' "$tab"
     fi
-  } | LC_ALL=C sed -n 's/^160000 //p' | LC_ALL=C sed 's/^commit //')
-  printf 'S%s\0' "$links"
+  } | LC_ALL=C sed -n \
+    -e 's/^160000 //p' \
+    -e "s/^1[02]0[0-7][0-7][0-7] [^$tab]*$tab\(.*\/HEAD\"\{0,1\}\)$/H\1/p")
+  links=$(printf '%s\n' "$tracked" | LC_ALL=C sed -e '/^H/d' -e 's/^commit //')
+  if [ "$need_commits" = 1 ]; then printf 'S%s\0' "$links"; fi
   {
-    printf '%s\n' "$links" | LC_ALL=C sed "s/^[^$tab]*$tab//"
-    for ignored in '' --ignored; do
-      in_it "$1" -c core.quotePath=false ls-files --others $ignored --exclude-standard || echo '"/'
-    done | LC_ALL=C sed -n '/\/"\{0,1\}$/p'
+    printf '%s\n' "$links" | LC_ALL=C sed -n "s/^[^$tab]*$tab/T/p"
+    if [ "$need_commits" = 1 ]; then
+      printf '%s\n' "$tracked" | LC_ALL=C sed -n 's/^H/B/p'
+      { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+        LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/O\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+    fi
+    { in_it "$1" -c core.quotePath=false ls-files --others --ignored --exclude-standard || echo '"/'; } |
+      if [ "$need_commits" = 1 ]; then
+        LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/I\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+      else
+        LC_ALL=C sed -n 's/^\(.*\/"\{0,1\}\)$/I\1/p'
+      fi
   } | LC_ALL=C sort -u |
-    while IFS= read -r at; do
+    while IFS= read -r entry; do
+      kind=${entry%"${entry#?}"}
+      at=${entry#?}
+      if [ "$kind" = B ]; then
+        case $at in
+          '') continue ;;
+          \"*) unquote "$at" || { printf '!\0'; continue; }; at=$unquoted ;;
+        esac
+        bare=${at%/HEAD}
+        { [ -f "$1/$bare/HEAD" ] || [ -L "$1/$bare/HEAD" ]; } && [ -d "$1/$bare/objects" ] || continue
+        git -C "$1/$bare" rev-parse --resolve-git-dir . > /dev/null 2>&1 || continue
+        dir=$(git -C "$1/$bare" --git-dir . rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+        set_real "$dir" || { printf '!\0'; continue; }
+        if is_inside "$real" "$top" || is_inside "$real" "$own_real"; then
+          tell "$dir" "$2"
+          if [ -d "$dir/modules" ]; then
+            head_links "$dir"
+            stored_if_new "$real" "$dir"
+          fi
+        fi
+        continue
+      fi
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
+      at=${at%/}
       [ -e "$1/$at/.git" ] || continue
-      dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
-      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" "$2" ;; *) tell "$dir" "$2" ;; esac
-      checked_out "$1/${at%/}" "$dir"
+      if [ "$kind" = I ] && [ "$need_uncommitted" = 1 ]; then
+        changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
+        [ -z "$changes" ] || printf 'U\0'
+      fi
+      dir=$2
+      if [ "$need_commits" = 1 ]; then
+        dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+        set_real "$dir" || { printf '!\0'; continue; }
+        if [ "$kind" = T ]; then
+          tell "$dir" "$2"
+          stored_if_new "$real" "$dir"
+        elif is_inside "$real" "$top" || is_inside "$real" "$own_real"; then
+          tell_dir=$dir
+          tell_real=$real
+          is_elsewhere=0
+          if [ -f "$dir/commondir" ]; then
+            common=
+            IFS= read -r common < "$dir/commondir" || [ -n "$common" ] || { printf '!\0'; continue; }
+            common=${common%"$cr"}
+            case $common in /* | ?:[\\/]*) ;; *) common=$dir/$common ;; esac
+            if set_real "$common"; then
+              if is_inside "$real" "$top" || is_inside "$real" "$own_real"; then
+                tell_dir=$(git -C "$common" --git-dir . rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+                tell_real=$real
+              else
+                is_elsewhere=1
+              fi
+            fi
+          fi
+          if [ "$is_elsewhere" = 0 ]; then
+            tell "$tell_dir" "$2"
+            stored_if_new "$tell_real" "$tell_dir"
+            dir=$tell_dir
+          fi
+        fi
+      fi
+      checked_out "$1/$at" "$dir"
     done
 )
+set_real . || exit 2
+top=$real
 own=$(git rev-parse --absolute-git-dir) || exit 2
-stored "$own/modules" "$own"
+set_real "$own" || exit 2
+own_real=$real
+if [ "$need_commits" = 1 ]; then stored "$own/modules" "$own"; fi
 checked_out . "$own"
 printf '.\0'"#;
 
@@ -2612,6 +3197,14 @@ fn recorded_ever(
     Ok(ids)
 }
 
+/// Whether removing a worktree would delete work in a submodule or another
+/// repository in it that the worktree's own `git status` does not report:
+/// commits or stashes on no remote branch, or uncommitted changes in an
+/// ignored repository. As for one here ([`crate::vcs::VcsProvider::submodule_work`]).
+pub fn submodule_work(runner: &dyn HostRunner, worktree: &str) -> Result<SubmoduleWork, String> {
+    submodule_work_for(runner, worktree, true, true)
+}
+
 /// Whether removing a worktree would delete the only copy of commits or stashes
 /// made in a submodule or another repository in it, of which `git status` says
 /// nothing: that repository is deleted with it. As for one here
@@ -2620,17 +3213,38 @@ pub fn has_commits_only_in_submodules(
     runner: &dyn HostRunner,
     worktree: &str,
 ) -> Result<bool, String> {
+    Ok(submodule_work_for(runner, worktree, false, true)?.commits)
+}
+
+fn submodule_work_for(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    check_uncommitted: bool,
+    check_commits: bool,
+) -> Result<SubmoduleWork, String> {
+    if !check_uncommitted && !check_commits {
+        return Ok(SubmoduleWork::default());
+    }
+    let mode = match (check_uncommitted, check_commits) {
+        (true, true) => "all",
+        (false, true) => "commits",
+        (true, false) => "uncommitted",
+        (false, false) => unreachable!(),
+    };
     let unsure = || "The host could not say what the submodules in it have".to_owned();
-    let out = runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT], Some(worktree), SLOW)?;
+    let out =
+        runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT, "sh", mode], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
     let mut repositories: Vec<(&str, &str, Vec<Head>)> = Vec::new();
     let mut recorded = BTreeSet::new();
+    let mut uncommitted = false;
     let mut has_log = false;
+    let mut in_repo = false;
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
-        let heads = repositories.last_mut().map(|(_, _, heads)| heads);
+        let heads = in_repo.then(|| repositories.last_mut().map(|(_, _, heads)| heads)).flatten();
         // A damaged log can have a NUL in it, and what follows look like another.
         let is_second = has_log && matches!(record.get(..1), Some("L" | "R"));
         has_log = matches!(record.get(..1), Some("L" | "R"));
@@ -2641,11 +3255,19 @@ pub fn has_commits_only_in_submodules(
             (Some("G" | "A" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
             }
+            (Some("U"), _) if record == "U" => {
+                uncommitted = true;
+                in_repo = false;
+            }
             (Some("S"), _) => {
                 let ids = record[1..].lines().filter_map(|link| link.split([' ', '\t']).next());
                 recorded.extend(ids.map(str::to_owned));
+                in_repo = false;
             }
-            (Some("G"), _) => repositories.push((&record[1..], "", Vec::new())),
+            (Some("G"), _) => {
+                repositories.push((&record[1..], "", Vec::new()));
+                in_repo = true;
+            }
             // It comes right after its `G`. Any other is what a damaged log has in it.
             (Some("A"), Some(_)) => match repositories.last_mut() {
                 Some((_, around, heads)) if around.is_empty() && heads.is_empty() => {
@@ -2670,6 +3292,9 @@ pub fn has_commits_only_in_submodules(
             _ => return Err(unsure()),
         }
     }
+    if !check_commits {
+        return Ok(SubmoduleWork { commits: false, uncommitted });
+    }
     // One can be told of twice, and be in another repository each time.
     let mut around: BTreeMap<(&str, Vec<Head>), BTreeSet<&str>> = BTreeMap::new();
     for (git_dir, in_one, heads) in repositories {
@@ -2689,10 +3314,10 @@ pub fn has_commits_only_in_submodules(
             Ok(ever)
         };
         if crate::vcs::has_own_commits(run, heads, &recorded, ever)? {
-            return Ok(true);
+            return Ok(SubmoduleWork { commits: true, uncommitted });
         }
     }
-    Ok(false)
+    Ok(SubmoduleWork { commits: false, uncommitted })
 }
 
 /// What may be lost with a worktree that is removed from a machine.
@@ -2763,15 +3388,23 @@ fn remove_worktree_and_say(
     }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
-    if matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges)
-        && has_commits_only_in_submodules(runner, worktree)?
-    {
-        return Err("A submodule or other repository in it has commits or stashes that are on no \
-                    remote branch. Delete it again to be asked about them"
-            .to_owned());
-    }
+    let need_changes = matches!(removal, HostRemoval::Unforced | HostRemoval::WithCommits);
+    let need_commits = matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges);
     let changed =
         || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
+    if need_changes || need_commits {
+        let work = submodule_work_for(runner, worktree, need_changes, need_commits)?;
+        if need_changes && work.uncommitted {
+            return Err(changed());
+        }
+        if need_commits && work.commits {
+            return Err(
+                "A submodule or other repository in it has commits or stashes that are on no \
+                        remote branch. Delete it again to be asked about them"
+                    .to_owned(),
+            );
+        }
+    }
     if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
         return Err(changed());
     }
@@ -2785,6 +3418,9 @@ fn remove_worktree_and_say(
         // Git itself refuses if it has changes by now. It also refuses one with
         // submodules, and all that `--force` skips besides is that check.
         HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            if submodule_work_for(runner, worktree, true, false)?.uncommitted {
+                return Err(changed());
+            }
             let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
             let out = runner.run(&argv, Some(repo), SLOW)?;
             match printed_by("worktree", out)? {
@@ -2858,6 +3494,9 @@ pub struct StartHostWorktree {
     pub start_from: Option<String>,
     /// Run in the new worktree, through the login shell.
     pub prepare_script: Option<String>,
+    /// Do not list the clone's worktrees after making this one: the caller
+    /// lists them itself afterwards (for example once it has prepared it).
+    pub skip_list: bool,
 }
 
 /// What [`start_worktree`] did.
@@ -2895,8 +3534,11 @@ const CLONE_PLACE_SCRIPT: &str = "\
 place=$1
 shift
 real=$(cd -P -- \"${place%/*}\" 2>/dev/null && pwd -P) && real=${real%/}/${place##*/} || real=$place
-printf '%s\\n' \"$real\"
-if [ -e \"$place\" ]; then exit 0; fi
+if [ -e \"$place\" ]; then
+  printf '1\\n%s\\n' \"$real\"
+  exit 0
+fi
+printf '0\\n%s\\n' \"$real\"
 for worktree; do
   [ -f \"$worktree/.git\" ] || continue
   line=
@@ -2913,6 +3555,8 @@ done";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClonePlace {
     pub path: String,
+    /// Whether something already exists at `path`.
+    pub exists: bool,
     /// A worktree of a clone that was there and is gone. A new clone's git would
     /// not know of it.
     pub orphan: Option<String>,
@@ -2934,15 +3578,33 @@ pub fn clone_place(
     }
     out.require_complete_utf8("pwd -P")?;
     let printed = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    // By what was given, as a path can have a line break in it.
-    let orphan = worktrees
-        .iter()
-        .find(|path| printed.strip_suffix(**path).is_some_and(|before| before.ends_with('\n')));
-    let path = match orphan {
-        Some(orphan) => printed[..printed.len() - orphan.len()].trim_end_matches('\n'),
-        None => printed,
+    let (exists, rest) = if let Some(rest) = printed.strip_prefix("1\n") {
+        (true, rest)
+    } else if let Some(rest) = printed.strip_prefix("0\n") {
+        (false, rest)
+    } else {
+        return Err(format!("The host gave an unexpected answer about {dest}"));
     };
-    Ok(ClonePlace { path: whole_drive(path), orphan: orphan.map(|path| (*path).to_owned()) })
+    // By what was given, as a path can have a line break in it.
+    let orphan = (!exists)
+        .then(|| {
+            worktrees
+                .iter()
+                .find(|path| rest.strip_suffix(**path).is_some_and(|before| before.ends_with('\n')))
+        })
+        .flatten();
+    let path = match orphan {
+        Some(orphan) => {
+            let before = &rest[..rest.len() - orphan.len()];
+            before.strip_suffix('\n').unwrap_or(before)
+        }
+        None => rest,
+    };
+    Ok(ClonePlace {
+        path: whole_drive(path),
+        exists,
+        orphan: orphan.map(|path| (*path).to_owned()),
+    })
 }
 
 /// Have a machine clone the repository at `origin` under `~/tempest/repos`,
@@ -2973,6 +3635,17 @@ pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
 ) -> Result<StartedHostWorktree, String> {
+    start_worktree_with(runner, start, |_| Ok(()))
+}
+
+/// Like [`start_worktree`], calling `before_add` right before `git worktree add`
+/// with the resolved path of the worktree to be made. If `before_add` returns an
+/// error, `git worktree add` is not run.
+pub fn start_worktree_with(
+    runner: &dyn HostRunner,
+    start: &StartHostWorktree,
+    before_add: impl FnMut(&str) -> Result<(), String>,
+) -> Result<StartedHostWorktree, String> {
     let (repo, cloned) = match &start.repo {
         Some(repo) => (repo.clone(), None),
         None => {
@@ -2994,17 +3667,22 @@ pub fn start_worktree(
             start_from: start.start_from.as_deref(),
         },
         Some(&probe),
+        before_add,
     )?;
     let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
     let prepare_error = prepare_worktree(runner, script, &created.path);
     let prepared = Instant::now();
-    let (listed, list_error) = match list_worktrees(runner, &repo) {
-        Ok(mut listed) => {
-            listed.is_known(&created.path);
-            (listed, None)
+    let (listed, list_error) = if start.skip_list {
+        (HostListing::of_one_made(&created.path, made, prepared), None)
+    } else {
+        match list_worktrees(runner, &repo) {
+            Ok(mut listed) => {
+                listed.is_known(&created.path);
+                (listed, None)
+            }
+            Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
         }
-        Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
     };
     Ok(StartedHostWorktree {
         repo,
@@ -3307,17 +3985,59 @@ mod tests {
         drop(dir);
     }
 
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     fn fixture() -> (tempfile::TempDir, Scratch, String) {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let src = TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let home =
+                    std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
+                let runner = Scratch { home: home.clone() };
+                sh(
+                    &runner,
+                    &home,
+                    "git init -q -b main seed && cd seed && git config gc.auto 0 \
+                     && git config maintenance.auto false && git config core.fsmonitor false \
+                     && echo one > a.txt && git add a.txt && git commit -q -m one \
+                     && git branch topic && git init -q --bare -b main ../remote.git \
+                     && git -C ../remote.git config gc.auto 0 \
+                     && git -C ../remote.git config maintenance.auto false \
+                     && git push -q ../remote.git main topic",
+                );
+                dir
+            })
+            .path();
         let dir = tempfile::tempdir().unwrap();
+        copy_dir_all(src, dir.path());
         let home = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
         let runner = Scratch { home: home.clone() };
-        sh(
-            &runner,
-            &home,
-            "git init -q -b main seed && cd seed && echo one > a.txt && git add a.txt \
-             && git commit -q -m one && git branch topic \
-             && git clone -q --bare . ../remote.git",
-        );
         let remote = format!("{home}/remote.git");
         (dir, runner, remote)
     }
@@ -3546,7 +4266,7 @@ mod tests {
         let place = clone_dest(&home, "app");
         let look = |worktrees: &[&str]| clone_place(&runner, origin, worktrees).unwrap();
         // Nothing was ever cloned there.
-        assert_eq!(look(&[]), ClonePlace { path: place.clone(), orphan: None });
+        assert_eq!(look(&[]), ClonePlace { path: place.clone(), exists: false, orphan: None });
 
         sh(&runner, &home, &format!("mkdir -p tempest/repos && git clone -q {remote} {place}"));
         sh(&runner, &home, &format!("git clone -q {remote} other"));
@@ -3556,10 +4276,13 @@ mod tests {
         let its = format!("{home}/its\none");
         let (two, others) = (format!("{home}/two"), format!("{home}/three"));
         let all = [home.as_str(), "/not/there", &others, &its, &two];
-        assert_eq!(look(&all).orphan, None, "the clone is there");
+        assert_eq!(look(&all), ClonePlace { path: place.clone(), exists: true, orphan: None });
 
         sh(&runner, &home, &format!("rm -rf {place}"));
-        assert_eq!(look(&all), ClonePlace { path: place.clone(), orphan: Some(its.clone()) });
+        assert_eq!(
+            look(&all),
+            ClonePlace { path: place.clone(), exists: false, orphan: Some(its.clone()) }
+        );
         assert_eq!(look(&[&others]).orphan, None, "it is another clone's");
         // As git writes it with `worktree.useRelativePaths`.
         std::fs::write(format!("{two}/.git"), "gitdir: ../tempest/repos/app/.git/worktrees/two\n")
@@ -4201,8 +4924,75 @@ mod tests {
             ("https://me:s3/cr://et@a.test/x", "https://…@a.test/x"),
             ("in file /h/https://me:s3 cr\tet@a.test/x", "in file /h/https://…@a.test/x"),
             ("me@here: https://a.test/x", "me@here: https://a.test/x"),
+            // An `@` that starts a word (such as a scoped package name) does not
+            // eat the error text between an earlier address and it.
+            (
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing '@team/tool'",
+                "GET https://registry.example/pkg returned 403 while installing '@team/tool'",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing @team/tool@1.2.3",
+                "GET https://registry.example/pkg returned 403 while installing @team/tool@1.2.3",
+            ),
+            (
+                "GET https://me:s3cret@registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            // A password ending in whitespace (or quote) still stays hidden.
+            ("https://me:s3cret @a.test/x", "https://…@a.test/x"),
+            ("https://me:my pass @a.test/x", "https://…@a.test/x"),
+            ("https://:s3cret @a.test/x", "https://…@a.test/x"),
+            ("https://me:s3/cr @a.test/x", "https://…@a.test/x"),
+            ("https://me:s3cret '@a.test/x'", "https://…@a.test/x'"),
+            ("https://me:s3cret'@a.test/x", "https://…@a.test/x"),
+            ("https://me:s3cret\"@a.test/x", "https://…@a.test/x"),
+            (
+                "GET https://me:s3cret @a.test/x returned 403 while installing @team/tool",
+                "GET https://…@a.test/x returned 403 while installing @team/tool",
+            ),
+            ("https://a.test https://me:s3cret @b.test/x", "https://…@b.test/x"),
+            ("https://a.test/pkg @foo/https://me:s3cret@b.test/x", "https://…@b.test/x"),
+            ("https://a.test\"s3cret @b.test/x", "https://…@b.test/x"),
+            ("https:///s3cret @a.test/x", "https://…@a.test/x"),
+            // Numeric passwords, host-shaped tokens, and sign-ins directly before
+            // a space-then-`@` stay hidden.
+            ("fatal: https://deploy:8080 @host/repo", "fatal: https://…@host/repo"),
+            ("https://deploy:12/ab @host", "https://…@host"),
+            ("https://deploy:99#x @host", "https://…@host"),
+            ("https://build:1234 @git.example/repo", "https://…@git.example/repo"),
+            ("https://deploy:8080 my pass @host/repo", "https://…@host/repo"),
+            ("https://ghp_abcdef1234567890 @github.com/x", "https://…@github.com/x"),
+            ("https://glpat-Ab1234567890 @forge.test/repo", "https://…@forge.test/repo"),
+            ("https://s3cret @github.com/x", "https://…@github.com/x"),
+            ("https://alice.smith:8080 @host/repo", "https://…@host/repo"),
+            ("https://localhost:8080 @host/repo", "https://…@host/repo"),
+            // Passwords that contain `@` and end in a space stay hidden too.
+            ("https://me:p@ss word @a.test/x", "https://…@a.test/x"),
+            ("https://build:demo@tail @git.example/repo", "https://…@git.example/repo"),
+            ("https://a.test@tail @git.example/repo", "https://…@git.example/repo"),
+            (
+                "GET https://me:s3@cr@registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            // ANSI SGR color sequences around a scoped package or host preserve
+            // the error without letting credentials slip past.
+            (
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+            ),
+            (
+                "GET \x1b[34mhttps://registry.example\x1b[0m returned 403 while installing \x1b[1;36m'@team/tool@1.2.3'\x1b[0m",
+                "GET \x1b[34mhttps://registry.example\x1b[0m returned 403 while installing \x1b[1;36m'@team/tool@1.2.3'\x1b[0m",
+            ),
+            ("https://alice.smith:8080 \x1b[36m@host/repo", "https://…@host/repo"),
+            ("https://me:s3cret\x1b[36m@a.test/x", "https://…@a.test/x"),
+            ("https://registry.example\x1b[0ms3cret @a.test/x", "https://…@a.test/x"),
         ] {
-            assert_eq!(without_sign_ins(said), shown);
+            assert_eq!(without_sign_ins(said), shown, "{said}");
         }
 
         // An address is read to its last space.
@@ -4414,12 +5204,39 @@ mod tests {
             ("token=s3cret", "bad token 's3cret'\nfatal: 403", "…\nfatal: 403"),
             ("a=1&token=s%33cret;b", "bad token%3Ds3cre%74", "…"),
             ("s3cret", "remote: s3cret\n", "…\n"),
-            ("token=s3cret", "no s3crets here", "no s3crets here"),
+            ("token=s3cret", "no s3crets here", "…"),
+            ("token=s3cret", "fatal: 403", "fatal: 403"),
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
             ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
             ("token=+abcdefg", "no  abcdefgXYZ", "…"),
             ("token=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("token=swordfish+", "remote: rejected token 'swordfish'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+swordfish", "remote: rejected token 'swordfish'\nfatal: 403", "…\nfatal: 403"),
+            (
+                "token=+swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            ("token=a1b2c3d4+", "remote: rejected token 'a1b2c3d4'", "…"),
+            (
+                "token=1234567+",
+                "remote: rejected token '1234567'",
+                "remote: rejected token '1234567'",
+            ),
+            ("token=swordfish%20", "remote: rejected token 'swordfish'", "…"),
+            ("token=%20swordfish+", "remote: rejected token 'swordfish'", "…"),
+            ("token=s%77ordfish+", "remote: rejected token 'swordfish'", "…"),
+            (
+                "token=s%33cret+",
+                "remote: rejected token 's3cret'",
+                "remote: rejected token 's3cret'",
+            ),
+            ("token=%2520%2520%2520+", "remote:   three spaces", "remote:   three spaces"),
+            ("token=%2520%2520%2520+", "remote: rejected '%20%20%20'", "…"),
+            ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
             ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
@@ -4646,8 +5463,101 @@ mod tests {
                 "fatal: 'file:///srv/c#tools/app.git' is not one",
                 "fatal: 'file:///srv/c#tools/app.git' is not one",
             ),
+            // A later word starting with `@` (like a scoped package) keeps the error
+            // text while still redacting sign-ins, queries and tokens before it.
+            (
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing \"@team/tool\"",
+                "GET https://registry.example/pkg returned 403 while installing \"@team/tool\"",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 (@team/tool) and [@org/other]",
+                "GET https://registry.example/pkg returned 403 (@team/tool) and [@org/other]",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing `@team/tool@1.2.3`",
+                "GET https://registry.example/pkg returned 403 while installing `@team/tool@1.2.3`",
+            ),
+            (
+                "GET https://registry.example:8443/pkg returned 403 while installing @team/tool",
+                "GET https://registry.example:8443/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://[::1]:8443/pkg returned 403 while installing @team/tool",
+                "GET https://[::1]:8443/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET http://localhost:3000/pkg returned 403 while installing @team/tool",
+                "GET http://localhost:3000/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://server01.example.com/pkg returned 403 while installing @team/tool",
+                "GET https://server01.example.com/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://d123456789abcd.cloudfront.net/pkg returned 403 while installing @team/tool",
+                "GET https://d123456789abcd.cloudfront.net/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+            ),
+            (
+                "GET (https://registry.example:443.) returned 403 while installing @team/tool",
+                "GET (https://registry.example:443.) returned 403 while installing @team/tool",
+            ),
+            (
+                "file:///srv/repo returned 403 while installing @team/tool",
+                "file:///srv/repo returned 403 while installing @team/tool",
+            ),
+            (
+                "/srv/https:/registry.example/pkg returned 403 while installing @team/tool",
+                "/srv/https:/registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://me:s3cret@registry.example/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg?… returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg?… returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg?account=user@private.example returned 403 while installing @team/tool",
+                "GET https://…@… returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/a1b2c3d4@e5f6a7b8/pkg returned 403 while installing @team/tool",
+                "GET https://…@…/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "ssh://a.test or https://git@b.test/pkg?token=t0k3n while installing @team/tool",
+                "ssh://…@b.test/pkg?… while installing @team/tool",
+            ),
+            (
+                "ssh://a.test or https://b.test/pkg?key=a@s3cret while installing @team/tool",
+                "ssh://…@… while installing @team/tool",
+            ),
+            (
+                "ssh://box https://me:pw@a.test/https://b.test/a1b2c3d4e5f6a7b8/pkg failed for @team/tool",
+                "ssh://…@a.test/https://b.test/…/pkg failed for @team/tool",
+            ),
+            (
+                "GET https://me:s3cret @a.test/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://…@a.test/pkg?… returned 403 while installing @team/tool",
+            ),
+            ("fatal: https://deploy:8080 @host/repo", "fatal: https://…@host/repo"),
+            ("https://ghp_abcdef1234567890 @github.com/x", "https://…@github.com/x"),
+            ("https://glpat-Ab1234567890 @forge.test/repo", "https://…@forge.test/repo"),
+            ("https://build:1234 @git.example/repo", "https://…@git.example/repo"),
+            ("https://me:p@ss word @a.test/x", "https://…@a.test/x"),
+            ("https://build:demo@tail @git.example/repo", "https://…@git.example/repo"),
         ] {
             assert_eq!(without_secrets(said), shown, "{said}");
+            assert_eq!(without_secrets(shown), shown, "idempotent: {shown}");
         }
         let out = RunOutput {
             code: Some(128),
@@ -4761,15 +5671,46 @@ mod tests {
             ("https://a.test/x?t=private+", "fatal: 403\nno private \n", "fatal: 403\n…"),
             ("https://a.test/x?t=+private", "\n private expired\n403\n", "…\n403"),
             ("https://a.test/x?t=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            // A server can trim a leading or trailing space before repeating a token.
+            (
+                "https://forge.example/app.git?token=swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=a1b2c3d4e5f6a7b8+",
+                "remote: rejected token 'a1b2c3d4e5f6a7b8'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=+swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=swordfish%20",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://me:swordfish%20@forge.example/app.git",
+                "remote: rejected 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://me:p?x=1@forge.example/app.git?token=+abc?defg+",
+                "remote: rejected 'abc?defg'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
             ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
             // A `+` is one in a password.
             ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
             ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
-            // A name is shown, and so is what only has the password in a word.
+            // A plain user name is shown; a short password inside another word is still hidden.
             (
                 "https://git:pw@forge.test/app.git",
-                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git pwd",
-                "fatal: no 'https://…@forge.test/app.git'\nnot a git pwd",
+                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git user\nnot a git pwd",
+                "fatal: no 'https://…@forge.test/app.git'\nnot a git user\n…",
             ),
             // A short value of the query, with an `@` in it or not.
             ("https://forge.test/app.git?key=abc", "remote: key abc expired\n403", "…\n403"),
@@ -4813,6 +5754,284 @@ mod tests {
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
         assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
+    }
+
+    #[test]
+    fn a_failed_fetch_without_origin_hides_rewritten_password_and_tokens() {
+        // When `git remote get-url` fails (no remote named `origin`), git may
+        // have rewritten `origin` via `url.*.insteadOf`, or `origin` may have
+        // been removed since: hide secrets from the rewritten address AND
+        // token-like words.
+        let (_dir, runner, _) = fixture();
+        let seed = format!("{}/seed", runner.home);
+        sh(
+            &runner,
+            &seed,
+            "git config url.https://me:passphrase@forge.example/repo.insteadOf origin",
+        );
+        let out = RunOutput {
+            code: Some(128),
+            stderr: "remote: passphrase is wrong\n\
+                     remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n\
+                     fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403\n"
+                .to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            failed_with(&runner, &seed, Source::Remote("origin"), &out),
+            "…\n\
+             remote: token '…' was revoked\n\
+             fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403"
+        );
+
+        // Secrets from the rewritten address are hidden before token-like
+        // words, so a secret containing a token-like piece plus a plain tail
+        // cannot leak the tail.
+        sh(
+            &runner,
+            &seed,
+            "git config --unset url.https://me:passphrase@forge.example/repo.insteadOf && \
+             git config url.https://me:a1b2c3d4e5f6a7b8,pw@forge.example/repo.insteadOf origin",
+        );
+        let out = RunOutput {
+            code: Some(128),
+            stderr: "remote: rejected a1b2c3d4e5f6a7b8,pw\nfatal: 403\n".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(failed_with(&runner, &seed, Source::Remote("origin"), &out), "…\nfatal: 403");
+
+        // When `git remote get-url` times out or cannot be run, do not issue a
+        // second lookup to `git ls-remote --get-url`.
+        struct NoFallback(Result<RunOutput, String>);
+        impl HostRunner for NoFallback {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                assert_ne!(argv.get(1), Some(&"ls-remote"), "unexpected fallback: {argv:?}");
+                self.0.clone()
+            }
+        }
+        let timed_out = RunOutput { code: None, ..Default::default() };
+        let err_out = RunOutput {
+            code: Some(128),
+            stderr: "remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n".to_owned(),
+            ..Default::default()
+        };
+        for response in [Err("disconnected".to_owned()), Ok(timed_out)] {
+            assert_eq!(
+                failed_with(&NoFallback(response), "/r", Source::Remote("origin"), &err_out),
+                "remote: token '…' was revoked"
+            );
+        }
+
+        // End-to-end: `create_worktree` in a clone whose only remote is
+        // `upstream`, with `insteadOf` rewriting `origin` to a URL with a
+        // password that the server repeats in its error.
+        struct RewrittenOriginFetch(Scratch);
+        impl HostRunner for RewrittenOriginFetch {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if matches!(argv, ["git", "fetch", "--prune", "origin"]) {
+                    return Ok(RunOutput {
+                        code: Some(128),
+                        stderr: "remote: passphrase is wrong\nfatal: 403\n".to_owned(),
+                        ..Default::default()
+                    });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "upstream-only");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(&runner, &repo, "git remote rename origin upstream");
+        sh(
+            &runner,
+            &repo,
+            "git config url.https://me:passphrase@forge.example/repo.insteadOf origin",
+        );
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
+        let warnings =
+            create_worktree(&RewrittenOriginFetch(runner), &new).unwrap().warnings.join("\n");
+        assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
+        assert!(!warnings.contains("passphrase"), "{warnings}");
+    }
+
+    #[test]
+    fn a_failed_fetch_hides_url_shaped_short_multiline_lossy_and_unverified_passwords() {
+        /// A host where `git remote get-url` reports no remote and
+        /// `git ls-remote --get-url` returns a scripted response.
+        struct FallbackSays(Result<RunOutput, String>);
+        impl HostRunner for FallbackSays {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv {
+                    ["git", "remote", "get-url", _] => Ok(RunOutput {
+                        code: Some(2),
+                        stderr: "error: No such remote 'origin'\n".to_owned(),
+                        ..Default::default()
+                    }),
+                    ["git", "ls-remote", "--get-url", _] => self.0.clone(),
+                    _ => unreachable!("unexpected argv: {argv:?}"),
+                }
+            }
+        }
+        let rewritten = |url: &str, lossy: bool, said: &str| {
+            let runner = FallbackSays(Ok(RunOutput {
+                code: Some(0),
+                stdout: format!("{url}\n"),
+                stdout_lossy: lossy,
+                ..Default::default()
+            }));
+            let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
+            failed_with(&runner, "/r", Source::Remote("origin"), &out)
+        };
+
+        // F1: URL-shaped password echoed by the server (partially redacted by
+        // `without_secrets`) still hides its line, while a sign-in inside the
+        // remote's own URL that `without_secrets` replaced whole stays shown.
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo",
+                false,
+                "remote: rejected https://privatephrase?x\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo",
+                false,
+                "fatal: no 'https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo'\n",
+            ),
+            "fatal: no 'https://…@forge.example/repo'"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:privatephrase%3Fx@forge.example/repo",
+                false,
+                "remote: rejected https://privatephrase?x\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fu%3Ap%40privatephrase%2Frepo@forge.example/repo",
+                false,
+                "fatal: http://forge.example/repo rejected https://u:p@privatephrase/repo\n",
+            ),
+            "…"
+        );
+
+        // F2: A raw non-UTF-8 byte in the repository path still hides an intact
+        // password; a lossy byte inside the authority or query fails closed.
+        assert_eq!(
+            rewritten(
+                "https://me:passphrase@forge.example/proj-\u{FFFD}/repo",
+                true,
+                "remote: passphrase is wrong\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:pw\u{FFFD}secret@forge.example/repo",
+                true,
+                "remote: pw%ffsecret is wrong\nfatal: 403\n",
+            ),
+            UNCHECKED_HOST_ADDRESS
+        );
+        assert_eq!(
+            rewritten(
+                "https://forge.example/repo?k=pw\u{FFFD}secret",
+                true,
+                "remote: pw%ffsecret is wrong\nfatal: 403\n",
+            ),
+            UNCHECKED_HOST_ADDRESS
+        );
+
+        // F3: A short password fused into an identifier is still hidden.
+        assert_eq!(
+            rewritten(
+                "https://me:peach@forge.example/repo",
+                false,
+                "remote: invalid account svcpeach\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+
+        // F4: A multiline password split across Git's per-line `remote: `
+        // prefix is still hidden.
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nremote: winter\n",
+            ),
+            "…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0D%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nremote: winter\n",
+            ),
+            "…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "fatal: no 'https://me:summer%0Awinter@forge.example/repo'\nfatal: 403\n",
+            ),
+            "fatal: no 'https://…@forge.example/repo'\nfatal: 403"
+        );
+
+        // F5: When the fallback `ls-remote --get-url` fails, times out, is
+        // truncated, or cannot run, fail closed so an ordinary password cannot
+        // leak.
+        let fetch_err = RunOutput {
+            code: Some(128),
+            stderr: "remote: passphrase is wrong\nfatal: 403\n".to_owned(),
+            ..Default::default()
+        };
+        for fallback in [
+            Err("disconnected".to_owned()),
+            Ok(RunOutput { code: None, ..Default::default() }),
+            Ok(RunOutput {
+                code: Some(128),
+                stderr: "fatal: bad config\n".to_owned(),
+                ..Default::default()
+            }),
+            Ok(RunOutput {
+                code: Some(0),
+                stdout: "https://me:pass".to_owned(),
+                truncated: true,
+                ..Default::default()
+            }),
+        ] {
+            let shown =
+                failed_with(&FallbackSays(fallback), "/r", Source::Remote("origin"), &fetch_err);
+            assert_eq!(shown, UNCHECKED_HOST_ADDRESS);
+            assert!(!shown.contains("passphrase"), "{shown}");
+        }
     }
 
     #[test]
@@ -5127,31 +6346,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
-        let (_dir, runner, remote) = fixture();
-        let home = runner.home.clone();
-        sh(&runner, &home, &format!("git clone -q {remote} app"));
-        let repo = format!("{home}/app");
-        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
-        // One whose name git would write in quotes unless told otherwise, one in
-        // a folder, and one that has its repository in its own directory.
-        let add = "git -c protocol.file.allow=always submodule --quiet add";
-        let make = |name: &str| {
-            let at = format!("{home}/{name}");
+    /// Pre-built `{remote.git/, app/, wt/}` where `wt` is a linked worktree of
+    /// `app` containing the three test submodules (`libé one`, `deep/er/lib`,
+    /// `own`), copied per case instead of re-cloning three submodules five times.
+    struct SubmoduleWorktreeTemplate {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        root_str: String,
+        rewrite: Vec<std::path::PathBuf>,
+    }
+
+    fn find_git_meta_paths(
+        base: &Path,
+        dir: &Path,
+        needle: &[u8],
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                find_git_meta_paths(base, &path, needle, out);
+            } else if kind.is_file() {
+                let rel = path.strip_prefix(base).unwrap();
+                let in_git = rel.components().any(|c| {
+                    let s = c.as_os_str();
+                    s == ".git" || s == "remote.git"
+                });
+                if in_git
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && bytes.windows(needle.len()).any(|w| w == needle)
+                {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn submodule_worktree_fixture() -> (tempfile::TempDir, Scratch, String, String) {
+        static TEMPLATE: std::sync::OnceLock<SubmoduleWorktreeTemplate> =
+            std::sync::OnceLock::new();
+        let tpl = TEMPLATE.get_or_init(|| {
+            let (dir, runner, remote) = fixture();
+            let home = runner.home.clone();
+            sh(&runner, &home, &format!("git clone -q {remote} app"));
+            let repo = format!("{home}/app");
+            let at = format!("{home}/wt");
             sh(&runner, &repo, &format!("git worktree add -q {at}"));
-            assert_eq!(commits(&at), Ok(false), "without any");
+            assert_eq!(has_commits_only_in_submodules(&runner, &at), Ok(false), "without any");
+            let add = "git -c protocol.file.allow=always submodule --quiet add";
             let script = format!(
-                "{add} {remote} 'libé one' && {add} {remote} deep/er/lib && git clone -q {remote} own \
+                "{add} ../remote.git 'libé one' && {add} ../remote.git deep/er/lib && git clone -q {remote} own \
                  && git -c advice.addEmbeddedRepo=false add own && git commit -q -m submodules"
             );
             sh(&runner, &at, &script);
-            assert_eq!(commits(&at), Ok(false), "as they were cloned");
-            at
-        };
+            assert_eq!(
+                has_commits_only_in_submodules(&runner, &at),
+                Ok(false),
+                "as they were cloned"
+            );
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let root_str = root.to_str().unwrap().to_owned();
+            let mut rewrite = Vec::new();
+            find_git_meta_paths(&root, &root, root_str.as_bytes(), &mut rewrite);
+            SubmoduleWorktreeTemplate { _dir: dir, root, root_str, rewrite }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        copy_dir_all(&tpl.root, &root);
+        let root_str = root.to_str().unwrap().to_owned();
+        for rel in &tpl.rewrite {
+            let path = root.join(rel);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace(&tpl.root_str, &root_str)).unwrap();
+        }
+        let runner = Scratch { home: root_str.clone() };
+        let repo = format!("{root_str}/app");
+        let at = format!("{root_str}/wt");
+        (dir, runner, repo, at)
+    }
+
+    #[test]
+    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
+        let (_dir, runner, repo, at) = submodule_worktree_fixture();
+        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
         let stash = "echo stashed > a.txt && git stash -q";
 
-        let at = make("stashed");
         for lib in ["libé one", "deep/er/lib", "own"] {
             let lib = format!("{at}/{lib}");
             sh(&runner, &lib, stash);
@@ -5177,37 +6458,115 @@ mod tests {
         }
         assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
         assert!(!Path::new(&at).exists());
+    }
+
+    #[test]
+    fn a_submodules_stashed_or_late_or_unsure_removal_cases() {
+        let stash = "echo stashed > a.txt && git stash -q";
 
         // Without changes, being told of what is stashed is enough. Git refuses to
         // delete a submodule at first.
-        let at = make("told");
-        sh(&runner, &format!("{at}/own"), stash);
-        let removal = HostRemoval::agreed(Some(false), Some(true));
-        assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
-        assert!(!Path::new(&at).exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &format!("{at}/own"), stash);
+            let removal = HostRemoval::agreed(Some(false), Some(true));
+            assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+            assert!(!Path::new(&at).exists());
+        }
 
         // A file that is saved right after git refused was not agreed to be lost.
-        let at = make("late");
-        sh(&runner, &format!("{at}/own"), stash);
-        let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
-        let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
-        assert!(kept.contains("uncommitted changes"), "{kept}");
-        assert!(Path::new(&at).join("late.txt").exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &format!("{at}/own"), stash);
+            let removal = HostRemoval::agreed(Some(false), Some(true));
+            let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+            let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{kept}");
+            assert!(Path::new(&at).join("late.txt").exists());
+        }
 
         // With none stashed, being told of the changes is enough.
-        let at = make("changed");
-        sh(&runner, &at, "echo draft > draft.txt");
-        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None), Ok(None));
-        assert!(!Path::new(&at).exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &at, "echo draft > draft.txt");
+            assert_eq!(
+                remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None),
+                Ok(None)
+            );
+            assert!(!Path::new(&at).exists());
+        }
 
         // What cannot be looked at is no "no", and keeps it.
-        let at = make("unsure");
-        sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
-        sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
-        assert!(commits(&at).is_err());
-        let removal = HostRemoval::WithChanges;
-        assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
-        assert!(Path::new(&at).join("draft.txt").exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
+            sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
+            assert!(has_commits_only_in_submodules(&runner, &at).is_err());
+            let removal = HostRemoval::WithChanges;
+            assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
+            assert!(Path::new(&at).join("draft.txt").exists());
+        }
+    }
+
+    #[test]
+    fn host_submodule_scan_scrubs_credentials_from_reflogs_before_sending() {
+        use std::sync::Mutex;
+
+        struct Recording<'a> {
+            inner: &'a Scratch,
+            captured: Mutex<String>,
+        }
+
+        impl HostRunner for Recording<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                let out = self.inner.run(argv, cwd, within)?;
+                if argv.first() == Some(&"/bin/sh") {
+                    self.captured.lock().unwrap().push_str(&out.stdout);
+                }
+                Ok(out)
+            }
+        }
+
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let at = format!("{home}/task");
+        sh(
+            &runner,
+            &home,
+            &format!("git clone -q {remote} app && git -C app worktree add -q {at}"),
+        );
+        // Put credentials in commit subjects and reflog entries of both an
+        // ignored clone and an ignored bare repository, plus a checkout from a
+        // 40-hex branch name whose tip has a different object ID.
+        let secret = "example-secret-token-98765";
+        let hex_branch = "0123456789abcdef0123456789abcdef01234567";
+        let setup = format!(
+            "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+             && git clone -q {remote} vendor/lib \
+             && git -C vendor/lib checkout -q -b {hex_branch} \
+             && git -C vendor/lib commit -q --allow-empty -m 'retry https://alice:{secret}@git.example/repo' \
+             && git -C vendor/lib checkout -q main \
+             && git clone -q --bare {remote} vendor/cache.git \
+             && mkdir -p vendor/cache.git/logs \
+             && sha=$(git --git-dir vendor/cache.git rev-parse HEAD) \
+             && printf '%s %s Alice <alice:{secret}@example.com> 1700000000 +0000\\tcommit: retry https://alice:{secret}@git.example/repo\\n' \"$sha\" \"$sha\" > vendor/cache.git/logs/HEAD"
+        );
+        sh(&runner, &at, &setup);
+
+        let recording = Recording { inner: &runner, captured: Mutex::new(String::new()) };
+        let work = submodule_work(&recording, &at).unwrap();
+        assert_eq!(work, SubmoduleWork { commits: true, uncommitted: false });
+
+        let stdout = recording.captured.lock().unwrap();
+        assert!(!stdout.contains(secret), "secret leaked over host stdout: {stdout}");
+        assert!(!stdout.contains("alice:"), "username leaked over host stdout: {stdout}");
+        assert!(!stdout.contains("Alice"), "author name leaked over host stdout: {stdout}");
+        assert!(!stdout.contains(hex_branch), "hex branch name leaked over host stdout: {stdout}");
     }
 
     #[test]
@@ -5246,6 +6605,28 @@ mod tests {
         sh(&runner, &at, "rm draft.txt");
         assert_eq!(remove(HostRemoval::agreed(Some(false), Some(true))), Ok(None));
         assert!(!Path::new(&at).exists());
+
+        // An uncommitted edit in an ignored repository blocks unforced removal
+        // and WithCommits (agreeing to lose only a stash does not lose the edit).
+        let at_edit = format!("{home}/task-edit");
+        sh(&runner, &home, &format!("git -C app worktree add -q {at_edit}"));
+        sh(&runner, &at_edit, &script);
+        sh(&runner, &format!("{at_edit}/in/own"), "echo edit >> a.txt");
+        assert_eq!(uncommitted_count(&runner, &at_edit), Ok(0));
+        assert_eq!(
+            submodule_work(&runner, &at_edit),
+            Ok(SubmoduleWork { commits: true, uncommitted: true })
+        );
+        let remove_edit = |removal| remove_worktree(&runner, &repo, &at_edit, removal, None);
+        for removal in [HostRemoval::Unforced, HostRemoval::WithCommits] {
+            let kept = remove_edit(removal).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{removal:?}: {kept}");
+        }
+        let kept = remove_edit(HostRemoval::WithChanges).unwrap_err();
+        assert!(kept.contains("commits or stashes"), "{kept}");
+        assert!(Path::new(&at_edit).join("in/own/a.txt").exists());
+        assert_eq!(remove_edit(HostRemoval::Forced), Ok(None));
+        assert!(!Path::new(&at_edit).exists());
     }
 
     /// Not every filesystem has such names, so what a host with one says is made up.
@@ -5277,6 +6658,8 @@ mod tests {
         assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0"), Ok(false));
         // A log with nothing but a NUL and an `L` in it.
         assert!(look(b"G/wt/a/.git\0H\0L\0L\0.\0").is_err());
+        // A forged `U` record followed by worktree head metadata is rejected.
+        assert!(look(b"G/wt/a/.git\0H\0L\0U\0H\0L\0.\0").is_err());
         // What a commit is called does not matter.
         let line = format!("{:040} {:040} t <t@e> 1 +0000\tcommit: ", 0, 1);
         let one = [b"G/wt/a/.git\0H\0L", line.as_bytes(), b"\xff\n\0.\0"].concat();
@@ -5420,6 +6803,13 @@ mod tests {
             "Prepare script failed (exit 1):\nno https://…@forge.test/app.git\n\
              {\"url\":\"https://…@forge.test/app.git\"}"
         );
+        // A later `@` that starts a word (like a scoped package) keeps the error text.
+        let script = "echo 'GET https://registry.example/pkg returned 403 while installing @team/tool' >&2; exit 1";
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\n\
+             GET https://registry.example/pkg returned 403 while installing @team/tool"
+        );
 
         // An address over ssh before it does not keep a query from being hidden.
         // After one, another's query does not hide where the last leads.
@@ -5481,12 +6871,29 @@ mod tests {
             (r"/srv/https:\/example.test\/app?token=t0k3n", "/srv/https:/example.test/app?…"),
             (r"/srv/https:\/a.test\/b", r"/srv/https:\/a.test\/b"),
             (r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app", r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app"),
+            (
+                r"GET https:\/\/registry.example\/pkg returned 403 while installing @team/tool",
+                r"GET https:\/\/registry.example\/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                r"GET https:\/\/me:s3cret@registry.example\/pkg returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                r"GET https:\/\/registry.example\/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg?… returned 403 while installing @team/tool",
+            ),
+            (
+                r"GET https:\/\/a.test\/pkg @foo/https:\/\/me:s3cret@b.test\/x",
+                "GET https://…@b.test/x",
+            ),
         ] {
             assert_eq!(without_secrets_in_output(said), shown, "{said}");
         }
 
         // Standalone paths: addresses do not stop at spaces, quotes, brackets or line breaks.
         for (path, shown) in [
+            ("/srv/https://s3cret @example.test/app", "/srv/https://…@example.test/app"),
             (
                 "/srv/https://example.test/my team/repo?token=t0k3n",
                 "/srv/https://example.test/my team/repo?…",
@@ -6206,5 +7613,77 @@ mod tests {
         );
 
         drop(dir);
+    }
+
+    #[test]
+    fn start_worktree_with_can_skip_listing_and_stop_before_adding() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let start = StartHostWorktree {
+            repo: Some(repo.clone()),
+            name: "task-1".into(),
+            branch: Some("me/task-1".into()),
+            skip_list: true,
+            ..Default::default()
+        };
+
+        // Returning an error from `before_add` prevents `git worktree add` from running.
+        let mut seen_dest = None;
+        let err = start_worktree_with(&runner, &start, |dest| {
+            seen_dest = Some(dest.to_owned());
+            Err("disk full".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(err, "disk full");
+        let dest = seen_dest.expect("before_add received resolved destination");
+        assert!(!Path::new(&dest).exists(), "git worktree add must not run on error");
+
+        // With `skip_list: true`, `before_add` runs right before adding and listing is skipped.
+        let mut saw = None;
+        let started = start_worktree_with(&runner, &start, |path| {
+            assert!(!Path::new(path).exists(), "before_add runs before worktree exists");
+            saw = Some(path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saw.as_deref(), Some(started.created.path.as_str()));
+        assert!(Path::new(&started.created.path).is_dir());
+        assert_eq!(started.list_error, None);
+        assert_eq!(started.listed.worktrees.len(), 1);
+        assert_eq!(started.listed.worktrees[0].path, started.created.path);
+        assert_eq!(started.listed.worktrees[0].branch, None, "skipped listing leaves branch unset");
+    }
+
+    #[test]
+    fn current_branch_ignores_tag_with_same_name_and_handles_detached_head() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let start = StartHostWorktree {
+            repo: Some(repo.clone()),
+            name: "tem-42".into(),
+            branch: Some("tem-42".into()),
+            skip_list: true,
+            ..Default::default()
+        };
+        let started = start_worktree(&runner, &start).unwrap();
+        let wt = started.created.path;
+
+        // Create a tag with the exact same name as the branch. `symbolic-ref --short`
+        // would return `heads/tem-42`, but `current_branch` must still return `tem-42`.
+        assert!(runner.run(&["git", "tag", "tem-42"], Some(&wt), QUICK).unwrap().succeeded());
+        assert_eq!(current_branch(&runner, &wt).unwrap(), Some("tem-42".to_owned()));
+
+        // Detached HEAD returns None.
+        assert!(
+            runner
+                .run(&["git", "checkout", "--quiet", "--detach", "HEAD"], Some(&wt), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+        assert_eq!(current_branch(&runner, &wt).unwrap(), None);
     }
 }

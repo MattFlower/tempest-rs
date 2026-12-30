@@ -712,7 +712,7 @@ mod tests {
             };
             tools.git = Tools::new(&config, &PathResolver::with_search_path(String::new())).git;
             let failed = existing(address, &root.join("app")).run(&tools, &[]).unwrap_err();
-            assert!(failed.message.contains("https://git.example.com/app.git"), "{failed:?}");
+            assert!(failed.message.contains("https://…@git.example.com/app.git?…"), "{failed:?}");
             for secret in ["alice", "hunter2", "s3cret"] {
                 assert!(!failed.message.contains(secret), "{failed:?}");
             }

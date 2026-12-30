@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agents::{
     antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
@@ -230,6 +231,12 @@ pub fn found_folder(path: &str, printed: &str) -> String {
     let is_found = [is_drive_path, is_share_path].iter().any(|is| is(path) && is(last))
         && names_in_capitals(path) == names_in_capitals(last);
     without_last_slash(if is_found { last } else { path }).to_owned()
+}
+
+/// What a host, or herdr-core about one, gave as the reason something failed, to
+/// be shown: it can have an address in it, and so a password.
+pub fn shown_reason(said: &str) -> String {
+    crate::redact::without_secrets_in_output(said)
 }
 
 /// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
@@ -1297,10 +1304,58 @@ pub struct SyncedWorktrees {
     pub changed: bool,
 }
 
+/// Which machine a host's name led to when folders or repositories were kept
+/// for it: a SHA-256 digest of how it is reached (never the raw SSH target or
+/// `via` command, which could embed credentials) and its core's permanent id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMachineIdentity {
+    #[serde(default)]
+    pub target_digest: String,
+    #[serde(default)]
+    pub id: String,
+}
+
+impl HostMachineIdentity {
+    /// Digest a machine's `target` so `hosts.json` never stores a plaintext
+    /// `via` command or connection string that may contain credentials.
+    pub fn digest_target(target: &str) -> String {
+        hex::encode(Sha256::digest(target.trim().as_bytes()))
+    }
+
+    /// Whether `target` and `id` name the same machine. A machine that gave no
+    /// core id (`id` empty) is never known to match. When only a legacy target
+    /// was recorded (`self.id` empty), matching requires that same target.
+    pub fn matches(&self, target: &str, id: &str) -> bool {
+        let target = target.trim();
+        !self.target_digest.is_empty()
+            && !target.is_empty()
+            && !id.is_empty()
+            && self.target_digest == Self::digest_target(target)
+            && (self.id.is_empty() || self.id == id)
+    }
+
+    /// Whether `target` and `id` are known to be a different machine than this
+    /// one (either the target differs, or both ids are known and differ).
+    pub fn differs_from(&self, target: &str, id: &str) -> bool {
+        if self.target_digest.is_empty() {
+            return false;
+        }
+        let target = target.trim();
+        (!target.is_empty() && self.target_digest != Self::digest_target(target))
+            || (!self.id.is_empty() && !id.is_empty() && self.id != id)
+    }
+}
+
 /// Per-host preferences stored in `hosts.json` (never secrets or passwords).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HostSettings {
+    /// Which machine this host's name led to when folders or repositories were
+    /// kept for it, so another machine later given the same name is never sent
+    /// those saved paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_identity: Option<HostMachineIdentity>,
     /// Whether Keychain environment variables configured in Settings -> Environment
     /// are forwarded to coding agents launched on this host. Always defaults to
     /// `false` so no secret leaves this Mac without explicit per-host consent.
@@ -1428,6 +1483,21 @@ impl HostFolders {
                 repo.remove("remoteId");
             }
         }
+        let settings = saved.get_mut("hostSettings").and_then(|s| s.as_object_mut());
+        for entry in settings.into_iter().flatten().filter_map(|(_, v)| v.as_object_mut()) {
+            if let Some(identity) = entry.get_mut("machineIdentity").and_then(|i| i.as_object_mut())
+                && let Some(serde_json::Value::String(target)) = identity.remove("target")
+            {
+                has_addresses = true;
+                let trimmed = target.trim();
+                if !trimmed.is_empty() && identity.get("targetDigest").is_none() {
+                    identity.insert(
+                        "targetDigest".to_owned(),
+                        serde_json::json!(HostMachineIdentity::digest_target(trimmed)),
+                    );
+                }
+            }
+        }
         let mut folders: HostFolders = serde_json::from_value(saved).ok()?;
         folders.folders.retain(|folder| host_path(&folder.machine, &folder.path).is_some());
         folders.repos.retain(|repo| host_path(&repo.machine, &repo.path).is_some());
@@ -1442,6 +1512,16 @@ impl HostFolders {
             }
         }
         folders.host_settings.retain(|machine, _| is_machine_name(machine));
+        for settings in folders.host_settings.values_mut() {
+            if settings
+                .machine_identity
+                .as_ref()
+                .is_some_and(|identity| identity.target_digest.trim().is_empty())
+            {
+                settings.machine_identity = None;
+            }
+        }
+        folders.host_settings.retain(|_, settings| *settings != HostSettings::default());
         Some((folders, has_addresses))
     }
 
@@ -1458,6 +1538,98 @@ impl HostFolders {
             .client_id
             .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_owned());
         format!("tempest-{id}")
+    }
+
+    /// Whether any folder or repository is currently kept for `machine`.
+    pub fn has_saved_paths(&self, machine: &str) -> bool {
+        self.folders.iter().any(|folder| folder.machine == machine)
+            || self.repos.iter().any(|repo| repo.machine == machine)
+    }
+
+    /// Which machine `machine`'s saved folders and repositories were kept for,
+    /// if recorded.
+    pub fn machine_identity(&self, machine: &str) -> Option<&HostMachineIdentity> {
+        self.host_settings.get(machine).and_then(|settings| settings.machine_identity.as_ref())
+    }
+
+    /// Record which machine `machine` leads to (`target` and non-empty `id`).
+    /// Does not overwrite a different recorded identity while folders or
+    /// repositories are still kept for `machine`. Returns whether anything
+    /// changed.
+    pub fn bind_machine(&mut self, machine: &str, target: &str, id: &str) -> bool {
+        let target = target.trim();
+        if !is_machine_name(machine) || target.is_empty() || id.is_empty() {
+            return false;
+        }
+        let target_digest = HostMachineIdentity::digest_target(target);
+        let next = HostMachineIdentity { target_digest: target_digest.clone(), id: id.to_owned() };
+        if let Some(current) = self.machine_identity(machine) {
+            if *current == next {
+                return false;
+            }
+            let can_upgrade = current.id.is_empty() && current.target_digest == target_digest;
+            if !can_upgrade && self.has_saved_paths(machine) {
+                return false;
+            }
+        }
+        self.host_settings.entry(machine.to_owned()).or_default().machine_identity = Some(next);
+        true
+    }
+
+    /// Remember a legacy target-only identity for `machine` when folders or
+    /// repositories are kept without a recorded identity yet (for example, when
+    /// an older `hosts.json` had `forward_keys_target` or a prior machine
+    /// target that differs from a new machine). Returns whether anything
+    /// changed.
+    pub fn record_legacy_target_if_unbound(&mut self, machine: &str, old_target: &str) -> bool {
+        let old_target = old_target.trim();
+        if !is_machine_name(machine)
+            || old_target.is_empty()
+            || !self.has_saved_paths(machine)
+            || self.machine_identity(machine).is_some()
+        {
+            return false;
+        }
+        self.host_settings.entry(machine.to_owned()).or_default().machine_identity =
+            Some(HostMachineIdentity {
+                target_digest: HostMachineIdentity::digest_target(old_target),
+                id: String::new(),
+            });
+        true
+    }
+
+    /// Whether a machine with `target` and `id` matches the identity recorded
+    /// for `machine`'s saved paths (or no identity is recorded yet). Always
+    /// returns `false` when `target` or `id` is empty.
+    pub fn matches_saved_machine(&self, machine: &str, target: &str, id: &str) -> bool {
+        if target.trim().is_empty() || id.is_empty() {
+            return false;
+        }
+        match self.machine_identity(machine) {
+            Some(saved) if self.has_saved_paths(machine) => saved.matches(target, id),
+            _ => true,
+        }
+    }
+
+    /// Whether `machine` still has saved folders or repositories that belong to
+    /// a different machine than `(target, id)`.
+    pub fn is_another_machine(&self, machine: &str, target: &str, id: &str) -> bool {
+        self.has_saved_paths(machine)
+            && self.machine_identity(machine).is_some_and(|saved| saved.differs_from(target, id))
+    }
+
+    /// Clear `machine`'s recorded identity once it has no saved folders or
+    /// repositories left.
+    fn clear_machine_identity_if_empty(&mut self, machine: &str) {
+        if self.has_saved_paths(machine) {
+            return;
+        }
+        if let Some(settings) = self.host_settings.get_mut(machine) {
+            settings.machine_identity = None;
+            if *settings == HostSettings::default() {
+                self.host_settings.remove(machine);
+            }
+        }
     }
 
     /// Whether the user has explicitly opted in to sending Keychain agent
@@ -2191,6 +2363,7 @@ impl HostFolders {
             !ours
         });
         self.forget_seen();
+        self.clear_machine_identity_if_empty(machine);
         gone
     }
 
@@ -2231,6 +2404,10 @@ impl HostFolders {
             }
         }
         self.forget_seen();
+        if let Some((machine, _)) = parse_host_path(worktree_path) {
+            let machine = machine.to_owned();
+            self.clear_machine_identity_if_empty(&machine);
+        }
     }
 
     /// Keep a worktree again that was taken out to be deleted ([`Self::remove`])
@@ -3902,6 +4079,86 @@ mod tests {
         folders.set_forward_keys("box", false);
         assert!(!folders.forward_keys("box"));
         assert!(folders.host_settings.is_empty());
+    }
+
+    #[test]
+    fn saved_machine_identity_persists_blocks_rebind_until_empty_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut folders = HostFolders::default();
+        let wt = folders.add("box", "/srv/client-a").unwrap();
+        assert!(folders.bind_machine("box", "host-a", "core-a"));
+        assert!(!folders.bind_machine("box", "host-a", "core-a"), "no change when identical");
+        // Refuses to overwrite while saved paths remain.
+        assert!(!folders.bind_machine("box", "host-b", "core-b"));
+        assert!(!folders.bind_machine("box", "host-a", "core-b"));
+        assert!(folders.matches_saved_machine("box", "host-a", "core-a"));
+        assert!(!folders.matches_saved_machine("box", "host-b", "core-b"));
+        assert!(!folders.matches_saved_machine("box", "host-a", "core-b"));
+        assert!(!folders.matches_saved_machine("box", "host-a", ""));
+        assert!(!folders.is_another_machine("box", "host-a", "core-a"));
+        assert!(folders.is_another_machine("box", "host-b", "core-b"));
+        assert!(folders.is_another_machine("box", "host-a", "core-b"));
+        assert!(folders.is_another_machine("box", "host-b", ""));
+        assert!(!folders.is_another_machine("box", "host-a", ""));
+
+        // Survives save/load round-trip without writing plaintext targets
+        // (such as `via` commands with embedded tokens) into hosts.json.
+        let mut via_folders = HostFolders::default();
+        via_folders.add("bridge", "/srv/proj").unwrap();
+        assert!(via_folders.bind_machine(
+            "bridge",
+            "env BUILD_TOKEN=example-secret build-bridge",
+            "core-bridge"
+        ));
+        let via_json = serde_json::to_string(&via_folders).unwrap();
+        assert!(!via_json.contains("example-secret"), "{via_json}");
+        assert!(!via_json.contains("build-bridge"), "{via_json}");
+
+        // Legacy `{ target, id }` machineIdentity shape migrates cleanly to
+        // `targetDigest` without dropping any saved hosts.
+        let legacy_file = paths.root().join("hosts.json");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let legacy_json = serde_json::json!({
+            "folders": [{ "machine": "box", "path": "/srv/a", "name": "a" }],
+            "hostSettings": {
+                "box": {
+                    "machineIdentity": { "target": "env TOKEN=s3cret bridge", "id": "core-a" }
+                }
+            }
+        });
+        std::fs::write(&legacy_file, legacy_json.to_string()).unwrap();
+        let migrated = HostFolders::load_to_keep(&paths);
+        assert_eq!(migrated.folders.len(), 1);
+        assert!(migrated.matches_saved_machine("box", "env TOKEN=s3cret bridge", "core-a"));
+        assert!(migrated.is_another_machine("box", "other-host", "core-b"));
+        let rewritten = std::fs::read_to_string(&legacy_file).unwrap();
+        assert!(!rewritten.contains("s3cret"), "{rewritten}");
+
+        folders.save(&paths).unwrap();
+        let mut loaded = HostFolders::load(&paths);
+        assert!(loaded.is_another_machine("box", "host-b", "core-b"));
+        assert!(loaded.matches_saved_machine("box", "host-a", "core-a"));
+
+        // Removing the last folder clears the saved identity so a new machine can bind.
+        loaded.remove(&wt);
+        assert!(!loaded.has_saved_paths("box"));
+        assert!(loaded.machine_identity("box").is_none());
+        assert!(loaded.host_settings.is_empty());
+        assert!(!loaded.is_another_machine("box", "host-b", "core-b"));
+        assert!(loaded.bind_machine("box", "host-b", "core-b"));
+        assert!(loaded.matches_saved_machine("box", "host-b", "core-b"));
+
+        // Legacy target-only identity blocks a different target and upgrades on the same target.
+        let mut legacy = HostFolders::default();
+        legacy.add("vps", "/srv/work").unwrap();
+        assert!(legacy.record_legacy_target_if_unbound("vps", "old.example"));
+        assert!(legacy.is_another_machine("vps", "new.example", "core-new"));
+        assert!(!legacy.matches_saved_machine("vps", "new.example", "core-new"));
+        assert!(!legacy.bind_machine("vps", "new.example", "core-new"));
+        assert!(legacy.matches_saved_machine("vps", "old.example", "core-old"));
+        assert!(legacy.bind_machine("vps", "old.example", "core-old"));
+        assert!(legacy.is_another_machine("vps", "old.example", "core-other"));
     }
 
     #[test]

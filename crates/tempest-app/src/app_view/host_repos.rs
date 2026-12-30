@@ -32,7 +32,7 @@ use tempest_core::placement::{
     self, BusyHere, Candidate, MachineLoad, Placed, Placement, Snapshot, Want,
 };
 use tempest_core::types::VcsType;
-use tempest_core::vcs::Tool;
+use tempest_core::vcs::{SubmoduleWork, Tool};
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
 use tempest_term::hosted::SessionHost;
 
@@ -44,6 +44,7 @@ use super::ticket_hosts::{forget_links, place_to_clone, usable_clone};
 use crate::{host_fs, theme};
 
 /// Runs a program on a machine through herdr-core.
+#[derive(Clone)]
 pub(super) struct HcRunner {
     pub host: SessionHost,
     pub machine: String,
@@ -79,14 +80,29 @@ impl HostRunner for HcRunner {
 
 /// Runs programs on one machine only: the one a name led to when it was
 /// bound, by its target and its core's id. Each program is run only after
-/// the name is found to lead there still, so that an address sent to it
-/// does not go to another machine that has taken the name meanwhile.
+/// the name is found to lead there still, so that an address or saved path
+/// sent to it does not go to another machine that has taken the name
+/// meanwhile.
 pub(super) struct BoundHcRunner {
     pub runner: HcRunner,
     /// How the machine is reached.
     pub target: String,
     /// Its core's own id.
     pub id: String,
+    /// Set once [`Self::verify`] sees that the name no longer leads to this
+    /// machine, so multi-command loops can stop without further checks.
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Clone for BoundHcRunner {
+    fn clone(&self) -> Self {
+        Self {
+            runner: self.runner.clone(),
+            target: self.target.clone(),
+            id: self.id.clone(),
+            lost: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 impl BoundHcRunner {
@@ -104,12 +120,48 @@ impl BoundHcRunner {
                 runner.machine
             ));
         }
-        Ok(Self { target: known.target.clone(), id: known.id.clone(), runner })
+        Ok(Self {
+            target: known.target.clone(),
+            id: known.id.clone(),
+            runner,
+            lost: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Bind to the machine `runner`'s name leads to in `machines`, refusing
+    /// when `folders` still keeps folders or repositories saved for another
+    /// machine that used to have that name.
+    pub fn for_host(
+        runner: HcRunner,
+        machines: &[tempest_hc::Machine],
+        folders: &hosts::HostFolders,
+    ) -> Result<Self, String> {
+        if let Some(known) = machines.iter().find(|known| known.name == runner.machine)
+            && folders.is_another_machine(&runner.machine, &known.target, &known.id)
+        {
+            return Err(format!(
+                "{} is now the name of another machine, so nothing was sent to it. Remove its old folders from the sidebar first.",
+                runner.machine
+            ));
+        }
+        Self::new(runner, machines)
+    }
+
+    /// Whether [`Self::verify`] has already seen that the name no longer leads
+    /// to the machine this runner was bound to.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the name still leads to the machine it was bound to.
     pub fn verify(&self) -> Result<(), String> {
         let machine = &self.runner.machine;
+        if self.id.is_empty() {
+            self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!(
+                "herdr-core did not say which machine {machine} is, so nothing was sent to it."
+            ));
+        }
         let machines = self
             .runner
             .host
@@ -119,10 +171,16 @@ impl BoundHcRunner {
         let known = machines.iter().find(|known| known.name == *machine);
         match known {
             Some(known) if known.target == self.target && known.id == self.id => Ok(()),
-            Some(_) => Err(format!(
-                "{machine} is now the name of another machine, so nothing was sent to it. Try again if it is the one you mean."
-            )),
-            None => Err(format!("{machine} is no longer one of the hosts.")),
+            Some(_) => {
+                self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(format!(
+                    "{machine} is now the name of another machine, so nothing was sent to it. Try again if it is the one you mean."
+                ))
+            }
+            None => {
+                self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(format!("{machine} is no longer one of the hosts."))
+            }
         }
     }
 }
@@ -522,11 +580,17 @@ impl AppView {
     }
 
     pub(super) fn connected_hosts(&self, cx: &App) -> Vec<String> {
-        self.core
-            .read(cx)
-            .machines
+        let core = self.core.read(cx);
+        core.machines
             .iter()
-            .filter(|machine| machine.is_connected())
+            .filter(|machine| {
+                machine.is_connected()
+                    && !core.host_folders.is_another_machine(
+                        &machine.name,
+                        &machine.target,
+                        &machine.id,
+                    )
+            })
             .map(|machine| machine.name.clone())
             .collect()
     }
@@ -554,8 +618,10 @@ impl AppView {
     /// by what herdr-core said not long ago, it takes work, and the repository's
     /// settings allow it.
     fn may_take(&self, machine: &str, allowed: &AutomaticHosts, cx: &App) -> bool {
-        self.core.read(cx).knows_connections()
+        let core = self.core.read(cx);
+        core.knows_connections()
             && self.host_connected(machine, cx)
+            && !core.host_is_another_machine(machine)
             && self.is_set_to_take(machine, allowed, cx)
     }
 
@@ -1092,14 +1158,19 @@ impl AppView {
         }
         // The machine the name leads to now: whatever is sent, and the
         // question about the address, are for that one only.
-        let bound = BoundHcRunner::new(
-            HcRunner { host, machine: machine.clone() },
-            &self.core.read(cx).machines,
-        );
+        let bound = {
+            let core = self.core.read(cx);
+            BoundHcRunner::for_host(
+                HcRunner { host, machine: machine.clone() },
+                &core.machines,
+                &core.host_folders,
+            )
+        };
         let runner = match bound {
             Ok(runner) => runner,
             Err(error) => return self.fail_dialog(error, cx),
         };
+        let bound_identity = (runner.target.clone(), runner.id.clone());
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -1235,6 +1306,7 @@ impl AppView {
                                 use_existing_branch: asked.use_existing_branch,
                                 start_from,
                                 prepare_script: Some(prepare),
+                                skip_list: false,
                             },
                         )
                     });
@@ -1247,7 +1319,33 @@ impl AppView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
-                Ok(started) => this.host_worktree_started(&request, started, window, cx),
+                Ok(started) => {
+                    let allowed = this.core.update(cx, |core, _| {
+                        if core.host_folders.is_another_machine(
+                            &request.machine,
+                            &bound_identity.0,
+                            &bound_identity.1,
+                        ) {
+                            return false;
+                        }
+                        core.host_folders.bind_machine(
+                            &request.machine,
+                            &bound_identity.0,
+                            &bound_identity.1,
+                        );
+                        true
+                    });
+                    if !allowed {
+                        return this.fail_dialog(
+                            format!(
+                                "{} is now the name of another machine, so nothing was added.",
+                                request.machine
+                            ),
+                            cx,
+                        );
+                    }
+                    this.host_worktree_started(&request, started, window, cx);
+                }
                 Err(error) => {
                     let error = this.with_agent_hint(&request.machine, error, cx);
                     this.fail_dialog(error, cx)
@@ -1428,7 +1526,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.core.read(cx).host.clone() else {
+        let Ok(runner) = self.core.read(cx).bound_host_runner(machine) else {
             return;
         };
         self.core.update(cx, |core, _| {
@@ -1437,7 +1535,7 @@ impl AppView {
         if in_doubt.is_empty() {
             return;
         }
-        let runner = HcRunner { host, machine: machine.to_owned() };
+        let (bound_target, bound_id) = (runner.target.clone(), runner.id.clone());
         let (machine, repo) = (machine.to_owned(), repo.to_owned());
         let core = self.core.clone();
         let (ours, git) = (repos_for_hosts(&core.read(cx).repos), core.read(cx).pr_tools().git);
@@ -1477,6 +1575,13 @@ impl AppView {
                 });
             is_answered(&told, cx);
             let used = this.update_in(cx, |this, window, cx| {
+                if !this.core.read(cx).host_folders.matches_saved_machine(
+                    &machine,
+                    &bound_target,
+                    &bound_id,
+                ) {
+                    return;
+                }
                 let is_ours = |this: &AppView, path: &str, cx: &App| {
                     let folder = this.core.read(cx).host_folders.find(path);
                     folder.map(|folder| folder.repo.as_deref() == Some(&repo))
@@ -1660,12 +1765,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let core = self.core.read(cx);
-        let Some(host) = core.host.clone() else {
-            return;
-        };
         if !self.host_connected(machine, cx) {
             return;
         }
+        let Ok(runner) = core.bound_host_runner(machine) else {
+            return;
+        };
+        let (bound_target, bound_id) = (runner.target.clone(), runner.id.clone());
         let repos: Vec<String> = core
             .host_folders
             .repos
@@ -1697,23 +1803,33 @@ impl AppView {
         let folders: Vec<_> = core.host_folders.of(machine).cloned().collect();
         let ours = repos_for_hosts(&core.repos);
         let git = core.pr_tools().git;
+        let paths = core.paths.clone();
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
-            let asked = machine.clone();
-            let (listed, found, origins, to_link) = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let runner = HcRunner { host, machine: asked };
-                    let mut listed: Vec<(String, HostListing)> = repos
-                        .iter()
-                        .filter_map(|repo| {
-                            let listed = host_worktrees::list_worktrees(&runner, repo).ok()?;
-                            Some((repo.clone(), listed))
-                        })
-                        .collect();
+                    if runner.verify().is_err() {
+                        return None;
+                    }
+                    let mut listed: Vec<(String, HostListing)> = Vec::new();
+                    for repo in &repos {
+                        if runner.is_lost() {
+                            return None;
+                        }
+                        if let Ok(entry) = host_worktrees::list_worktrees(&runner, repo) {
+                            listed.push((repo.clone(), entry));
+                        }
+                    }
+                    if runner.is_lost() {
+                        return None;
+                    }
                     // A plain folder that is the top of a working copy.
-                    let mut found: Vec<(RepoProbe, HostListing)> = Vec::new();
+                    let mut found: Vec<(RepoProbe, HostListing, Vec<String>)> = Vec::new();
                     for dir in plain {
+                        if runner.is_lost() {
+                            return None;
+                        }
                         let Ok(Some(probe)) = host_worktrees::probe_repo(&runner, &dir) else {
                             continue;
                         };
@@ -1726,7 +1842,10 @@ impl AppView {
                         let Ok(main) = main else {
                             continue;
                         };
-                        if found.iter().any(|(known, _)| known.main == main) {
+                        if let Some((_, _, probed_dirs)) =
+                            found.iter_mut().find(|(known, _, _)| known.main == main)
+                        {
+                            probed_dirs.push(dir);
                             continue;
                         }
                         // The folder can be a worktree with a remote of its own.
@@ -1734,45 +1853,92 @@ impl AppView {
                             continue;
                         };
                         if let Ok(listed) = host_worktrees::list_worktrees(&runner, &main) {
-                            found.push((RepoProbe { main, origin, ..probe }, listed));
+                            found.push((RepoProbe { main, origin, ..probe }, listed, vec![dir]));
                         }
+                    }
+                    if runner.is_lost() {
+                        return None;
                     }
                     // Together: a worktree can have been made again from another.
                     let kept = listed.iter_mut().map(|(repo, listed)| (repo.as_str(), listed));
-                    let new = found.iter_mut().map(|(there, listed)| (there.main.as_str(), listed));
+                    let new =
+                        found.iter_mut().map(|(there, listed, _)| (there.main.as_str(), listed));
                     let mut all: Vec<(&str, &mut HostListing)> = kept.chain(new).collect();
                     host_worktrees::note_links(&runner, &folders, &mut all);
+                    if runner.is_lost() {
+                        return None;
+                    }
                     let origins = if found.is_empty() && unlinked.is_empty() {
                         Vec::new()
                     } else {
                         origins_of(&git, ours)
                     };
-                    let to_link: Vec<(String, String)> = unlinked
-                        .into_iter()
-                        .filter_map(|(clone, remote)| {
-                            let now = || host_worktrees::remote_of_clone(&runner, &clone).ok()?;
-                            let local = repo_to_link(&remote, &origins, now)?.to_owned();
-                            Some((clone, local))
-                        })
-                        .collect();
-                    (listed, found, origins, to_link)
+                    let mut to_link: Vec<(String, String)> = Vec::new();
+                    for (clone, remote) in unlinked {
+                        if runner.is_lost() {
+                            return None;
+                        }
+                        let now = || host_worktrees::remote_of_clone(&runner, &clone).ok()?;
+                        if let Some(local) = repo_to_link(&remote, &origins, now) {
+                            to_link.push((clone, local.to_owned()));
+                        }
+                    }
+                    if runner.is_lost() {
+                        return None;
+                    }
+                    let on_record = LaunchesOnRecord::read(&paths);
+                    Some((listed, found, origins, to_link, on_record))
                 })
                 .await;
+            let Some((listed, found, origins, to_link, on_record)) = outcome else {
+                return;
+            };
             let _ = this.update_in(cx, |this, window, cx| {
-                let mut changed = false;
+                this.core.update(cx, |core, cx| core.show_launches_on_record(on_record, cx));
+                let Some(mut changed) = this.core.update(cx, |core, _| {
+                    if !core.host_folders.has_saved_paths(&machine)
+                        || !core.host_folders.matches_saved_machine(
+                            &machine,
+                            &bound_target,
+                            &bound_id,
+                        )
+                    {
+                        return None;
+                    }
+                    let bound = core.host_folders.bind_machine(&machine, &bound_target, &bound_id);
+                    Some(bound)
+                }) else {
+                    return;
+                };
                 for (clone, local) in to_link {
                     this.core.update(cx, |core, _| {
                         changed |= core.host_folders.link_repo(&machine, &clone, &local);
                     });
                 }
-                for (there, listed) in found {
-                    this.core.update(cx, |core, _| {
+                for (there, listed, probed_dirs) in found {
+                    let still_kept = this.core.update(cx, |core, _| {
+                        if !probed_dirs.iter().any(|dir| {
+                            core.host_folders.of(&machine).any(|folder| folder.path == *dir)
+                        }) {
+                            return false;
+                        }
                         let kept = found_repo(&machine, &there, &origins);
                         core.host_folders.saw_remote(&machine, &there.main, kept.origin.as_ref());
                         core.host_folders.add_repo(kept);
+                        core.host_folders.bind_machine(&machine, &bound_target, &bound_id);
+                        true
                     });
-                    this.apply_listed_worktrees(&machine, &there.main, &listed, &[], window, cx);
-                    changed = true;
+                    if still_kept {
+                        this.apply_listed_worktrees(
+                            &machine,
+                            &there.main,
+                            &listed,
+                            &[],
+                            window,
+                            cx,
+                        );
+                        changed = true;
+                    }
                 }
                 for (repo, listed) in listed {
                     changed |=
@@ -1835,15 +2001,26 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let core = self.core.read(cx);
-        let (Some(folder), Some(host)) = (core.host_folders.find(path).cloned(), core.host.clone())
-        else {
-            return;
+        let (folder, another, bound) = {
+            let core = self.core.read(cx);
+            let Some(folder) = core.host_folders.find(path).cloned() else {
+                return;
+            };
+            let another = core.host_is_another_machine(&folder.machine);
+            let bound = core.bound_host_runner(&folder.machine);
+            (folder, another, bound)
         };
         let Some(repo) = folder.repo.clone() else {
             return;
         };
         let machine = folder.machine.clone();
+        if another {
+            self.notice.set(format!(
+                "{machine} is now the name of another machine, so this worktree cannot be deleted there. Remove its repository from the sidebar instead."
+            ));
+            cx.notify();
+            return;
+        }
         if !self.host_connected(&machine, cx) {
             self.notice.set(format!(
                 "{machine} is out of reach, so this worktree cannot be deleted there. Delete it once the host is connected."
@@ -1851,10 +2028,19 @@ impl AppView {
             cx.notify();
             return;
         }
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.notice
+                    .set(format!("The worktree could not be deleted on {machine}:\n{error}"));
+                cx.notify();
+                return;
+            }
+        };
         let open = self.host_terminals_open(path, cx);
         let path = path.to_owned();
         cx.spawn_in(window, async move |this, cx| {
-            let runner = HcRunner { host: host.clone(), machine: machine.clone() };
+            let runner = bound.clone();
             let (main, kept) = (repo.clone(), folder.path.clone());
             // What is deleted is what the user is asked about, wherever a link in
             // its path leads by then.
@@ -1871,12 +2057,11 @@ impl AppView {
                     let dirty = host_worktrees::uncommitted_count(&runner, there);
                     // Also without changes: in a folder that is ignored, git
                     // deletes a repository with the rest.
-                    let submodules =
-                        host_worktrees::has_commits_only_in_submodules(&runner, there).ok();
-                    Ok((found.filter(|found| found.path != kept), dirty, submodules))
+                    let work = host_worktrees::submodule_work(&runner, there).ok();
+                    Ok((found.filter(|found| found.path != kept), dirty, work))
                 })
                 .await;
-            let (found, dirty, submodules) = match asked {
+            let (found, dirty, work) = match asked {
                 Ok(asked) => asked,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -1895,13 +2080,30 @@ impl AppView {
                 None => folder.branch.clone(),
             };
             let mut detail = vec![format!("Its folder on {machine} is removed: {by_git}.")];
-            match &dirty {
-                Ok(0) => {}
-                Ok(count) => detail.push(format!(
+            let ignored_dirty = work.map(|it| it.uncommitted);
+            let submodules = work.map(|it| it.commits);
+            match (&dirty, ignored_dirty) {
+                (Ok(0), Some(false)) => {}
+                (Ok(0), Some(true)) => detail.push(
+                    "An ignored repository in it has uncommitted changes, which will be lost."
+                        .to_owned(),
+                ),
+                (Ok(count), Some(true)) => detail.push(format!(
+                    "{count} {} uncommitted changes there, and an ignored repository in it has \
+                     uncommitted changes, which will be lost.",
+                    if *count == 1 { "file has" } else { "files have" }
+                )),
+                (Ok(count), Some(false)) if *count > 0 => detail.push(format!(
                     "{count} {} uncommitted changes there, which will be lost.",
                     if *count == 1 { "file has" } else { "files have" }
                 )),
-                Err(_) => detail.push(
+                (Ok(count), None) if *count > 0 => detail.push(format!(
+                    "{count} {} uncommitted changes there, which will be lost. Whether ignored \
+                     repositories in it have uncommitted changes could not be checked; any there \
+                     are lost.",
+                    if *count == 1 { "file has" } else { "files have" }
+                )),
+                _ => detail.push(
                     "Whether it has uncommitted changes could not be checked; any there are lost."
                         .to_owned(),
                 ),
@@ -1973,9 +2175,9 @@ impl AppView {
             else {
                 return;
             };
-            let (runner, main, there) =
-                (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
-            let removal = HostRemoval::agreed(dirty.ok().map(|count| count > 0), submodules);
+            let (runner, main, there) = (bound, repo.clone(), by_git.clone());
+            let changes = SubmoduleWork::uncommitted_with(work, dirty.ok().map(|count| count > 0));
+            let removal = HostRemoval::agreed(changes, submodules);
             let (gone, name) = (path.clone(), folder.name.clone());
             let (removed, listed, is_gone, unlinked_at, (ticket_warning, done_ticket)) = cx
                 .background_executor()
@@ -2075,11 +2277,12 @@ impl AppView {
             .map(|folder| folder.worktree_path())
             .collect();
         let open: usize = paths.iter().map(|path| self.host_terminals_open(path, cx)).sum();
-        let out_of_reach = core
-            .machines
-            .iter()
-            .find(|known| known.name == machine)
-            .is_some_and(|known| !known.is_connected());
+        let out_of_reach = !core.host_is_another_machine(machine)
+            && core
+                .machines
+                .iter()
+                .find(|known| known.name == machine)
+                .is_some_and(|known| !known.is_connected());
         if open > 0 && out_of_reach {
             self.notice.set(format!(
                 "{machine} is out of reach, so the terminals of this repository cannot be closed. Remove it once the host is connected."
@@ -2135,6 +2338,7 @@ impl AppView {
     ) -> Vec<AnyElement> {
         let group = SharedString::from(format!("host-repo-{}-{}", repo.machine, repo.path));
         let (machine, path) = (repo.machine.clone(), repo.path.clone());
+        let another = self.core.read(cx).host_is_another_machine(&repo.machine);
         let mut rows = vec![
             div()
                 .id(SharedString::from(format!("host-repo-{}-{}", repo.machine, repo.path)))
@@ -2157,27 +2361,29 @@ impl AppView {
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(repo.name.to_uppercase()),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "host-repo-new-{}-{}",
-                            repo.machine, repo.path
-                        )))
-                        .size(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .text_color(theme::overlay())
-                        .invisible()
-                        .group_hover(group, |style| style.visible())
-                        .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_new_host_worktree(&machine, &path, window, cx);
-                        }))
-                        .child(Icon::new(IconName::Plus).with_size(px(12.))),
-                )
+                .when(!another, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "host-repo-new-{}-{}",
+                                repo.machine, repo.path
+                            )))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_color(theme::overlay())
+                            .invisible()
+                            .group_hover(group, |style| style.visible())
+                            .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_new_host_worktree(&machine, &path, window, cx);
+                            }))
+                            .child(Icon::new(IconName::Plus).with_size(px(12.))),
+                    )
+                })
                 .into_any_element(),
         ];
         let group_key = hosts::host_path(&repo.machine, &repo.path);
@@ -5026,5 +5232,252 @@ mod tests {
         });
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(saved.contains("remoteId") && !saved.contains(token), "{saved}");
+    }
+
+    /// Once a host's name belongs to another machine, none of its saved folder
+    /// or repository paths are sent to the new machine — before or after the
+    /// app's machine list catches up — and the sidebar flags the mismatch until
+    /// the old folders are removed.
+    #[gpui_kit::test]
+    fn saved_paths_are_never_sent_to_another_machine_of_the_same_name(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("t158") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let (scratch, view, cx) = app_on_repo(cx);
+        let at = |name: &str| home.join(name).display().to_string();
+        let (repo_dir, wt_dir, plain_dir, fresh_dir) =
+            (at("client-alpha"), at("client-alpha-wt"), at("client-beta"), at("new-box-dir"));
+        git(&scratch.repo, &["clone", "-q", ".", &repo_dir]);
+        git(std::path::Path::new(&repo_dir), &["worktree", "add", "-q", "-b", "feat", &wt_dir]);
+        std::fs::create_dir(&plain_dir).unwrap();
+        std::fs::create_dir(&fresh_dir).unwrap();
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let counted = exec_calls.clone();
+        let relay = host.local_core.spoiling_answers(move |method| {
+            if method == "machine.exec" {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            None
+        });
+        let relay_client = tempest_hc::HcClient::connect_socket(&relay).unwrap();
+        let machines_a = relay_client.machines().unwrap();
+        let machine_a = machines_a.iter().find(|m| m.name == "box").unwrap().clone();
+
+        // Add repo and plain folder on machine A through Add a Folder so `box`
+        // is bound to machine A's `(target, id)`.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(relay_client.clone()));
+                core.machines = machines_a.clone();
+            });
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), repo_dir.clone(), window, cx);
+        });
+        eventually(cx, "machine A repo and worktree are synced and bound", |cx| {
+            view.read_with(cx, |app, cx| {
+                let folders = &app.core.read(cx).host_folders;
+                folders.repo_at("box", &repo_dir).is_some()
+                    && folders.find(&hosts::host_path("box", &wt_dir).unwrap()).is_some()
+                    && folders
+                        .machine_identity("box")
+                        .is_some_and(|id| id.matches(&machine_a.target, &machine_a.id))
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), plain_dir.clone(), window, cx);
+        });
+        eventually(cx, "plain folder is added on machine A", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .host_folders
+                    .find(&hosts::host_path("box", &plain_dir).unwrap())
+                    .is_some()
+            })
+        });
+
+        // Now reassign the name `box` in herdr-core to a completely different
+        // machine (machine B), BEFORE the app's `core.machines` has refreshed.
+        host.client.remove_machine("box").unwrap();
+        let _far_b = host.add_machine("box");
+        let machines_b = relay_client.machines().unwrap();
+        let machine_b = machines_b.iter().find(|m| m.name == "box").unwrap().clone();
+        assert_ne!(
+            (&machine_a.target, &machine_a.id),
+            (&machine_b.target, &machine_b.id),
+            "replacement machine must have a distinct identity"
+        );
+
+        // 1. Stale `core.machines` (still has machine A): ZERO `machine.exec`
+        // calls may reach machine B — including Add a Folder for a path that is
+        // ALREADY in the sidebar and exists on machine B (the TEM-158 repro).
+        exec_calls.store(0, Ordering::SeqCst);
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), repo_dir.clone(), window, cx);
+        });
+        eventually(cx, "Add a Folder refuses an already-kept path on another machine", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog
+                    .as_ref()
+                    .and_then(|state| state.error.as_deref())
+                    .is_some_and(|error| error.contains("another machine"))
+            })
+        });
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0, "Add a Folder must not exec on machine B");
+
+        // Also when `BoundHcRunner::new` fails upfront (empty machine id).
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, _| core.machines[0].id.clear());
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), repo_dir.clone(), window, cx);
+        });
+        eventually(cx, "Add a Folder refuses when machine id is empty", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog
+                    .as_ref()
+                    .and_then(|state| state.error.as_deref())
+                    .is_some_and(|error| error.contains("did not say which machine"))
+            })
+        });
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0, "empty id must not exec on machine B");
+
+        // Restore stale machine A in `core.machines` and invoke `sync_host_repos`,
+        // `ask_for_worktrees_again`, `remove_host_worktree`, `refresh_sidebar_info`,
+        // `pr_place`, and `scan_branches`: none may run `machine.exec` on B.
+        let wt_host_path = hosts::host_path("box", &wt_dir).unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, _| core.machines = machines_a.clone());
+            app.sync_host_repos("box", true, window, cx);
+            app.sync_host_repos("box", false, window, cx);
+            app.ask_for_worktrees_again("box", &repo_dir, vec![wt_host_path.clone()], window, cx);
+            app.remove_host_worktree(&wt_host_path, window, cx);
+            app.core.update(cx, |core, cx| {
+                core.refresh_sidebar_info(cx);
+                core.discover_branch_prs(cx);
+                let err = core.bound_host_runner("box").unwrap().verify().unwrap_err();
+                assert!(err.contains("another machine"), "{err}");
+            });
+        });
+        // Let all spawned background tasks finish and settle.
+        cx.run_until_parked();
+        eventually(cx, "ask_for_worktrees_again settled without exec", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).host_worktrees_in_doubt.is_empty())
+        });
+        assert_eq!(
+            exec_calls.load(Ordering::SeqCst),
+            0,
+            "stale machine list must never send saved paths to machine B"
+        );
+
+        // 2. Now `apply_machines_update` updates `core.machines` to machine B.
+        // Machine A's saved identity must stay intact, no sync or retry may be
+        // queued, the sidebar must show the mismatch warning, and every host
+        // operation must refuse without sending any `machine.exec`.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.pending_host_syncs.clear();
+                core.pending_editor_retries.clear();
+            });
+            app.apply_machines_update(machines_b.clone(), None, cx);
+            let core = app.core.read(cx);
+            assert!(core.host_is_another_machine("box"));
+            assert!(!core.pending_host_syncs.contains_key("box"));
+            assert!(!core.pending_editor_retries.contains("box"));
+            assert!(!app.connected_hosts(cx).contains(&"box".to_owned()));
+            assert!(core.bound_host_runner("box").is_err());
+            assert!(core.host_worktree_timestamp_batches().is_none());
+            // Sidebar renders the mismatch warning row.
+            let _ = window;
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("host-another-machine-box").is_some(),
+            "sidebar should show the another-machine warning for box"
+        );
+
+        // Reset counter after helper probe (which probes `$HOME`, not saved
+        // paths) and verify every saved-path operation sends 0 exec calls.
+        eventually(cx, "helper probe settled", |cx| {
+            view.read_with(cx, |app, cx| {
+                !matches!(
+                    app.core.read(cx).host_helpers.get("box"),
+                    Some(super::super::hosts::HostHelperUiState::Checking)
+                )
+            })
+        });
+        exec_calls.store(0, Ordering::SeqCst);
+        view.update_in(cx, |app, window, cx| {
+            app.sync_host_repos("box", true, window, cx);
+            app.sync_host_repos("box", false, window, cx);
+            app.ask_for_worktrees_again("box", &repo_dir, vec![wt_host_path.clone()], window, cx);
+            app.remove_host_worktree(&wt_host_path, window, cx);
+            assert!(
+                app.notice.clone_text().is_some_and(|text| text.contains("another machine")),
+                "remove_host_worktree should tell the user box is another machine"
+            );
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), repo_dir.clone(), window, cx);
+            assert!(
+                app.dialog
+                    .as_ref()
+                    .and_then(|state| state.error.as_deref())
+                    .is_some_and(|error| error.contains("another machine"))
+            );
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, cx| {
+                core.refresh_sidebar_info(cx);
+                core.discover_branch_prs(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            exec_calls.load(Ordering::SeqCst),
+            0,
+            "updated machine list must still send zero saved paths to machine B"
+        );
+
+        // 3. Removing the old repository and plain folder clears the old
+        // identity, clears the sidebar warning, and lets machine B be used.
+        let plain_host_path = hosts::host_path("box", &plain_dir).unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.remove_repo("box", &repo_dir);
+                core.host_folders.remove(&plain_host_path);
+                cx.notify();
+            });
+            assert!(!app.core.read(cx).host_is_another_machine("box"));
+            assert!(app.core.read(cx).host_folders.machine_identity("box").is_none());
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), fresh_dir.clone(), window, cx);
+        });
+        eventually(cx, "folder on machine B is added and bound to machine B", |cx| {
+            view.read_with(cx, |app, cx| {
+                let folders = &app.core.read(cx).host_folders;
+                folders.find(&hosts::host_path("box", &fresh_dir).unwrap()).is_some()
+                    && folders
+                        .machine_identity("box")
+                        .is_some_and(|id| id.matches(&machine_b.target, &machine_b.id))
+            })
+        });
+        assert!(
+            cx.debug_bounds("host-another-machine-box").is_none(),
+            "warning disappears once old folders are removed"
+        );
     }
 }

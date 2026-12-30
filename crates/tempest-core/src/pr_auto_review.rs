@@ -2527,6 +2527,7 @@ pub fn run_pr_auto_review(
         skip_report_save: true,
         on_stage: Some(on_stage),
         eval_capture: None,
+        backend_override: None,
     };
     let report =
         change_review::run_review(agent_context, paths, checkout.worktree_path(), &review_req)?;
@@ -3263,6 +3264,7 @@ mod tests {
             base_ref_name: "main".to_owned(),
             head_ref_oid: "1111111".to_owned(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 10,
             deletions: 0,
             changed_files: 1,
@@ -3313,6 +3315,7 @@ mod tests {
             reviewers: Vec::new(),
             focused: None,
             checker: Some("Claude".to_owned()),
+            stages: None,
             request: None,
             invoked_by: Some("pr-auto-review".to_owned()),
             reviewed_tree: None,
@@ -3651,6 +3654,7 @@ mod tests {
             base_ref_name: "main".to_owned(),
             head_ref_oid: "111".to_owned(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 1,
             deletions: 0,
             changed_files: 1,

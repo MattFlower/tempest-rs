@@ -317,6 +317,20 @@ fn claude_fetches_viewer_issues_comments_teams_and_handles_paging_and_comment_er
         "No Linear issue TEM-404 found."
     );
 
+    // F17: A saved non-identifier link (such as one holding an old HTTP API
+    // key) is neither sent to Claude nor echoed in the not-found error.
+    let legacy_key = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 0,
+        title: String::new(),
+        url: String::new(),
+        repo_slug: None,
+        identifier: Some("lin_api_OldExample123".into()),
+    };
+    let error = provider.fetch_with_warning(&legacy_key.reference()).unwrap_err();
+    assert_eq!(error, "No Linear issue [REDACTED] found.");
+    assert!(!error.contains("lin_api_OldExample123"), "{error}");
+
     // Workspace mismatch rejected by IssueProvider
     let wrong_ws = tempest_core::issue::linear::parse_linear_target(
         "https://linear.app/other/issue/TEM-39/slug",

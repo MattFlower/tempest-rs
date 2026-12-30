@@ -85,6 +85,24 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
+- **Bound to the machine the folders were saved for.** A host's saved
+  folders and repositories remember which machine its name led to
+  (`HostSettings::machine_identity`, saved as
+  `machineIdentity: { targetDigest, id }` in `hosts.json`, storing a SHA-256
+  digest of the target so a `via` command with credentials is never written in
+  plain text). `sync_host_repos`, `ask_for_worktrees_again`,
+  `remove_host_worktree`, `submit_add_host_folder`, `open_add_host_folder`,
+  `start_host_worktree`, sidebar timestamp probes (`core.rs`), pull-request
+  Git operations (`pr.rs`), branch PR scanning (`pr_watch.rs`), and ticket
+  placement all run through `BoundHcRunner::for_host`, which refuses when the
+  saved identity differs from herdr-core's current machine and verifies
+  `(target, id)` against local herdr-core (`machine.list`, local Unix socket
+  only) before each command. When a host's name now belongs to another
+  machine, `apply_machines_update` keeps the old identity, skips syncing or
+  retrying saved paths against the new machine, and the sidebar and host
+  toolbar flag the host as another machine (hiding Add a Folder / New
+  Worktree until the old folders and repositories are removed from the
+  sidebar, which clears the old identity).
 - **A listing can be out of date when it is used.** `list_worktrees`
   returns a `HostListing`, which says when git was asked and when it had
   answered. `HostFolders::seen` keeps when each worktree was last in an
@@ -283,9 +301,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   (`HostListing::of_one_made`): the prepare script may have checked out
   another, and Delete with Branch would offer the wrong one. It counts as asked
   for once the script had ended, so that a sync from while it ran does not
-  bring the branch back. Ticket pickup, which runs the prepare script itself once
-  the agent is on record (`issue-trackers.md`) and lists again after it, does the
-  same. The command line
+  bring the branch back. Ticket pickup, which skips `start_worktree`'s initial
+  listing (`StartHostWorktree::skip_list`), runs the prepare script itself once
+  the agent is on record (`issue-trackers.md`), and lists the clone after it,
+  does the same. The command line
   and the MCP tools pass a `list_error` on as a warning. The worktree's path is
   resolved before it is made, as the machine may be lost afterwards.
 - **Tokens in a remote's address.** They can be this Mac's or the host's, and
@@ -331,13 +350,26 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     name unless that is a plain word such as `git` (`secret_values`, which
     looks for the sign-in before the path and before each `?` and `#` there,
     as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
-    trimmed (`failed_with` does). One of
-    under 8 characters counts only where it stands alone. After a failed fetch
+    trimmed (`failed_with` does). Secrets of any length are hidden even inside
+    another word, multiline secrets have each non-blank line matched so Git's
+    per-line `remote: ` prefix cannot break the match, and a secret only
+    partially redacted by `without_secrets` (such as a URL-shaped password whose
+    query became `?…`) still hides its line because its surviving raw bytes are
+    checked. After a failed fetch
     or clone, `failed_with` asks the host's Git
     for the address it went to (`git remote get-url` for a remote's name,
     `git ls-remote --get-url` for an address: both contact nothing and apply
     `insteadOf`, but the second takes the name of a remote that was removed since
-    for an address), and its last part counts too. If it cannot say, or the command was stopped, every word that looks like a token is
+    for an address), and its last part counts too. Non-truncated lossy output
+    still hides secrets from an intact authority/query (plus token-like words),
+    and fails closed if a replacement character sits inside the scheme,
+    authority, query or fragment. When `git remote get-url`
+    exits non-zero for a remote's name (no such remote, or removed since), it
+    also asks `git ls-remote --get-url` and hides both what is secret in any
+    rewritten address and every word that looks like a token; if that fallback
+    lookup cannot answer, the raw error is withheld rather than risking an
+    ordinary password. If the first lookup cannot say,
+    or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
     `create_worktree`'s fetch warning, the

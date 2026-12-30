@@ -215,17 +215,23 @@ pub fn tail_lines(text: &str, max_lines: usize) -> Vec<String> {
     lines[skip..].iter().map(|line| line.to_string()).collect()
 }
 
+/// Strip escape sequences and control characters other than `\n`, `\r`, and `\t`
+/// (normalizing `\r\n` to `\n`), leaving bare `\r` intact so callers can redact
+/// line-scoped secrets before converting bare `\r` to `\n`.
+pub(crate) fn strip_escapes_and_controls(text: &str) -> String {
+    without_escapes(text)
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|&c| matches!(c, '\n' | '\r' | '\t') || !c.is_control())
+        .collect()
+}
+
 /// Clean a message before it is typed into an agent's terminal: no escape
 /// sequences (7-bit ESC or 8-bit C1, which could end a bracketed paste
 /// early and run what follows) and no control characters but tab and
 /// newline.
 pub fn sanitize_message(text: &str) -> String {
-    without_escapes(text)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|&c| matches!(c, '\n' | '\t') || !c.is_control())
-        .collect()
+    strip_escapes_and_controls(text).replace('\r', "\n")
 }
 
 #[cfg(test)]

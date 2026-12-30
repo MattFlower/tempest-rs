@@ -907,13 +907,23 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
+/// Clean a message for display or agent delivery: hide secrets before
+/// stripping escape sequences and control characters, and hide secrets again
+/// before converting bare `\r` into `\n` so neither escape sequences inside a
+/// scheme nor a carriage return inside a sign-in can bypass redaction.
+fn clean_message(text: &str) -> String {
+    let hidden = tempest_core::redact::without_secrets_in_output(text);
+    let plain = crate::text::strip_escapes_and_controls(&hidden);
+    tempest_core::redact::without_secrets_in_output(&plain).replace('\r', "\n")
+}
+
 /// Why a fan-out run ended early (`message`), and of which contestants `unsure`
 /// told that they may be running: whoever asked is not shown the run. Each is
 /// cleaned by itself: an escape sequence one does not end would take the rest
 /// with it where the whole is cleaned.
 pub fn cut_short_message(message: String, unsure: &[String]) -> String {
     let parts = std::iter::once(&message).chain(unsure);
-    parts.map(|part| sanitize_message(part)).collect::<Vec<_>>().join("\n")
+    parts.map(|part| clean_message(part)).collect::<Vec<_>>().join("\n")
 }
 
 /// [`cut_short_message`] as an error.
@@ -2144,6 +2154,7 @@ impl Control {
                 use_existing_branch: params.use_existing_branch && start_from.is_none(),
                 start_from,
                 prepare_script: Some(prepare),
+                skip_list: false,
             },
         )
         .map_err(failed)?;
@@ -2659,7 +2670,7 @@ impl Control {
                         String::new()
                     };
                     // As in `cut_short_message`, for the note that follows.
-                    let reason = sanitize_message(&error);
+                    let reason = clean_message(&error);
                     return Err(cut_short(
                         400,
                         "workspace_create_failed",
@@ -5122,21 +5133,21 @@ os.fsync = slow
 
     #[test]
     fn a_message_that_waits_on_a_host_is_withdrawn_when_nothing_is_heard() {
-        let mut helper = Helper::start(Some(1.0));
+        let mut helper = Helper::start(Some(0.35));
         helper.tell(&body("hello"));
         // It waits on for as long as it is told that it is wanted.
         let started = std::time::Instant::now();
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
             helper.tell("KEEP\n");
         }
         assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
-        assert!(started.elapsed() > std::time::Duration::from_millis(2500));
+        assert!(started.elapsed() > std::time::Duration::from_millis(750));
     }
 
     #[test]
     fn silence_counts_while_a_message_is_put_in_a_file_on_a_host() {
-        let mut helper = Helper::start(Some(1.0));
+        let mut helper = Helper::start(Some(0.35));
         std::fs::write(helper.dir.path().join("slow"), "").unwrap();
         helper.tell(&body("one\ntwo"));
         assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
@@ -5275,5 +5286,22 @@ os.fsync = slow
         assert_eq!(bracketed_paste_setting(b"\x1b[?1049;2004;25h\x1b[?25l"), Some(true));
         assert_eq!(bracketed_paste_setting(b"\x1b[?20041h\x1b[?12004h"), None);
         assert_eq!(bracketed_paste_setting(b"\x1b[?2004"), None);
+    }
+
+    #[test]
+    fn cut_short_message_hides_sign_ins_even_across_escape_sequences() {
+        let shown = super::cut_short_message(
+            "git worktree add failed: https:\x1b[0m//build:s3cret@forge.test/repo".into(),
+            &[
+                "https://other:p4ss@forge.test/wt".into(),
+                "fatal: https://build:cr-pass\r@forge.test/repo".into(),
+                "fatal: https:\x1b[0m//build:both-pass\r@forge.test/repo".into(),
+            ],
+        );
+        for leaked in ["s3cret", "p4ss", "cr-pass", "both-pass"] {
+            assert!(!shown.contains(leaked), "leaked {leaked:?} in: {shown}");
+        }
+        assert!(shown.contains("https://…@forge.test/repo"), "{shown}");
+        assert!(shown.contains("https://…@forge.test/wt"), "{shown}");
     }
 }

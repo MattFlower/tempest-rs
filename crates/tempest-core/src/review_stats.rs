@@ -590,6 +590,7 @@ struct Redactor {
     files: BTreeMap<String, usize>,
     shas: BTreeMap<String, usize>,
     reviews: BTreeMap<String, usize>,
+    local_models: BTreeMap<String, usize>,
 }
 
 impl Redactor {
@@ -643,6 +644,27 @@ impl Redactor {
         let next = self.reviews.len() + 1;
         let id = *self.reviews.entry(value.to_owned()).or_insert(next);
         format!("cr-{id}")
+    }
+
+    /// Pseudonymize custom local oMLX model IDs (which may be filesystem paths
+    /// such as `/Users/alice/private-project/models/Q`) in redacted telemetry
+    /// exports while keeping built-in agent names, mixed paid suffixes, and the
+    /// default model ID.
+    fn checker_agent(&mut self, value: &str) -> String {
+        if !self.redact || value.is_empty() {
+            return value.to_owned();
+        }
+        if let Some(rest) = value.strip_prefix("oMLX (")
+            && let Some((model, tail)) = rest.rsplit_once(')')
+        {
+            if model == crate::config::DEFAULT_CHANGE_REVIEW_OMLX_MODEL {
+                return value.to_owned();
+            }
+            let next = self.local_models.len() + 1;
+            let id = *self.local_models.entry(model.to_owned()).or_insert(next);
+            return format!("oMLX (model-{id}){tail}");
+        }
+        value.to_owned()
     }
 
     fn apply(&mut self, event: &ReviewTelemetryEvent) -> ReviewTelemetryEvent {
@@ -905,6 +927,8 @@ impl Redactor {
                 cloned.worktree = self.worktree(&cloned.worktree);
                 cloned.base = self.sha(&cloned.base);
                 cloned.head = self.sha(&cloned.head);
+                cloned.checker_agent =
+                    cloned.checker_agent.as_deref().map(|agent| self.checker_agent(agent));
                 ReviewTelemetryEvent::ChangeReviewCompleted(Box::new(cloned))
             }
             ReviewTelemetryEvent::ChangeReviewFailed {
@@ -2303,6 +2327,114 @@ mod tests {
         assert!(md_text.contains("## PR Review"));
         assert!(md_text.contains("## Change Review"));
         assert!(md_text.contains("Repeat reviews after Fix: 1 pairs"));
+    }
+
+    #[test]
+    fn redacted_export_pseudonymizes_custom_local_omlx_model_ids() {
+        let mut redactor = Redactor::new(true);
+        let mk = |checker_agent: Option<&str>| {
+            ReviewTelemetryEvent::ChangeReviewCompleted(Box::new(ChangeReviewCompletedEvent {
+                review_id: "cr-1".into(),
+                worktree: "/Users/alice/repo".into(),
+                base: "aaaa".into(),
+                head: "bbbb".into(),
+                source: ReviewSource::Cli,
+                has_request: false,
+                request_truncated: false,
+                files_changed: 1,
+                additions: 1,
+                deletions: 0,
+                untracked_files: 0,
+                total_duration_ms: 100,
+                reviewers_duration_ms: 50,
+                pairing_duration_ms: 10,
+                check_duration_ms: 20,
+                reading_duration_ms: 10,
+                harm_duration_ms: 10,
+                reviewers: vec![],
+                focused: None,
+                pairing_mode: "model".into(),
+                pairs_found: 0,
+                checker_agent: checker_agent.map(str::to_owned),
+                fix_count: 0,
+                ask_count: 0,
+                withheld_count: 0,
+                fix_corroborated: 0,
+                ask_corroborated: 0,
+                fix_unchecked: 0,
+                checked_count: 0,
+                check_batches: 0,
+                check_batch_failures: 0,
+                reading_checked_count: 0,
+                reading_open_count: 0,
+                reading_batch_failures: 0,
+                harm_serious_count: 0,
+                harm_limited_count: 0,
+                harm_unrated_count: 0,
+                quote_total: 0,
+                quote_found_count: 0,
+                passage_total: 0,
+                passage_found_count: 0,
+                ask_stated_intent: 0,
+                ask_open_reading: 0,
+                ask_new_path: 0,
+                withheld_by_reason: BTreeMap::new(),
+                severity_shown: BTreeMap::new(),
+                consequence_shown: BTreeMap::new(),
+                security_shown: 0,
+                grounded_shown: 0,
+                ungrounded_shown: 0,
+                ts_ms: 1,
+            }))
+        };
+
+        let private_model = mk(Some("oMLX (/Users/alice/private-project/models/Q)"));
+        let redacted = redactor.apply(&private_model);
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("alice"), "{serialized}");
+        assert!(!serialized.contains("private-project"), "{serialized}");
+        assert!(serialized.contains("oMLX (model-1)"), "{serialized}");
+
+        // Same custom model gets the same pseudonym; default model and built-in agents stay readable.
+        let again = serde_json::to_string(&redactor.apply(&private_model)).unwrap();
+        assert!(again.contains("oMLX (model-1)"), "{again}");
+
+        // Mixed local + paid checker label also redacts the custom model ID cleanly.
+        let mixed = mk(Some("oMLX (/Users/alice/private-project/models/Q) + Claude"));
+        let mixed_redacted = serde_json::to_string(&redactor.apply(&mixed)).unwrap();
+        assert!(!mixed_redacted.contains("alice"), "{mixed_redacted}");
+        assert!(mixed_redacted.contains("oMLX (model-1) + Claude"), "{mixed_redacted}");
+
+        // Model paths containing ')' must still be completely redacted (both standalone and mixed).
+        let paren_model = mk(Some("oMLX (/Users/alice/proj(1)/secret-model)"));
+        let paren_redacted = serde_json::to_string(&redactor.apply(&paren_model)).unwrap();
+        assert!(!paren_redacted.contains("alice"), "{paren_redacted}");
+        assert!(!paren_redacted.contains("secret-model"), "{paren_redacted}");
+        assert!(paren_redacted.contains("oMLX (model-2)"), "{paren_redacted}");
+
+        let paren_mixed = mk(Some("oMLX (/Users/alice/proj(1)/secret-model) + Claude"));
+        let paren_mixed_redacted = serde_json::to_string(&redactor.apply(&paren_mixed)).unwrap();
+        assert!(!paren_mixed_redacted.contains("alice"), "{paren_mixed_redacted}");
+        assert!(!paren_mixed_redacted.contains("secret-model"), "{paren_mixed_redacted}");
+        assert!(paren_mixed_redacted.contains("oMLX (model-2) + Claude"), "{paren_mixed_redacted}");
+
+        let default_model =
+            mk(Some(&format!("oMLX ({})", crate::config::DEFAULT_CHANGE_REVIEW_OMLX_MODEL)));
+        assert!(
+            serde_json::to_string(&redactor.apply(&default_model))
+                .unwrap()
+                .contains(crate::config::DEFAULT_CHANGE_REVIEW_OMLX_MODEL)
+        );
+        let paid = mk(Some("Claude"));
+        assert!(serde_json::to_string(&redactor.apply(&paid)).unwrap().contains("Claude"));
+
+        // Unredacted exports keep the original model ID intact.
+        let mut raw = Redactor::new(false);
+        assert!(
+            serde_json::to_string(&raw.apply(&private_model))
+                .unwrap()
+                .contains("/Users/alice/private-project/models/Q")
+        );
     }
 
     #[test]

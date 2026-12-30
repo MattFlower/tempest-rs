@@ -203,6 +203,7 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
             use_existing_branch: false,
             start_from: None,
             prepare_script: Some(prepare_script.to_owned()),
+            skip_list: false,
         };
         host_worktrees::start_worktree(runner, &start).unwrap()
     };

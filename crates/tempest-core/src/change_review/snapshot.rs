@@ -850,6 +850,7 @@ fn run_git_bytes_bounded(
         let _ = child.wait();
     } else {
         let deadline = Instant::now() + GIT_SHOW_TIMEOUT;
+        let mut wait = Duration::from_millis(1);
         let exit_ok = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
@@ -858,7 +859,10 @@ fn run_git_bytes_bounded(
                     let _ = child.wait();
                     break false;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_millis(10));
+                }
                 Err(_) => break false,
             }
         };

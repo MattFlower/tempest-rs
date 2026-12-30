@@ -153,7 +153,22 @@ impl LocalOmlxClient {
             Some(dir) => Some(acquire_lock_file_at(dir, &primary_filename, cancel)?),
             None => None,
         };
-        // Acquire secondary legacy profile lock AFTER the primary shared lock
+        // Acquire optional intermediate shared compatibility lock for hosts
+        // like `127.0.0.2` that prior release `20aa81f4` locked under
+        // `<lock_dir>/omlx-127_0_0_2_<port>.lock` (F8/F13). Acquired strictly
+        // after the primary shared lock so deadlocks are impossible.
+        let _prior_shared_guard = match self.lock_dir.as_deref() {
+            Some(dir) => {
+                let prior_filename = prior_shared_lock_filename(&self.endpoint);
+                if prior_filename != primary_filename {
+                    Some(acquire_lock_file_at(dir, &prior_filename, cancel)?)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        // Acquire secondary legacy profile lock AFTER the shared locks
         // (strict global lock ordering prevents deadlocks against both new and
         // pre-upgrade processes, F13).
         let _legacy_guard = match self.legacy_lock_dir.as_deref() {
@@ -569,6 +584,42 @@ fn canonical_lock_filename(endpoint: &str) -> String {
     format!("omlx-{slug}.lock")
 }
 
+/// Shared lock filename used by `20aa81f4` before non-`127.0.0.1` loopback
+/// addresses (`127.0.0.2`, etc.) were folded into `"loopback"` (F8/F13).
+/// Returns the same filename as `canonical_lock_filename` for `localhost`,
+/// `127.0.0.1`, and `[::1]` so no extra lock file is created in the common case.
+fn prior_shared_lock_filename(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.trim_end_matches('/');
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        match after_open.split_once(']') {
+            Some((ipv6, tail)) => {
+                let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).unwrap_or(80);
+                (format!("[{ipv6}]"), port)
+            }
+            None => (authority.to_owned(), 80),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.to_owned(), p.parse::<u16>().ok().unwrap_or(80)),
+            None => (authority.to_owned(), 80),
+        }
+    };
+    let prior_host = if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        "loopback"
+    } else {
+        &host
+    };
+    let key = format!("{prior_host}:{port}");
+    let slug: String =
+        key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("omlx-{slug}.lock")
+}
+
 /// Legacy pre-upgrade lock filename (`omlx-<raw_endpoint_slug>.lock`) used in
 /// `<profile>/locks/` so new processes serialize against already-running older
 /// binaries during an upgrade window (F13).
@@ -646,13 +697,18 @@ fn acquire_lock_file_at(
     Ok(())
 }
 
-/// Redact `key` from `text` while catching JSON `\uXXXX` and `\/` escaped
-/// occurrences of `key`, without mutating unrelated escape sequences elsewhere
-/// in `text` (F16).
+/// Redact `key` from `text` while catching all RFC 8259 JSON string escape
+/// forms of `key` (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`,
+/// and UTF-16 surrogate pairs `\uD800..\uDBFF` + `\uDC00..\uDFFF`), without
+/// mutating unrelated escape sequences elsewhere in `text` (F16/F14/F15).
 fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
     if key.is_empty() {
         return text.to_owned();
     }
+    let parse_hex_u16 = |bytes: &[u8], start: usize| -> Option<u16> {
+        let hex_str = std::str::from_utf8(bytes.get(start..start + 4)?).ok()?;
+        u16::from_str_radix(hex_str, 16).ok()
+    };
     let mut decoded = String::with_capacity(text.len());
     let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(text.len());
     let bytes = text.as_bytes();
@@ -660,21 +716,72 @@ fn redact_preserving_unrelated_escapes(text: &str, key: &str) -> String {
     while i < bytes.len() {
         let orig_start = i;
         let ch = if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                '/'
-            } else if bytes[i + 1] == b'u'
-                && i + 6 <= bytes.len()
-                && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6])
-                && let Ok(code) = u16::from_str_radix(hex_str, 16)
-                && let Some(c) = char::from_u32(u32::from(code))
-            {
-                i += 6;
-                c
-            } else {
-                let c = text[i..].chars().next().unwrap();
-                i += c.len_utf8();
-                c
+            match bytes[i + 1] {
+                b'"' => {
+                    i += 2;
+                    '"'
+                }
+                b'\\' => {
+                    i += 2;
+                    '\\'
+                }
+                b'/' => {
+                    i += 2;
+                    '/'
+                }
+                b'b' => {
+                    i += 2;
+                    '\u{0008}'
+                }
+                b'f' => {
+                    i += 2;
+                    '\u{000C}'
+                }
+                b'n' => {
+                    i += 2;
+                    '\n'
+                }
+                b'r' => {
+                    i += 2;
+                    '\r'
+                }
+                b't' => {
+                    i += 2;
+                    '\t'
+                }
+                b'u' => {
+                    if let Some(code) = parse_hex_u16(bytes, i + 2) {
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && bytes.get(i + 6..i + 8) == Some(b"\\u")
+                            && let Some(low) = parse_hex_u16(bytes, i + 8)
+                            && (0xDC00..=0xDFFF).contains(&low)
+                            && let Some(c) = char::from_u32(
+                                0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00)),
+                            )
+                        {
+                            i += 12;
+                            c
+                        } else if let Some(c) = char::from_u32(u32::from(code)) {
+                            i += 6;
+                            c
+                        } else {
+                            let c = text[i..].chars().next().unwrap();
+                            i += c.len_utf8();
+                            c
+                        }
+                    } else {
+                        let c = text[i..].chars().next().unwrap();
+                        i += c.len_utf8();
+                        c
+                    }
+                }
+                _ => {
+                    let c = text[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    c
+                }
             }
         } else {
             let c = text[i..].chars().next().unwrap();
@@ -3370,6 +3477,30 @@ mod tests {
             r#"keep = "\u0041"; leak = "[REDACTED]""#
         );
 
+        // F14: keys containing supplementary Unicode characters (encoded as JSON
+        // UTF-16 surrogate pairs) are redacted without mutating unrelated escapes.
+        let emoji_client =
+            LocalOmlxClient::new(&echo_url, "Qwen4".to_owned(), Some("demo🔑key".to_owned()))
+                .unwrap();
+        assert_eq!(
+            emoji_client.redact(r#"{"keep":"\u0041","error":"bad demo\uD83D\uDD11key"}"#),
+            r#"{"keep":"\u0041","error":"bad [REDACTED]"}"#
+        );
+
+        // F15: keys containing quotes or backslashes (JSON-escaped in HTTP error
+        // bodies as `\"` or `\\`) are redacted while leaving surrounding quotes intact.
+        let quoted_client =
+            LocalOmlxClient::new(&echo_url, "Qwen4".to_owned(), Some("demo\"key".to_owned()))
+                .unwrap();
+        assert_eq!(
+            quoted_client.redact(r#"{"keep":"\"ok\"","error":"demo\"key"}"#),
+            r#"{"keep":"\"ok\"","error":"[REDACTED]"}"#
+        );
+        let slash_client =
+            LocalOmlxClient::new(&echo_url, "Qwen4".to_owned(), Some(r#"demo\key"#.to_owned()))
+                .unwrap();
+        assert_eq!(slash_client.redact(r#"{"error":"demo\\key"}"#), r#"{"error":"[REDACTED]"}"#);
+
         // 3. Multi-turn Stage::Check: tool call turn -> tool result -> explicit user synthesis turn -> fixed-key JSON.
         let (dir, base) = test_repo();
         let tools = LocalSnapshotTools::new(dir.path(), &base, None, Path::new("git")).unwrap();
@@ -3634,6 +3765,31 @@ mod tests {
             assert!(!waiter.is_finished(), "new client must wait for legacy profile lock");
             drop(old_guard);
             waiter.join().unwrap().unwrap();
+
+            // F8/F13: for `127.0.0.2`, new client also waits on the prior shared
+            // filename (`omlx-127_0_0_2_18989.lock`) held by a `20aa81f4` binary.
+            let ep_alt = "http://127.0.0.2:18989";
+            assert_ne!(prior_shared_lock_filename(ep_alt), canonical_lock_filename(ep_alt));
+            assert_eq!(
+                prior_shared_lock_filename("http://127.0.0.1:18989"),
+                canonical_lock_filename("http://127.0.0.1:18989")
+            );
+            let prior_guard =
+                acquire_lock_file_at(shared_dir.path(), &prior_shared_lock_filename(ep_alt), None)
+                    .unwrap();
+            let s_dir2 = shared_dir.path().to_path_buf();
+            let l_dir2 = legacy_dir.path().to_path_buf();
+            let waiter2 = std::thread::spawn(move || {
+                let c = LocalOmlxClient::new(ep_alt, "Qwen4".to_owned(), None)
+                    .unwrap()
+                    .with_lock_dir(s_dir2)
+                    .with_legacy_lock_dir(l_dir2);
+                c.with_endpoint_lock(None, || Ok(()))
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(!waiter2.is_finished(), "new client must wait for prior shared 127.0.0.2 lock");
+            drop(prior_guard);
+            waiter2.join().unwrap().unwrap();
         }
     }
 

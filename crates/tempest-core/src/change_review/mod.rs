@@ -433,37 +433,67 @@ pub struct Check {
 }
 
 /// Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into the
-/// persistent secret store and scrub it from `config.json` (F9/F2/F4/F5/F10/F14/F17/F1).
-/// Returns `(resolved_key, locked_fresh_config)` where `locked_fresh_config` is
-/// `Some(fresh)` when migration ran against a freshly loaded `config.json`
-/// under lock (so `local_omlx_client_from_config` pairs the migrated key with
-/// its matching endpoint/model instead of a stale snapshot endpoint, F1).
+/// persistent secret store and scrub it from `config.json` using a single-pass
+/// two-phase compare-and-swap (CAS) so:
+/// - Keychain I/O never runs while holding `config.json.lock` (F10),
+/// - a concurrently replaced key on disk is never erased unmigrated (F1/F7),
+/// - a damaged file is never overwritten (F6),
+/// - a freshly rejected/invalidated endpoint observed on CAS miss is respected
+///   rather than overridden by the older snapshot (F4), and
+/// - client construction never falls back to a stale in-memory config after
+///   observing a CAS miss (F5).
 fn maybe_migrate_and_scrub_legacy_omlx_api_key(
     context: &AgentContext<'_>,
     paths: &Paths,
 ) -> (Option<String>, Option<crate::config::AppConfig>) {
     if context.config.legacy_change_review_local_omlx_api_key.is_some()
         && paths.config_file().is_file()
-        && let Ok((fresh_cfg, (key, had_legacy))) =
-            crate::config::AppConfig::update_locked(paths, |fresh| {
-                // Migrate the key freshly read under the config lock and clear only
-                // that migrated value so a concurrent replacement key on disk can
-                // never be erased unmigrated (F1), and a damaged file is never
-                // overwritten with defaults (F6).
-                let had_legacy = fresh.legacy_change_review_local_omlx_api_key.is_some();
-                let (keychain_key, safe_to_scrub) = context.resolve_and_migrate_omlx_api_key(
-                    fresh.legacy_change_review_local_omlx_api_key.as_deref(),
-                );
-                let changed = if safe_to_scrub && had_legacy {
-                    fresh.clear_legacy_change_review_local_omlx_api_key();
-                    true
-                } else {
-                    false
-                };
-                Ok::<_, std::io::Error>((changed, (keychain_key, had_legacy)))
-            })
     {
-        return (key, had_legacy.then_some(fresh_cfg));
+        // Phase 1 (unlocked): read current disk config and perform Keychain
+        // migration outside `config.json.lock` so a pending Keychain prompt
+        // never blocks unrelated Settings or CLI config writers (F10).
+        let snapshot = crate::config::AppConfig::load(paths);
+        let Some(candidate_key) = snapshot.legacy_change_review_local_omlx_api_key.clone() else {
+            // If `config.json` became unreadable/malformed, `AppConfig::load`
+            // returns defaults (`endpoint_invalid == false`); return `None` so
+            // `local_omlx_client_from_config` keeps the in-memory custom
+            // endpoint instead of redirecting to default port 8989 (F1/F4).
+            // Only forward `snapshot` when it carries a valid-JSON rejection.
+            let rejected = snapshot.change_review_local_omlx_endpoint_invalid().then_some(snapshot);
+            return (context.resolve_and_migrate_omlx_api_key(None).0, rejected);
+        };
+        let (keychain_key, safe_to_scrub) =
+            context.resolve_and_migrate_omlx_api_key(Some(candidate_key.as_str()));
+        if !safe_to_scrub {
+            return (keychain_key, Some(snapshot));
+        }
+        // Phase 2 (brief lock, zero Keychain I/O): CAS-clear `apiKey` only if
+        // the file on disk still holds the exact `candidate_key` we just
+        // verified in Keychain. Never retry into erasing a replacement key (F7).
+        let cas = crate::config::AppConfig::update_locked(paths, |fresh| {
+            if fresh.legacy_change_review_local_omlx_api_key.as_deref()
+                == Some(candidate_key.as_str())
+            {
+                fresh.clear_legacy_change_review_local_omlx_api_key();
+                Ok::<_, std::io::Error>((true, true))
+            } else {
+                Ok::<_, std::io::Error>((false, false))
+            }
+        });
+        return match cas {
+            Ok((updated_cfg, true)) => (keychain_key, Some(updated_cfg)),
+            Ok((fresh_cfg, false)) => {
+                // Respect a freshly invalidated endpoint written while waiting
+                // on Keychain (F4); otherwise keep the snapshot that matches
+                // `keychain_key` so a new endpoint isn't paired with an old key.
+                if fresh_cfg.change_review_local_omlx_endpoint_invalid() {
+                    (keychain_key, Some(fresh_cfg))
+                } else {
+                    (keychain_key, Some(snapshot))
+                }
+            }
+            Err(_) => (keychain_key, Some(snapshot)),
+        };
     }
     (
         context
@@ -1367,13 +1397,13 @@ fn run_review_inner(
             cb(label);
         }
     };
-    check_cancelled()?;
-    // F14: migrate and scrub any legacy plaintext `changeReviewLocalOmlx.apiKey`
-    // at review entry even for paid reviews or local reviews that end before
-    // reaching local preflight.
+    // F14/F11: migrate and scrub any legacy plaintext `changeReviewLocalOmlx.apiKey`
+    // at Change Review entry (before checking cancellation) so paid reviews,
+    // 0-finding local reviews, and already-cancelled reviews all scrub plaintext.
     if context.config.legacy_change_review_local_omlx_api_key.is_some() {
         let _ = maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths);
     }
+    check_cancelled()?;
     if let Some(capture) = &request.eval_capture {
         capture.validate(paths.root(), worktree, request.full)?;
     }

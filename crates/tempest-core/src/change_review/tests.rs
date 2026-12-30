@@ -5435,12 +5435,14 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
     let preserved_fail = std::fs::read_to_string(paths.config_file()).unwrap();
     assert!(preserved_fail.contains("host-only-legacy-key"));
 
-    // F6: if config.json became damaged on disk after load, scrubbing must not
-    // overwrite the damaged file with defaults.
+    // F6 & F1/F4: if config.json became damaged on disk after load, scrubbing
+    // must neither overwrite the damaged file with defaults nor redirect the
+    // authenticated client to default port 8989.
     let damaged = r#"{"theme":"custom","worktreeRoot":"/work","#;
     std::fs::write(paths.config_file(), damaged).unwrap();
-    let _ = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
+    let damaged_client = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
     assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), damaged);
+    assert_eq!(damaged_client.endpoint(), format!("http://{addr}"));
 
     // F14: even a Paid Change Review migrates a legacy plaintext apiKey into
     // Keychain and scrubs config.json on disk.
@@ -5570,4 +5572,44 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
     let client_b = local_omlx_client_from_config(&ctx_ep_race, &ep_race_paths).unwrap();
     assert_eq!(client_b.endpoint(), "http://127.0.0.1:18222");
     assert_eq!(ep_race_store.stored().as_deref(), Some("key-for-b"));
+
+    // F11: even a Change Review that is already cancelled at entry still
+    // migrates and scrubs a legacy plaintext apiKey before returning cancelled.
+    let cancel_paths = Paths::new(agents.dir.path().join("data-cancelled-migrate"));
+    std::fs::create_dir_all(cancel_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        cancel_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "cancelled-review-migrates-me"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cancel_cfg = AppConfig::load(&cancel_paths);
+    let cancel_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_cancel = AgentContext {
+        config: &cancel_cfg,
+        resolver: &agents.resolver,
+        secrets: Some(&cancel_store),
+        runner: &agents,
+    };
+    let cancel_flag = std::sync::atomic::AtomicBool::new(true);
+    let cancel_err = run_review(
+        &ctx_cancel,
+        &cancel_paths,
+        repo.path(),
+        &ReviewRequest { full: true, cancel: Some(&cancel_flag), ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(cancel_err.contains("cancelled"), "{cancel_err}");
+    assert_eq!(cancel_store.stored().as_deref(), Some("cancelled-review-migrates-me"));
+    let cancel_on_disk = std::fs::read_to_string(cancel_paths.config_file()).unwrap();
+    assert!(
+        !cancel_on_disk.contains("cancelled-review-migrates-me")
+            && !cancel_on_disk.contains("apiKey")
+    );
 }

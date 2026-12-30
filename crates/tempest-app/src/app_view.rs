@@ -419,27 +419,75 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let mut manager =
         WorktreeManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
     // Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into Keychain
-    // on live startup and scrub it from `config.json` under the same lock so a
-    // concurrent replacement key on disk is never cleared unmigrated (F9/F17/F1).
-    if live
-        && manager.config().legacy_change_review_local_omlx_api_key.is_some()
-        && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
-    {
-        let cleared = tempest_core::config::AppConfig::update_locked(&load_paths, |fresh| {
-            let Some(legacy_key) = fresh.legacy_change_review_local_omlx_api_key.as_deref() else {
-                return Ok::<_, std::io::Error>((false, true));
-            };
-            if tempest_core::secrets::migrate_legacy_omlx_api_key(&keychain, Some(legacy_key))
-                .is_ok()
-            {
-                fresh.clear_legacy_change_review_local_omlx_api_key();
-                Ok::<_, std::io::Error>((true, true))
+    // on live startup using a single-pass compare-and-swap (CAS) so Keychain I/O
+    // never holds `config.json.lock` across a blocking unlock prompt (F10), a
+    // concurrently replaced key on disk is never cleared unmigrated (F1/F7), and
+    // an already-scrubbed disk config still clears the manager's copy (F3).
+    if live && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env() {
+        if manager.config().legacy_change_review_local_omlx_api_key.is_some()
+            && load_paths.config_file().is_file()
+        {
+            let snapshot = tempest_core::config::AppConfig::load(&load_paths);
+            if let Some(candidate_key) = snapshot.legacy_change_review_local_omlx_api_key {
+                if let Ok(wrote_new_entry) = tempest_core::secrets::migrate_legacy_omlx_api_key(
+                    &keychain,
+                    Some(&candidate_key),
+                ) {
+                    let cas =
+                        tempest_core::config::AppConfig::update_locked(&load_paths, |fresh| {
+                            if fresh.legacy_change_review_local_omlx_api_key.as_deref()
+                                == Some(candidate_key.as_str())
+                            {
+                                fresh.clear_legacy_change_review_local_omlx_api_key();
+                                Ok::<_, std::io::Error>((true, true))
+                            } else {
+                                Ok::<_, std::io::Error>((false, false))
+                            }
+                        });
+                    match cas {
+                        Ok((_, true)) => manager.clear_legacy_change_review_local_omlx_api_key(),
+                        Ok((fresh, false))
+                            if fresh.legacy_change_review_local_omlx_api_key.is_none() =>
+                        {
+                            manager.clear_legacy_change_review_local_omlx_api_key();
+                        }
+                        Ok((fresh, false))
+                            if wrote_new_entry
+                                && fresh.legacy_change_review_local_omlx_api_key.is_some() =>
+                        {
+                            // Roll back our stale write so a subsequent launch
+                            // migrates the replacement key on disk instead of
+                            // mistaking our stale write for a pre-existing key (F3).
+                            use tempest_core::secrets::SecretStore;
+                            let _ = keychain.delete("OMLX_API_KEY");
+                        }
+                        _ => {}
+                    }
+                }
             } else {
-                Ok::<_, std::io::Error>((false, false))
+                manager.clear_legacy_change_review_local_omlx_api_key();
             }
-        });
-        if matches!(cleared, Ok((_, true))) {
-            manager.clear_legacy_change_review_local_omlx_api_key();
+        }
+        // F9/F12: if a first-launch dev seed ran while Keychain was locked,
+        // retry migrating the installed profile's legacy `apiKey` into Keychain
+        // on subsequent dev launches without duplicating plaintext into the dev
+        // config or modifying the installed profile's file.
+        if !tempest_core::config::is_release()
+            && std::env::var_os(tempest_core::config::CONFIG_DIR_ENV).is_none()
+        {
+            let installed_cfg_path =
+                tempest_core::config::home_dir().join(".config/tempest/config.json");
+            if installed_cfg_path.is_file() {
+                let installed_cfg = tempest_core::config::AppConfig::load_from(&installed_cfg_path);
+                if let Some(installed_key) =
+                    installed_cfg.legacy_change_review_local_omlx_api_key.as_deref()
+                {
+                    let _ = tempest_core::secrets::migrate_legacy_omlx_api_key(
+                        &keychain,
+                        Some(installed_key),
+                    );
+                }
+            }
         }
     }
     // Saved contents for every terminal a saved tab refers to; files for

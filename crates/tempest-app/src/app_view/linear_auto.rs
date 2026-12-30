@@ -122,11 +122,14 @@ pub(super) struct FailedTicket {
     pub worktree: Option<String>,
     /// Whether it was left available in the tracker, or is again.
     pub available: bool,
+    /// Whether its pending launch stays on record to be retried in every check
+    /// (rather than being skipped or given up).
+    pub retry_each_check: bool,
 }
 
 impl FailedTicket {
     fn new(id: String, why: String, available: bool) -> Self {
-        Self { shown_id: id.clone(), id, why, worktree: None, available }
+        Self { shown_id: id.clone(), id, why, worktree: None, available, retry_each_check: false }
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
@@ -148,11 +151,70 @@ impl FailedTicket {
     }
 }
 
+/// Monotonic timestamp that advances while the Mac sleeps when the OS provides
+/// a sleep-inclusive clock (`CLOCK_MONOTONIC` on macOS, `CLOCK_BOOTTIME` on
+/// Linux). Keeping the fallback clock in its own variant prevents comparing
+/// readings from unrelated epochs if a clock read fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CooldownClock {
+    Continuous(Duration),
+    Uptime(Instant),
+}
+
+impl CooldownClock {
+    fn now() -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            #[cfg(target_os = "macos")]
+            const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+            #[cfg(target_os = "linux")]
+            const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `clock_gettime` writes only into `ts`, which is valid.
+            if unsafe { libc::clock_gettime(CLOCK, &mut ts) } == 0
+                && ts.tv_sec >= 0
+                && ts.tv_nsec >= 0
+            {
+                return Self::Continuous(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+            }
+        }
+        Self::Uptime(Instant::now())
+    }
+
+    fn after(self, delay: Duration) -> Self {
+        match self {
+            Self::Continuous(t) => Self::Continuous(t.saturating_add(delay)),
+            Self::Uptime(t) => Self::Uptime(t + delay),
+        }
+    }
+
+    #[cfg(test)]
+    fn before(self, delta: Duration) -> Self {
+        match self {
+            Self::Continuous(t) => Self::Continuous(t.saturating_sub(delta)),
+            Self::Uptime(t) => Self::Uptime(t - delta),
+        }
+    }
+
+    /// Whether `self` is at or past `deadline`. If one reading fell back to a
+    /// different clock source, never compare readings across unrelated epochs.
+    fn reached(self, deadline: Self) -> bool {
+        match (self, deadline) {
+            (Self::Continuous(now), Self::Continuous(due)) => now >= due,
+            (Self::Uptime(now), Self::Uptime(due)) => now >= due,
+            (Self::Continuous(_), Self::Uptime(due)) => Instant::now() >= due,
+            (Self::Uptime(_), Self::Continuous(_)) => false,
+        }
+    }
+}
+
 /// A ticket that failed, for as long as pickup leaves it alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SkippedTicket {
     pub ticket: FailedTicket,
-    pub since: Instant,
+    /// When the skip expires, on [`CooldownClock`].
+    pub due_at: CooldownClock,
     /// Whether it was available when it failed, or a check has found it so
     /// since. If a later one does not, it was taken or changed elsewhere.
     /// Otherwise the tracker may not have taken it back.
@@ -160,8 +222,8 @@ pub(super) struct SkippedTicket {
 }
 
 impl SkippedTicket {
-    fn is_due(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= FAILURE_COOLDOWN
+    fn is_due(&self, now: CooldownClock) -> bool {
+        now.reached(self.due_at)
     }
 
     /// Whether one of the repository's worktrees, `linked` to tickets by path,
@@ -183,10 +245,10 @@ impl RepoPickupStatus {
         let any_new = errors.iter().any(|error| !self.last_errors.contains(error));
         self.last_errors = errors;
         self.check_error = check_error;
-        let since = Instant::now();
+        let due_at = CooldownClock::now().after(FAILURE_COOLDOWN);
         for ticket in failed {
             let seen_available = ticket.available;
-            let skipped = SkippedTicket { ticket, since, seen_available };
+            let skipped = SkippedTicket { ticket, due_at, seen_available };
             let same = |had: &&mut SkippedTicket| {
                 let (had, new) = (&had.ticket, &skipped.ticket);
                 had.id == new.id && had.worktree == new.worktree
@@ -200,10 +262,31 @@ impl RepoPickupStatus {
     }
 
     /// Skip the tickets `is_over` is true of no longer, and forget why they
-    /// were. Says whether there were any.
+    /// were. For skipped or given-up tickets (`!retry_each_check`), also forget
+    /// them from `last_errors` so failing again after no check ran in between
+    /// is still news; pending launches kept on record (`retry_each_check`) are
+    /// retried on every check, so their errors stay in `last_errors`. Says
+    /// whether there were any.
     fn stop_skipping(&mut self, is_over: impl Fn(&SkippedTicket) -> bool) -> bool {
         let before = self.skipped.len();
-        self.skipped.retain(|ticket| !is_over(ticket));
+        let mut forgotten = Vec::new();
+        self.skipped.retain(|ticket| {
+            if is_over(ticket) {
+                if !ticket.ticket.retry_each_check {
+                    forgotten.push(ticket.ticket.error());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !forgotten.is_empty() {
+            self.last_errors.retain(|error| {
+                !forgotten.contains(error)
+                    || self.check_error.as_ref() == Some(error)
+                    || self.skipped.iter().any(|kept| kept.ticket.error() == *error)
+            });
+        }
         self.skipped.len() != before
     }
 
@@ -587,11 +670,13 @@ impl PendingLinearLaunch {
 
     /// Its ticket's identifier without the tracker's key, for when the launch
     /// was saved before answers were cleaned. For a legacy record without
-    /// `answersCleaned`, anything other than a bare identifier (`TEM-9`) is
-    /// hidden even if the user later rotated keys or switched to Claude.
+    /// `answersCleaned`, only a short alphabetic bare identifier (such as
+    /// `TEM-9`, never an 8+ character alphanumeric team prefix that could be a
+    /// key like `DEMO1234-7`) is shown, even after rotating keys or switching
+    /// to Claude.
     fn shown_label(&self, trackers: &Providers) -> String {
         let client = trackers[self.tracker].client();
-        if !self.answers_cleaned && parse_identifier(&self.issue_label).is_none() {
+        if !self.answers_cleaned && !is_safe_legacy_identifier(&self.issue_label) {
             return "[REDACTED]".to_owned();
         }
         client.without_secret(&self.issue_label)
@@ -605,21 +690,24 @@ impl PendingLinearLaunch {
         trackers[self.tracker].client().without_secret(&self.issue_title)
     }
 
-    /// `why` without the tracker's key, including where it appears in the
-    /// launch's own worktree path or folder name.
-    fn shown_error(&self, trackers: &Providers, why: &str) -> String {
+    /// `text` with this launch's worktree path and folder name replaced by
+    /// `[REDACTED]` when the launch is legacy or its folder name contains a
+    /// piece of the tracker's key.
+    fn hide_worktree_in(&self, trackers: &Providers, text: &str) -> String {
         let client = trackers[self.tracker].client();
         let folder = tempest_core::hosts::parse_host_path(&self.worktree_path)
             .map(|(_, folder)| folder)
             .unwrap_or(&self.worktree_path);
         let name = folder.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(folder);
-        let hide_worktree = !self.answers_cleaned || client.is_secret_in_name(name);
-        let mut out = why.to_owned();
-        if hide_worktree {
+        if !self.answers_cleaned || client.is_secret_in_name(name) {
+            let shown_path =
+                tempest_core::host_worktrees::without_secrets_in_path(&self.worktree_path);
             let shown_folder = tempest_core::host_worktrees::without_secrets_in_path(folder);
             let mut needles = [
                 self.worktree_path.clone(),
                 one_line(&self.worktree_path),
+                shown_path.clone(),
+                one_line(&shown_path),
                 folder.to_owned(),
                 one_line(folder),
                 shown_folder.clone(),
@@ -628,20 +716,32 @@ impl PendingLinearLaunch {
                 one_line(name),
             ];
             needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+            let mut out = text.to_owned();
             for needle in needles {
                 if !needle.is_empty() {
                     out = out.replace(&needle, "[REDACTED]");
                 }
             }
+            out
+        } else {
+            text.to_owned()
         }
-        client.redact_kept_secret(&out)
+    }
+
+    /// `why` without the tracker's key, including where it appears in the
+    /// launch's own worktree path or folder name.
+    fn shown_error(&self, trackers: &Providers, why: &str) -> String {
+        let out = self.hide_worktree_in(trackers, why);
+        trackers[self.tracker].client().redact_kept_secret_folded(&out)
     }
 
     /// Its prompt without the tracker's key, for when the launch was saved
-    /// before answers were cleaned.
+    /// before answers were cleaned or its worktree folder name contains a piece
+    /// of the key.
     fn shown_prompt(&self, trackers: &Providers, rebuilt: bool) -> String {
         if self.answers_cleaned || rebuilt {
-            trackers[self.tracker].client().redact_kept_secret_prompt(&self.prompt)
+            let prompt = trackers[self.tracker].client().redact_kept_secret_prompt(&self.prompt);
+            self.hide_worktree_in(trackers, &prompt)
         } else {
             "[REDACTED]".to_owned()
         }
@@ -658,12 +758,13 @@ impl PendingLinearLaunch {
         let cleaned = if from_disk {
             client.without_secret_folded(warning)
         } else {
-            client.redact_kept_secret(warning)
+            client.redact_kept_secret_folded(warning)
         };
         Some(self.shown_error(trackers, &cleaned))
     }
 
-    /// Its ticket, as one whose agent could not be started.
+    /// Its ticket, as one whose pending launch could not be resumed and stays
+    /// on record to be retried in every check.
     fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
             id: self.issue_label.to_ascii_uppercase(),
@@ -671,7 +772,15 @@ impl PendingLinearLaunch {
             why: self.shown_error(trackers, &why),
             worktree: Some(self.worktree_path.clone()),
             available: false,
+            retry_each_check: true,
         }
+    }
+
+    /// Its ticket, as one whose pending launch was given up and dropped.
+    fn abandoned(&self, trackers: &Providers, why: String) -> FailedTicket {
+        let mut ticket = self.failed(trackers, why);
+        ticket.retry_each_check = false;
+        ticket
     }
 
     /// Whether its agent was started, and its worktree is left to list. None
@@ -784,9 +893,16 @@ impl PendingLinearLaunch {
     fn prepare(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         run: impl FnOnce() -> Result<Option<String>, String>,
     ) -> Result<(), String> {
-        let result = run().map_err(|error| format!("The prepare script could not be run: {error}"));
+        let clean = |warning: String| {
+            let cleaned = trackers[self.tracker].client().redact_kept_secret_folded(&warning);
+            self.shown_error(trackers, &cleaned)
+        };
+        let result = run()
+            .map(|warning| warning.map(&clean))
+            .map_err(|error| clean(format!("The prepare script could not be run: {error}")));
         self.unprepared = result.is_err();
         self.prepare_warning = result.clone().unwrap_or_else(Some);
         // If this fails, what is on record still has it as to be run.
@@ -803,6 +919,7 @@ impl PendingLinearLaunch {
     fn save_images(
         &mut self,
         paths: &Paths,
+        trackers: &Providers,
         issue: &IssueDetail,
         images: DownloadedImages,
         settings: &PromptSettings,
@@ -814,7 +931,10 @@ impl PendingLinearLaunch {
         let result = save(images);
         let (Ok(saved) | Err(saved)) = &result;
         self.prompt = settings.prompt(issue, saved, &self.worktree_path);
-        self.images_warning = saved.warning(self.tracker.name(), &issue.label());
+        self.prompt = self.shown_prompt(trackers, true);
+        self.images_warning = saved
+            .warning(self.tracker.name(), &issue.label())
+            .map(|warning| self.shown_error(trackers, &warning));
         if result.is_ok() {
             self.images_of = None;
         }
@@ -834,18 +954,19 @@ impl PendingLinearLaunch {
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) -> bool {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
-            if let Some(warning) = &mut self.images_warning {
-                *warning = if !self.answers_cleaned {
+            if let Some(warning) = self.images_warning.take() {
+                self.images_warning = Some(if !self.answers_cleaned {
                     "[REDACTED]".to_owned()
                 } else {
-                    trackers[self.tracker].client().without_secret_folded(warning)
-                };
+                    let cleaned = trackers[self.tracker].client().without_secret_folded(&warning);
+                    self.shown_error(trackers, &cleaned)
+                });
             }
             return false;
         };
         let tracker = self.tracker;
         if !self.answers_cleaned
-            && reference.identifier.as_deref().is_none_or(|id| parse_identifier(id).is_none())
+            && reference.identifier.as_deref().is_none_or(|id| !is_safe_legacy_identifier(id))
         {
             self.images_warning = Some(format!(
                 "The agent did not get the images of {tracker} issue {}.",
@@ -871,7 +992,7 @@ impl PendingLinearLaunch {
                 self.prompt_without_images(&issue, &images, settings);
                 // If this fails, the launch is still on record as it was read.
                 let _ = self.record(paths);
-                self.save_images(paths, &issue, images, settings, save);
+                self.save_images(paths, trackers, &issue, images, settings, save);
                 true
             }
             Err(mut error) => {
@@ -881,6 +1002,7 @@ impl PendingLinearLaunch {
                 {
                     error = error.replace(wanted, "[REDACTED]");
                 }
+                let error = self.shown_error(trackers, &error);
                 self.images_warning = Some(format!(
                     "The agent did not get the images of {tracker} issue {}: {error}",
                     one_line(&self.shown_label(trackers))
@@ -892,6 +1014,16 @@ impl PendingLinearLaunch {
 }
 
 static PENDING_LAUNCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Whether `text` is a bare ticket identifier whose team prefix is short and
+/// alphabetic (such as `TEM-9`), so a legacy record cannot smuggle an 8+
+/// character alphanumeric key in the team prefix (such as `DEMO1234-7`).
+fn is_safe_legacy_identifier(text: &str) -> bool {
+    parse_identifier(text).is_some()
+        && text.trim().split_once('-').is_some_and(|(team, _)| {
+            team.len() < 8 && team.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
 
 const PENDING_LAUNCHES_FILE: &str = "linear-pending-launches.json";
 const UNSTARTED_DIR: &str = "linear-unstarted-launches";
@@ -1856,7 +1988,7 @@ fn give_up(
 ) -> FailedTicket {
     drop_launch(paths, &launch.worktree_path);
     hosts.forget_launch(&launch.worktree_path);
-    launch.failed(trackers, format!("Its agent was not started: {why}."))
+    launch.abandoned(trackers, format!("Its agent was not started: {why}."))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -2503,9 +2635,10 @@ impl AppCore {
         let active_paths: HashSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
         self.linear_auto.due_now.retain(|path, _| active_paths.contains(path));
+        let skip_now = CooldownClock::now();
         let mut any_due = false;
         for status in self.linear_auto.status.values_mut() {
-            any_due |= status.stop_skipping(|ticket| ticket.is_due(now));
+            any_due |= status.stop_skipping(|ticket| ticket.is_due(skip_now));
         }
         if any_due {
             cx.notify();
@@ -2800,7 +2933,8 @@ impl AppCore {
         let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
         status.active_count = taken_places;
         status.max_concurrent = max_concurrent;
-        if status.stop_skipping(|ticket| ticket.is_due(now) || ticket.is_begun_in(&linked)) {
+        let skip_now = CooldownClock::now();
+        if status.stop_skipping(|ticket| ticket.is_due(skip_now) || ticket.is_begun_in(&linked)) {
             cx.notify();
         }
         let skipped_ids: HashSet<String> =
@@ -2880,7 +3014,8 @@ impl AppCore {
             if !needs_pending_check {
                 let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
                 status.last_checked_ms = Some(now_ms());
-                let changed = status.waiting != cap_wait;
+                let changed = status.waiting != cap_wait || status.check_error.is_some();
+                status.note_errors(None, Vec::new());
                 status.waiting = cap_wait;
                 self.linear_auto.last_poll.insert(repo.path, Instant::now());
                 if changed {
@@ -3130,6 +3265,18 @@ impl AppCore {
                                 }
                                 Ok(false) => {}
                             }
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
                             let refused = match &on_host {
                                 Some(KeptOnHost { repo, remote, .. }) => ticket_hosts
                                     .not_to_start_in(repo, remote.as_deref(), &entry.made_from),
@@ -3199,8 +3346,12 @@ impl AppCore {
                                 match &mut on_host {
                                     Some(kept) => may_start(&path).and_then(|()| {
                                         let run = || ticket_hosts.prepare(&path, true);
-                                        entry.prepare(&paths, run).map_err(unreachable)?;
-                                        notes.extend(ticket_hosts.list_again(&path, kept));
+                                        entry.prepare(&paths, &trackers, run).map_err(unreachable)?;
+                                        notes.extend(
+                                            ticket_hosts
+                                                .list_again(&path, kept)
+                                                .map(|warning| entry.shown_error(&trackers, &warning)),
+                                        );
                                         Ok(())
                                     }),
                                     None => {
@@ -3222,7 +3373,9 @@ impl AppCore {
                                                     true,
                                                 )
                                             };
-                                            entry.prepare(&paths, run).map_err(unreachable)
+                                            entry
+                                                .prepare(&paths, &trackers, run)
+                                                .map_err(unreachable)
                                         }
                                     }
                                 }
@@ -3269,7 +3422,12 @@ impl AppCore {
                                     notes.extend(
                                         entry.shown_prepare_warning(&trackers, prepare_from_disk),
                                     );
-                                    notes.extend(entry.images_warning);
+                                    notes.extend(
+                                        entry
+                                            .images_warning
+                                            .as_deref()
+                                            .map(|warning| entry.shown_error(&trackers, warning)),
+                                    );
                                     recovered.push(RecoveredLaunch {
                                         tracker: entry.tracker,
                                         worktree_path: entry.worktree_path,
@@ -3302,6 +3460,18 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
                             let prepare_from_disk = !(entry.unprepared && !there);
                             if entry.unprepared && !there {
                                 if !manager.lock().is_worktree_at(&repo.id, &entry.worktree_path) {
@@ -3317,7 +3487,7 @@ impl AppCore {
                                 }
                                 let wt_path = entry.worktree_path.clone();
                                 let jj_bookmark = entry.jj_bookmark.clone();
-                                let _ = entry.prepare(&paths, || {
+                                let _ = entry.prepare(&paths, &trackers, || {
                                     prepare_here(
                                         &paths,
                                         &manager,
@@ -3340,7 +3510,12 @@ impl AppCore {
                                 .shown_prepare_warning(&trackers, prepare_from_disk)
                                 .into_iter()
                                 .collect();
-                            warnings.extend(entry.images_warning);
+                            warnings.extend(
+                                entry
+                                    .images_warning
+                                    .as_deref()
+                                    .map(|warning| entry.shown_error(&trackers, warning)),
+                            );
                             recovered.push(RecoveredLaunch {
                                 tracker: entry.tracker,
                                 worktree_path: entry.worktree_path,
@@ -4115,9 +4290,12 @@ impl AppCore {
                             TicketWorktree::OnHost(made) => match &unrecorded {
                                 None => {
                                     let run = || ticket_hosts.prepare(&made.path, false);
-                                    let prepared = pending.prepare(&paths, run);
-                                    made.notes
-                                        .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                                    let prepared = pending.prepare(&paths, &trackers, run);
+                                    made.notes.extend(
+                                        ticket_hosts
+                                            .list_again(&made.path, &mut made.kept)
+                                            .map(|warning| pending.shown_error(&trackers, &warning)),
+                                    );
                                     prepared
                                 }
                                 Some(why) => {
@@ -4145,28 +4323,34 @@ impl AppCore {
                                         false,
                                     )
                                 };
-                                pending.prepare(&paths, run)
+                                pending.prepare(&paths, &trackers, run)
                             }
                         };
                         if prepared.is_ok() {
-                            pending.save_images(&paths, &detail, images, settings, |images| {
-                                match &unrecorded {
+                            pending.save_images(
+                                &paths,
+                                &trackers,
+                                &detail,
+                                images,
+                                settings,
+                                |images| match &unrecorded {
                                     None => Ok(save_images(&worktree_path, agent_kind, images)),
                                     // Its worktree could not be taken back. The
                                     // agent is started at once, without them.
                                     Some(why) => Err(images.unsaved(why)),
-                                }
-                            });
+                                },
+                            );
                         }
                         let prepared_ok = prepared.is_ok();
+                        let base_prompt = pending.shown_prompt(&trackers, true);
                         let launch_prompt = if skipped_prepare {
                             format!(
-                                "{}\n\nThe repository's prepare script was not run in this \
-                                 worktree, so dependencies or setup it handles may be missing.",
-                                pending.prompt
+                                "{base_prompt}\n\nThe repository's prepare script was not run in \
+                                 this worktree, so dependencies or setup it handles may be \
+                                 missing."
                             )
                         } else {
-                            pending.prompt.clone()
+                            base_prompt
                         };
                         let (tab, first_prompt, launch_warning) = if let Some(control) =
                             &mut control
@@ -4267,7 +4451,15 @@ impl AppCore {
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
                             (Some(tab), Some(launch_prompt), None)
                         };
-                        let PendingLinearLaunch { prepare_warning, images_warning, .. } = pending;
+                        let created_notice =
+                            created.notice().map(|notice| pending.shown_error(&trackers, &notice));
+                        let launch_warning = launch_warning
+                            .map(|warning| pending.shown_error(&trackers, &warning));
+                        let images_warning = pending
+                            .images_warning
+                            .as_deref()
+                            .map(|warning| pending.shown_error(&trackers, warning));
+                        let PendingLinearLaunch { prepare_warning, .. } = pending;
                         // Else it is why the agent could not be started.
                         let prepare_warning =
                             prepare_warning.filter(|_| prepared_ok).or(skipped_prepare_warning);
@@ -4280,7 +4472,7 @@ impl AppCore {
                         let warnings: Vec<String> = [
                             comments_warning,
                             images_warning,
-                            created.notice(),
+                            created_notice,
                             prepare_warning,
                             launch_warning,
                         ]
@@ -4749,11 +4941,23 @@ mod tests {
                 |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
             )
         };
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::with(Saved {
+                    credentials: Credentials::ApiKey { key: "lin_api_test_key_12345".into() },
+                    account: None,
+                })),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         // Its host could not be asked. An agent started now is told, and one
         // that has to wait gets them after all.
         launch.prompt_without_images(&issue, &images(), &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, images(), &settings, |images| {
+        launch.save_images(&paths, &trackers, &issue, images(), &settings, |images| {
             Err(images.unsaved("the host is away"))
         });
         assert!(launch.prompt.contains("/files/1: the host is away"), "{}", launch.prompt);
@@ -4770,7 +4974,7 @@ mod tests {
         // What the next run finds if this one ends while saving them.
         launch.prompt_without_images(&issue, &images(), &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, images(), &settings, |images| {
+        launch.save_images(&paths, &trackers, &issue, images(), &settings, |images| {
             let left = on_record();
             assert_eq!(left.images_of, Some(issue.to_linked()));
             let why = "- shot, shown as /files/1: Tempest ended before it was saved";
@@ -4793,7 +4997,8 @@ mod tests {
         let none = super::DownloadedImages::default();
         launch.prompt_without_images(&issue, &none, &settings);
         launch.record_new(&paths).unwrap();
-        launch.save_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
+        launch
+            .save_images(&paths, &trackers, &issue, none, &settings, |_| panic!("nothing to save"));
         assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
         assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
 
@@ -5256,11 +5461,20 @@ mod tests {
             |_| Ok(PNG.to_vec()),
         );
         let issue = ticket("TEM-9", "me/task");
+        let trackers = super::PerTracker {
+            linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                Arc::new(MemoryStore::default()),
+                tempest_linear::Endpoints::default(),
+            ))),
+            ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(Arc::new(
+                MemoryStore::default(),
+            )))),
+        };
         launch.prompt_without_images(&issue, &images, &settings);
         launch.record_new(&paths).unwrap();
 
         // The line was lost: it is still to be run.
-        let lost = launch.prepare(&paths, || {
+        let lost = launch.prepare(&paths, &trackers, || {
             assert_eq!(on_record(), (true, None), "on record while it runs");
             Err("lost the line".into())
         });
@@ -5268,9 +5482,9 @@ mod tests {
         assert_eq!(lost, Err(why.to_owned()));
         assert_eq!(on_record(), (true, Some(why.to_owned())));
         // One that failed has ended, and is not run again.
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         assert_eq!(on_record(), (false, Some("It failed".to_owned())));
-        assert_eq!(launch.prepare(&paths, || Ok(None)), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(None)), Ok(()));
         assert_eq!(on_record(), (false, None));
 
         // One that is not on record is not put there without its mark.
@@ -5279,8 +5493,8 @@ mod tests {
             state: super::LaunchState::Unstarted,
             ..launch.clone()
         };
-        assert_eq!(unrecorded.prepare(&paths, || Ok(None)), Ok(()));
-        unrecorded.save_images(&paths, &issue, images, &settings, |images| {
+        assert_eq!(unrecorded.prepare(&paths, &trackers, || Ok(None)), Ok(()));
+        unrecorded.save_images(&paths, &trackers, &issue, images, &settings, |images| {
             Err(images.unsaved("the disk is full"))
         });
         assert_eq!(super::load_pending_launches(&paths).keys().collect::<Vec<_>>(), [path]);
@@ -5292,7 +5506,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         mode(0o000);
-        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(launch.prepare(&paths, &trackers, || Ok(Some("It failed".into()))), Ok(()));
         mode(0o600);
         assert_eq!(on_record(), (false, None));
 
@@ -5466,6 +5680,89 @@ mod tests {
         assert!(!status.note_errors(Some("No answer".into()), Vec::new()));
     }
 
+    #[test]
+    fn stopping_a_skip_forgets_its_error_without_forgetting_other_errors() {
+        let pending_failed = |id: &str, why: &str, worktree: &str| super::FailedTicket {
+            id: id.into(),
+            shown_id: id.into(),
+            why: why.into(),
+            worktree: Some(worktree.into()),
+            available: false,
+            retry_each_check: true,
+        };
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(
+            Some("No answer".into()),
+            vec![failed("TEM-1", "no", None), pending_failed("TEM-2", "stuck", "/w/2")],
+        ));
+        assert!(status.stop_skipping(|skipped| skipped.ticket.id == "TEM-1"));
+        // TEM-2 and the check error stayed, so neither is news by itself.
+        assert!(
+            !status.note_errors(
+                Some("No answer".into()),
+                vec![pending_failed("TEM-2", "stuck", "/w/2")],
+            )
+        );
+        // TEM-1 was forgotten, so failing with the same error again is news.
+        assert!(status.note_errors(None, vec![failed("TEM-1", "no", None)]));
+
+        // A retryable pending launch (`retry_each_check`) is tried on every
+        // check rather than skipped, so removing it from `skipped` must not
+        // forget its error from `last_errors`.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(None, vec![pending_failed("TEM-1", "stuck", "/w/1")]));
+        assert!(status.stop_skipping(|s| s.ticket.worktree.as_deref() == Some("/w/1")));
+        assert!(!status.has_errors());
+        assert!(!status.note_errors(None, vec![pending_failed("TEM-1", "stuck", "/w/1")]));
+
+        // A given-up launch (`!retry_each_check`, even with a worktree path) IS
+        // forgotten on expiry, so a later abandoned launch for the same ticket
+        // and path still gets its only notice.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(
+            None,
+            vec![failed("TEM-3", "Its agent was not started: no.", Some("/w/3"))],
+        ));
+        assert!(status.stop_skipping(|s| s.ticket.worktree.as_deref() == Some("/w/3")));
+        assert!(status.note_errors(
+            None,
+            vec![failed("TEM-3", "Its agent was not started: no.", Some("/w/3"))],
+        ));
+
+        // A check_error that happens to match a dropped skipped ticket stays
+        // remembered.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(Some("TEM-1: no".into()), vec![failed("TEM-1", "no", None)]));
+        assert!(status.stop_skipping(|s| s.ticket.id == "TEM-1"));
+        assert!(!status.note_errors(Some("TEM-1: no".into()), Vec::new()));
+
+        // The cooldown clock advances monotonically, never expires early when
+        // readings come from mixed clock sources, and on macOS reads
+        // CLOCK_MONOTONIC (which advances while the Mac sleeps, unlike
+        // std::time::Instant's CLOCK_UPTIME_RAW).
+        let t0 = super::CooldownClock::now();
+        let t1 = super::CooldownClock::now();
+        assert!(t1.reached(t0));
+        let uptime_due =
+            super::CooldownClock::Uptime(std::time::Instant::now() + super::FAILURE_COOLDOWN);
+        assert!(
+            !super::CooldownClock::Continuous(std::time::Duration::from_secs(86_401))
+                .reached(uptime_due)
+        );
+        let continuous_due = super::CooldownClock::Continuous(std::time::Duration::from_secs(300));
+        assert!(!super::CooldownClock::Uptime(std::time::Instant::now()).reached(continuous_due));
+        #[cfg(target_os = "macos")]
+        {
+            let super::CooldownClock::Continuous(d0) = t0 else {
+                panic!("expected CLOCK_MONOTONIC on macOS");
+            };
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+            let clock = std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            assert!(clock >= d0 && clock.saturating_sub(d0) < std::time::Duration::from_secs(5));
+        }
+    }
+
     fn failed(id: &str, why: &str, worktree: Option<&str>) -> super::FailedTicket {
         let worktree = worktree.map(str::to_owned);
         super::FailedTicket {
@@ -5474,6 +5771,7 @@ mod tests {
             why: why.into(),
             worktree,
             available: false,
+            retry_each_check: false,
         }
     }
 
@@ -5502,10 +5800,10 @@ mod tests {
         status.note_available(&ids(&["TEM-2"]));
         assert_eq!(shown(&status), "TEM-2: no");
 
-        let since = status.skipped[0].since;
-        let almost = since + super::FAILURE_COOLDOWN - std::time::Duration::from_millis(1);
+        let due_at = status.skipped[0].due_at;
+        let almost = due_at.before(std::time::Duration::from_millis(1));
         assert!(!status.stop_skipping(|ticket| ticket.is_due(almost)));
-        assert!(status.stop_skipping(|ticket| ticket.is_due(since + super::FAILURE_COOLDOWN)));
+        assert!(status.stop_skipping(|ticket| ticket.is_due(due_at)));
         assert!(!status.has_errors());
     }
 
@@ -5543,8 +5841,8 @@ mod tests {
             let linked: Vec<_> =
                 linked.iter().map(|(path, id)| ((*path).to_owned(), (*id).to_owned())).collect();
             let ticket = failed("TEM-1", "no", worktree);
-            let since = std::time::Instant::now();
-            super::SkippedTicket { ticket, since, seen_available: false }.is_begun_in(&linked)
+            let due_at = super::CooldownClock::now().after(super::FAILURE_COOLDOWN);
+            super::SkippedTicket { ticket, due_at, seen_available: false }.is_begun_in(&linked)
         };
         assert!(!begun(None, &[]) && !begun(None, &[("/w/2", "TEM-2")]));
         assert!(begun(None, &[("/w/2", "TEM-2"), ("/w/1", "TEM-1")]));
@@ -5623,7 +5921,7 @@ mod tests {
         // Its time is up, which takes no check to be seen.
         core.update(cx, |core, cx| {
             let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
-            status.skipped[0].since -= super::FAILURE_COOLDOWN;
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
             core.poll_linear_auto(cx);
             assert!(core.linear_auto.in_flight_repos.is_empty(), "it was checked just now");
         });
@@ -5643,6 +5941,169 @@ mod tests {
         });
         assert_eq!(check_again(&view, &repo, cx), None);
         assert_eq!(notice(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_that_fails_again_is_told_of_even_when_no_check_ran_while_it_was_skipped(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let why = error.expect("it failed");
+        let told = Some(format!("Linear auto-pickup for {}: {why}", repo.name));
+        assert_eq!(notice(cx), told);
+
+        // 1. Sleep / no check ran while it was skipped: expiring directly in
+        //    poll_linear_repo still makes the next failure news.
+        core.update(cx, |core, _| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+        });
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // 2. Pickup is paused for more than five minutes: no check runs while
+        //    paused, and unpausing tells of the failure again.
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "paused");
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
+        });
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert_eq!(shown_errors(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // 3. Global limit on active agents is reached with no pending launch:
+        //    the early return clears check_error and last_errors while keeping
+        //    the skipped ticket's error shown until its five minutes are up.
+        core.update(cx, |core, cx| {
+            assert!(core.linear_auto.recovered_on_startup.contains(&repo.path));
+            assert!(!core.linear_auto.has_pending_launches.contains(&repo.path));
+            core.hosted.insert("a".into(), hosted_agent(Some("working")));
+            core.config.max_concurrent_agents = Some(1);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.check_error = Some("Stale error".into());
+            core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "returned early at cap");
+            let status = &core.linear_auto.status[&repo.path];
+            assert!(status.waiting.as_deref().is_some_and(|w| w.contains("1 of 1")));
+            assert_eq!(status.check_error, None);
+            assert_eq!(status.error_text().as_ref(), Some(&why));
+        });
+        assert_eq!(notice(cx), None);
+        core.update(cx, |core, _| {
+            core.hosted.insert("a".into(), hosted_agent(Some("idle")));
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+        });
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_that_cannot_be_resumed_is_not_told_of_in_every_check(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let host_wt = "ssh://box/work";
+        core.update(cx, |core, _| {
+            let left = json!({
+                host_wt: {
+                    "repoId": repo.id,
+                    "repoPath": repo.path,
+                    "worktreePath": host_wt,
+                    "issueLabel": "TEM-9",
+                    "issueTitle": "Pending task",
+                    "agentKind": "claude",
+                    "prompt": "Go on with it",
+                }
+            });
+            std::fs::write(super::pending_launches_path(&core.paths), left.to_string()).unwrap();
+            core.linear_auto.has_pending_launches.insert(repo.path.clone());
+        });
+
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let first = error.expect("pending launch and API-1 both failed");
+        assert!(first.contains("TEM-9: Could not resume pending agent:"), "{first}");
+        assert!(first.contains("API-1: Linear team API has no "), "{first}");
+        assert!(notice(cx).is_some(), "told on first check");
+
+        // Next checks try the pending launch again and get the same error,
+        // without showing a new notice.
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&first));
+            assert_eq!(notice(cx), None);
+        }
+
+        // Expiring API-1 does not cause the still-failing pending launch to
+        // re-notify when API-1 is no longer available.
+        fake.set_issue_state("API-1", "Done");
+        core.update(cx, |core, _| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            let api = status.skipped.iter_mut().find(|s| s.ticket.id == "API-1").unwrap();
+            api.due_at = api.due_at.before(super::FAILURE_COOLDOWN);
+        });
+        let shown = check_again(&view, &repo, cx).expect("TEM-9 still fails");
+        assert!(shown.starts_with("TEM-9: Could not resume pending agent:"), "{shown}");
+        assert!(!shown.contains("API-1"), "{shown}");
+        assert_eq!(notice(cx), None);
+
+        // Pausing for more than five minutes still does not make the unchanged
+        // pending-launch error announce itself again on resume.
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "paused");
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
+        });
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert_eq!(shown_errors(&view, &repo, cx).as_ref(), Some(&shown));
+        assert_eq!(notice(cx), None);
+
+        // A second linked worktree for TEM-9 matches `is_begun_in`, which drops
+        // the skipped entry before recovery retries the pending launch; the
+        // unchanged failure must still not re-notify on every poll.
+        core.update(cx, |core, _| {
+            let manager = core.manager.clone().unwrap();
+            let mut manager = manager.lock();
+            let issue = ticket("TEM-9", "me/tem-9");
+            let made = manager.create_worktree_from_issue(&repo.id, None, None, &issue).unwrap();
+            core.issue_links.insert(made.worktree.path, issue.to_linked());
+            core.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
+        });
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&shown));
+            assert_eq!(notice(cx), None);
+        }
     }
 
     #[gpui_kit::test]
@@ -5868,7 +6329,7 @@ mod tests {
                     json!({
                         "repoId": repo.id, "repoPath": repo.path, "worktreePath": path,
                         "issueLabel": id, "issueTitle": "Task", "agentKind": "claude",
-                        "prompt": "Go on with it",
+                        "prompt": "Go on with it", "answersCleaned": true,
                     })
                 };
                 let left = json!({
@@ -9579,7 +10040,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -10022,7 +10483,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -10196,7 +10657,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": spaced_path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made.made_from.remote,
             });
             std::fs::write(&file, json!({ &spaced_path: launch }).to_string()).unwrap();
@@ -12945,7 +13406,7 @@ mod tests {
         assert_eq!(failed.error(), "[REDACTED]: box is out of reach");
         let skipped = super::SkippedTicket {
             ticket: failed,
-            since: std::time::Instant::now(),
+            due_at: super::CooldownClock::now().after(super::FAILURE_COOLDOWN),
             seen_available: false,
         };
         assert!(skipped.is_begun_in(&[("/other/wt".into(), raw_label.to_ascii_uppercase())]));
@@ -13009,6 +13470,13 @@ mod tests {
             bare_legacy.answers_cleaned = false;
             assert_eq!(bare_legacy.failed(trackers, "no".into()).error(), "TEM-9: no");
             assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
+
+            // F11: An 8+ character alphanumeric team prefix (such as a former
+            // key like `DEMO1234-7`) is not treated as a safe legacy ID.
+            let mut key_prefix_legacy = make(IssueTracker::Ptrack, "DEMO1234-7", "Task");
+            key_prefix_legacy.answers_cleaned = false;
+            assert_eq!(key_prefix_legacy.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(key_prefix_legacy.shown_label(trackers), "[REDACTED]");
         }
 
         // F3/F5/F2/F7: A host error that repeats the tracker key through a
@@ -13045,6 +13513,120 @@ mod tests {
             formatted_prompt.shown_prompt(&connected, false),
             "Title: Fix [REDACTED]\n> [REDACTED]\n> ok"
         );
+
+        // F14: `prepare` redacts `prepareWarning` before writing it to disk so
+        // rotating keys before recovery cannot expose the earlier key.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let mut prepared = make(IssueTracker::Ptrack, "PT-9", "Task");
+        prepared.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
+        prepared.unprepared = true;
+        prepared.record_new(&paths).unwrap();
+        let err = prepared
+            .prepare(&paths, &connected, || {
+                Err(format!("setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"))
+            })
+            .unwrap_err();
+        assert!(!err.contains(PTRACK_KEY), "{err}");
+        assert!(!err.contains("secretkey98765"), "{err}");
+        assert_eq!(
+            err,
+            "The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]"
+        );
+        let raw_on_disk = std::fs::read_to_string(super::pending_launches_path(&paths)).unwrap();
+        assert!(!raw_on_disk.contains(PTRACK_KEY), "{raw_on_disk}");
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("The prepare script could not be run: setup rejected [REDACTED] in [REDACTED]")
+        );
+        assert_eq!(
+            prepared.prepare(&paths, &connected, || {
+                Ok(Some(format!(
+                    "Prepare failed: setup rejected {PTRACK_KEY} in /home/me/pt-9-ptrack-secretkey98765"
+                )))
+            }),
+            Ok(())
+        );
+        let loaded = super::load_pending_launches(&paths).remove(&prepared.worktree_path).unwrap();
+        assert_eq!(
+            loaded.shown_prepare_warning(&rotated, true).as_deref(),
+            Some("Prepare failed: setup rejected [REDACTED] in [REDACTED]")
+        );
+
+        // F15/F18: A `list_again` warning naming a key-derived host worktree
+        // path (including one whose `shown_path` had URL credentials stripped)
+        // is redacted via `shown_error`.
+        let relist_warning = format!(
+            "The branch of {} is not shown for now, as box could not list its worktrees: \
+             rejected {PTRACK_KEY}",
+            slug_wt.worktree_path
+        );
+        assert_eq!(
+            slug_wt.shown_error(&connected, &relist_warning),
+            "The branch of [REDACTED] is not shown for now, as box could not list its worktrees: \
+             rejected [REDACTED]"
+        );
+
+        // F19/F21: `save_images` and `shown_prompt` hide a key-derived worktree
+        // folder in both rebuilt attachment paths and unsaved-image warnings
+        // before writing to disk.
+        let img_worktree = dir.path().join("pt-9-ptrack-secretkey98765");
+        std::fs::create_dir_all(&img_worktree).unwrap();
+        let img_path = img_worktree.to_string_lossy().into_owned();
+        let mut img_launch = make(IssueTracker::Ptrack, "PT-9", "Task");
+        img_launch.worktree_path = img_path.clone();
+        let img_issue = ticket("PT-9", "me/task");
+        let img_settings = super::PromptSettings::default();
+        let make_images = || {
+            super::DownloadedImages::fetch(
+                std::time::Instant::now(),
+                [(
+                    "/files/1".to_owned(),
+                    tempest_core::issue::images::IssueImage {
+                        name: "shot".into(),
+                        url: "/files/1".into(),
+                    },
+                )],
+                |_| Ok(PNG.to_vec()),
+            )
+        };
+        img_launch.prompt_without_images(&img_issue, &make_images(), &img_settings);
+        img_launch.record_new(&paths).unwrap();
+        img_launch.save_images(
+            &paths,
+            &connected,
+            &img_issue,
+            make_images(),
+            &img_settings,
+            |images| Err(images.unsaved(&format!("could not create {img_path}/.tempest"))),
+        );
+        let warn = img_launch.images_warning.as_deref().unwrap_or_default();
+        assert!(!warn.contains("secretkey98765"), "{warn}");
+        assert!(warn.contains("could not create [REDACTED]/.tempest"), "{warn}");
+        assert!(!img_launch.prompt.contains("secretkey98765"), "{}", img_launch.prompt);
+        assert!(
+            img_launch.prompt.contains("could not create [REDACTED]/.tempest"),
+            "{}",
+            img_launch.prompt
+        );
+
+        img_launch.save_images(
+            &paths,
+            &connected,
+            &img_issue,
+            make_images(),
+            &img_settings,
+            |images| Ok(images.save(&img_worktree, None)),
+        );
+        assert!(!img_launch.prompt.contains("secretkey98765"), "{}", img_launch.prompt);
+        assert!(
+            img_launch.prompt.contains("- @[REDACTED]/.tempest/issue-images/image-1.png (shot"),
+            "{}",
+            img_launch.prompt
+        );
+        let stored = super::load_pending_launches(&paths).remove(&img_path).unwrap();
+        assert!(!stored.prompt.contains("secretkey98765"), "{}", stored.prompt);
     }
 
     #[gpui_kit::test]
@@ -13214,9 +13796,10 @@ mod tests {
             "{notice}"
         );
 
-        // 4. Legacy launches (without `answersCleaned`) never expose an old key
-        //    in notices, saved prepare/image warnings, or resumed prompts even
-        //    after rotating to another API key or switching to Claude (F1/F2/F4/F8).
+        // 4. Legacy launches (without `answersCleaned`) are given up cleanly
+        //    instead of starting an agent with `"[REDACTED]"` (F10), never
+        //    refetch `imagesOf` (F11), and never expose an old key in notices
+        //    or Settings even after rotating keys or switching to Claude (F1/F2).
         //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
         //    recovery without invoking an external `claude` binary.
         for credentials in [
@@ -13231,6 +13814,8 @@ mod tests {
                         linear_fake.endpoints.clone(),
                     )));
                     core.linear_auto.recovered_on_startup.remove(&repo.path);
+                    core.linear_auto.status.remove(&repo.path);
+                    core.first_prompts.clear();
                 });
             });
             let mut legacy = pending(
@@ -13244,9 +13829,6 @@ mod tests {
             legacy["unprepared"] = json!(false);
             legacy["prepareWarning"] = json!(format!("Prepare failed in /work/{LINEAR_KEY}"));
             legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
-            view.update(cx, |app, cx| {
-                app.core.update(cx, |core, _| core.first_prompts.clear());
-            });
             std::fs::write(&file, json!({ &scratch.worktree: legacy }).to_string()).unwrap();
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
@@ -13256,19 +13838,28 @@ mod tests {
             });
             wait_for_poll(&view, &repo, cx);
             let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
-            assert!(!notice.contains(LINEAR_KEY), "{notice}");
-            assert!(!notice.contains("SecretKey12345"), "{notice}");
-            assert!(
-                notice.contains("Resumed agent for Linear issue [REDACTED] ([REDACTED]) in "),
-                "{notice}"
-            );
+            let error = view
+                .read_with(cx, |app, cx| {
+                    app.core.read(cx).linear_auto.status[&repo.path].error_text()
+                })
+                .unwrap_or_default();
+            for text in [&notice, &error] {
+                assert!(!text.contains(LINEAR_KEY), "{text}");
+                assert!(!text.contains("SecretKey12345"), "{text}");
+                assert!(
+                    text.contains(
+                        "[REDACTED]: Its agent was not started: its saved launch came from an \
+                         older version of Tempest and was not resumed automatically."
+                    ),
+                    "{text}"
+                );
+            }
+            assert!(!file.exists(), "legacy launch is dropped once given up");
             view.read_with(cx, |app, cx| {
-                let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();
-                assert!(!prompts.is_empty());
-                for prompt in prompts {
-                    assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
-                    assert_eq!(prompt, "[REDACTED]");
-                }
+                assert!(
+                    app.core.read(cx).first_prompts.is_empty(),
+                    "legacy launch must not start an agent with [REDACTED]"
+                );
             });
         }
         view.update(cx, |app, cx| {

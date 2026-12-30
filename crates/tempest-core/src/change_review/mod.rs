@@ -432,11 +432,55 @@ pub struct Check {
     pub harm_why: String,
 }
 
+/// Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into the
+/// persistent secret store and scrub it from `config.json` (F9/F2/F4/F5/F10/F14/F17/F1).
+/// Returns `(resolved_key, locked_fresh_config)` where `locked_fresh_config` is
+/// `Some(fresh)` when migration ran against a freshly loaded `config.json`
+/// under lock (so `local_omlx_client_from_config` pairs the migrated key with
+/// its matching endpoint/model instead of a stale snapshot endpoint, F1).
+fn maybe_migrate_and_scrub_legacy_omlx_api_key(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+) -> (Option<String>, Option<crate::config::AppConfig>) {
+    if context.config.legacy_change_review_local_omlx_api_key.is_some()
+        && paths.config_file().is_file()
+        && let Ok((fresh_cfg, (key, had_legacy))) =
+            crate::config::AppConfig::update_locked(paths, |fresh| {
+                // Migrate the key freshly read under the config lock and clear only
+                // that migrated value so a concurrent replacement key on disk can
+                // never be erased unmigrated (F1), and a damaged file is never
+                // overwritten with defaults (F6).
+                let had_legacy = fresh.legacy_change_review_local_omlx_api_key.is_some();
+                let (keychain_key, safe_to_scrub) = context.resolve_and_migrate_omlx_api_key(
+                    fresh.legacy_change_review_local_omlx_api_key.as_deref(),
+                );
+                let changed = if safe_to_scrub && had_legacy {
+                    fresh.clear_legacy_change_review_local_omlx_api_key();
+                    true
+                } else {
+                    false
+                };
+                Ok::<_, std::io::Error>((changed, (keychain_key, had_legacy)))
+            })
+    {
+        return (key, had_legacy.then_some(fresh_cfg));
+    }
+    (
+        context
+            .resolve_and_migrate_omlx_api_key(
+                context.config.legacy_change_review_local_omlx_api_key.as_deref(),
+            )
+            .0,
+        None,
+    )
+}
+
 /// Build a loopback oMLX client from Tempest config and Keychain/env/oMLX
 /// config, refusing to silently fall back to default port 8989 when
 /// `config.json` specified an invalid endpoint. Migrates any legacy plaintext
 /// `changeReviewLocalOmlx.apiKey` into Keychain and scrubs `config.json` (F9),
-/// and uses a shared per-user lock directory across Tempest profiles (F14).
+/// and uses a shared per-user lock directory across Tempest profiles (F14)
+/// plus a secondary profile-local lock directory for upgrade compatibility (F13).
 fn local_omlx_client_from_config(
     context: &AgentContext<'_>,
     paths: &Paths,
@@ -448,26 +492,28 @@ fn local_omlx_client_from_config(
                 .to_owned(),
         );
     }
-    let endpoint = config.change_review_local_omlx_endpoint();
-    let model = config.change_review_local_omlx_model();
-    let (keychain_key, safe_to_scrub) = context.resolve_and_migrate_omlx_api_key(
-        config.legacy_change_review_local_omlx_api_key.as_deref(),
-    );
-    if safe_to_scrub && paths.config_file().is_file() {
-        let _ = crate::config::AppConfig::update_locked(paths, |fresh| {
-            // Only rewrite config.json if the freshly loaded file under the
-            // lock still contains a legacy apiKey (never overwrite a damaged
-            // or already-scrubbed file with defaults, F6).
-            Ok::<_, std::io::Error>((fresh.legacy_change_review_local_omlx_api_key.is_some(), ()))
-        });
+    let (keychain_key, fresh_cfg) = maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths);
+    // Pair the migrated key with the matching endpoint/model from the same
+    // locked config load so a replacement credential is never sent to an older
+    // snapshot endpoint (F1).
+    let effective = fresh_cfg.as_ref().unwrap_or(config);
+    if effective.change_review_local_omlx_endpoint_invalid() {
+        return Err(
+            "configured local oMLX endpoint is invalid (must be a loopback http:// URL with no path or credentials); refusing to contact default port 8989"
+                .to_owned(),
+        );
     }
+    let endpoint = effective.change_review_local_omlx_endpoint();
+    let model = effective.change_review_local_omlx_model();
     let api_key = local_omlx::resolve_api_key(
         keychain_key.as_deref(),
         std::env::var("OMLX_API_KEY").ok().as_deref(),
         &home_dir(),
     );
     let shared_lock_dir = home_dir().join(".cache/tempest/omlx-locks");
-    Ok(local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)?.with_lock_dir(shared_lock_dir))
+    Ok(local_omlx::LocalOmlxClient::new(&endpoint, model, api_key)?
+        .with_lock_dir(shared_lock_dir)
+        .with_legacy_lock_dir(paths.root().join("locks")))
 }
 
 fn standing_from_local_answer(ans: local_omlx::LocalStandingAnswer) -> rereview::StandingAnswer {
@@ -1322,6 +1368,12 @@ fn run_review_inner(
         }
     };
     check_cancelled()?;
+    // F14: migrate and scrub any legacy plaintext `changeReviewLocalOmlx.apiKey`
+    // at review entry even for paid reviews or local reviews that end before
+    // reaching local preflight.
+    if context.config.legacy_change_review_local_omlx_api_key.is_some() {
+        let _ = maybe_migrate_and_scrub_legacy_omlx_api_key(context, paths);
+    }
     if let Some(capture) = &request.eval_capture {
         capture.validate(paths.root(), worktree, request.full)?;
     }

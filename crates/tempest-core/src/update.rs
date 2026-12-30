@@ -2,6 +2,11 @@
 //! GitHub, downloading it, checking that it is ours, and putting it in
 //! place of the running app once that has quit.
 //!
+//! The latest release is looked up in [`DESCRIPTION`], a file attached to
+//! every release, and not with GitHub's API: the API allows 60 anonymous
+//! requests an hour for everything behind one address, so anything else on
+//! the network could use them up and leave Tempest unable to check.
+//!
 //! Nothing here is new machinery. The release's `Tempest.zip` is fetched
 //! with `curl`, unpacked with `ditto`, and checked three ways before it is
 //! used: its SHA-256 against the release's `SHA256SUMS` (or, for a release
@@ -35,6 +40,9 @@ pub const BUNDLE_ID: &str = "com.tempest.app";
 pub const ARCHIVE: &str = "Tempest.zip";
 /// The release asset that lists every other asset's SHA-256.
 pub const CHECKSUMS: &str = "SHA256SUMS";
+/// The release asset that describes the release it is attached to, which
+/// `scripts/release_feed.py` writes for the release workflow.
+pub const DESCRIPTION: &str = "latest.json";
 /// Moves the place releases are looked up, for trying the updater
 /// against a release file of one's own (`file://` works). What is found
 /// there must still be signed by [`TEAM_ID`].
@@ -150,7 +158,7 @@ pub struct Asset {
     pub sha256: Option<String>,
 }
 
-/// A published release, as GitHub describes it.
+/// A published release, as its [`DESCRIPTION`] has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub tag: String,
@@ -175,8 +183,9 @@ impl Release {
     }
 }
 
-/// Read GitHub's description of a release
-/// (`GET /repos/{owner}/{repo}/releases/latest`).
+/// Read the description of a release: its [`DESCRIPTION`], or what GitHub's
+/// API says of it (`GET /repos/{owner}/{repo}/releases/latest`), which has
+/// the same fields and more.
 pub fn parse_release(json: &str) -> Result<Release, String> {
     let value: Value =
         serde_json::from_str(json).map_err(|error| format!("not a release: {error}"))?;
@@ -393,12 +402,16 @@ pub struct Feed {
     pub bundle_id: String,
 }
 
+/// Where the latest release's [`DESCRIPTION`] is. GitHub redirects this to
+/// the file, and does not count it against the API's limit.
+fn latest_description() -> String {
+    format!("https://github.com/{REPOSITORY}/releases/latest/download/{DESCRIPTION}")
+}
+
 impl Default for Feed {
     fn default() -> Self {
         Feed {
-            latest: std::env::var(FEED_ENV).unwrap_or_else(|_| {
-                format!("https://api.github.com/repos/{REPOSITORY}/releases/latest")
-            }),
+            latest: std::env::var(FEED_ENV).unwrap_or_else(|_| latest_description()),
             team_id: TEAM_ID.to_owned(),
             bundle_id: BUNDLE_ID.to_owned(),
         }
@@ -805,6 +818,16 @@ mod tests {
         assert!(!release.is_newer_than(&v("0.27.0")));
         assert!(!release.is_newer_than(&v("0.28.0")));
         assert!(release.is_newer_than(&v("0.27.0-rc.1")));
+    }
+
+    /// The API refuses everyone behind an address once 60 anonymous requests
+    /// an hour have come from it, whoever made them.
+    #[test]
+    fn the_latest_release_is_not_looked_up_with_githubs_api() {
+        assert_eq!(
+            latest_description(),
+            "https://github.com/MattFlower/tempest-rs/releases/latest/download/latest.json"
+        );
     }
 
     #[test]

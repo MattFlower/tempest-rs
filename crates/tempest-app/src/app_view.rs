@@ -386,6 +386,22 @@ fn seed_from_installed_tempest(paths: &Paths) {
         let src = installed.join(file);
         let dst = paths.root().join(file);
         if file == "config.json" {
+            // Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` from
+            // the installed profile into Keychain before copying the scrubbed
+            // config into the development profile so the dev profile can
+            // authenticate immediately without duplicating plaintext (F10/F15).
+            if src.is_file() {
+                let installed_cfg = tempest_core::config::AppConfig::load_from(&src);
+                if let Some(legacy_key) =
+                    installed_cfg.legacy_change_review_local_omlx_api_key.as_deref()
+                    && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
+                {
+                    let _ = tempest_core::secrets::migrate_legacy_omlx_api_key(
+                        &keychain,
+                        Some(legacy_key),
+                    );
+                }
+            }
             let _ = tempest_core::config::copy_config_scrubbed(&src, &dst);
         } else {
             let _ = std::fs::copy(src, dst);
@@ -400,19 +416,31 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let mut session = SessionStateStore::new(&paths);
     session.load();
     let load_paths = paths.clone();
-    let manager =
+    let mut manager =
         WorktreeManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
     // Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into Keychain
-    // on live startup and scrub it from `config.json` (F9).
+    // on live startup and scrub it from `config.json` under the same lock so a
+    // concurrent replacement key on disk is never cleared unmigrated (F9/F17/F1).
     if live
-        && let Some(legacy_key) =
-            manager.config().legacy_change_review_local_omlx_api_key.as_deref()
+        && manager.config().legacy_change_review_local_omlx_api_key.is_some()
         && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
-        && tempest_core::secrets::migrate_legacy_omlx_api_key(&keychain, Some(legacy_key)).is_ok()
     {
-        let _ = tempest_core::config::AppConfig::update_locked(&load_paths, |_| {
-            Ok::<_, std::io::Error>((true, ()))
+        let cleared = tempest_core::config::AppConfig::update_locked(&load_paths, |fresh| {
+            let Some(legacy_key) = fresh.legacy_change_review_local_omlx_api_key.as_deref() else {
+                return Ok::<_, std::io::Error>((false, true));
+            };
+            if tempest_core::secrets::migrate_legacy_omlx_api_key(&keychain, Some(legacy_key))
+                .is_ok()
+            {
+                fresh.clear_legacy_change_review_local_omlx_api_key();
+                Ok::<_, std::io::Error>((true, true))
+            } else {
+                Ok::<_, std::io::Error>((false, false))
+            }
         });
+        if matches!(cleared, Ok((_, true))) {
+            manager.clear_legacy_change_review_local_omlx_api_key();
+        }
     }
     // Saved contents for every terminal a saved tab refers to; files for
     // terminals no tab refers to any more are removed.

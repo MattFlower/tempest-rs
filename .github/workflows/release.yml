@@ -465,6 +465,23 @@ jobs:
             exit 1
           fi
 
+      - name: Describe the release for the update check
+        if: startsWith(github.ref, 'refs/tags/v')
+        # Tempest looks for updates in the latest release's latest.json: a
+        # release without it is one no installed copy can find.
+        run: |
+          scripts/release_feed.py "$GITHUB_REF_NAME" \
+            --repository "$GITHUB_REPOSITORY" \
+            --notes release_notes.md \
+            Tempest.dmg \
+            Tempest.zip \
+            tempest-helpers-darwin-aarch64.tar.gz \
+            tempest-helpers-darwin-x86_64.tar.gz \
+            tempest-helpers-linux-x86_64.tar.gz \
+            tempest-helpers-linux-aarch64.tar.gz \
+            SHA256SUMS > latest.json
+          cat latest.json
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -478,6 +495,7 @@ jobs:
             tempest-helpers-linux-x86_64.tar.gz \
             tempest-helpers-linux-aarch64.tar.gz \
             SHA256SUMS \
+            latest.json \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes-file release_notes.md

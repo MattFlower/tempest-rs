@@ -1197,7 +1197,7 @@ fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(7)]
 }
 
-fn sanitize_inline(text: &str) -> String {
+pub(crate) fn sanitize_inline(text: &str) -> String {
     strip_ansi_and_control(text)
         .replace(['\n', '\t'], " ")
         .split_whitespace()

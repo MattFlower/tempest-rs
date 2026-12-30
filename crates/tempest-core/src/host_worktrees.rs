@@ -31,7 +31,7 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode,
+    percent_decode, without_secrets_with_surviving,
 };
 use crate::types::VcsType;
 use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
@@ -85,12 +85,14 @@ impl RunOutput {
     /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
     /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
-        self.reason_without(str::to_owned)
+        self.reason_without(|_, clean, _| clean.to_owned())
     }
 
     /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
-    /// the text with the spaces around it: they can be a part of a secret.
-    fn reason_without(&self, hide: impl FnOnce(&str) -> String) -> String {
+    /// the raw text (with the spaces around it: they can be a part of a secret),
+    /// the [`without_secrets`] text, and the mask of raw bytes that survived into
+    /// it.
+    fn reason_without(&self, hide: impl FnOnce(&str, &str, &[bool]) -> String) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
@@ -98,7 +100,9 @@ impl RunOutput {
         if said.trim().is_empty() {
             return String::new();
         }
-        hide(&without_secrets(said.trim_matches(['\n', '\r']))).trim().to_owned()
+        let raw = said.trim_matches(['\n', '\r']);
+        let (clean, surviving) = without_secrets_with_surviving(raw);
+        hide(raw, &clean, &surviving).trim().to_owned()
     }
 }
 
@@ -216,13 +220,21 @@ pub(crate) enum Source<'a> {
     Address(&'a str),
 }
 
+/// Shown instead of a fetch error when a fallback address lookup cannot tell
+/// where git went (or a secret-bearing part of the address was lossy), so an
+/// ordinary password repeated by the server cannot leak.
+const UNCHECKED_HOST_ADDRESS: &str = "the host could not say which address git went to";
+
 /// What a single git address lookup answered.
 enum AddressLookup {
-    /// Succeeded with a usable single-line address.
+    /// Succeeded with a usable single-line UTF-8 address.
     Found(String),
+    /// Succeeded with a single-line non-truncated address containing invalid
+    /// UTF-8 bytes replaced with U+FFFD.
+    Lossy(String),
     /// Ran and exited non-zero (for example, no remote of that name).
     Failed,
-    /// Could not be run, was stopped, or returned unusable output.
+    /// Could not be run, was stopped, was truncated, or returned empty/multiline output.
     Unavailable,
 }
 
@@ -243,23 +255,49 @@ fn address_lookup(runner: &dyn HostRunner, cwd: &str, source: Source) -> Address
             None => AddressLookup::Unavailable,
         };
     }
-    if !out.is_complete_utf8() {
+    if out.truncated {
         return AddressLookup::Unavailable;
     }
     let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    match !url.is_empty() && !url.contains('\n') {
-        true => AddressLookup::Found(url.to_owned()),
-        false => AddressLookup::Unavailable,
+    if url.is_empty() || url.contains('\n') {
+        return AddressLookup::Unavailable;
     }
+    match out.stdout_lossy {
+        false => AddressLookup::Found(url.to_owned()),
+        true => AddressLookup::Lossy(url.to_owned()),
+    }
+}
+
+/// Whether a lossy URL had a U+FFFD replacement inside a part that can carry
+/// non-token secrets (scheme, authority, or query/fragment), meaning those
+/// secret bytes can no longer be matched reliably.
+fn lossy_url_has_corrupted_secret(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.contains('\u{FFFD}') {
+        return true;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('\u{FFFD}') {
+        return true;
+    }
+    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme))
+        && rest[at..].contains('\u{FFFD}')
+    {
+        return true;
+    }
+    false
 }
 
 /// The address git on the machine goes to for `source`, after its own settings
 /// (`url.*.insteadOf`) have had their say: what it may name when that fails.
 /// Git contacts nothing to tell it. None when it cannot, or has no remote of
 /// that name (any more).
+#[cfg(test)]
 fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
     match address_lookup(runner, cwd, source) {
-        AddressLookup::Found(url) => Some(url),
+        AddressLookup::Found(url) | AddressLookup::Lossy(url) => Some(url),
         AddressLookup::Failed | AddressLookup::Unavailable => None,
     }
 }
@@ -270,7 +308,8 @@ fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<S
 /// finds an address. When the address cannot be had, without every word that
 /// looks like a token. When a remote's name is unknown, git may have rewritten
 /// it as an address or the remote may have been removed since, so both what is
-/// secret in any rewritten address and words that look like tokens are hidden.
+/// secret in any rewritten address and words that look like tokens are hidden;
+/// if that fallback lookup itself cannot answer, the raw error is withheld.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
@@ -278,30 +317,51 @@ pub(crate) fn failed_with(
     out: &RunOutput,
 ) -> String {
     // Its last part too: the repository's name is not told from a token.
-    let without_of_url = |url: &str, said: &str| {
-        without_these(&path_token_parts(url, true), &secret_values(url), said)
+    let without_of_url = |url: &str, raw: &str, clean: &str, surviving: &[bool]| {
+        without_these_with_raw(
+            &path_token_parts(url, true),
+            &secret_values(url),
+            clean,
+            Some((raw, surviving)),
+        )
     };
-    out.reason_without(|said| {
+    out.reason_without(|raw, clean, surviving| {
         // One that was stopped is not asked about: the machine may be gone.
         let said = match out.code.map(|_| address_lookup(runner, cwd, source)) {
-            Some(AddressLookup::Found(url)) => without_of_url(&url, said),
-            Some(AddressLookup::Failed) => {
-                let said = match source {
-                    Source::Remote(name) => {
-                        match address_there(runner, cwd, Source::Address(name)) {
-                            Some(url) => Cow::Owned(without_of_url(&url, said)),
-                            None => Cow::Borrowed(said),
-                        }
-                    }
-                    Source::Address(_) => Cow::Borrowed(said),
-                };
-                without_token_like_words(&said)
+            Some(AddressLookup::Found(url)) => without_of_url(&url, raw, clean, surviving),
+            Some(AddressLookup::Lossy(url)) => {
+                if lossy_url_has_corrupted_secret(&url) {
+                    return UNCHECKED_HOST_ADDRESS.to_owned();
+                }
+                without_token_like_words(&without_of_url(&url, raw, clean, surviving))
             }
-            Some(AddressLookup::Unavailable) | None => without_token_like_words(said),
+            Some(AddressLookup::Failed) => match source {
+                Source::Remote(name) => match address_lookup(runner, cwd, Source::Address(name)) {
+                    AddressLookup::Found(url) => {
+                        without_token_like_words(&without_of_url(&url, raw, clean, surviving))
+                    }
+                    AddressLookup::Lossy(url) => {
+                        if lossy_url_has_corrupted_secret(&url) {
+                            return UNCHECKED_HOST_ADDRESS.to_owned();
+                        }
+                        without_token_like_words(&without_of_url(&url, raw, clean, surviving))
+                    }
+                    AddressLookup::Failed | AddressLookup::Unavailable => {
+                        return UNCHECKED_HOST_ADDRESS.to_owned();
+                    }
+                },
+                Source::Address(_) => without_token_like_words(clean),
+            },
+            Some(AddressLookup::Unavailable) | None => without_token_like_words(clean),
         };
         match source {
             Source::Remote(_) => said,
-            Source::Address(url) => without_tokens_of(url, &said),
+            Source::Address(url) => without_these_with_raw(
+                &token_parts(url),
+                &secret_values(url),
+                &said,
+                Some((raw, surviving)),
+            ),
         }
     })
 }
@@ -397,8 +457,9 @@ pub fn may_hold_token(url: &str) -> bool {
 /// as the part between slashes that it is, and with all of a line that names a
 /// piece of it in another way, such as the value of `token=…` alone: where that
 /// ends cannot be told. So is a line that has one of its [`secret_values`].
+#[cfg(test)]
 fn without_tokens_of(url: &str, said: &str) -> String {
-    without_these(&token_parts(url), &secret_values(url), said)
+    without_these_with_raw(&token_parts(url), &secret_values(url), said, None)
 }
 
 /// Strip leading and trailing whitespace from a raw percent-encoded value,
@@ -501,8 +562,19 @@ fn form_encode_raw_spaces(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// [`without_tokens_of`] for these parts of an address's path, and these values.
-fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
+/// [`without_tokens_of`] for these parts of an address's path, and these
+/// values. When `raw` is given (the text before [`without_secrets`] and the
+/// mask of raw bytes that survived into `said`), any secret value that matched
+/// in `raw` and still has bytes surviving in `said` (such as a URL-shaped
+/// password whose query alone was turned into `?…`) also hides the line, while
+/// one replaced whole (such as a sign-in inside the remote's own address) does
+/// not.
+fn without_these_with_raw(
+    parts: &[&str],
+    values: &[Cow<'_, str>],
+    said: &str,
+    raw: Option<(&str, &[bool])>,
+) -> String {
     if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
@@ -571,29 +643,20 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
                 .flatten()
         })
         .collect();
-    // A short value can be in a word that has nothing to do with it.
-    // A trailing `\uXXXX` that decodes to an ASCII letter or digit continues
-    // the word rather than ending it (e.g. `\u0061\u0062orted` is `aborted`).
-    const NON_ALNUM_JSON_ESCAPE: &str = r"\\(?:$|[^u]|u(?:$|[^0]|0(?:$|[^0]|0(?:$|[^34567]|3(?:$|[^0-9])|[46](?:$|[^1-9A-Fa-f])|[57](?:$|[^0-9Aa])))))";
-    let alone = |value: &str, pattern: String| {
-        let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        let is_short = value.chars().count() < 8;
-        let start = match is_short && is_in_word(value.chars().next()) {
-            true => "(?:^|[^0-9A-Za-z]|%[0-9A-Fa-f]{2})",
-            false => "",
-        };
-        let end = match is_short && is_in_word(value.chars().next_back()) {
-            true => format!("(?:$|[^0-9A-Za-z\\\\]|{NON_ALNUM_JSON_ESCAPE})"),
-            false => String::new(),
-        };
-        format!("{start}{pattern}{end}")
-    };
+    // Multiline secrets can be split across Git's per-line prefixes (such as `remote: `).
+    let value_lines: BTreeSet<&str> = read_values
+        .iter()
+        .filter(|value| value.contains(['\n', '\r']))
+        .flat_map(|value| value.split(['\n', '\r']))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
     let part_pieces: Vec<String> = runs.into_iter().map(way).collect();
     let value_pieces: Vec<String> = read_values
         .iter()
-        .map(|value| alone(value, way(value)))
-        .chain(raw_values.iter().map(|value| alone(value, regex::escape(value))))
+        .map(|value| way(value))
+        .chain(value_lines.iter().map(|line| way(line)))
+        .chain(raw_values.iter().map(|value| regex::escape(value)))
         .collect();
     let as_written = parts.iter().map(|part| regex::escape(part));
     let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
@@ -613,40 +676,53 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
         true => "…\n".to_owned(),
         false => "…".to_owned(),
     };
-    let has_value = |text: &str| value_piece.as_ref().is_some_and(|re| re.is_match(text));
-    let has_part = |text: &str| part_piece.as_ref().is_some_and(|re| re.is_match(text));
-    // One can have a line break in it, escaped, and so go on in the next line.
-    if read_parts.iter().chain(&read_values).any(|text| text.contains('\n')) {
-        if has_value(said) {
-            return redact(said);
-        }
-        let masked = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
-            true => Cow::Borrowed(said),
-            false => whole.replace_all(said, "/…/"),
-        };
-        return match has_part(&masked) {
-            true => redact(said),
-            false => masked.into_owned(),
-        };
-    }
-    // Check values against the unmasked line first so replacing a path token
+    let survives_in_raw = |raw_slice: &str, surviving: &[bool]| -> bool {
+        value_piece.as_ref().is_some_and(|re| {
+            re.find_iter(raw_slice).any(|m| surviving[m.start()..m.end()].iter().any(|&kept| kept))
+        })
+    };
+    let has_value = |line: &str, raw_line: Option<(&str, &[bool])>| {
+        value_piece.as_ref().is_some_and(|re| re.is_match(line))
+            || raw_line.is_some_and(|(raw_slice, surv)| survives_in_raw(raw_slice, surv))
+    };
+    let has_part = |line: &str| part_piece.as_ref().is_some_and(|re| re.is_match(line));
+    // Check values against the unmasked text first so replacing a path token
     // with `/…/` cannot hide part of a password or query value that overlaps it.
     let mask_whole = !parts.is_empty() && !read_parts.iter().any(|part| part.contains('/'));
-    said.split_inclusive('\n')
-        .map(|line| {
-            if has_value(line) {
-                return redact(line);
-            }
-            let line = match mask_whole {
-                true => whole.replace_all(line, "/…/"),
-                false => Cow::Borrowed(line),
-            };
-            match has_part(&line) {
-                true => redact(&line),
-                false => line.into_owned(),
-            }
-        })
-        .collect()
+    let redact_line = |line: &str, raw_line: Option<(&str, &[bool])>| {
+        if has_value(line, raw_line) {
+            return redact(line);
+        }
+        let line = match mask_whole {
+            true => whole.replace_all(line, "/…/"),
+            false => Cow::Borrowed(line),
+        };
+        match has_part(&line) {
+            true => redact(&line),
+            false => line.into_owned(),
+        }
+    };
+    // One can have a line break in it, escaped, and so go on in the next line.
+    if read_parts.iter().chain(&read_values).any(|text| text.contains(['\n', '\r'])) {
+        return redact_line(said, raw);
+    }
+    if let Some((raw_text, surviving)) = raw
+        && raw_text.bytes().filter(|&b| b == b'\n').count()
+            == said.bytes().filter(|&b| b == b'\n').count()
+    {
+        let mut offset = 0;
+        return said
+            .split_inclusive('\n')
+            .zip(raw_text.split_inclusive('\n'))
+            .map(|(line, raw_line)| {
+                let end = offset + raw_line.len();
+                let surv = &surviving[offset..end];
+                offset = end;
+                redact_line(line, Some((raw_line, surv)))
+            })
+            .collect();
+    }
+    said.split_inclusive('\n').map(|line| redact_line(line, None)).collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -2040,9 +2116,15 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
             }
             let clone = ["git", "clone", "--", url, dest];
             // What kept it from being run at all can name the address too.
-            let out = runner
-                .run(&clone, Some(parent), NETWORK)
-                .map_err(|error| without_tokens_of(url, &without_secrets(&error)))?;
+            let out = runner.run(&clone, Some(parent), NETWORK).map_err(|error| {
+                let (clean, surviving) = without_secrets_with_surviving(&error);
+                without_these_with_raw(
+                    &token_parts(url),
+                    &secret_values(url),
+                    &clean,
+                    Some((&error, &surviving)),
+                )
+            })?;
             if out.succeeded() {
                 Ok(Cloned::New)
             } else {
@@ -5268,7 +5350,8 @@ mod tests {
             ("token=s3cret", "bad token 's3cret'\nfatal: 403", "…\nfatal: 403"),
             ("a=1&token=s%33cret;b", "bad token%3Ds3cre%74", "…"),
             ("s3cret", "remote: s3cret\n", "…\n"),
-            ("token=s3cret", "no s3crets here", "no s3crets here"),
+            ("token=s3cret", "no s3crets here", "…"),
+            ("token=s3cret", "fatal: 403", "fatal: 403"),
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
             ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
@@ -5324,11 +5407,6 @@ mod tests {
             ("token=blue%0Ariver+", "remote: blue\r\nremote: river\r\nfatal: 403", "…"),
             ("token=blue%0A%0Ariver+", "remote: blue\nremote:\nremote: river\nfatal: 403", "…"),
             ("token=blue%0Driver+", "remote: blue\rremote: river", "…"),
-            (
-                "token=a",
-                r#"remote: {"reason":"\u0061\u0062orted"}"#,
-                r#"remote: {"reason":"\u0061\u0062orted"}"#,
-            ),
             ("token=a", r#"remote: {"reason":"\u0061\u0020failed"}"#, "…"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
@@ -5816,11 +5894,11 @@ mod tests {
             // A `+` is one in a password.
             ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
             ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
-            // A name is shown, and so is what only has the password in a word.
+            // A plain user name is shown; a short password inside another word is still hidden.
             (
                 "https://git:pw@forge.test/app.git",
-                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git pwd",
-                "fatal: no 'https://…@forge.test/app.git'\nnot a git pwd",
+                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git user\nnot a git pwd",
+                "fatal: no 'https://…@forge.test/app.git'\nnot a git user\n…",
             ),
             // A short value of the query, with an `@` in it or not.
             ("https://forge.test/app.git?key=abc", "remote: key abc expired\n403", "…\n403"),
@@ -5978,6 +6056,170 @@ mod tests {
             create_worktree(&RewrittenOriginFetch(runner), &new).unwrap().warnings.join("\n");
         assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
         assert!(!warnings.contains("passphrase"), "{warnings}");
+    }
+
+    #[test]
+    fn a_failed_fetch_hides_url_shaped_short_multiline_lossy_and_unverified_passwords() {
+        /// A host where `git remote get-url` reports no remote and
+        /// `git ls-remote --get-url` returns a scripted response.
+        struct FallbackSays(Result<RunOutput, String>);
+        impl HostRunner for FallbackSays {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv {
+                    ["git", "remote", "get-url", _] => Ok(RunOutput {
+                        code: Some(2),
+                        stderr: "error: No such remote 'origin'\n".to_owned(),
+                        ..Default::default()
+                    }),
+                    ["git", "ls-remote", "--get-url", _] => self.0.clone(),
+                    _ => unreachable!("unexpected argv: {argv:?}"),
+                }
+            }
+        }
+        let rewritten = |url: &str, lossy: bool, said: &str| {
+            let runner = FallbackSays(Ok(RunOutput {
+                code: Some(0),
+                stdout: format!("{url}\n"),
+                stdout_lossy: lossy,
+                ..Default::default()
+            }));
+            let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
+            failed_with(&runner, "/r", Source::Remote("origin"), &out)
+        };
+
+        // F1: URL-shaped password echoed by the server (partially redacted by
+        // `without_secrets`) still hides its line, while a sign-in inside the
+        // remote's own URL that `without_secrets` replaced whole stays shown.
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo",
+                false,
+                "remote: rejected https://privatephrase?x\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo",
+                false,
+                "fatal: no 'https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo'\n",
+            ),
+            "fatal: no 'https://…@forge.example/repo'"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:privatephrase%3Fx@forge.example/repo",
+                false,
+                "remote: rejected https://privatephrase?x\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fu%3Ap%40privatephrase%2Frepo@forge.example/repo",
+                false,
+                "fatal: http://forge.example/repo rejected https://u:p@privatephrase/repo\n",
+            ),
+            "…"
+        );
+
+        // F2: A raw non-UTF-8 byte in the repository path still hides an intact
+        // password; a lossy byte inside the authority or query fails closed.
+        assert_eq!(
+            rewritten(
+                "https://me:passphrase@forge.example/proj-\u{FFFD}/repo",
+                true,
+                "remote: passphrase is wrong\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:pw\u{FFFD}secret@forge.example/repo",
+                true,
+                "remote: pw%ffsecret is wrong\nfatal: 403\n",
+            ),
+            UNCHECKED_HOST_ADDRESS
+        );
+        assert_eq!(
+            rewritten(
+                "https://forge.example/repo?k=pw\u{FFFD}secret",
+                true,
+                "remote: pw%ffsecret is wrong\nfatal: 403\n",
+            ),
+            UNCHECKED_HOST_ADDRESS
+        );
+
+        // F3: A short password fused into an identifier is still hidden.
+        assert_eq!(
+            rewritten(
+                "https://me:peach@forge.example/repo",
+                false,
+                "remote: invalid account svcpeach\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+
+        // F4: A multiline password split across Git's per-line `remote: `
+        // prefix is still hidden.
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nremote: winter\n",
+            ),
+            "…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0D%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nremote: winter\n",
+            ),
+            "…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "fatal: no 'https://me:summer%0Awinter@forge.example/repo'\nfatal: 403\n",
+            ),
+            "fatal: no 'https://…@forge.example/repo'\nfatal: 403"
+        );
+
+        // F5: When the fallback `ls-remote --get-url` fails, times out, is
+        // truncated, or cannot run, fail closed so an ordinary password cannot
+        // leak.
+        let fetch_err = RunOutput {
+            code: Some(128),
+            stderr: "remote: passphrase is wrong\nfatal: 403\n".to_owned(),
+            ..Default::default()
+        };
+        for fallback in [
+            Err("disconnected".to_owned()),
+            Ok(RunOutput { code: None, ..Default::default() }),
+            Ok(RunOutput {
+                code: Some(128),
+                stderr: "fatal: bad config\n".to_owned(),
+                ..Default::default()
+            }),
+            Ok(RunOutput {
+                code: Some(0),
+                stdout: "https://me:pass".to_owned(),
+                truncated: true,
+                ..Default::default()
+            }),
+        ] {
+            let shown =
+                failed_with(&FallbackSays(fallback), "/r", Source::Remote("origin"), &fetch_err);
+            assert_eq!(shown, UNCHECKED_HOST_ADDRESS);
+            assert!(!shown.contains("passphrase"), "{shown}");
+        }
     }
 
     #[test]

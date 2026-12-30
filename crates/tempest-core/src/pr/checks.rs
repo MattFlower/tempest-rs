@@ -34,12 +34,13 @@ const POST_EXIT_PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Total character budget for embedded check logs in a multi-check send message.
 const MULTI_LOG_BUDGET_CHARS: usize = 6_000;
 
-/// Allow only `http://` and `https://` URLs with a non-empty ASCII/UTF-8 host
-/// and no ASCII control characters or whitespace. Checks prefixes on raw bytes
-/// so multibyte UTF-8 characters can never cause an out-of-boundary slice panic.
+/// Allow only `http://` and `https://` URLs with a non-empty ASCII/UTF-8 host,
+/// no embedded userinfo credentials (`@`, `%40`, or `\`) in the authority, and
+/// no control characters (C0/C1) or whitespace. Checks prefixes on raw bytes so
+/// multibyte UTF-8 characters can never cause an out-of-boundary slice panic.
 pub fn safe_http_url(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     let bytes = trimmed.as_bytes();
@@ -51,8 +52,10 @@ pub fn safe_http_url(raw: &str) -> Option<&str> {
         return None;
     };
     let rest = &trimmed[prefix_len..];
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (!host.is_empty() && !trimmed.chars().any(char::is_whitespace)).then_some(trimmed)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let has_userinfo =
+        authority.contains('@') || authority.contains('\\') || authority.contains("%40");
+    (!authority.is_empty() && !has_userinfo).then_some(trimmed)
 }
 
 /// A GitHub Actions workflow run (and optional attempt / database job id) from a check URL.
@@ -1393,11 +1396,21 @@ mod tests {
     #[test]
     fn safe_http_url_handles_multibyte_utf8_without_panicking() {
         assert_eq!(safe_http_url("https://github.com/o/r"), Some("https://github.com/o/r"));
+        assert_eq!(
+            safe_http_url("https://npmjs.com/package/@types/node"),
+            Some("https://npmjs.com/package/@types/node")
+        );
         assert_eq!(safe_http_url("http://é.example/x"), Some("http://é.example/x"));
         assert_eq!(safe_http_url("éééééééé"), None);
         assert_eq!(safe_http_url("http://\nhttps://evil"), None);
         assert_eq!(safe_http_url("javascript:alert(1)"), None);
         assert_eq!(safe_http_url("https://a b/c"), None);
+        assert_eq!(safe_http_url("https://reader:secret@github.com/o/r/pull/12"), None);
+        assert_eq!(safe_http_url("https://token@github.com/o/r/pull/12"), None);
+        assert_eq!(safe_http_url("https://reader:secret%40github.com/o/r/pull/12"), None);
+        assert_eq!(safe_http_url("https://reader:secret\\@github.com/o/r/pull/12"), None);
+        assert_eq!(safe_http_url("https://\\github.com/o/r"), None);
+        assert_eq!(safe_http_url("https://github.com/o/r/pull/12#\u{009b}31mred"), None);
     }
 
     #[test]

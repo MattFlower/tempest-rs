@@ -371,3 +371,16 @@ pub(super) fn core_that_hung_up() -> SessionHost {
     }
     host
 }
+
+/// Build a [`crate::terminal_view::TerminalView`] backed by a custom
+/// [`tempest_term::Backend`] for tests without adding direct module edges to
+/// `terminal_view`.
+pub(super) fn terminal_view_with_backend<C: AppContext>(
+    backend: Box<dyn tempest_term::Backend>,
+    cx: &mut C,
+) -> (Entity<crate::terminal_view::TerminalView>, tempest_term::Feeder) {
+    let size = tempest_term::TermSize::new(80, 24);
+    let (terminal, feeder, events) = tempest_term::Terminal::with_backend(size, 100, backend);
+    let view = cx.new(|cx| crate::terminal_view::TerminalView::new(terminal, events, cx));
+    (view, feeder)
+}

@@ -637,8 +637,9 @@ pub enum Action {
     /// delivery to [`Watch::delivered`]. Until then the news stays news.
     Tell { message: String, delivery: Delivery },
     /// Inform the agent session that Tempest's auto-merge (`Merge when ready`)
-    /// merged the pull request; once delivered (or permanently unreachable),
-    /// call [`Watch::mark_merge_notified`].
+    /// merged the pull request. Persist [`Watch::mark_merge_notified`] before
+    /// submitting the message so a crash after delivery cannot resend it
+    /// (restoring `auto_merged_head` if a retryable send error occurs).
     NotifyMerged { message: String },
     /// Merge, if the head is still this commit.
     Merge { head_oid: String },
@@ -680,14 +681,36 @@ fn clip(body: &str) -> String {
     format!("{clipped}…")
 }
 
+/// Wrap `text` in a CommonMark inline code span using a backtick fence longer
+/// than any consecutive backtick run in `text`, preserving literal backticks.
+fn inline_code_span(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
 /// Format the message sent to an agent session once Tempest's auto-merge
 /// (`Merge when ready`) has merged its pull request.
 pub fn format_auto_merged_message(detail: &Detail) -> String {
     let number = detail.number;
     let url = checks::safe_http_url(&detail.url).unwrap_or("");
     let url_part = if url.is_empty() { String::new() } else { format!(" ({url})") };
-    let base = checks::sanitize_inline(&detail.base_ref_name).replace('`', "");
-    let base_part = if base.is_empty() { String::new() } else { format!(" into `{base}`") };
+    let base = checks::sanitize_inline(&detail.base_ref_name);
+    let base_part =
+        if base.is_empty() { String::new() } else { format!(" into {}", inline_code_span(&base)) };
     format!("[Tempest auto-merge] Pull request #{number}{url_part} has been merged{base_part}.")
 }
 
@@ -2083,13 +2106,26 @@ mod tests {
             }]
         );
 
-        // Message formatting sanitizes unsafe URLs, empty base refs, and control chars.
+        // Message formatting omits unsafe or credential-bearing URLs, preserves
+        // literal backticks in base refs with safe CommonMark fences, and omits
+        // empty base refs.
         let mut odd = detail(DetailState::Merged, &[]);
         odd.url = "javascript:alert(1)".into();
         odd.base_ref_name = "release/`1`\nnext".into();
         assert_eq!(
             format_auto_merged_message(&odd),
-            "[Tempest auto-merge] Pull request #12 has been merged into `release/1 next`."
+            "[Tempest auto-merge] Pull request #12 has been merged into ``release/`1` next``."
+        );
+        odd.url = "https://reader:example-password@github.com/o/r/pull/12".into();
+        odd.base_ref_name = "ma`in".into();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged into ``ma`in``."
+        );
+        odd.base_ref_name = "`edge`".into();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged into `` `edge` ``."
         );
         odd.base_ref_name.clear();
         assert_eq!(

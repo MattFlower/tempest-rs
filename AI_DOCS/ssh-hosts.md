@@ -354,7 +354,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     trimmed (`failed_with` does). Secrets of any length are hidden even inside
     another word, multiline secrets have each non-blank line matched per line
     so Git's per-line `remote: ` prefix cannot break the match while unrelated
-    diagnostics on other lines stay visible, and a secret only
+    diagnostics on other lines stay visible, non-UTF-8 percent escapes (such as
+    `%FF`) match in any hex case as well as lossy `U+FFFD`, and a secret only
     partially redacted by `without_secrets` (such as a URL-shaped password whose
     query became `?…`) still hides its line because its surviving raw bytes are
     checked. After a failed fetch

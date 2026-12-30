@@ -688,9 +688,9 @@ pub(crate) fn looks_like_token(part: &str) -> bool {
     part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some()
 }
 
-/// Text with its `%XX` escapes turned back into the bytes they stand
-/// for. A `%` that begins no escape is kept.
-pub fn percent_decode(text: &str) -> String {
+/// Text with its `%XX` escapes turned back into the raw bytes they stand for.
+/// A `%` that begins no escape is kept as-is.
+pub(crate) fn percent_decode_bytes(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -710,7 +710,13 @@ pub fn percent_decode(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// Text with its `%XX` escapes turned back into the bytes they stand
+/// for. A `%` that begins no escape is kept.
+pub fn percent_decode(text: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(text)).into_owned()
 }
 
 #[cfg(test)]

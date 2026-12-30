@@ -31,7 +31,7 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode, without_secrets_in_output_with_surviving,
+    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
 };
 use crate::types::VcsType;
 use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
@@ -484,9 +484,49 @@ fn without_these_with_raw(
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
+    // Match decoded raw bytes so non-UTF-8 percent escapes (e.g. `%FF`) match
+    // in any hex case as well as lossy UTF-8 replacement (`U+FFFD` / `%ef%bf%bd`).
+    let way_bytes = |bytes: &[u8]| {
+        let mut pattern = String::new();
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                pattern.push_str(&either_way(c));
+            }
+            let invalid = chunk.invalid();
+            if !invalid.is_empty() {
+                let escaped: String = invalid.iter().map(|byte| format!("%{byte:02x}")).collect();
+                pattern.push_str(&format!("(?:(?i:{escaped})|\u{FFFD}|(?i:%ef%bf%bd))"));
+            }
+        }
+        pattern
+    };
+    // Escape an as-written string while matching `%HH` hex escapes case-insensitively.
+    let escape_percent_ci = |text: &str| {
+        let bytes = text.as_bytes();
+        let mut pattern = String::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%'
+                && let Some(hex) = text.get(at + 1..at + 3)
+                && u8::from_str_radix(hex, 16).is_ok()
+            {
+                pattern.push_str(&format!("(?i:%{})", hex.to_ascii_lowercase()));
+                at += 3;
+                continue;
+            }
+            let ch = text[at..].chars().next().expect("valid utf-8 boundary");
+            pattern.push_str(&regex::escape(&ch.to_string()));
+            at += ch.len_utf8();
+        }
+        pattern
+    };
     let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let decoded_parts: BTreeSet<Vec<u8>> =
+        parts.iter().map(|part| percent_decode_bytes(part)).collect();
     let mut read_values: BTreeSet<String> =
         values.iter().map(|value| percent_decode(value)).collect();
+    let mut decoded_values: BTreeSet<Vec<u8>> =
+        values.iter().map(|value| percent_decode_bytes(value)).collect();
     // A server can trim spaces from a value's ends (including a `+` in a query)
     // before repeating it. Keep the untrimmed form too, and skip shorter trimmed
     // values that would match unrelated lines.
@@ -499,6 +539,15 @@ fn without_these_with_raw(
         })
         .collect();
     read_values.extend(trimmed_read);
+    let trimmed_bytes: Vec<Vec<u8>> = decoded_values
+        .iter()
+        .filter_map(|bytes| {
+            let trimmed = bytes.trim_ascii();
+            (trimmed.len() != bytes.len() && String::from_utf8_lossy(trimmed).chars().count() >= 8)
+                .then(|| trimmed.to_vec())
+        })
+        .collect();
+    decoded_values.extend(trimmed_bytes);
     let raw_values: BTreeSet<&str> = values
         .iter()
         .flat_map(|value| {
@@ -510,23 +559,25 @@ fn without_these_with_raw(
         })
         .collect();
     // Multiline secrets can be split across Git's per-line prefixes (such as `remote: `).
-    let value_lines: BTreeSet<&str> = read_values
+    let value_lines: BTreeSet<&[u8]> = decoded_values
         .iter()
-        .filter(|value| value.contains(['\n', '\r']))
-        .flat_map(|value| value.split(['\n', '\r']))
-        .filter(|line| !line.trim().is_empty())
+        .filter(|bytes| bytes.iter().any(|&b| b == b'\n' || b == b'\r'))
+        .flat_map(|bytes| bytes.split(|&b| b == b'\n' || b == b'\r'))
+        .filter(|line| !String::from_utf8_lossy(line).trim().is_empty())
         .collect();
-    let value_pieces: Vec<String> = read_values
+    let value_pieces: Vec<String> = decoded_values
         .iter()
-        .map(|value| way(value))
-        .chain(value_lines.iter().map(|line| way(line)))
-        .chain(raw_values.iter().map(|value| regex::escape(value)))
+        .map(|bytes| way_bytes(bytes))
+        .chain(value_lines.iter().map(|line| way_bytes(line)))
+        .chain(read_values.iter().map(|value| way(value)))
+        .chain(raw_values.iter().map(|value| escape_percent_ci(value)))
         .collect();
     let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
     let pieces: Vec<String> =
         runs.into_iter().map(way).chain(value_pieces.iter().cloned()).collect();
-    let as_written = parts.iter().map(|part| regex::escape(part));
-    let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
+    let as_written = parts.iter().map(|part| escape_percent_ci(part));
+    let whole: Vec<String> =
+        decoded_parts.iter().map(|part| way_bytes(part)).chain(as_written).collect();
     let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
     let value_piece = match value_pieces.is_empty() {
         true => Ok(None),
@@ -5238,6 +5289,7 @@ mod tests {
             ("token=%2520%2520%2520+", "remote:   three spaces", "remote:   three spaces"),
             ("token=%2520%2520%2520+", "remote: rejected '%20%20%20'", "…"),
             ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=swordfish%FF+", "remote: rejected token 'swordfish%ff'", "…"),
             ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+", "no token here", "no token here"),
@@ -5775,6 +5827,27 @@ mod tests {
                 r#"remote: {"err":"https:\/\/privatephrase?x"}"#,
             ),
             "…"
+        );
+        // Changing hex case on a non-UTF-8 percent escape in a password still hides its line.
+        for echoed in [
+            "remote: rejected orchard%ff\nfatal: 403",
+            "remote: rejected orchard%Ff\nfatal: 403",
+            "remote: rejected orch%61rd%ff\nfatal: 403",
+            "remote: rejected orchard\u{FFFD}\nfatal: 403",
+        ] {
+            assert_eq!(
+                shown(Some("https://me:orchard%FF@forge.example/repo"), Some(128), echoed),
+                "…\nfatal: 403",
+                "{echoed}"
+            );
+        }
+        assert_eq!(
+            shown(
+                Some("https://me:orchard%FF%0Awinter%FE@forge.example/repo"),
+                Some(128),
+                "remote: orchard%ff\nremote: winter%fe\nfatal: 403",
+            ),
+            "…\n…\nfatal: 403"
         );
     }
 

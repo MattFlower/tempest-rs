@@ -580,6 +580,7 @@ fn execute(
                         tempest_core::secrets::MacKeychain::from_env(),
                         config.legacy_change_review_local_omlx_api_key.as_deref(),
                     )?;
+                    config.clear_legacy_change_review_local_omlx_api_key();
                     if let Some(new_backend) = backend {
                         config.set_change_review_backend(new_backend);
                     }
@@ -607,7 +608,14 @@ fn execute(
                 })
                 .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?
             } else {
-                (tempest_core::config::AppConfig::load(schedule_env.paths), false)
+                // F11: read-only `tempest review backend` queries also migrate
+                // and scrub any legacy plaintext `apiKey` when Keychain is
+                // available, without failing the query if Keychain is locked.
+                let config = try_migrate_legacy_key_on_read(
+                    schedule_env.paths,
+                    tempest_core::secrets::MacKeychain::from_env(),
+                );
+                (config, false)
             };
             let active = config.change_review_backend();
             let endpoint_invalid = config.change_review_local_omlx_endpoint_invalid();
@@ -1709,6 +1717,30 @@ fn migrate_legacy_key_before_save<S: tempest_core::secrets::SecretStore>(
     Ok(())
 }
 
+fn try_migrate_legacy_key_on_read<S: tempest_core::secrets::SecretStore>(
+    paths: &tempest_core::config::Paths,
+    keychain: Result<S, tempest_core::secrets::SecretError>,
+) -> tempest_core::config::AppConfig {
+    let config = tempest_core::config::AppConfig::load(paths);
+    if config.legacy_change_review_local_omlx_api_key.is_none() || !paths.config_file().is_file() {
+        return config;
+    }
+    let Ok(store) = keychain else {
+        return config;
+    };
+    tempest_core::config::AppConfig::update_locked(paths, |fresh| {
+        if let Some(legacy_key) = fresh.legacy_change_review_local_omlx_api_key.as_deref()
+            && tempest_core::secrets::migrate_legacy_omlx_api_key(&store, Some(legacy_key)).is_ok()
+        {
+            fresh.clear_legacy_change_review_local_omlx_api_key();
+            return Ok::<_, std::io::Error>((true, ()));
+        }
+        Ok::<_, std::io::Error>((false, ()))
+    })
+    .map(|(updated, ())| updated)
+    .unwrap_or(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2386,6 +2418,38 @@ mod tests {
         .to_string();
         assert!(!echoed_err.contains("local-demo-key-do-not-echo"), "{echoed_err}");
         assert!(echoed_err.contains("[REDACTED]"), "{echoed_err}");
+
+        // F11: read-only CLI query helper migrates legacy apiKey into a
+        // persistent store and scrubs config.json, while leaving config.json
+        // untouched if Keychain is unavailable.
+        struct MemStore(std::sync::Mutex<Option<String>>);
+        impl tempest_core::secrets::SecretStore for MemStore {
+            fn set(
+                &self,
+                name: &str,
+                value: &str,
+            ) -> Result<(), tempest_core::secrets::SecretError> {
+                if name == "OMLX_API_KEY" {
+                    *self.0.lock().unwrap() = Some(value.to_owned());
+                }
+                Ok(())
+            }
+            fn get(
+                &self,
+                name: &str,
+            ) -> Result<Option<String>, tempest_core::secrets::SecretError> {
+                Ok(if name == "OMLX_API_KEY" { self.0.lock().unwrap().clone() } else { None })
+            }
+            fn delete(&self, _name: &str) -> Result<(), tempest_core::secrets::SecretError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        let store = MemStore(std::sync::Mutex::new(None));
+        let cfg_after_read = try_migrate_legacy_key_on_read(&paths, Ok(store));
+        assert_eq!(cfg_after_read.legacy_change_review_local_omlx_api_key, None);
+        let scrubbed = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(!scrubbed.contains("only-credential-do-not-drop") && !scrubbed.contains("apiKey"));
     }
 
     #[test]

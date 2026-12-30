@@ -65,6 +65,10 @@ const BACKGROUND_OPEN_EVERY: Duration = Duration::from_secs(180);
 const MIN_DISCOVERY_NUDGE_GAP: Duration = Duration::from_secs(10);
 /// Merges tried at one head before giving up on it.
 const MERGE_TRIES: u32 = 3;
+/// Delivery attempts to inform a session of an auto-merge before giving up
+/// (excluding `agent_needs_input`, which waits until the prompt is answered or
+/// the agent exits).
+const MERGE_NOTIFY_TRIES: u32 = 3;
 
 /// Per-option watch mutations queued while `pr-watch.json` is still loading so
 /// toggling one option or recording a manual receipt never clobbers other saved
@@ -103,6 +107,7 @@ fn unbind_watch_from_worktree(watch: &mut Watch, path: &str) -> bool {
     watch.auto_archive = false;
     watch.agent_id = None;
     watch.worktree_path = None;
+    watch.auto_merged_head = None;
     watch.defaults_opted_out = true;
     true
 }
@@ -121,6 +126,13 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
                 WatchOption::MergeWhenReady => {
                     watch.merge_when_ready = *on;
                     watch.merge_tried = None;
+                    if *on {
+                        if watch.agent_id.is_none() {
+                            watch.agent_id = agent.clone();
+                        }
+                    } else {
+                        watch.auto_merged_head = None;
+                    }
                 }
                 WatchOption::AutoArchive => watch.auto_archive = *on,
             }
@@ -137,6 +149,7 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
             watch.auto_fix = false;
             watch.merge_when_ready = false;
             watch.auto_archive = false;
+            watch.auto_merged_head = None;
             watch.defaults_opted_out = true;
         }
         PreloadWatchOp::Dismiss => {
@@ -144,11 +157,27 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
             watch.auto_fix = false;
             watch.merge_when_ready = false;
             watch.auto_archive = false;
+            watch.auto_merged_head = None;
         }
         PreloadWatchOp::RecordManualCheckRuns(runs) => {
             watch.record_manual_check_runs(runs);
         }
     }
+}
+
+/// Pinned target identity for an auto-merge session notification so
+/// `Control::send` verifies exact address, worktree, kind, host, instance, and
+/// creation timestamp rather than re-resolving by ID alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MergeNotifyTarget {
+    id: String,
+    expected_address: Option<String>,
+    expected_worktree: Option<String>,
+    expected_kind: Option<String>,
+    expected_machine_target: Option<String>,
+    expected_machine_id: Option<String>,
+    expected_instance: Option<String>,
+    expected_created_ms: Option<u64>,
 }
 
 /// Identifies an in-flight Auto-fix send against both the Auto-fix activation
@@ -199,6 +228,17 @@ pub(super) struct PrWork {
     /// Pull requests with a tell currently in flight, mapped to the
     /// activation and close generations that initiated it.
     telling: HashMap<String, TellToken>,
+    /// Pull requests with an auto-merge notification currently in flight.
+    notifying_merged: HashSet<String>,
+    /// Pull requests with a Tempest `gh pr merge` call currently in flight.
+    merging: HashSet<String>,
+    /// Consecutive non-prompt delivery failures while informing a session of an
+    /// auto-merge.
+    merge_notify_failures: HashMap<String, u32>,
+    /// Agent terminal IDs that already failed delivery for an auto-merge
+    /// notification because they exited or changed identity, so fallback skips
+    /// them even before `self.hosted` refreshes.
+    merge_notify_dead_agents: HashMap<String, HashSet<String>>,
     archiving: HashSet<String>,
     /// The head a merge failed at, and how many times.
     merge_failures: HashMap<String, (String, u32)>,
@@ -699,6 +739,8 @@ impl AppCore {
             self.pr_work.auto_assigned_agent.remove(url);
             self.pr_work.fix_trouble.remove(url);
             self.pr_work.archive_put_off.remove(url);
+            self.pr_work.merge_notify_failures.remove(url);
+            self.pr_work.merge_notify_dead_agents.remove(url);
             self.clear_pr_auto_fix_notice(url);
         }
         self.save_pr_watch(cx);
@@ -829,6 +871,7 @@ impl AppCore {
             let watch = self.pr_watch.entry(&key);
             if watch.worktree_path.is_none() && (watch.merge_when_ready || !watch.let_go) {
                 watch.merge_when_ready = false;
+                watch.auto_merged_head = None;
                 watch.let_go = true;
                 // What Auto-fix has under way stays as it is.
                 self.save_pr_watch(cx);
@@ -872,6 +915,8 @@ impl AppCore {
         self.pr_work.fix_trouble.remove(&url);
         self.pr_work.archive_put_off.remove(&url);
         self.pr_work.merge_failures.remove(&url);
+        self.pr_work.merge_notify_failures.remove(&url);
+        self.pr_work.merge_notify_dead_agents.remove(&url);
         let op = PreloadWatchOp::StopWatching;
         if !self.pr_work.loaded {
             self.pr_work.pending_ops.push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
@@ -983,7 +1028,7 @@ impl AppCore {
                 if origin_live
                     && self.pr_work.auto_assigned_agent.contains(&url)
                     && let Some(watch) = self.pr_watch.prs.get_mut(&url)
-                    && watch.auto_fix
+                    && (watch.auto_fix || watch.merge_when_ready)
                     && watch.worktree_path.as_deref() == Some(worktree_path)
                 {
                     if watch.agent_id.as_deref() != Some(tid) {
@@ -2600,6 +2645,8 @@ impl AppCore {
         let enabled_auto_fix = watch.auto_fix;
         if enabled_auto_fix {
             self.pr_work.bump_fix_generation(url);
+        }
+        if watch.auto_fix || watch.merge_when_ready {
             if !has_origin_for_worktree {
                 self.pr_work.auto_assigned_agent.insert(key);
             } else {
@@ -2800,6 +2847,42 @@ impl AppCore {
             .map(|(id, _)| id.clone())
     }
 
+    /// Like [`Self::live_hosted_agent_terminal`], skipping any agent IDs in
+    /// `excluded` and requiring each candidate to be safely pinnable via
+    /// [`Self::pin_hosted_target`].
+    fn live_hosted_agent_terminal_excluding(
+        &self,
+        url: &str,
+        worktree_path: &str,
+        excluded: Option<&HashSet<String>>,
+    ) -> Option<String> {
+        let key = pr_key(url);
+        let is_eligible = |tid: &str| {
+            !excluded.is_some_and(|set| set.contains(tid))
+                && self.pin_hosted_target(tid, Some(worktree_path)).is_some()
+        };
+        if let Some((wt, tid)) = self.pr_work.pr_origin_agent.get(&key)
+            && wt == worktree_path
+            && is_eligible(tid)
+        {
+            return Some(tid.clone());
+        }
+        let (tab_agents, persisted) = self.worktree_tab_agents(worktree_path);
+        if let Some(live) = tab_agents.iter().find(|tid| is_eligible(tid)) {
+            return Some(live.clone());
+        }
+        if let Some(live) = persisted.iter().find(|tid| is_eligible(tid)) {
+            return Some(live.clone());
+        }
+        self.hosted
+            .iter()
+            .filter(|(id, _)| is_eligible(id))
+            .min_by(|(id_a, a), (id_b, b)| {
+                a.created_ms.cmp(&b.created_ms).then_with(|| id_a.cmp(id_b))
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     /// The agent auto-fix tells for a worktree's pull request: preferring the
     /// agent whose transcript opened it, else a live agent tab in the
     /// worktree's layout (primary, detached, or persisted), else a live hosted
@@ -2842,6 +2925,14 @@ impl AppCore {
         if !self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
             return;
         }
+        // Hold terminal-state handling while Tempest's own `gh pr merge` is in
+        // flight so a concurrent poll cannot finish or archive the watch before
+        // `merge_when_ready` records `auto_merged_head`.
+        if matches!(detail.state, DetailState::Merged | DetailState::Closed)
+            && self.pr_work.merging.contains(url)
+        {
+            return;
+        }
         // Whose it is comes first: what is said to an agent cannot be taken back.
         // It is asked about again shortly.
         if let Some(path) = self.pr_watch.get(url).worktree_path.as_deref()
@@ -2869,6 +2960,9 @@ impl AppCore {
         for action in actions {
             match action {
                 Action::Tell { message, delivery } => tells.push((message, delivery)),
+                Action::NotifyMerged { message } => {
+                    self.notify_agent_merged(url, &watch, detail, message, cx);
+                }
                 Action::Merge { head_oid } => self.merge_when_ready(url, detail, head_oid, cx),
                 Action::Archive { delete_branch } => {
                     if self.pr_work.archiving.insert(url.to_owned()) {
@@ -3137,6 +3231,323 @@ impl AppCore {
         }
     }
 
+    /// Pin a live hosted agent terminal's full identity for `Control::send`,
+    /// refusing terminals outside `expected_worktree` or remote terminals whose
+    /// SSH machine identity is unavailable.
+    fn pin_hosted_target(
+        &self,
+        id: &str,
+        expected_worktree: Option<&str>,
+    ) -> Option<MergeNotifyTarget> {
+        let hosted = self.hosted.get(id)?;
+        if AgentKind::parse(&hosted.kind).is_none()
+            || expected_worktree.is_some_and(|wt| hosted.worktree != wt)
+        {
+            return None;
+        }
+        let (expected_machine_target, expected_machine_id) =
+            if tempest_term::hosted::is_remote(&hosted.address) {
+                let machine = hosted.address.split_once('/').map(|(m, _)| m)?;
+                let target = self.machine_target(machine)?.to_owned();
+                let mid = self.machine_id(machine).filter(|id| !id.is_empty())?.to_owned();
+                (Some(target), Some(mid))
+            } else {
+                (None, None)
+            };
+        Some(MergeNotifyTarget {
+            id: id.to_owned(),
+            expected_address: Some(hosted.address.clone()),
+            expected_worktree: Some(hosted.worktree.clone()),
+            expected_kind: Some(hosted.kind.clone()),
+            expected_machine_target,
+            expected_machine_id,
+            expected_instance: hosted.instance.clone(),
+            expected_created_ms: Some(hosted.created_ms),
+        })
+    }
+
+    /// Resolve the live agent terminal to inform about an auto-merged PR, or
+    /// `None` if no live agent is running for it.
+    fn merge_notify_target(
+        &self,
+        url: &str,
+        watch: &Watch,
+        resolved_worktree: Option<&str>,
+        test_post: bool,
+    ) -> Option<MergeNotifyTarget> {
+        if !test_post && self.host.is_none() {
+            return None;
+        }
+        let dead = self.pr_work.merge_notify_dead_agents.get(url);
+        let is_dead = |id: &str| dead.is_some_and(|set| set.contains(id));
+        if test_post {
+            if let Some(id) = watch.agent_id.as_deref()
+                && !is_dead(id)
+            {
+                let agent_gone = self.host.is_some()
+                    && !self.hosted.contains_key(id)
+                    && resolved_worktree.is_some_and(|wt| {
+                        !self.worktree_has_tab_terminal(wt, id)
+                            || self.live_hosted_agent_terminal_excluding(url, wt, dead).is_some()
+                    });
+                if !agent_gone {
+                    return Some(self.pin_hosted_target(id, resolved_worktree).unwrap_or_else(
+                        || MergeNotifyTarget {
+                            id: id.to_owned(),
+                            expected_address: None,
+                            expected_worktree: resolved_worktree.map(str::to_owned),
+                            expected_kind: None,
+                            expected_machine_target: None,
+                            expected_machine_id: None,
+                            expected_instance: None,
+                            expected_created_ms: None,
+                        },
+                    ));
+                }
+            }
+            if let Some(wt) = resolved_worktree {
+                if let Some(live) = self.live_hosted_agent_terminal_excluding(url, wt, dead) {
+                    return Some(self.pin_hosted_target(&live, Some(wt)).unwrap_or_else(|| {
+                        MergeNotifyTarget {
+                            id: live,
+                            expected_address: None,
+                            expected_worktree: Some(wt.to_owned()),
+                            expected_kind: None,
+                            expected_machine_target: None,
+                            expected_machine_id: None,
+                            expected_instance: None,
+                            expected_created_ms: None,
+                        }
+                    }));
+                }
+                if let Some(id) = self.pr_agent_terminal(url, wt).filter(|id| !is_dead(id)) {
+                    return Some(MergeNotifyTarget {
+                        id,
+                        expected_address: None,
+                        expected_worktree: Some(wt.to_owned()),
+                        expected_kind: None,
+                        expected_machine_target: None,
+                        expected_machine_id: None,
+                        expected_instance: None,
+                        expected_created_ms: None,
+                    });
+                }
+            }
+            return None;
+        }
+        if let Some(id) = watch.agent_id.as_deref()
+            && !is_dead(id)
+            && let Some(pinned) = self.pin_hosted_target(id, resolved_worktree)
+        {
+            return Some(pinned);
+        }
+        resolved_worktree
+            .and_then(|wt| self.live_hosted_agent_terminal_excluding(url, wt, dead))
+            .and_then(|id| self.pin_hosted_target(&id, resolved_worktree))
+    }
+
+    /// Record that auto-merge notification is done (either delivered or
+    /// permanently unreachable) and advance the watch to archiving or finish.
+    fn complete_merge_notification(
+        &mut self,
+        url: &str,
+        detail: &Detail,
+        agent_notified: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pr_work.merge_notify_failures.remove(url);
+        self.pr_work.merge_notify_dead_agents.remove(url);
+        self.pr_watch.entry(url).mark_merge_notified();
+        self.save_pr_watch(cx);
+        let watch = self.pr_watch.get(url);
+        if watch.is_active() && watch.auto_archive {
+            // When a live agent was just told, leave the watch active so the
+            // next poll runs auto-archive after the agent has had a chance to
+            // react (and mark itself busy if it starts post-merge work). When
+            // no agent was notified, archive right away.
+            if !agent_notified && self.pr_work.archiving.insert(url.to_owned()) {
+                self.auto_archive(url, &watch, detail, true, cx);
+            }
+        } else if watch.is_active() {
+            self.finish_pr(url, cx);
+        }
+    }
+
+    /// Inform the session's agent that Tempest's Merge when ready merged the
+    /// pull request. Failures never raise a red Auto-fix trouble notice; if no
+    /// live agent is reachable (or retries are exhausted) the watch advances
+    /// cleanly to auto-archive or finish.
+    fn notify_agent_merged(
+        &mut self,
+        url: &str,
+        watch: &Watch,
+        detail: &Detail,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let url = url.to_owned();
+        if self.pr_work.notifying_merged.contains(&url) {
+            return;
+        }
+        let resolved_worktree = if watch.worktree_path.is_some() {
+            watch.worktree_path.clone()
+        } else if watch.let_go {
+            None
+        } else {
+            self.pr_worktree_path_for_detail(&url, Some(detail))
+        };
+        if let Some(wt) = resolved_worktree.as_deref() {
+            match self.pr_standing(wt, &url, detail) {
+                PrStanding::Its => {}
+                PrStanding::NotYetKnown => return,
+                PrStanding::Anothers => {
+                    self.complete_merge_notification(&url, detail, false, cx);
+                    return;
+                }
+            }
+        }
+        let test_post = self.pick_post.clone();
+        let Some(target) = self.merge_notify_target(
+            &url,
+            watch,
+            resolved_worktree.as_deref(),
+            test_post.is_some(),
+        ) else {
+            self.complete_merge_notification(&url, detail, false, cx);
+            return;
+        };
+        let mut updated = false;
+        {
+            let entry = self.pr_watch.entry(&url);
+            if entry.worktree_path.is_none()
+                && let Some(wt) = resolved_worktree.as_ref()
+            {
+                entry.worktree_path = Some(wt.clone());
+                updated = true;
+            }
+            if entry.agent_id.as_deref() != Some(target.id.as_str()) {
+                entry.agent_id = Some(target.id.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            self.save_pr_watch(cx);
+        }
+        self.pr_work.notifying_merged.insert(url.clone());
+        let host_client = self.host.as_ref().map(|h| h.client().clone());
+        let paths = self.paths.clone();
+        let detail = detail.clone();
+        let target_worktree = resolved_worktree;
+        let target_agent = target.id.clone();
+        cx.spawn(async move |this, cx| {
+            let error = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(post) = test_post {
+                        return match post.post(&target.id, &target.id, &message, true) {
+                            Ok(()) => None,
+                            Err(error) => Some((error.clone(), error)),
+                        };
+                    }
+                    let Some(client) = host_client else {
+                        return Some((
+                            "no_host".to_owned(),
+                            "Tempest is running without herdr-core.".to_owned(),
+                        ));
+                    };
+                    let mut control = Control::new(client, paths, Caller::default());
+                    match control.send(SendMessageParams {
+                        target_id: target.id,
+                        message,
+                        from_agent_id: None,
+                        no_header: true,
+                        raw: false,
+                        now: false,
+                        enter: None,
+                        expected_address: target.expected_address,
+                        expected_worktree: target.expected_worktree,
+                        expected_kind: target.expected_kind,
+                        expected_machine_target: target.expected_machine_target,
+                        expected_machine_id: target.expected_machine_id,
+                        expected_instance: target.expected_instance,
+                        expected_created_ms: target.expected_created_ms,
+                    }) {
+                        Ok(_) => None,
+                        Err(error) => Some((error.code.to_owned(), error.message)),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pr_work.notifying_merged.remove(&url);
+                match error {
+                    None => {
+                        this.complete_merge_notification(&url, &detail, true, cx);
+                    }
+                    Some((code, _error)) => {
+                        let watch = this.pr_watch.get(&url);
+                        if !watch.is_active()
+                            || watch.merge_notified
+                            || watch.auto_merged_head.is_none()
+                        {
+                            this.pr_work.merge_notify_failures.remove(&url);
+                            this.pr_work.merge_notify_dead_agents.remove(&url);
+                            cx.notify();
+                            return;
+                        }
+                        let waiting_for_input = code == "agent_needs_input";
+                        let dead_target = matches!(
+                            code.as_str(),
+                            "agent_not_found"
+                                | "agent_not_running"
+                                | "not_an_agent"
+                                | "target_changed"
+                        );
+                        if dead_target {
+                            this.pr_work
+                                .merge_notify_dead_agents
+                                .entry(url.clone())
+                                .or_default()
+                                .insert(target_agent.clone());
+                        }
+                        let excluded = this.pr_work.merge_notify_dead_agents.get(&url);
+                        let fallback_live = dead_target
+                            && target_worktree
+                                .as_deref()
+                                .and_then(|wt| {
+                                    this.live_hosted_agent_terminal_excluding(&url, wt, excluded)
+                                })
+                                .is_some();
+                        if fallback_live {
+                            let entry = this.pr_watch.entry(&url);
+                            if entry.agent_id.as_deref() == Some(target_agent.as_str()) {
+                                entry.agent_id = None;
+                            }
+                            this.save_pr_watch(cx);
+                        }
+                        let permanent = !fallback_live
+                            && (dead_target
+                                || matches!(code.as_str(), "no_host" | "host_control_disabled"));
+                        let give_up = if waiting_for_input {
+                            false
+                        } else if permanent {
+                            true
+                        } else {
+                            let tries =
+                                this.pr_work.merge_notify_failures.entry(url.clone()).or_insert(0);
+                            *tries += 1;
+                            *tries >= MERGE_NOTIFY_TRIES
+                        };
+                        if give_up {
+                            this.complete_merge_notification(&url, &detail, false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn merge_when_ready(
         &mut self,
         url: &str,
@@ -3147,7 +3558,8 @@ impl AppCore {
         let tools = self.pr_tools();
         let (owner, repo, number) = (detail.owner.clone(), detail.repo.clone(), detail.number);
         let url = url.to_owned();
-        self.notice.set(format!("Merging #{number}: its checks pass…"));
+        let merging_notice = format!("Merging #{number}: its checks pass…");
+        self.notice.set(merging_notice.clone());
         cx.spawn(async move |this, cx| {
             let (tools, method) = {
                 let (owner, repo) = (owner.clone(), repo.clone());
@@ -3161,10 +3573,16 @@ impl AppCore {
             // It may have been turned off, or the pull request let go of, while
             // GitHub was asked.
             let is_wanted = this.update(cx, |this, cx| {
-                let is_wanted = this.pr_watch.get(&url).merge_when_ready;
-                if !is_wanted {
+                let watch = this.pr_watch.get(&url);
+                let is_wanted = watch.merge_when_ready && !watch.finished && !watch.dismissed;
+                if is_wanted {
+                    this.pr_work.merging.insert(url.clone());
+                } else if !watch.merge_when_ready {
                     this.notice
                         .set(format!("Did not merge #{number}: Merge when ready was turned off."));
+                    cx.notify();
+                } else if this.notice.as_deref() == Some(merging_notice.as_str()) {
+                    this.clear_notice();
                     cx.notify();
                 }
                 is_wanted
@@ -3181,10 +3599,20 @@ impl AppCore {
                     .await
             };
             let _ = this.update(cx, |this, cx| {
+                this.pr_work.merging.remove(&url);
                 match merged {
                     Ok(()) => {
                         this.pr_work.merge_failures.remove(&url);
                         this.notice.set(format!("Merged #{number}."));
+                        let record_auto_merge = this.pr_watch.prs.get(&url).is_some_and(|w| {
+                            !w.dismissed && w.merge_when_ready && !w.merge_notified
+                        });
+                        if record_auto_merge {
+                            let watch = this.pr_watch.entry(&url);
+                            watch.auto_merged_head = Some(head_oid.clone());
+                            watch.finished = false;
+                            this.save_pr_watch(cx);
+                        }
                         this.on_pr_merge_requested(&owner, &repo, number, cx);
                         cx.notify();
                         return;
@@ -3235,6 +3663,8 @@ impl AppCore {
         self.pr_work.bump_close_generation(url);
         self.pr_work.archive_put_off.remove(url);
         self.pr_work.fix_trouble.remove(url);
+        self.pr_work.merge_notify_failures.remove(url);
+        self.pr_work.merge_notify_dead_agents.remove(url);
         self.clear_pr_auto_fix_notice(url);
         self.save_pr_watch(cx);
     }
@@ -3454,6 +3884,8 @@ impl AppView {
             if on {
                 core.pr_work.archive_put_off.remove(&url);
                 core.pr_work.merge_failures.remove(&url);
+                core.pr_work.merge_notify_failures.remove(&url);
+                core.pr_work.merge_notify_dead_agents.remove(&url);
                 core.pr_work.unknown_mergeable_polls.remove(&url);
             }
             if !core.pr_work.loaded {
@@ -3480,6 +3912,8 @@ impl AppView {
             core.pr_work.bump_fix_generation(&url);
             core.pr_work.auto_assigned_agent.remove(&url);
             core.pr_work.fix_trouble.remove(&url);
+            core.pr_work.merge_notify_failures.remove(&url);
+            core.pr_work.merge_notify_dead_agents.remove(&url);
             core.clear_pr_auto_fix_notice(&url);
             let op = PreloadWatchOp::Dismiss;
             if !core.pr_work.loaded {
@@ -7806,5 +8240,582 @@ esac
             assert!(!watch.auto_fix);
             assert!(!watch.was_auto_fix_reported(&detail49.head_ref_oid, &detail49.checks[0]));
         });
+    }
+
+    #[gpui_kit::test]
+    fn auto_merge_informs_session_when_merged_and_coordinates_with_archive(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let worktree = scratch.worktree.clone();
+
+        // 1. Direct auto-merge (Merge when ready ON, Auto-fix OFF) informs the
+        //    session once GitHub confirms the PR is merged, then finishes cleanly.
+        let pr101 = "https://github.com/o/r/pull/101";
+        let merged_101 = scratch.config.join("merged-101");
+        let gh_101 = scratch.config.join("fake-gh-automerge-101");
+        write_executable(
+            &gh_101,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login") printf 'me\n' ;;
+  "repo view o/r "*) printf '{{"squashMergeAllowed":true}}\n' ;;
+  "pr merge 101 "*) printf '1' > '{}'; exit 0 ;;
+  "pr view 101 "*)
+    if [ -f '{}' ]; then
+      printf '{{"number":101,"title":"Auto-merge me","body":"","state":"MERGED","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/101","headRefName":"feat/101","headRefOid":"1010101010101010101010101010101010101010","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n'
+    else
+      printf '{{"number":101,"title":"Auto-merge me","body":"","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/101","headRefName":"feat/101","headRefOid":"1010101010101010101010101010101010101010","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"statusCheckRollup":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}],"labels":[]}}\n'
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                merged_101.display(),
+                merged_101.display(),
+            ),
+        );
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_101.to_string_lossy().into_owned());
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let w = core.pr_watch.entry(pr101);
+            w.merge_when_ready = true;
+            w.auto_fix = false;
+            w.auto_archive = false;
+            w.worktree_path = Some(worktree.clone());
+            w.agent_id = Some("agent-101".into());
+            core.poll_pr(pr101.into(), cx);
+        });
+        eventually(cx, "auto-merged PR #101 informed session and finished", |cx| {
+            merged_101.exists()
+                && recorder.sent.lock().len() == 1
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr101);
+                    w.finished && w.merge_notified && w.auto_merged_head.is_none()
+                })
+        });
+        {
+            let sent = recorder.sent.lock();
+            assert_eq!(sent[0].0, "agent-101");
+            assert_eq!(
+                sent[0].1,
+                "[Tempest auto-merge] Pull request #101 (https://github.com/o/r/pull/101) has been merged into `main`."
+            );
+        }
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_work.fix_trouble.contains_key(pr101));
+        });
+
+        // 2. Merge queue: `gh pr merge` succeeds while PR stays OPEN, then a
+        //    later poll confirms MERGED and informs the session once.
+        let pr102 = "https://github.com/o/r/pull/102";
+        let queued_102 = scratch.config.join("queued-102");
+        let confirmed_102 = scratch.config.join("confirmed-102");
+        let gh_102 = scratch.config.join("fake-gh-automerge-102");
+        write_executable(
+            &gh_102,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login") printf 'me\n' ;;
+  "repo view o/r "*) printf '{{"squashMergeAllowed":true}}\n' ;;
+  "pr merge 102 "*) printf '1' > '{}'; exit 0 ;;
+  "pr view 102 "*)
+    if [ -f '{}' ]; then
+      printf '{{"number":102,"title":"Queued PR","body":"","state":"MERGED","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/102","headRefName":"feat/102","headRefOid":"1020102010201020102010201020102010201020","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n'
+    else
+      printf '{{"number":102,"title":"Queued PR","body":"","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/102","headRefName":"feat/102","headRefOid":"1020102010201020102010201020102010201020","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"statusCheckRollup":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}],"labels":[]}}\n'
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                queued_102.display(),
+                confirmed_102.display(),
+            ),
+        );
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_102.to_string_lossy().into_owned());
+            let w = core.pr_watch.entry(pr102);
+            w.merge_when_ready = true;
+            w.worktree_path = Some(worktree.clone());
+            w.agent_id = Some("agent-102".into());
+            core.poll_pr(pr102.into(), cx);
+        });
+        eventually(cx, "merge queue request recorded while still open", |cx| {
+            queued_102.exists()
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr102);
+                    w.auto_merged_head.as_deref()
+                        == Some("1020102010201020102010201020102010201020")
+                        && !w.merge_notified
+                        && !w.finished
+                        && !core.pr_work.is_polling(pr102)
+                })
+        });
+        assert_eq!(recorder.sent.lock().len(), 1, "must not notify while still queued/open");
+
+        std::fs::write(&confirmed_102, "1").unwrap();
+        core.update(cx, |core, cx| core.poll_pr(pr102.into(), cx));
+        eventually(cx, "queued PR #102 notified once merged", |cx| {
+            recorder.sent.lock().len() == 2
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr102);
+                    w.finished && w.merge_notified && w.auto_merged_head.is_none()
+                })
+        });
+        assert_eq!(recorder.sent.lock()[1].0, "agent-102");
+        assert!(recorder.sent.lock()[1].1.contains("Pull request #102"));
+
+        let merged_detail = |number: u64, head_branch: &str, head_oid: &str| {
+            let mut detail = pr(number, "me", "2026-12-07T10:05:00Z");
+            detail.owner = "o".into();
+            detail.repo = "r".into();
+            detail.url = format!("https://github.com/o/r/pull/{number}");
+            detail.state = review::DetailState::Merged;
+            detail.head_ref_name = head_branch.to_owned();
+            detail.base_ref_name = "main".into();
+            detail.head_ref_oid = head_oid.to_owned();
+            detail
+        };
+
+        // 3. Manual merge (auto_merged_head is None) does NOT send auto-merge message.
+        let pr103 = "https://github.com/o/r/pull/103";
+        let merged_103 = merged_detail(103, "main", &head(&worktree));
+        core.update(cx, |core, cx| {
+            let w = core.pr_watch.entry(pr103);
+            w.merge_when_ready = true;
+            w.worktree_path = Some(worktree.clone());
+            w.agent_id = Some("agent-103".into());
+            core.act_on_pr(pr103, &merged_103, None, cx);
+        });
+        core.read_with(cx, |core, _| {
+            assert!(core.pr_watch.get(pr103).finished);
+            assert!(!core.pr_watch.get(pr103).merge_notified);
+        });
+        assert_eq!(recorder.sent.lock().len(), 2, "manual merge must not send auto-merge notice");
+
+        // 4. Auto-merge + auto-archive with a live agent: informs session first
+        //    without immediately archiving, then archives on the next poll.
+        let wt_arch = add_second_worktree(&scratch, "feat-104", &view, cx);
+        let head_104 = head(&wt_arch);
+        let pr104 = "https://github.com/o/r/pull/104";
+        let detail_104 = merged_detail(104, "feat-104", &head_104);
+        core.update(cx, |core, cx| {
+            let w = core.pr_watch.entry(pr104);
+            w.merge_when_ready = true;
+            w.auto_archive = true;
+            w.auto_merged_head = Some(head_104.clone());
+            w.worktree_path = Some(wt_arch.clone());
+            w.agent_id = Some("agent-104".into());
+            core.act_on_pr(pr104, &detail_104, None, cx);
+        });
+        eventually(cx, "PR #104 informed session before archiving", |cx| {
+            recorder.sent.lock().len() == 3
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr104);
+                    w.merge_notified
+                        && !w.finished
+                        && !core.pr_work.notifying_merged.contains(pr104)
+                })
+        });
+        assert!(
+            std::path::Path::new(&wt_arch).exists(),
+            "worktree must not be archived in the same callback as informing the agent"
+        );
+        // Next poll runs auto-archive now that the agent has been informed and is idle.
+        core.update(cx, |core, cx| core.act_on_pr(pr104, &detail_104, None, cx));
+        eventually(cx, "PR #104 archived on the poll after notification", |cx| {
+            core.read_with(cx, |core, _| core.pr_watch.get(pr104).finished)
+                && !std::path::Path::new(&wt_arch).exists()
+        });
+
+        // 5. Auto-merge + auto-archive with NO agent: skips notification cleanly
+        //    and archives immediately without waiting for another poll.
+        let wt_no_agent = add_second_worktree(&scratch, "feat-105", &view, cx);
+        let head_105 = head(&wt_no_agent);
+        let pr105 = "https://github.com/o/r/pull/105";
+        let detail_105 = merged_detail(105, "feat-105", &head_105);
+        core.update(cx, |core, cx| {
+            let w = core.pr_watch.entry(pr105);
+            w.merge_when_ready = true;
+            w.auto_archive = true;
+            w.auto_merged_head = Some(head_105.clone());
+            w.worktree_path = Some(wt_no_agent.clone());
+            w.agent_id = None;
+            core.act_on_pr(pr105, &detail_105, None, cx);
+        });
+        eventually(cx, "PR #105 without agent archived immediately", |cx| {
+            core.read_with(cx, |core, _| {
+                let w = core.pr_watch.get(pr105);
+                w.finished && w.merge_notified
+            }) && !std::path::Path::new(&wt_no_agent).exists()
+        });
+        assert_eq!(recorder.sent.lock().len(), 3, "no message sent when no agent exists");
+
+        // 6. Error handling: `agent_needs_input` retries until cleared without
+        //    giving up, while transient errors give up cleanly after
+        //    MERGE_NOTIFY_TRIES without raising a red Auto-fix notice.
+        let pr106 = "https://github.com/o/r/pull/106";
+        let detail_106 = merged_detail(106, "main", &head(&worktree));
+        let prompt_post = Arc::new(OutcomeAgentPost {
+            calls: AtomicUsize::new(0),
+            result: Err("agent_needs_input".into()),
+        });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(prompt_post.clone());
+            core.clear_notice();
+            let w = core.pr_watch.entry(pr106);
+            w.merge_when_ready = true;
+            w.auto_merged_head = Some(detail_106.head_ref_oid.clone());
+            w.worktree_path = Some(worktree.clone());
+            w.agent_id = Some("agent-106".into());
+            core.act_on_pr(pr106, &detail_106, None, cx);
+        });
+        eventually(cx, "agent_needs_input attempt completed", |cx| {
+            prompt_post.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| !core.pr_work.notifying_merged.contains(pr106))
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr106);
+            assert!(!w.finished && !w.merge_notified && w.auto_merged_head.is_some());
+            assert!(core.notice.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr106));
+        });
+        // Once the prompt clears, the next poll delivers the merge notification.
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.act_on_pr(pr106, &detail_106, None, cx);
+        });
+        eventually(cx, "PR #106 delivered once prompt cleared", |cx| {
+            recorder.sent.lock().len() == 4
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr106);
+                    w.finished && w.merge_notified
+                })
+        });
+
+        let pr107 = "https://github.com/o/r/pull/107";
+        let detail_107 = merged_detail(107, "main", &head(&worktree));
+        let transient_post = Arc::new(OutcomeAgentPost {
+            calls: AtomicUsize::new(0),
+            result: Err("temporary socket error".into()),
+        });
+        core.update(cx, |core, _| {
+            core.pick_post = Some(transient_post.clone());
+            core.clear_notice();
+            let w = core.pr_watch.entry(pr107);
+            w.merge_when_ready = true;
+            w.auto_merged_head = Some(detail_107.head_ref_oid.clone());
+            w.worktree_path = Some(worktree.clone());
+            w.agent_id = Some("agent-107".into());
+        });
+        for attempt in 1..=super::MERGE_NOTIFY_TRIES {
+            core.update(cx, |core, cx| core.act_on_pr(pr107, &detail_107, None, cx));
+            eventually(cx, "transient auto-merge notify attempt completed", |cx| {
+                transient_post.calls.load(Ordering::SeqCst) == attempt as usize
+                    && core.read_with(cx, |core, _| !core.pr_work.notifying_merged.contains(pr107))
+            });
+        }
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr107);
+            assert!(w.finished && w.merge_notified);
+            assert!(core.notice.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr107));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_merge_notify_handles_concurrent_poll_pinned_identity_and_stale_origin_fallback(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DeadFirstAgentPost {
+            dead_id: String,
+            sent: parking_lot::Mutex<Vec<(String, String)>>,
+        }
+
+        impl crate::app_view::browser::AgentPost for DeadFirstAgentPost {
+            fn post(
+                &self,
+                id: &str,
+                _label: &str,
+                text: &str,
+                _submit: bool,
+            ) -> Result<(), String> {
+                if id == self.dead_id {
+                    return Err("agent_not_running".into());
+                }
+                self.sent.lock().push((id.to_owned(), text.to_owned()));
+                Ok(())
+            }
+        }
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let worktree = scratch.worktree.clone();
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        // F1: A concurrent MERGED poll while Tempest's `gh pr merge` is in flight
+        // must not finish the watch before `auto_merged_head` is recorded, and
+        // once `gh pr merge` completes the confirmation poll notifies the session.
+        let pr108 = "https://github.com/o/r/pull/108";
+        let merged_108_flag = scratch.config.join("merge-108-done");
+        let gh_108 = scratch.config.join("fake-gh-automerge-108");
+        write_executable(
+            &gh_108,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login") printf 'me\n' ;;
+  "repo view o/r "*) printf '{{"squashMergeAllowed":true}}\n' ;;
+  "pr merge 108 "*)
+    printf '1' > '{}'
+    exit 0
+    ;;
+  "pr view 108 "*)
+    printf '{{"number":108,"title":"Concurrent poll","body":"","state":"MERGED","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/108","headRefName":"feat/108","headRefOid":"1080108010801080108010801080108010801080","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n'
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                merged_108_flag.display(),
+            ),
+        );
+        let mut merged_108 = pr(108, "me", "2026-12-07T10:05:00Z");
+        merged_108.owner = "o".into();
+        merged_108.repo = "r".into();
+        merged_108.url = pr108.into();
+        merged_108.state = review::DetailState::Merged;
+        merged_108.head_ref_oid = "1080108010801080108010801080108010801080".into();
+        let mut open_108 = merged_108.clone();
+        open_108.state = review::DetailState::Open;
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_108.to_string_lossy().into_owned());
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let w = core.pr_watch.entry(pr108);
+            w.merge_when_ready = true;
+            w.worktree_path = Some(worktree.clone());
+            w.agent_id = Some("agent-108".into());
+            core.merge_when_ready(pr108, &open_108, open_108.head_ref_oid.clone(), cx);
+            // Simulate a concurrent MERGED poll arriving while `gh pr merge` is in flight.
+            core.pr_work.merging.insert(pr108.into());
+            core.act_on_pr(pr108, &merged_108, None, cx);
+            assert!(
+                !core.pr_watch.get(pr108).finished,
+                "concurrent MERGED poll must not finish watch while Tempest merge is in flight"
+            );
+        });
+        eventually(cx, "PR #108 informed session after in-flight merge completed", |cx| {
+            merged_108_flag.exists()
+                && recorder.sent.lock().len() == 1
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr108);
+                    w.finished && w.merge_notified && !core.pr_work.merging.contains(pr108)
+                })
+        });
+        assert_eq!(recorder.sent.lock()[0].0, "agent-108");
+
+        // F2 & F3: `pin_hosted_target` pins full terminal identity and rejects
+        // terminals in a different worktree or remote terminals without machine identity.
+        core.update(cx, |core, _| {
+            core.hosted.insert(
+                "pinned-local".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t-local".into(),
+                    worktree: worktree.clone(),
+                    kind: "claude".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: Some("inst-1".into()),
+                    created_ms: 42_000,
+                    notify_on_complete: true,
+                },
+            );
+            core.hosted.insert(
+                "pinned-remote".into(),
+                crate::app_view::agents::Hosted {
+                    address: "box/t-rem".into(),
+                    worktree: "ssh://box/repo".into(),
+                    kind: "codex".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: Some("inst-r".into()),
+                    created_ms: 55_000,
+                    notify_on_complete: true,
+                },
+            );
+            let pinned = core.pin_hosted_target("pinned-local", Some(&worktree)).unwrap();
+            assert_eq!(pinned.expected_address.as_deref(), Some("t-local"));
+            assert_eq!(pinned.expected_worktree.as_deref(), Some(worktree.as_str()));
+            assert_eq!(pinned.expected_kind.as_deref(), Some("claude"));
+            assert_eq!(pinned.expected_instance.as_deref(), Some("inst-1"));
+            assert_eq!(pinned.expected_created_ms, Some(42_000));
+            assert!(core.pin_hosted_target("pinned-local", Some("/other/worktree")).is_none());
+            // Remote terminal without connected machine identity is refused.
+            assert!(core.pin_hosted_target("pinned-remote", Some("ssh://box/repo")).is_none());
+        });
+
+        // F4: Stale originating agent A in `self.hosted` fails with
+        // `agent_not_running` while live agent B is in the same worktree: fallback
+        // skips A and delivers to B on the next poll even before `self.hosted` drops A.
+        let pr109 = "https://github.com/o/r/pull/109";
+        let wt109 = scratch._dir.path().join("wt-109").to_string_lossy().into_owned();
+        let mut detail_109 = pr(109, "me", "2026-12-07T10:05:00Z");
+        detail_109.owner = "o".into();
+        detail_109.repo = "r".into();
+        detail_109.url = pr109.into();
+        detail_109.state = review::DetailState::Merged;
+        detail_109.head_ref_oid = "1090109010901090109010901090109010901090".into();
+        let fallback_post = Arc::new(DeadFirstAgentPost {
+            dead_id: "origin-dead-a".into(),
+            sent: parking_lot::Mutex::new(Vec::new()),
+        });
+        let seen_first_fail = Arc::new(AtomicBool::new(false));
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(fallback_post.clone());
+            core.hosted.insert(
+                "origin-dead-a".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t-a".into(),
+                    worktree: wt109.clone(),
+                    kind: "claude".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: Some("inst-a".into()),
+                    created_ms: 1000,
+                    notify_on_complete: true,
+                },
+            );
+            core.hosted.insert(
+                "live-replacement-b".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t-b".into(),
+                    worktree: wt109.clone(),
+                    kind: "codex".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: Some("inst-b".into()),
+                    created_ms: 2000,
+                    notify_on_complete: true,
+                },
+            );
+            core.pr_work
+                .pr_origin_agent
+                .insert(pr109.into(), (wt109.clone(), "origin-dead-a".into()));
+            let w = core.pr_watch.entry(pr109);
+            w.merge_when_ready = true;
+            w.auto_merged_head = Some(detail_109.head_ref_oid.clone());
+            w.worktree_path = Some(wt109.clone());
+            w.agent_id = Some("origin-dead-a".into());
+            core.act_on_pr(pr109, &detail_109, None, cx);
+        });
+        eventually(cx, "first delivery to stale origin-dead-a failed and stayed pending", |cx| {
+            core.read_with(cx, |core, _| {
+                let done = !core.pr_work.notifying_merged.contains(pr109)
+                    && core
+                        .pr_work
+                        .merge_notify_dead_agents
+                        .get(pr109)
+                        .is_some_and(|set| set.contains("origin-dead-a"));
+                if done {
+                    seen_first_fail.store(true, Ordering::SeqCst);
+                }
+                done
+            })
+        });
+        assert!(seen_first_fail.load(Ordering::SeqCst));
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr109);
+            assert!(
+                !w.finished && !w.merge_notified && w.agent_id.is_none(),
+                "must stay pending for live replacement B even while A is still in self.hosted"
+            );
+        });
+        // Next poll delivers to live-replacement-b even though origin-dead-a is still in `hosted`.
+        core.update(cx, |core, cx| core.act_on_pr(pr109, &detail_109, None, cx));
+        eventually(cx, "fallback delivered to live-replacement-b and finished", |cx| {
+            fallback_post.sent.lock().len() == 1
+                && core.read_with(cx, |core, _| {
+                    let w = core.pr_watch.get(pr109);
+                    w.finished && w.merge_notified
+                })
+        });
+        assert_eq!(fallback_post.sent.lock()[0].0, "live-replacement-b");
+        assert!(fallback_post.sent.lock()[0].1.contains("Pull request #109"));
+
+        // If a watch finishes during merge-method lookup while `merge_when_ready`
+        // is still true, cancellation clears the stale "Merging #..." notice.
+        let pr110 = "https://github.com/o/r/pull/110";
+        let merged_110_flag = scratch.config.join("merge-110-ran");
+        let gh_110 = scratch.config.join("fake-gh-automerge-110");
+        write_executable(
+            &gh_110,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "repo view o/r "*) printf '{{"squashMergeAllowed":true}}\n' ;;
+  "pr merge 110 "*) printf '1' > '{}'; exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+                merged_110_flag.display(),
+            ),
+        );
+        let mut detail_110 = pr(110, "me", "2026-12-07T10:05:00Z");
+        detail_110.owner = "o".into();
+        detail_110.repo = "r".into();
+        detail_110.url = pr110.into();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_110.to_string_lossy().into_owned());
+            let w = core.pr_watch.entry(pr110);
+            w.merge_when_ready = true;
+            core.merge_when_ready(pr110, &detail_110, "a".repeat(40), cx);
+            assert!(
+                core.notice.as_deref().is_some_and(|n| n.starts_with("Merging #110:")),
+                "expected Merging notice, got {:?}",
+                core.notice
+            );
+            // Finish the watch before merge-method lookup completes.
+            core.pr_watch.entry(pr110).finish();
+        });
+        eventually(cx, "cancelled merge cleared stale Merging notice", |cx| {
+            core.read_with(cx, |core, _| core.notice.is_none())
+        });
+        assert!(!merged_110_flag.exists(), "finished watch must not invoke gh pr merge");
     }
 }

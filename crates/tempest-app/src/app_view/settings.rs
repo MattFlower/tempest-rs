@@ -1926,7 +1926,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                             |config, on| set_pr_default(config, |d| &mut d.merge_when_ready, on),
                         ),
                     )
-                    .description("Merge once the checks pass and GitHub says it can be merged."),
+                    .description("Merge once the checks pass and GitHub says it can be merged, and inform the session."),
                 )
                 .item(
                     SettingItem::new(

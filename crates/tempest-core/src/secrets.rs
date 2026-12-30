@@ -124,8 +124,10 @@ pub fn migrate_legacy_omlx_api_key(
 }
 
 /// Roll back a freshly written `OMLX_API_KEY` after a compare-and-swap conflict
-/// on `config.json` (F3/F7), deleting the Keychain entry ONLY if it still
-/// holds `expected_key` so a concurrent writer's newer key is never deleted.
+/// on `config.json` (F3/F7), checking that the Keychain entry still equals
+/// `expected_key` before deleting as a best-effort guard so an already-replaced
+/// key is not removed (OS Keychain CLI delete tools do not provide an atomic
+/// compare-and-delete primitive).
 pub fn rollback_legacy_omlx_api_key(store: &dyn SecretStore, expected_key: &str) {
     let key = expected_key.trim();
     if key.is_empty() || !store.is_persistent() {

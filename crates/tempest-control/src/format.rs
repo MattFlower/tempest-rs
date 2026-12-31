@@ -2,6 +2,7 @@
 
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::issue::one_line;
+use tempest_core::redact::without_secrets_in_output;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
 
 use crate::schedule::{
@@ -294,13 +295,15 @@ pub fn messages(result: &AgentMessagesResult) -> String {
 }
 
 pub fn fan_out_run_json(run: &FanOutRun) -> serde_json::Value {
-    let discrepancies = run.include_discrepancies();
+    let mut clean = run.clone();
+    clean.redact_secrets();
+    let discrepancies = clean.include_discrepancies();
     if discrepancies.is_empty() {
-        serde_json::json!({ "ok": true, "run": run })
+        serde_json::json!({ "ok": true, "run": clean })
     } else {
         serde_json::json!({
             "ok": true,
-            "run": run,
+            "run": clean,
             "includeDiscrepancies": discrepancies,
         })
     }
@@ -343,9 +346,15 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
         .iter()
         .map(|c| {
             let status = if let Some(err) = &c.launch_error {
-                format!("launch error: {}", sanitize_terminal_lines(err))
+                format!(
+                    "launch error: {}",
+                    sanitize_terminal_lines(&without_secrets_in_output(err))
+                )
             } else if let Some(err) = &c.prepare_error {
-                format!("running (prepare warning: {})", sanitize_terminal_lines(err))
+                format!(
+                    "running (prepare warning: {})",
+                    sanitize_terminal_lines(&without_secrets_in_output(err))
+                )
             } else {
                 "launched".to_owned()
             };
@@ -678,10 +687,16 @@ pub fn schedule_run(result: &RunScheduleResult) -> String {
         lines.push(format!("  agent:    {agent_id}"));
     }
     if let Some(warning) = &r.warning {
-        lines.push(format!("  warning:  {}", sanitize_terminal_lines(warning)));
+        lines.push(format!(
+            "  warning:  {}",
+            sanitize_terminal_lines(&without_secrets_in_output(warning))
+        ));
     }
     if let Some(error) = &r.error {
-        lines.push(format!("  detail:   {}", sanitize_terminal_lines(error)));
+        lines.push(format!(
+            "  detail:   {}",
+            sanitize_terminal_lines(&without_secrets_in_output(error))
+        ));
     }
     lines.join("\n")
 }
@@ -701,7 +716,7 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
                 r.outcome.label().to_owned(),
                 r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
                 r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
-                sanitize_terminal_lines(detail),
+                sanitize_terminal_lines(&without_secrets_in_output(detail)),
             ]
         })
         .collect();
@@ -1186,5 +1201,57 @@ mod tests {
             tricky_json["includeDiscrepancies"][0]["notCopied"][0]["path"],
             "bad\n\x1b[31mfile\u{9b}2J"
         );
+
+        // Secrets in contestant prepare/launch errors are redacted in both text and JSON.
+        let mut leaky = run;
+        leaky.contestants[0].prepare_error =
+            Some("Prepare failed:\nhttps://build:demo-pass@forge.test/app.git".into());
+        leaky.contestants[1].launch_error =
+            Some("https://example.com/file?access_token=demo123".into());
+        let leaky_text = fan_out_run(&leaky);
+        assert!(
+            !leaky_text.contains("demo-pass") && !leaky_text.contains("demo123"),
+            "{leaky_text}"
+        );
+        assert!(leaky_text.contains("https://…@forge.test/app.git"), "{leaky_text}");
+        assert!(leaky_text.contains("https://example.com/file?…"), "{leaky_text}");
+        let leaky_json = fan_out_run_json(&leaky);
+        let serialized = leaky_json.to_string();
+        assert!(
+            !serialized.contains("demo-pass") && !serialized.contains("demo123"),
+            "{serialized}"
+        );
+        assert_eq!(
+            leaky_json["run"]["contestants"][0]["prepareError"],
+            "Prepare failed:\nhttps://…@forge.test/app.git"
+        );
+        assert_eq!(
+            leaky_json["run"]["contestants"][1]["launchError"],
+            "https://example.com/file?…"
+        );
+    }
+
+    #[test]
+    fn schedule_history_and_run_text_redact_secrets() {
+        let record: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "scheduleId": "s1",
+            "scheduleName": "Nightly",
+            "startedAt": "2026-12-03T09:00:00.000Z",
+            "trigger": "scheduled",
+            "outcome": "launched",
+            "warning": "Prepare failed: https://build:demo-pass@forge.test/app.git",
+            "error": "Fetch failed: https://example.com/file?access_token=demo123",
+            "agentId": "a1",
+        }))
+        .unwrap();
+        let history = schedule_history(std::slice::from_ref(&record));
+        assert!(!history.contains("demo-pass") && !history.contains("demo123"), "{history}");
+        assert!(history.contains("https://example.com/file?…"), "{history}");
+        let run = RunScheduleResult { record, agent: None, prepare_script_error: None };
+        let shown = schedule_run(&run);
+        assert!(!shown.contains("demo-pass") && !shown.contains("demo123"), "{shown}");
+        assert!(shown.contains("https://…@forge.test/app.git"), "{shown}");
+        assert!(shown.contains("https://example.com/file?…"), "{shown}");
     }
 }

@@ -2129,3 +2129,112 @@ fn the_users_own_schedules_can_run_without_checks_as_before() {
         );
     }
 }
+
+#[test]
+fn schedule_history_and_list_cli_redact_legacy_secrets_and_scrub_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let agents_dir = dir.path().join("LaunchAgents");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done =
+            std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let cwd = repo.to_string_lossy().into_owned();
+    let paths = Paths::new(&data);
+    let mut manager = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    manager.add_repo(&cwd).unwrap();
+
+    let backend = LaunchdScheduler::custom(&agents_dir, channel_schedule_prefix(), false);
+    let fake_bin = dir.path().join("tempest");
+    let notifier = NoopNotifier;
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    let created = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Nightly".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: false,
+        },
+    )
+    .unwrap();
+
+    let history_path = paths.schedule_history_file();
+    std::fs::create_dir_all(history_path.parent().unwrap()).unwrap();
+    let legacy_record = serde_json::json!({
+        "id": "run-old-1",
+        "scheduleId": created.schedule.id,
+        "scheduleName": "Nightly",
+        "startedAt": "2026-12-03T09:00:00.000Z",
+        "trigger": "scheduled",
+        "outcome": "launched",
+        "warning": "Prepare script failed (exit 1):\nhttps://build:demo-pass@forge.test/app.git\nhttps://example.com/file?access_token=demo123"
+    });
+    std::fs::write(&history_path, format!("{legacy_record}\n")).unwrap();
+
+    let mut no_hc =
+        || -> Result<Control, ControlError> { Err(ControlError::new(503, "no_hc", "not needed")) };
+
+    let (code, text_out, err_out) = run_cli(&["schedule", "history"], &env, &mut no_hc);
+    assert_eq!(code, 0, "{err_out}");
+    assert!(!text_out.contains("demo-pass") && !text_out.contains("demo123"), "{text_out}");
+    assert!(text_out.contains("https://…@forge.test/app.git"), "{text_out}");
+    assert!(text_out.contains("https://example.com/file?…"), "{text_out}");
+
+    // Rewrite legacy record again and check `--json` on both `history` and `list`.
+    std::fs::write(&history_path, format!("{legacy_record}\n")).unwrap();
+    let (code, json_out, err_out) = run_cli(&["schedule", "history", "--json"], &env, &mut no_hc);
+    assert_eq!(code, 0, "{err_out}");
+    assert!(!json_out.contains("demo-pass") && !json_out.contains("demo123"), "{json_out}");
+    let parsed: Value = serde_json::from_str(&json_out).unwrap();
+    let warning = parsed["runs"][0]["warning"].as_str().unwrap();
+    assert!(warning.contains("https://…@forge.test/app.git"), "{warning}");
+    assert!(warning.contains("https://example.com/file?…"), "{warning}");
+
+    // Disk file was scrubbed too.
+    let disk = std::fs::read_to_string(&history_path).unwrap();
+    assert!(!disk.contains("demo-pass") && !disk.contains("demo123"), "{disk}");
+
+    // Also verify `schedule list --json` (`lastRun`) redacts and scrubs disk.
+    std::fs::write(&history_path, format!("{legacy_record}\n")).unwrap();
+    let (code, list_out, err_out) = run_cli(&["schedule", "list", "--json"], &env, &mut no_hc);
+    assert_eq!(code, 0, "{err_out}");
+    assert!(!list_out.contains("demo-pass") && !list_out.contains("demo123"), "{list_out}");
+    let disk_after_list = std::fs::read_to_string(&history_path).unwrap();
+    assert!(
+        !disk_after_list.contains("demo-pass") && !disk_after_list.contains("demo123"),
+        "{disk_after_list}"
+    );
+}

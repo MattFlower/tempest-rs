@@ -184,6 +184,78 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
     RedactedOutput { clean: final_raw.text, raw_surviving, unescaped }
 }
 
+/// [`without_secrets_in_output`], keeping original-byte provenance for every
+/// byte in the returned text (`None` for inserted `…` placeholders).
+fn without_secrets_in_output_tracked(said: &str) -> Tracked {
+    let outside = redact_non_address_secrets_tracked(Tracked::new(said, 0), true);
+    let mut raw_stage = Tracked::with_capacity(outside.text.len());
+    let mut line_start = 0;
+    let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
+    for line in outside.text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let line_tracked = outside.slice(line_start..line_end);
+        let written = without_secrets_line_tracked(line_tracked.slice(0..line.len()));
+        let plain = unescape_addresses_tracked(&written, true);
+        let plain_text = plain.text.clone();
+        let hidden = without_secrets_line_tracked(plain);
+        let unescaped_raw = unescape_addresses_tracked(&line_tracked, true);
+        let read_first_raw = without_secrets_line_tracked(unescaped_raw);
+
+        let use_read_first = left(&read_first_raw.text) < left(&hidden.text);
+        let best_text = if use_read_first { &read_first_raw.text } else { &hidden.text };
+        if best_text == &plain_text {
+            raw_stage.text.push_str(&written.text);
+            raw_stage.origin.extend(written.origin);
+        } else {
+            let chosen = if use_read_first { &read_first_raw } else { &hidden };
+            raw_stage.text.push_str(&chosen.text);
+            raw_stage.origin.extend(chosen.origin.iter().copied());
+        }
+        line_start = line_end;
+    }
+    redact_non_address_secrets_tracked(raw_stage, false)
+}
+
+/// [`without_secrets_in_output`], with 7-bit and 8-bit terminal escape
+/// sequences and C0/C1 control characters stripped (preserving `\n` and `\t`,
+/// normalizing other line breaks to `\n`).
+///
+/// Redacts both the escape-stripped text (so escapes inside URLs or splitting
+/// repeated bare secrets cannot hide them) and the raw text (so malformed CSI
+/// sequences that consume a leading scheme or header character cannot weaken
+/// redaction), keeping only characters that survive both passes.
+pub(crate) fn without_secrets_in_plain_output(said: &str) -> String {
+    let Some(TextView::Mapped { text: clean, starts, ends }) =
+        TextView::Raw(said).map_with(one_line_next)
+    else {
+        return without_secrets_in_output(said);
+    };
+    let raw_tracked = without_secrets_in_output_tracked(said);
+    let mut raw_surviving = vec![false; said.len()];
+    for orig in raw_tracked.origin.into_iter().flatten() {
+        raw_surviving[orig] = true;
+    }
+    let clean_tracked = without_secrets_in_output_tracked(&clean);
+    let mut out = String::with_capacity(clean_tracked.text.len());
+    let mut in_redacted = false;
+    for (idx, ch) in clean_tracked.text.char_indices() {
+        let redacted = match clean_tracked.origin[idx] {
+            None => true,
+            Some(j) => !raw_surviving[starts[j]..ends[j]].iter().all(|&s| s),
+        };
+        if redacted {
+            if !in_redacted {
+                out.push('…');
+                in_redacted = true;
+            }
+        } else {
+            in_redacted = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// [`without_secrets`], treating all of `path` as one path or name rather than
 /// prose: addresses do not end at spaces, quotes, angle brackets, backticks or
 /// line breaks.
@@ -1364,9 +1436,50 @@ fn is_secret_key_name(raw_name: &str) -> bool {
         return true;
     }
     let mut segs = split_key_segments(tail);
-    // Drop trailing pure-digit segments (`NPM_TOKEN_2`) and strip trailing
-    // digits from the final word (`TOKEN2`).
-    while segs.last().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+    // Drop trailing pure-digit segments (`NPM_TOKEN_2`), encoding/value
+    // wrappers (`PASSWORD_B64`, `API_KEY_BASE64`, `API_KEY_VALUE2`,
+    // `TOKEN_VALUE`), and environment/scope qualifiers (`DATABASE_PASSWORD_PROD`,
+    // `API_KEY_STAGING`), then strip trailing digits from the final word (`TOKEN2`).
+    while segs.len() >= 2
+        && segs.last().is_some_and(|s| {
+            let stripped = s.trim_end_matches(|c: char| c.is_ascii_digit());
+            matches!(s.as_str(), "b64" | "base64")
+                || matches!(
+                    stripped,
+                    "" | "value"
+                        | "hex"
+                        | "raw"
+                        | "plain"
+                        | "plaintext"
+                        | "encoded"
+                        | "prod"
+                        | "production"
+                        | "staging"
+                        | "stage"
+                        | "stg"
+                        | "dev"
+                        | "development"
+                        | "local"
+                        | "preview"
+                        | "qa"
+                        | "uat"
+                        | "sandbox"
+                        | "live"
+                        | "test"
+                        | "ci"
+                        | "primary"
+                        | "secondary"
+                        | "default"
+                        | "ro"
+                        | "rw"
+                        | "read"
+                        | "write"
+                        | "admin"
+                        | "internal"
+                        | "external"
+                )
+        })
+    {
         segs.pop();
     }
     if let Some(last) = segs.last_mut() {
@@ -1374,10 +1487,6 @@ fn is_secret_key_name(raw_name: &str) -> bool {
         if !trimmed.is_empty() {
             *last = trimmed.to_owned();
         }
-    }
-    // `API_KEY_VALUE` / `TOKEN_VALUE` still hold the value itself.
-    if segs.len() >= 2 && segs.last().map(String::as_str) == Some("value") {
-        segs.pop();
     }
     let Some(last) = segs.last().map(String::as_str) else {
         return false;
@@ -1845,27 +1954,65 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
             continue;
         }
         let mut val_start = full_m.end();
+        // Support HTTP folded Authorization headers (`Authorization:\n  Basic ...`
+        // or `Authorization:\n  Custom ...`).
+        let folded_continuation = |from: usize| -> Option<(usize, usize)> {
+            let rest = &text[from..];
+            let after_break = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+                .or_else(|| rest.strip_prefix('\r'))?;
+            let indent = after_break.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            if indent == 0 {
+                return None;
+            }
+            let start = text.len() - after_break.len() + indent;
+            let mut end = scan_unquoted_header_end(text, start);
+            while end > start && matches!(text.as_bytes()[end - 1], b' ' | b'\t') {
+                end -= 1;
+            }
+            (start < end).then_some((start, end))
+        };
+        if is_auth_header(name)
+            && outer_quote.is_none()
+            && let Some((cont_start, _)) = folded_continuation(val_start)
+        {
+            val_start = cont_start;
+        }
         // YAML/config fields with quoted values (`api_key: "demo-123"`) keep their
         // surrounding quotes cleanly.
         if is_yaml_secret && let Some(&q @ (b'"' | b'\'')) = text.as_bytes().get(val_start) {
             push_quoted_json_value(text, val_start, q, false, false, out);
             continue;
         }
-        let val_end = match outer_quote {
+        let mut val_end = match outer_quote {
             Some(q) => scan_outer_quoted_end(text, val_start, q),
             None => scan_unquoted_header_end(text, val_start),
         };
-        let mut val_end = val_end;
+        let raw_line_end = val_end;
         while val_end > val_start && matches!(text.as_bytes()[val_end - 1], b' ' | b'\t') {
             val_end -= 1;
         }
         let mut had_auth_scheme = false;
         if is_auth_header(name) {
-            let Some(skip) = strip_auth_scheme_prefix(&text[val_start..val_end]) else {
-                continue;
-            };
-            had_auth_scheme = skip > 0;
-            val_start += skip;
+            match strip_auth_scheme_prefix(&text[val_start..val_end]) {
+                Some(skip) => {
+                    had_auth_scheme = skip > 0;
+                    val_start += skip;
+                }
+                None if outer_quote.is_none() => {
+                    // Folded credential on the indented line after a bare auth
+                    // scheme (`Authorization: Basic\r\n  YWxpY2U6c2VjcmV0`).
+                    if let Some((cont_start, cont_end)) = folded_continuation(raw_line_end) {
+                        had_auth_scheme = true;
+                        val_start = cont_start;
+                        val_end = cont_end;
+                    } else {
+                        continue;
+                    }
+                }
+                None => continue,
+            }
         }
         let val = &text[val_start..val_end];
         if val.trim().is_empty() || val.trim() == "…" {

@@ -461,7 +461,7 @@ fn collateral(
     Ok("No collateral boundary, cycle, fan-out or complexity growth.".into())
 }
 
-pub(super) use super::config::redact_verification;
+use super::config::{join_streams, redact_verification};
 
 /// Include new files in the reviewed diff and reject a verification command that
 /// rewrites that diff. The original checkout is never staged.
@@ -510,7 +510,7 @@ pub fn evaluate_deterministic_gates(
             return Err("verify_cmd exceeded 30 minutes".into());
         }
         if result.exit_code != Some(0) {
-            let output = redact_verification(&format!("{}\n{}", result.stdout, result.stderr));
+            let output = redact_verification(&join_streams(&result.stdout, &result.stderr));
             let detail = output
                 .chars()
                 .rev()
@@ -535,23 +535,65 @@ pub fn evaluate_deterministic_gates(
 mod tests {
     use super::*;
     #[test]
-    fn verify_diagnostics_mask_headers_provider_tokens_and_assignments() {
-        let secrets = [
-            "Bearer sample-value",
-            "Authorization: Basic sample",
-            "sk-abc",
-            "ghp_abc",
-            "github_pat_abc",
-            "xoxb-abc",
-            "AKIA0123456789ABCDEF",
-            "token=sample",
-            "CLIENT_SECRET='sample word'",
-            "API_KEY=sample",
-            "api_to\x1b[31mken\x1b[0m=private-one",
+    fn verify_diagnostics_mask_headers_provider_tokens_addresses_and_assignments() {
+        let cases = [
+            ("Bearer sample-value", "Bearer …"),
+            ("Authorization: Basic sample", "Authorization: Basic …"),
+            ("Cookie: session=abc123; csrf=xyz", "Cookie: …"),
+            ("sk-ant-api03-abcdef1234567890", "…"),
+            ("ghp_0123456789abcdef0123456789abcdef0123", "…"),
+            ("github_pat_11ABCDEF0123456789", "…"),
+            ("xoxb-1234567890-abcdef123456", "…"),
+            ("AKIA0123456789ABCDEF", "…"),
+            ("token=sample", "token=…"),
+            ("CLIENT_SECRET='sample word'", "CLIENT_SECRET='…'"),
+            ("API_KEY=sample", "API_KEY=…"),
+            ("api_to\x1b[31mken\x1b[0m=private-one", "api_token=…"),
+            ("https://example.com/file?X-Amz-Signature=abcdef123456", "https://example.com/file?…"),
+            ("https://user:password@host/repo.git", "https://…@host/repo.git"),
+            ("https://hooks.test/T0/a1b2c3d4e5f6a7b8c9d0", "https://hooks.test/T0/…"),
+            (
+                r#"{"url":"https:\/\/user:pw@host\/file?X-Amz-Signature=abcdef123456"}"#,
+                r#"{"url":"https://…@host/file?…"}"#,
+            ),
+            (
+                "ht\x1b[31mtps://example.com/file?X-Amz-Signature=abcdef123456",
+                "https://example.com/file?…",
+            ),
+            ("\u{9b}31mhttps://user:pw@host/file?sig=123\u{9b}0m", "https://…@host/file?…"),
+            ("error\rCookie: session=abc123", "error\nCookie: …"),
+            ("PASSWORD_B64=c2VjcmV0MTIz", "PASSWORD_B64=…"),
+            ("API_KEY_BASE64=c2VjcmV0MTIz", "API_KEY_BASE64=…"),
+            ("DATABASE_PASSWORD_PROD=plum-cabin", "DATABASE_PASSWORD_PROD=…"),
+            ("API_KEY_VALUE2=orchard-lantern", "API_KEY_VALUE2=…"),
+            (r#"{"apiKeyValue2":"plum-cabin"}"#, r#"{"apiKeyValue2":"…"}"#),
+            ("Authorization:\n  Basic YWxpY2U6c2VjcmV0", "Authorization:\n  Basic …"),
+            ("Authorization:\n  Custom plum-cabin", "Authorization:\n  …"),
+            ("Authorization: Basic\r\n  YWxpY2U6c2VjcmV0", "Authorization: Basic\n  …"),
+            (
+                "https://example.com/file?sig=\x1b]0;a title\x07abcdef123456",
+                "https://example.com/file?…",
+            ),
+            (
+                "PASSWORD=demo-pass-99\nauth failed for demo-\x1b[31mpass-99\x1b[0m",
+                "PASSWORD=…\nauth failed for …",
+            ),
         ];
-        for secret in secrets {
+        for (secret, expected) in cases {
             let text = redact_verification(&format!("before\n{secret}\nafter"));
-            assert_eq!(text, "before\n[REDACTED]\nafter", "{secret}");
+            assert_eq!(text, format!("before\n{expected}\nafter"), "{secret}");
+            assert_eq!(redact_verification(&text), text, "idempotent: {text}");
         }
+
+        // Malformed CSI immediately before a single-slash URL or auth header must
+        // not eat the prefix before redaction.
+        let malformed_url =
+            redact_verification("foo\x1b[https:/example.com/file?X-Amz-Signature=abcdef123456");
+        assert!(!malformed_url.contains("abcdef123456"), "{malformed_url}");
+        assert!(!malformed_url.contains('\x1b'), "{malformed_url}");
+
+        let malformed_auth = redact_verification("foo\x1b[Authorization: Basic dXNlcjpwYXNz");
+        assert!(!malformed_auth.contains("dXNlcjpwYXNz"), "{malformed_auth}");
+        assert!(!malformed_auth.contains('\x1b'), "{malformed_auth}");
     }
 }

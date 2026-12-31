@@ -42,6 +42,7 @@ use tempest_core::issue::{
 use tempest_core::move_to_host::same_endpoint;
 use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::AgentKind;
+use tempest_core::vcs::BranchAt;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::windows::needs_git;
 use tempest_hc::{HcClient, HcError, Machine};
@@ -132,6 +133,9 @@ pub(super) struct PendingHostClone {
 pub(super) struct PendingWorktree {
     pub path: String,
     pub branch: String,
+    /// The commit `branch` was started at, so crash recovery deletes the branch
+    /// only if no new commit was made on it.
+    pub branch_at: Option<String>,
     pub host_repo: Option<String>,
     pub machine_target: Option<String>,
     pub machine_id: Option<String>,
@@ -341,7 +345,7 @@ pub(super) struct HostTicketWorktree {
     /// As of when it was made ([`TicketHosts::list_again`]).
     pub kept: KeptOnHost,
     folder: String,
-    branch: String,
+    branch: Option<BranchAt>,
     pub made_from: MadeFrom,
     /// When its ticket was saved in `issue-links.json`, unless that failed.
     pub linked_at: Option<Instant>,
@@ -1024,7 +1028,7 @@ impl TicketHosts {
                 // Listed once the worktree is prepared.
                 skip_list: true,
             },
-            |dest| {
+            |dest, commit| {
                 let ssh_path = hosts::host_path(&machine, dest).ok_or_else(|| {
                     format!("{machine} made it at {dest}, which Tempest cannot use")
                 })?;
@@ -1033,6 +1037,7 @@ impl TicketHosts {
                 let pending_wt = PendingWorktree {
                     path: ssh_path,
                     branch: branch.clone(),
+                    branch_at: commit.map(str::to_owned),
                     host_repo: Some(main.clone()),
                     machine_target: Some(identity.0.clone()),
                     machine_id: Some(identity.1.clone()),
@@ -1053,6 +1058,7 @@ impl TicketHosts {
             }
         })?;
         let folder = started.created.path;
+        let branch = started.created.commit.map(|at| BranchAt { name: started.created.branch, at });
         let path = hosts::host_path(&machine, &folder)
             .ok_or_else(|| format!("{machine} made it at {folder}, which Tempest cannot use"))?;
         // Asked for before the ticket is linked, so that its launch can be put on
@@ -1083,13 +1089,12 @@ impl TicketHosts {
         let linked = match linked {
             Ok(linked) => linked,
             Err(what) => {
-                let branch = Some(started.created.branch.as_str());
                 let removed = host_worktrees::remove_worktree(
                     &*runner,
                     &started.repo,
                     &folder,
                     HostRemoval::Forced,
-                    branch,
+                    branch.as_ref(),
                 );
                 let left = match removed {
                     Ok(None) => None,
@@ -1134,7 +1139,7 @@ impl TicketHosts {
                 listed: started.listed,
             },
             folder,
-            branch: started.created.branch,
+            branch,
             made_from,
             linked_at: linked.ok(),
             notes,
@@ -1234,7 +1239,7 @@ impl TicketHosts {
             &repo.path,
             folder,
             HostRemoval::Forced,
-            Some(branch),
+            branch.as_ref(),
         )?;
         placement::release_worktree(&self.paths, &made.path);
         self.own.borrow_mut().retain(|own| *own != made.path);
@@ -1707,12 +1712,14 @@ pub(super) fn discard_pending_worktree_with(
     if on_branch.as_deref() != Some(wt.branch.as_str()) {
         return Ok(PendingWorktreeOutcome::Cleared);
     }
+    let branch =
+        wt.branch_at.as_ref().map(|at| BranchAt { name: wt.branch.clone(), at: at.clone() });
     host_worktrees::remove_worktree(
         runner.as_ref(),
         &probe.main,
         folder,
         HostRemoval::Forced,
-        Some(&wt.branch),
+        branch.as_ref(),
     )?;
     placement::release_worktree(paths, &wt.path);
     Ok(PendingWorktreeOutcome::Cleared)

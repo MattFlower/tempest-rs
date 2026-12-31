@@ -34,7 +34,8 @@ use crate::redact::{
     percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
 };
 use crate::types::VcsType;
-use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
+pub use crate::vcs::BranchAt;
+use crate::vcs::{BRANCH_MOVED_ERROR, GITLINK_HISTORY, Head, LogText, SubmoduleWork};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -2335,6 +2336,8 @@ pub struct CreatedHostWorktree {
     pub branch: String,
     /// What a new branch was started from.
     pub base: Option<String>,
+    /// The commit a new branch was started at, by its full name.
+    pub commit: Option<String>,
     /// What did not go as hoped, the worktree existing all the same.
     pub warnings: Vec<String>,
 }
@@ -2347,18 +2350,19 @@ pub fn create_worktree(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
 ) -> Result<CreatedHostWorktree, String> {
-    create_worktree_in(runner, new, None, |_| Ok(()))
+    create_worktree_in(runner, new, None, |_, _| Ok(()))
 }
 
 /// [`create_worktree`], in the repository that `new.repo` was `found` to be.
 /// Another can be put at its path meanwhile, as fetching takes a while, so it is
 /// looked at again right before the worktree is made. `before_add` runs right
-/// before `git worktree add` with the resolved path of the worktree to be made.
+/// before `git worktree add` with the resolved path of the worktree to be made
+/// and the commit a new branch starts at (if any).
 fn create_worktree_in(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
     found: Option<&RepoProbe>,
-    mut before_add: impl FnMut(&str) -> Result<(), String>,
+    mut before_add: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<CreatedHostWorktree, String> {
     if !is_valid_worktree_name(new.name) {
         return Err("Name contains invalid characters".to_owned());
@@ -2412,15 +2416,32 @@ fn create_worktree_in(
             one_line(new.repo)
         ));
     }
-    before_add(&dest)?;
-    let add = match &base {
+    let commit = match &base {
+        Some(base) => {
+            let object = if base == "HEAD" {
+                "HEAD^{commit}".to_owned()
+            } else {
+                format!("refs/remotes/{base}^{{commit}}")
+            };
+            let out = git_ok(
+                runner,
+                new.repo,
+                &["rev-parse", "--verify", "--end-of-options", &object],
+                QUICK,
+            )?;
+            Some(printed_commit(&out)?.to_owned())
+        }
+        None => None,
+    };
+    before_add(&dest, commit.as_deref())?;
+    let add = match &commit {
         // git makes a local branch that follows the remote's when only
         // the remote has it.
         None => vec!["worktree", "add", "--", &dest, branch],
-        Some(base) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, base],
+        Some(commit) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, commit],
     };
     git_ok(runner, new.repo, &add, SLOW)?;
-    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
+    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, commit, warnings })
 }
 
 /// What to start a new branch from for one that starts from the remote's
@@ -2511,6 +2532,32 @@ fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<boo
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
     Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The commit `branch` points to in `repo`, by its full name, or `None` when
+/// no such local branch exists. `Err` when git could not tell.
+pub fn branch_target(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    if !is_branch_name(branch) {
+        return Ok(None);
+    }
+    let reference = format!("refs/heads/{branch}");
+    let out = git_ok(
+        runner,
+        repo,
+        &["for-each-ref", "--format=%(refname)%00%(objectname)", &reference],
+        QUICK,
+    )
+    .map_err(|error| without_sign_ins_of_path(repo, &error))?;
+    let prefix = format!("{reference}\0");
+    let Some(rest) = out.strip_prefix(&prefix) else {
+        return Ok(None);
+    };
+    let line = rest.split('\n').next().unwrap_or_default();
+    Ok(Some(printed_commit(line)?.to_owned()))
 }
 
 /// The short name of the branch checked out in `folder`, or `None` if HEAD is
@@ -2643,6 +2690,7 @@ pub fn create_worktree_at_commit(
         path,
         branch: branch.to_owned(),
         base: Some(commit.to_owned()),
+        commit: printed_commit(commit).ok().map(str::to_owned),
         warnings: Vec::new(),
     })
 }
@@ -3595,8 +3643,120 @@ impl HostRemoval {
     }
 }
 
+/// Whether a rebase or bisect under way in any worktree of the repository at
+/// `$1` (its `--git-common-dir`) is of the branch `$2`. Exits 0 if so, 1 if
+/// not, and 2 if state files or directories could not be inspected.
+const REBASE_OR_BISECT_SCRIPT: &str = "\
+common=$1
+branch=$2
+ref=\"refs/heads/$branch\"
+check() {
+  [ -e \"$1\" ] || return 1
+  [ -f \"$1\" ] || return 1
+  [ -r \"$1\" ] || exit 2
+  while IFS= read -r line || [ -n \"$line\" ]; do
+    [ \"$line\" = \"$2\" ] && return 0
+    :
+  done < \"$1\" || exit 2
+  return 1
+}
+check_sub() {
+  [ -d \"$1\" ] || return 0
+  [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
+}
+check_dir() {
+  [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
+  check_sub \"$1/rebase-merge\"
+  check_sub \"$1/rebase-apply\"
+  check \"$1/rebase-merge/head-name\" \"$ref\" ||
+  check \"$1/rebase-apply/head-name\" \"$ref\" ||
+  check \"$1/rebase-merge/update-refs\" \"$ref\" ||
+  check \"$1/BISECT_START\" \"$branch\"
+}
+check_dir \"$common\" && exit 0
+if [ -d \"$common/worktrees\" ]; then
+  [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+  for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+    case $dir in */. | */..) continue ;; esac
+    [ -d \"$dir\" ] || continue
+    check_dir \"$dir\" && exit 0
+  done
+fi
+exit 1";
+
+fn is_rebased_or_bisected(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+) -> Result<bool, String> {
+    let Some(common) = ask_for_path(runner, repo, "--git-common-dir")? else {
+        return Err(format!("{repo} is not a git repository"));
+    };
+    let argv = ["/bin/sh", "-c", REBASE_OR_BISECT_SCRIPT, "_", &common, branch];
+    let out = runner.run(&argv, Some(repo), QUICK)?;
+    match out.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        None => Err("Checking rebase or bisect state took too long".to_owned()),
+        Some(_) => {
+            let reason = out.reason();
+            Err(if reason.is_empty() {
+                "Could not check whether a rebase or bisect is under way".to_owned()
+            } else {
+                reason
+            })
+        }
+    }
+}
+
+/// Delete a local branch in `repo` only if it still points to `branch.at`,
+/// is not checked out in any worktree, and is not being rebased or bisected.
+fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Result<(), String> {
+    let BranchAt { name, at } = branch;
+    if !is_branch_name(name) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    let at = printed_commit(at).map_err(|_| "The branch's commit was not valid".to_owned())?;
+    if at.bytes().all(|b| b == b'0') {
+        return Err("The branch's commit was not valid".to_owned());
+    }
+    // `git branch -D` cannot be told which commit is expected. What it does
+    // besides is done here: it keeps a branch another worktree is on or
+    // will go back to, and removes the branch's settings.
+    let reference = format!("refs/heads/{name}");
+    let used_at = git_ok(
+        runner,
+        repo,
+        &["for-each-ref", "--format=%(refname)%00%(worktreepath)", &reference],
+        QUICK,
+    )?;
+    let prefix = format!("{reference}\0");
+    if let Some(rest) = used_at.strip_prefix(&prefix) {
+        let path = printed_path(rest);
+        if !path.is_empty() {
+            return Err(format!("it is checked out at {}", shown_host_path(path)));
+        }
+    }
+    if is_rebased_or_bisected(runner, repo, name)? {
+        return Err("a worktree is in the middle of a rebase or bisect of it".to_owned());
+    }
+    let args = ["update-ref", "--no-deref", "-d", &reference, at];
+    if let Err(error) = git_ok(runner, repo, &args, QUICK) {
+        let moved = matches!(
+            branch_target(runner, repo, name),
+            Ok(Some(now)) if !now.eq_ignore_ascii_case(at)
+        );
+        return Err(if moved { BRANCH_MOVED_ERROR.to_owned() } else { error });
+    }
+    // Fails when the branch had no settings.
+    let section = format!("branch.{name}");
+    let _ = git(runner, repo, &["config", "--local", "--remove-section", &section], QUICK);
+    Ok(())
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
-/// asked. The main checkout is never removed. What would be lost with it and
+/// asked, provided the branch still points where it did when it was looked at.
+/// The main checkout is never removed. What would be lost with it and
 /// `removal` does not allow for keeps it. A branch that could not be deleted is
 /// reported, the worktree being gone all the same.
 pub fn remove_worktree(
@@ -3604,7 +3764,7 @@ pub fn remove_worktree(
     repo: &str,
     worktree: &str,
     removal: HostRemoval,
-    delete_branch: Option<&str>,
+    delete_branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
     // Git can name the clone in what it says, also of a branch.
     let shown = |said: String| without_sign_ins_of_path(repo, &said);
@@ -3618,7 +3778,7 @@ fn remove_worktree_and_say(
     repo: &str,
     worktree: &str,
     removal: HostRemoval,
-    delete_branch: Option<&str>,
+    branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
     if worktree == repo {
         return Err("The repository's main checkout is not removed".to_owned());
@@ -3676,10 +3836,10 @@ fn remove_worktree_and_say(
             }
         })?,
     };
-    let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
+    let Some(branch) = branch else {
         return Ok(None);
     };
-    Ok(git_ok(runner, repo, &["branch", "-D", "--", branch], QUICK).err())
+    Ok(delete_branch(runner, repo, branch).err())
 }
 
 /// Run a repository's prepare script in a new worktree, through the
@@ -3883,16 +4043,17 @@ pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
 ) -> Result<StartedHostWorktree, String> {
-    start_worktree_with(runner, start, |_| Ok(()))
+    start_worktree_with(runner, start, |_, _| Ok(()))
 }
 
 /// Like [`start_worktree`], calling `before_add` right before `git worktree add`
-/// with the resolved path of the worktree to be made. If `before_add` returns an
-/// error, `git worktree add` is not run.
+/// with the resolved path of the worktree to be made and the commit a new branch
+/// starts at (if any). If `before_add` returns an error, `git worktree add` is
+/// not run.
 pub fn start_worktree_with(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
-    before_add: impl FnMut(&str) -> Result<(), String>,
+    before_add: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<StartedHostWorktree, String> {
     let (repo, cloned) = match &start.repo {
         Some(repo) => (repo.clone(), None),
@@ -4985,7 +5146,14 @@ mod tests {
                 assert_eq!(shown.branch.as_deref(), Some("new"));
             }
             // It is not this repository's to delete.
-            assert!(remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some("old")).is_err());
+            let old_branch = BranchAt {
+                name: "old".into(),
+                at: branch_target(&runner, &b, "old").unwrap().unwrap(),
+            };
+            assert!(
+                remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some(&old_branch))
+                    .is_err()
+            );
             // Not being told in time is not the same as it being this one's.
             let all = [kept.as_str(), &side];
             for (script, untold) in [(OF_OTHERS_SCRIPT, &all[..]), (IS_OWN_SCRIPT, &all[1..])] {
@@ -5118,8 +5286,12 @@ mod tests {
         assert_eq!(at(&task), Some(by_git.clone()));
         assert_eq!((at(&by_git), at(&home)), (Some(by_git.clone()), None));
         assert!(remove_worktree(&runner, &repo, &task, HostRemoval::Forced, None).is_err());
+        let task_branch = BranchAt {
+            name: "task".into(),
+            at: branch_target(&runner, &repo, "task").unwrap().unwrap(),
+        };
         assert_eq!(
-            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some("task")),
+            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some(&task_branch)),
             Ok(None)
         );
         assert!(!std::path::Path::new(&by_git).exists());
@@ -6725,13 +6897,23 @@ mod tests {
         // Uncommitted work stops a removal unless it is forced.
         sh(&runner, &made.path, "echo draft > c.txt");
         assert_eq!(uncommitted_count(&runner, &made.path), Ok(1));
+        let feature_branch = BranchAt {
+            name: "feature".into(),
+            at: branch_target(&runner, &repo, "feature").unwrap().unwrap(),
+        };
         assert!(
-            remove_worktree(&runner, &repo, &made.path, HostRemoval::Unforced, Some("feature"))
-                .is_err()
+            remove_worktree(
+                &runner,
+                &repo,
+                &made.path,
+                HostRemoval::Unforced,
+                Some(&feature_branch)
+            )
+            .is_err()
         );
         assert!(Path::new(&made.path).exists());
         assert_eq!(
-            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some("feature")),
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some(&feature_branch)),
             Ok(None)
         );
         assert!(!Path::new(&made.path).exists());
@@ -8057,7 +8239,7 @@ mod tests {
 
         // Returning an error from `before_add` prevents `git worktree add` from running.
         let mut seen_dest = None;
-        let err = start_worktree_with(&runner, &start, |dest| {
+        let err = start_worktree_with(&runner, &start, |dest, _| {
             seen_dest = Some(dest.to_owned());
             Err("disk full".to_owned())
         })
@@ -8068,13 +8250,20 @@ mod tests {
 
         // With `skip_list: true`, `before_add` runs right before adding and listing is skipped.
         let mut saw = None;
-        let started = start_worktree_with(&runner, &start, |path| {
+        let mut saw_commit = None;
+        let started = start_worktree_with(&runner, &start, |path, commit| {
             assert!(!Path::new(path).exists(), "before_add runs before worktree exists");
             saw = Some(path.to_owned());
+            saw_commit = commit.map(str::to_owned);
             Ok(())
         })
         .unwrap();
         assert_eq!(saw.as_deref(), Some(started.created.path.as_str()));
+        assert_eq!(saw_commit, started.created.commit);
+        assert_eq!(
+            started.created.commit.as_deref(),
+            branch_target(&runner, &repo, "me/task-1").unwrap().as_deref()
+        );
         assert!(Path::new(&started.created.path).is_dir());
         assert_eq!(started.list_error, None);
         assert_eq!(started.listed.worktrees.len(), 1);
@@ -8111,5 +8300,174 @@ mod tests {
                 .succeeded()
         );
         assert_eq!(current_branch(&runner, &wt).unwrap(), None);
+    }
+
+    #[test]
+    fn a_branch_is_deleted_only_where_it_was_seen() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let old = OldGit::new(&runner, &home);
+
+        // `branch_target` ignores a tag with the same name and preserves trailing U+00A0.
+        sh(
+            &runner,
+            &repo,
+            "git branch topic && git tag topic && git config branch.topic.remote origin",
+        );
+        let topic_at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_eq!(branch_target(&old, &repo, "topic").unwrap().as_deref(), Some(&*topic_at));
+        assert_eq!(branch_target(&runner, &repo, "missing").unwrap(), None);
+        assert_eq!(branch_target(&runner, &repo, "-bad").unwrap(), None);
+        let seen = BranchAt { name: "topic".into(), at: topic_at.clone() };
+
+        // Checked out in another worktree: worktree removed, branch kept, and
+        // query tokens in the other worktree's directory name are hidden.
+        let elsewhere = format!("{home}/elsewhere?access_token=s3cret-value");
+        let scratch_wt = format!("{home}/scratch-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q '{elsewhere}' topic && git worktree add -q -b scratch {scratch_wt}"
+            ),
+        );
+        let error =
+            remove_worktree(&runner, &repo, &scratch_wt, HostRemoval::Unforced, Some(&seen))
+                .unwrap()
+                .expect("branch checked out elsewhere is kept");
+        assert!(error.contains("checked out at"), "{error}");
+        assert!(!error.contains("s3cret-value"), "query secret leaked: {error}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*topic_at));
+
+        // Rebase or bisect in progress on that branch in another worktree: branch kept;
+        // a rebase or bisect of a different branch does not block deleting an unrelated branch.
+        for (start, stop) in [
+            ("git bisect start -q && git checkout -q --detach", "git bisect reset 2>&1"),
+            ("! git rebase -q --force-rebase --exec false HEAD~1 2>&1", "git rebase --abort"),
+        ] {
+            sh(&runner, &elsewhere, "git commit -q --allow-empty -m more");
+            let at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+            sh(&runner, &elsewhere, start);
+            let wt = format!("{home}/tmp-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -d {wt}"));
+            let error = remove_worktree(
+                &old,
+                &repo,
+                &wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "topic".into(), at }),
+            )
+            .unwrap()
+            .expect("branch being rebased or bisected is kept");
+            assert!(error.contains("rebase or bisect"), "{error}");
+
+            // Unrelated branch can still be deleted while `elsewhere` is rebasing/bisecting `topic`.
+            let unrelated_wt = format!("{home}/unrelated-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -b unrelated {unrelated_wt}"));
+            let unrelated_at = branch_target(&runner, &repo, "unrelated").unwrap().unwrap();
+            assert_eq!(
+                remove_worktree(
+                    &old,
+                    &repo,
+                    &unrelated_wt,
+                    HostRemoval::Unforced,
+                    Some(&BranchAt { name: "unrelated".into(), at: unrelated_at }),
+                ),
+                Ok(None)
+            );
+            assert_eq!(branch_target(&runner, &repo, "unrelated").unwrap(), None);
+            sh(&runner, &elsewhere, stop);
+        }
+
+        // A new commit made after `seen` keeps the branch and its config.
+        sh(&runner, &elsewhere, "git commit -q --allow-empty -m late");
+        let late = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_ne!(late, topic_at);
+        let error = remove_worktree(&old, &repo, &elsewhere, HostRemoval::Unforced, Some(&seen))
+            .unwrap()
+            .expect("moved branch is kept");
+        assert_eq!(error, BRANCH_MOVED_ERROR);
+        assert!(!Path::new(&elsewhere).exists());
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*late));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // Invalid commit values never delete the branch.
+        for bad_at in ["", "not-hex", "0000000000000000000000000000000000000000", &late[..12]] {
+            let wt = format!("{home}/bad-at-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -d {wt}"));
+            let err = remove_worktree(
+                &runner,
+                &repo,
+                &wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "topic".into(), at: bad_at.into() }),
+            )
+            .unwrap()
+            .expect("invalid commit refuses branch deletion");
+            assert!(err.contains("not valid"), "{bad_at}: {err}");
+            assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*late));
+        }
+
+        // Matching commit deletes the branch and its config, leaving the tag intact.
+        let on_topic = format!("{home}/on-topic");
+        sh(&runner, &repo, &format!("git worktree add -q {on_topic} topic"));
+        let current = BranchAt { name: "topic".into(), at: late };
+        assert_eq!(
+            remove_worktree(&old, &repo, &on_topic, HostRemoval::Unforced, Some(&current)),
+            Ok(None)
+        );
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap(), None);
+        assert!(
+            git(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK).unwrap().code
+                != Some(0)
+        );
+        assert!(ref_exists(&runner, &repo, "refs/tags/topic").unwrap());
+
+        // Missing branch (even when `topic/sub` IS checked out) reports git's error,
+        // not `BRANCH_MOVED_ERROR` and not `"checked out at"`.
+        let sub_wt = format!("{home}/sub-wt");
+        let missing_wt = format!("{home}/missing-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b topic/sub {sub_wt} && git worktree add -q -d {missing_wt}"
+            ),
+        );
+        let error =
+            remove_worktree(&runner, &repo, &missing_wt, HostRemoval::Unforced, Some(&seen))
+                .unwrap()
+                .expect("missing branch reports error");
+        assert_ne!(error, BRANCH_MOVED_ERROR);
+        assert!(!error.contains("checked out at"), "{error}");
+
+        // Trailing Unicode whitespace (U+00A0) is preserved without affecting `plain`.
+        let nbsp_branch = "plain\u{00A0}";
+        let nbsp_wt = format!("{home}/nbsp-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!("git branch plain && git worktree add -q -b '{nbsp_branch}' {nbsp_wt}"),
+        );
+        let nbsp_at = branch_target(&runner, &repo, nbsp_branch).unwrap().unwrap();
+        assert_eq!(
+            remove_worktree(
+                &runner,
+                &repo,
+                &nbsp_wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: nbsp_branch.into(), at: nbsp_at }),
+            ),
+            Ok(None)
+        );
+        assert!(branch_target(&runner, &repo, "plain").unwrap().is_some());
+        assert_eq!(branch_target(&runner, &repo, nbsp_branch).unwrap(), None);
     }
 }

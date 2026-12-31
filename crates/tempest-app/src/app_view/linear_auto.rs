@@ -1379,6 +1379,7 @@ impl PendingLinearClaim {
             serde_json::json!({
                 "path": wt.path,
                 "branch": wt.branch,
+                "branchAt": wt.branch_at,
                 "hostRepo": wt.host_repo,
                 "machineTarget": wt.machine_target,
                 "machineId": wt.machine_id,
@@ -1431,6 +1432,7 @@ impl PendingLinearClaim {
             Some(wt) => Some(PendingWorktree {
                 path: wt["path"].as_str()?.to_owned(),
                 branch: wt["branch"].as_str()?.to_owned(),
+                branch_at: wt["branchAt"].as_str().map(str::to_owned),
                 host_repo: wt["hostRepo"].as_str().map(str::to_owned),
                 machine_target: wt["machineTarget"].as_str().map(str::to_owned),
                 machine_id: wt["machineId"].as_str().map(str::to_owned),
@@ -4030,6 +4032,7 @@ impl AppCore {
                                         pending_claim.worktree = Some(PendingWorktree {
                                             path: planned,
                                             branch: branch_name.clone(),
+                                            branch_at: None,
                                             host_repo: None,
                                             machine_target: None,
                                             machine_id: None,
@@ -9217,6 +9220,38 @@ mod tests {
         hosts.discard(&first, &control).unwrap();
         assert!(!Path::new(&folder_of(&first.path)).exists() && !hosts.keeps(&first.path));
         assert_eq!(IssueLinkStore::load(&paths).get(&first.path), None);
+        // Taking back a worktree whose branch got a new commit removes the
+        // worktree but preserves the branch at the new commit.
+        let moved_wt = make("TEM-1");
+        let moved_folder = folder_of(&moved_wt.path);
+        git(Path::new(&moved_folder), &["commit", "-q", "--allow-empty", "-m", "late work"]);
+        let late_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&moved_folder)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        hosts.discard(&moved_wt, &control).unwrap();
+        assert!(!Path::new(&moved_folder).exists() && !hosts.keeps(&moved_wt.path));
+        let clone_dir = &moved_wt.kept.repo.path;
+        let kept_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/task"])
+                .current_dir(clone_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(kept_oid, late_oid, "discard must preserve a branch with a new commit");
+        git(Path::new(clone_dir), &["branch", "-q", "-D", "me/task"]);
         // The host has room for one, which the first no longer takes.
         let again = make("TEM-1");
         assert_eq!(again.path, first.path, "its names are free again");
@@ -12334,6 +12369,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: "ssh://box/home/me/tempest/worktrees/app/tem-142".into(),
                 branch: "me/tem-142".into(),
+                branch_at: Some("0123456789abcdef0123456789abcdef01234567".into()),
                 host_repo: Some("/home/me/tempest/repos/app".into()),
                 machine_target: Some("box.test".into()),
                 machine_id: Some("m1".into()),
@@ -12400,6 +12436,12 @@ mod tests {
             std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
             secret_key_file
         );
+
+        // Backward-compatible: an older claim without `branchAt` deserializes with `None`.
+        let mut legacy = claim.to_json();
+        legacy["worktree"].as_object_mut().unwrap().remove("branchAt");
+        let parsed = super::PendingLinearClaim::from_json(&legacy).expect("legacy claim parses");
+        assert_eq!(parsed.worktree.as_ref().unwrap().branch_at, None);
 
         // Removing the file lets new records succeed again, and dropping removes the file.
         std::fs::remove_file(super::pending_claims_path(&paths)).unwrap();
@@ -12642,6 +12684,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt_ssh.clone(),
                 branch: "me/tem-1".into(),
+                branch_at: None,
                 host_repo: Some(clone_path.clone()),
                 machine_target: Some(box_machine.target.clone()),
                 machine_id: Some(box_machine.id.clone()),
@@ -12712,6 +12755,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt2_ssh,
                 branch: "me/tem-1-b".into(),
+                branch_at: None,
                 host_repo: Some(clone_path.clone()),
                 machine_target: Some(box_machine.target.clone()),
                 machine_id: Some(box_machine.id.clone()),
@@ -12778,6 +12822,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt_rep_ssh,
                 branch: "me/tem-99".into(),
+                branch_at: None,
                 host_repo: Some(clone_path.clone()),
                 machine_target: Some(box_machine.target.clone()),
                 machine_id: Some(box_machine.id.clone()),
@@ -12802,6 +12847,114 @@ mod tests {
             Path::new(&wt_rep_folder).join("edits.txt").exists(),
             "replacement host worktree on another branch must be preserved"
         );
+
+        // 3c. Pending-claim recovery deletes the branch when it still points to
+        //     `branch_at`, and preserves the branch when a new commit arrived.
+        let wt_same_folder = format!("{home}/tempest/worktrees/app/tem-1-same");
+        git(
+            Path::new(&clone_path),
+            &["worktree", "add", "-q", "-b", "me/tem-1-same", &wt_same_folder],
+        );
+        let same_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-same"])
+                .current_dir(&clone_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let wt_moved_folder = format!("{home}/tempest/worktrees/app/tem-1-moved");
+        git(
+            Path::new(&clone_path),
+            &["worktree", "add", "-q", "-b", "me/tem-1-moved", &wt_moved_folder],
+        );
+        let before_move = same_oid.clone();
+        git(Path::new(&wt_moved_folder), &["commit", "-q", "--allow-empty", "-m", "late commit"]);
+        let after_move = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-moved"])
+                .current_dir(&clone_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let make_recovery_claim =
+            |id: &str, folder: &str, branch: &str, branch_at: &str| super::PendingLinearClaim {
+                claim_id: id.into(),
+                tracker: IssueTracker::Linear,
+                repo_id: repo.id.clone(),
+                repo_path: repo.path.clone(),
+                issue_id: id.into(),
+                issue_label: "TEM-98".into(),
+                issue_url: "https://linear.app/acme/issue/TEM-98".into(),
+                confirmed: true,
+                moved: false,
+                available_status: "Todo".into(),
+                in_progress_status: "In Progress".into(),
+                previous_state_id: None,
+                claim_attachment_id: None,
+                ticket_settled: true,
+                clones: Vec::new(),
+                worktree: Some(PendingWorktree {
+                    path: format!("ssh://box{folder}"),
+                    branch: branch.into(),
+                    branch_at: Some(branch_at.into()),
+                    host_repo: Some(clone_path.clone()),
+                    machine_target: Some(box_machine.target.clone()),
+                    machine_id: Some(box_machine.id.clone()),
+                    made_from: MadeFrom {
+                        remote: Some(host_worktrees::remote_fingerprint(&origin_url)),
+                        commit: None,
+                        new_clone: None,
+                    },
+                }),
+            };
+        super::record_pending_claim(
+            &paths,
+            &make_recovery_claim("claim-same", &wt_same_folder, "me/tem-1-same", &same_oid),
+        )
+        .unwrap();
+        super::record_pending_claim(
+            &paths,
+            &make_recovery_claim("claim-moved", &wt_moved_folder, "me/tem-1-moved", &before_move),
+        )
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "both pending claims settled", |_| {
+            !super::pending_claims_path(&paths).exists()
+                && !Path::new(&wt_same_folder).exists()
+                && !Path::new(&wt_moved_folder).exists()
+        });
+        let same_exists = std::process::Command::new("git")
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/me/tem-1-same"])
+            .current_dir(&clone_path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(!same_exists, "unchanged pending branch should be deleted");
+        let kept_moved = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-moved"])
+                .current_dir(&clone_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(kept_moved, after_move, "pending branch with new commit must be preserved");
 
         // 4. With pickup ENABLED, an interrupted claim is returned AND picked
         //    back up in the very same poll.
@@ -12939,6 +13092,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt_path.clone(),
                 branch: "me/tem-1-interrupted".into(),
+                branch_at: None,
                 host_repo: None,
                 machine_target: None,
                 machine_id: None,
@@ -13038,6 +13192,7 @@ mod tests {
                 worktree: Some(PendingWorktree {
                     path: wt2_path.clone(),
                     branch: "me/tem-2-owned".into(),
+                    branch_at: None,
                     host_repo: None,
                     machine_target: None,
                     machine_id: None,

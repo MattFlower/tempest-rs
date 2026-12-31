@@ -27,7 +27,7 @@ use tempest_core::host_worktrees::{self, HostRemoval};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
-use tempest_core::vcs::{BaseSpec, SubmoduleWork};
+use tempest_core::vcs::{BaseSpec, BranchAt, SubmoduleWork};
 use tempest_core::worktree::{UnsavedWork, Worktree, holds};
 use tempest_hc::{HcTerminal, labels};
 
@@ -138,7 +138,7 @@ pub(super) struct HostLoser {
     pub repo: String,
     /// Its absolute path there, as git has it.
     pub there: String,
-    pub branch: String,
+    pub branch: Option<BranchAt>,
     pub has_uncommitted: Option<bool>,
     /// Whether a submodule or other repository in it has commits or stashes that
     /// are on no remote branch.
@@ -1993,6 +1993,19 @@ impl AppView {
                                     machine: machine.clone(),
                                 }
                             });
+                            // Looked up before checking uncommitted work and before asking,
+                            // so a commit made during the checks or while the prompt is open
+                            // keeps the branch.
+                            let branch = if snap.path != kept_path_bg && found {
+                                runner.as_ref().and_then(|runner| {
+                                    host_worktrees::branch_target(runner, &repo, &branch)
+                                        .ok()
+                                        .flatten()
+                                        .map(|at| BranchAt { name: branch.clone(), at })
+                                })
+                            } else {
+                                None
+                            };
                             let outer_uncommitted = if found {
                                 runner.as_ref().and_then(|runner| {
                                     host_worktrees::uncommitted_count(runner, &there)
@@ -2211,6 +2224,11 @@ impl AppView {
             return;
         };
         let detail = host_losers_question(&keep_ctx.winner_name, &losers);
+        let has_branches = losers.iter().any(|loser| loser.branch.is_some());
+        let answers: &[&str] = match has_branches {
+            true => &["Delete with Branches", "Delete Worktrees", "Keep Them"],
+            false => &["Delete Worktrees", "Keep Them"],
+        };
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!(
@@ -2219,16 +2237,16 @@ impl AppView {
                 if losers.len() == 1 { "worktree" } else { "worktrees" }
             ),
             Some(&detail),
-            &["Delete with Branches", "Delete Worktrees", "Keep Them"],
+            answers,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(answer) = answer.await else {
                 return;
             };
-            let with_branches = match answer {
-                0 => true,
-                1 => false,
+            let with_branches = match (answer, has_branches) {
+                (0, true) => true,
+                (1, true) | (0, false) => false,
                 _ => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         if !queue.is_empty() && this.dialog.is_none() {
@@ -2274,6 +2292,9 @@ impl AppView {
                             // Again for each: the ones before can take a while.
                             let removed =
                                 checked.check_winner(Some(host.client())).and_then(|()| {
+                                    let delete_branch =
+                                        with_branches.then_some(loser.branch.as_ref()).flatten();
+                                    let branch_missing = with_branches && loser.branch.is_none();
                                     tempest_core::host_worktrees::remove_worktree(
                                         &runner,
                                         &loser.repo,
@@ -2282,8 +2303,16 @@ impl AppView {
                                             loser.has_uncommitted,
                                             loser.submodules,
                                         ),
-                                        with_branches.then_some(loser.branch.as_str()),
+                                        delete_branch,
                                     )
+                                    .map(|branch_error| {
+                                        branch_error.or_else(|| {
+                                            branch_missing.then(|| {
+                                                "its commit could not be checked before deletion"
+                                                    .to_owned()
+                                            })
+                                        })
+                                    })
                                 });
                             let listed =
                                 tempest_core::host_worktrees::list_worktrees(&runner, &loser.repo);
@@ -3101,7 +3130,10 @@ mod tests {
             machine: "box".to_owned(),
             repo: "/app".to_owned(),
             there: format!("/{name}"),
-            branch: name.to_owned(),
+            branch: Some(tempest_core::vcs::BranchAt {
+                name: name.to_owned(),
+                at: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            }),
             has_uncommitted,
             submodules,
         };

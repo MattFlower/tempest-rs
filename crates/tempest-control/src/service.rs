@@ -2358,7 +2358,7 @@ impl Control {
     /// Whether the agent that asks was started with `refuse_bypass`. It has
     /// Tempest's tools without being asked about them, so what it starts with
     /// them must not have less to ask than it has itself.
-    fn caller_refuses_bypass(&self) -> Result<bool, ControlError> {
+    pub(crate) fn caller_refuses_bypass(&self) -> Result<bool, ControlError> {
         let own = self.own_terminal()?;
         Ok(own.is_some_and(|own| own.labels.contains_key(labels::REFUSE_BYPASS)))
     }

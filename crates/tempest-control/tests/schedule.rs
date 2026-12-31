@@ -1889,3 +1889,243 @@ fn jj_create_worktree_from_base_none_includes_changes_in_at() {
         "new jj workspace with no explicit base must include work in @"
     );
 }
+
+/// Who runs `tempest schedule ...` in the tests below: nobody Tempest knows,
+/// or the agent whose terminal has this id.
+fn connector(
+    scratch: &Scratch,
+    agent_id: Option<&'static str>,
+) -> impl Fn(Option<&str>, bool) -> Result<Option<Control>, ControlError> {
+    let (socket, paths, cwd) = (scratch.socket.clone(), scratch.paths(), scratch.repo_str());
+    move |_: Option<&str>, _: bool| {
+        let client = HcClient::connect_socket(&socket).unwrap();
+        let caller = Caller {
+            agent_id: agent_id.map(str::to_owned),
+            cwd: cwd.clone(),
+            ..Default::default()
+        };
+        Ok(Some(Control::new(client, paths.clone(), caller)))
+    }
+}
+
+/// A terminal for the agent `id`, started from a phone or not.
+fn stand_in_caller(scratch: &Scratch, id: &str, from_phone: bool) {
+    let mut own = std::collections::BTreeMap::from([
+        (labels::OWNER.to_owned(), "1".to_owned()),
+        (labels::TERMINAL.to_owned(), id.to_owned()),
+        (labels::KIND.to_owned(), "claude".to_owned()),
+    ]);
+    if from_phone {
+        own.insert(labels::REFUSE_BYPASS.to_owned(), "1".to_owned());
+    }
+    HcClient::connect_socket(&scratch.socket)
+        .unwrap()
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/cat".to_owned()],
+            cwd: Some(scratch.repo_str()),
+            labels: own,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+/// The terminals schedules started, each as its command line and whether it
+/// is held to its permission checks.
+fn scheduled_terminals(scratch: &Scratch) -> Vec<(String, bool)> {
+    let sessions = scratch.control().sessions().unwrap();
+    let scheduled = sessions.iter().filter(|t| t.labels.contains_key(labels::SCHEDULE));
+    scheduled.map(|t| (t.argv.join(" "), t.labels.contains_key(labels::REFUSE_BYPASS))).collect()
+}
+
+fn saved_schedule(paths: &Paths, name: &str) -> Value {
+    let text = std::fs::read_to_string(paths.schedules_file()).unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let all = file["schedules"].as_array().unwrap();
+    all.iter().find(|schedule| schedule["name"] == name).cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn an_agent_from_a_phone_gets_no_unchecked_agent_through_a_schedule() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    stand_in_caller(&scratch, "from-phone", true);
+    let (paths, backend, cwd) = (scratch.paths(), scratch.backend(), scratch.repo_str());
+    let fake_bin = scratch.dir.path().join("tempest");
+    let (notifier, notified) = RecordingNotifier::new();
+    let (as_user, as_agent) = (connector(&scratch, None), connector(&scratch, Some("from-phone")));
+    let user = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: Some(&as_user),
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let agent = ScheduleEnv { connect_session: Some(&as_agent), ..user };
+    let cli = |env: &ScheduleEnv<'_>, args: &[&str]| {
+        let args = [&["schedule"], args, &["--json"]].concat();
+        let (code, out, _) = run_cli(&args, env, &mut || Ok(scratch.control()));
+        (code, serde_json::from_str::<Value>(&out).unwrap())
+    };
+    let add = |env: &ScheduleEnv<'_>, name: &str, kind: &str, mode: &str| {
+        let what = ["add", name, "--agent", kind, "--prompt", "look", "--daily", "09:00"];
+        cli(env, &[&what[..], &["--permission-mode", mode]].concat())
+    };
+    let refused = |args: &[&str], why: &str| {
+        let (code, reply) = cli(&agent, args);
+        let message = reply["error"].as_str().unwrap_or_default();
+        assert_ne!(code, 0, "{args:?}");
+        assert_eq!(reply["code"], "bypass_refused", "{args:?}: {reply}");
+        assert!(message.contains(why) && message.contains("from a phone"), "{args:?}: {reply}");
+    };
+
+    for (name, kind, mode) in [
+        ("Unchecked", "claude", "bypass"),
+        ("Pi", "pi", "default"),
+        ("Checked", "claude", "default"),
+        ("Untouched", "claude", "default"),
+    ] {
+        assert_eq!(add(&user, name, kind, mode).0, 0, "{name}");
+    }
+    let before = std::fs::read_to_string(paths.schedules_file()).unwrap();
+
+    // Adding one, making one of another, and using one that is there.
+    let (code, reply) = add(&agent, "Mine", "claude", "bypass");
+    assert_eq!((code != 0, &reply["code"]), (true, &Value::from("bypass_refused")), "{reply}");
+    let (code, reply) = add(&agent, "Mine", "pi", "default");
+    assert_eq!((code != 0, &reply["code"]), (true, &Value::from("bypass_refused")), "{reply}");
+    refused(&["edit", "Checked", "--permission-mode", "bypass"], "bypass all permissions");
+    refused(&["edit", "Checked", "--agent", "pi"], "Pi has no permission checks");
+    for (name, why) in [("Unchecked", "bypass all permissions"), ("Pi", "Pi has no permission")] {
+        refused(&["edit", name, "--prompt", "do this instead"], why);
+        refused(&["edit", name, "--name", "Another"], why);
+        refused(&["edit", name, "--agent", "claude", "--permission-mode", "default"], why);
+        refused(&["enable", name], why);
+        refused(&["run", name], why);
+        // As launchd would: skipped or refused, by when it is next due.
+        cli(&agent, &["run", name, "--force", "--scheduled"]);
+    }
+    assert_eq!(std::fs::read_to_string(paths.schedules_file()).unwrap(), before);
+    assert_eq!(scheduled_terminals(&scratch), []);
+
+    // Pausing one starts nothing, and leaves it the user's.
+    assert_eq!(cli(&agent, &["disable", "Unchecked"]).0, 0);
+    assert!(saved_schedule(&paths, "Unchecked").get("refuseBypass").is_none());
+    refused(&["enable", "Unchecked"], "bypass all permissions");
+    assert_eq!(cli(&user, &["enable", "Unchecked"]).0, 0);
+
+    // What it may add, change or enable is held to its checks from then on.
+    assert_eq!(add(&agent, "Mine", "claude", "default").0, 0);
+    assert_eq!(cli(&agent, &["edit", "Checked", "--prompt", "look closer"]).0, 0);
+    assert_eq!(cli(&user, &["edit", "Checked", "--daily", "10:00"]).0, 0);
+    for name in ["Mine", "Checked"] {
+        assert_eq!(saved_schedule(&paths, name)["refuseBypass"], true, "{name}");
+    }
+    assert!(saved_schedule(&paths, "Untouched").get("refuseBypass").is_none());
+
+    // So a run of it that no agent asks for, as launchd's, cannot be put in
+    // bypass by the user's own Claude settings.
+    let held = |argv: &str| {
+        let settings = argv.split_whitespace().skip_while(|arg| !arg.contains("--settings"));
+        let path = settings.skip(1).map(|arg| arg.trim_matches(['\'', '"'])).next();
+        let text = path.and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+        !argv.contains("dangerously") && text.contains("disableBypassPermissionsMode")
+    };
+    assert_eq!(cli(&user, &["run", "Mine"]).0, 0);
+    let ran = scheduled_terminals(&scratch);
+    assert!(matches!(&ran[..], [(argv, true)] if held(argv)), "{ran:?}");
+    // The same for a run the agent asks for of the user's own schedule, which
+    // stays the user's.
+    assert_eq!(cli(&agent, &["run", "Untouched"]).0, 0);
+    let ran = scheduled_terminals(&scratch);
+    assert!(ran.len() == 2 && ran.iter().all(|(argv, own)| *own && held(argv)), "{ran:?}");
+    assert!(saved_schedule(&paths, "Untouched").get("refuseBypass").is_none());
+
+    // The user hears why, when their settings leave no way to keep the checks.
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(paths.config_file()).unwrap()).unwrap();
+    let mut own_settings = config.clone();
+    own_settings["claudeArgs"] = serde_json::json!(["--settings", "/tmp/mine.json"]);
+    std::fs::write(paths.config_file(), own_settings.to_string()).unwrap();
+    notified.lock().unwrap().clear();
+    let (code, reply) = cli(&user, &["run", "Checked", "--force"]);
+    assert_eq!((code != 0, &reply["code"]), (true, &Value::from("bypass_refused")), "{reply}");
+    let told = notified.lock().unwrap().clone();
+    assert!(told.len() == 1 && told[0].1.contains("Only the user can lift that"), "{told:?}");
+    std::fs::write(paths.config_file(), config.to_string()).unwrap();
+
+    // And can decide otherwise about it.
+    assert_eq!(cli(&user, &["edit", "Checked", "--permission-mode", "bypass"]).0, 0);
+    assert!(saved_schedule(&paths, "Checked").get("refuseBypass").is_none());
+    assert_eq!(cli(&user, &["run", "Checked", "--force"]).0, 0);
+    let ran = scheduled_terminals(&scratch);
+    let unchecked: Vec<_> = ran.iter().filter(|(_, held)| !held).collect();
+    assert!(
+        matches!(&unchecked[..], [(argv, _)] if argv.contains("--dangerously-skip-permissions")),
+        "{ran:?}"
+    );
+}
+
+#[test]
+fn the_users_own_schedules_can_run_without_checks_as_before() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    stand_in_caller(&scratch, "from-phone", true);
+    stand_in_caller(&scratch, "ordinary", false);
+    let (paths, backend, cwd) = (scratch.paths(), scratch.backend(), scratch.repo_str());
+    let fake_bin = scratch.dir.path().join("tempest");
+    let notifier = NoopNotifier;
+    let (terminal, ordinary) = (connector(&scratch, None), connector(&scratch, Some("ordinary")));
+    let app = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let terminal = ScheduleEnv { connect_session: Some(&terminal), ..app };
+    let ordinary = ScheduleEnv { connect_session: Some(&ordinary), ..app };
+
+    for (at, (who, env)) in
+        [("app", &app), ("terminal", &terminal), ("agent", &ordinary)].into_iter().enumerate()
+    {
+        let run = |args: &[&str]| {
+            let args = [&["schedule"], args, &["--json"]].concat();
+            let (code, out, err) = run_cli(&args, env, &mut || Ok(scratch.control()));
+            assert_eq!(code, 0, "{who}, {args:?}: {out}{err}");
+        };
+        let when = ["--prompt", "look", "--daily", "09:00"];
+        run(&[&["add", who, "--agent", "claude"], &when[..]].concat());
+        run(&["edit", who, "--permission-mode", "bypass"]);
+        run(&["edit", who, "--prompt", "look closer"]);
+        run(&["disable", who]);
+        run(&["enable", who]);
+        let pi = format!("{who} pi");
+        run(&[&["add", &pi, "--agent", "pi"], &when[..]].concat());
+        run(&["edit", &pi, "--prompt", "look closer"]);
+        run(&["run", who, "--force"]);
+
+        for name in [who, &pi] {
+            let saved = saved_schedule(&paths, name);
+            assert_eq!(saved["prompt"], "look closer", "{who}");
+            assert!(saved.get("refuseBypass").is_none(), "{who}: {saved}");
+        }
+        let ran = scheduled_terminals(&scratch);
+        assert_eq!(ran.len(), at + 1, "{who}: {ran:?}");
+        assert!(
+            ran.iter().all(|(argv, held)| !held && argv.contains("--dangerously-skip-permissions")),
+            "{who}: {ran:?}"
+        );
+    }
+}

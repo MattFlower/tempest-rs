@@ -1176,12 +1176,32 @@ starts with those tools or the `tempest` command line is started with
 `refuse_bypass`, and the label too. It can start no Pi, and nothing on an
 SSH host.
 
+Scheduled Work starts agents later, from launchd, when there is no agent to
+ask about. So `tempest schedule` looks at who asks:
+
+| The agent asks to | A schedule set to bypass, or for Pi | Any other |
+|---|---|---|
+| `add` one, or `edit` one into it | `bypass_refused` | Saved with `refuseBypass` |
+| `edit` anything of it, or `enable` it | `bypass_refused` | Saved with `refuseBypass` |
+| `run` it | `bypass_refused` | This run is started with `refuse_bypass` |
+| `disable` or `remove` it | As for anyone | As for anyone |
+
+Every run of a schedule saved with `refuseBypass` is started with
+`refuse_bypass`, whoever or whatever starts it. A run that cannot keep its
+checks, because of `codexArgs` say, fails: the user is notified, and the
+reason is in the schedule's history. Only the user (or an agent not held to
+this) can take `refuseBypass` off, by setting the schedule to bypass.
+Schedules no such agent has added, edited or enabled do not have it, and run
+as they always did.
+
 What this does not catch:
 
 - Resuming the conversation later on the Mac, in Tempest or by hand. That
   start is the Mac's, with the user's own arguments.
 - What an agent runs as a command once its own checks have let it, which
-  could be another agent with any flags.
+  could be another agent with any flags, a change to `schedules.json`, or
+  `tempest` told to use another data directory or session, or to forget which
+  agent it is run by.
 - An agent started on the Mac that runs without checks already. A phone
   can type to it, as before.
 - A wrapper script set as the agent's path, which can do what it likes.

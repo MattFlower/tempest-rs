@@ -3994,10 +3994,11 @@ impl AppCore {
         cx.spawn(async move |this, cx| {
             let (blocker, work, current, deletable) = {
                 let folder = PathBuf::from(&path);
+                let expected = head_branch.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let blocker: WouldLose = Box::new(move |folder| {
-                            watch::archive_blocker(&tools, folder, vcs, &head_oid)
+                            watch::archive_blocker(&tools, folder, vcs, &expected, &head_oid)
                         });
                         // All that can stop it after the archive script, or what
                         // did so would not be seen here before the next attempt.
@@ -4023,10 +4024,18 @@ impl AppCore {
                     return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 };
                 if current != head_branch {
-                    let why = "it is no longer on the pull request's branch";
-                    return this.never_archive(&url, number, &worktree.name, why, cx);
+                    return this.never_archive(
+                        &url,
+                        number,
+                        &worktree.name,
+                        watch::OTHER_BRANCH,
+                        cx,
+                    );
                 }
                 if let Some(why) = blocker {
+                    if why == watch::OTHER_BRANCH {
+                        return this.never_archive(&url, number, &worktree.name, why, cx);
+                    }
                     return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 }
                 // Its tabs are ended, and what is only in an editor with them.
@@ -4068,6 +4077,15 @@ impl AppCore {
     ) {
         self.pr_work.archiving.remove(url);
         match ended {
+            Some(Err(kept @ NotArchived::WouldLoseWork { why: watch::OTHER_BRANCH, .. })) => {
+                let hint = kept.script_hint();
+                let notice = format!(
+                    "#{number} is done; {name} was not archived: {}.{hint}",
+                    watch::OTHER_BRANCH
+                );
+                self.show_notice(notice, cx);
+                self.finish_pr(url, cx);
+            }
             Some(Err(kept @ NotArchived::WouldLoseWork { why, script_ran }))
                 if !stopped_before && self.pr_watch.get(url).auto_archive =>
             {
@@ -4363,6 +4381,89 @@ mod tests {
             let branch_ref = format!("refs/heads/{branch}");
             git(&scratch.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]);
         }
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_keeps_a_worktree_switched_to_another_branch(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let cases = [
+            // Merged PR whose archive script switches to another branch at a commit in the PR.
+            (
+                "feature",
+                review::DetailState::Merged,
+                "git checkout -q -b maintenance",
+                Some("maintenance"),
+            ),
+            // Closed PR (no branch deletion expected) whose archive script switches branches.
+            (
+                "closed-pr",
+                review::DetailState::Closed,
+                "git checkout -q -b closed-other",
+                Some("closed-other"),
+            ),
+            // Merged PR whose archive script detaches HEAD at a commit in the PR.
+            ("detached-pr", review::DetailState::Merged, "git checkout -q --detach HEAD", None),
+        ];
+        for (number, (branch, state, script, other_branch)) in (1..).zip(cases) {
+            let folder = add_second_worktree(&scratch, branch, &view, cx);
+            set_archive_script(&scratch, script, &view, cx);
+            let mut detail = merged(number, branch, &folder, &core, cx);
+            detail.state = state;
+            poll(&detail, &core, cx);
+            let (finished, notice) = core.read_with(cx, |core, _| {
+                let notice = core.notice.clone_text().unwrap_or_default();
+                (core.pr_watch.get(&detail.url).finished, notice)
+            });
+            assert!(finished, "watch should finish after branch switch: {notice}");
+            assert!(
+                notice.contains(&format!(
+                    "{branch} was not archived: it is no longer on the pull request's branch."
+                )),
+                "{notice}"
+            );
+            assert!(notice.contains("Its archive script may be the reason."), "{notice}");
+            assert!(std::path::Path::new(&folder).join("notes.txt").exists());
+            git(
+                &scratch.repo,
+                &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+            );
+            if let Some(other) = other_branch {
+                git(
+                    &scratch.repo,
+                    &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{other}")],
+                );
+            }
+            // Subsequent polls do nothing.
+            poll(&detail, &core, cx);
+            assert!(std::path::Path::new(&folder).join("notes.txt").exists());
+        }
+
+        // Switching before the poll keeps the worktree without running the script.
+        let marker = scratch.config.join("should-not-run");
+        let folder = add_second_worktree(&scratch, "already", &view, cx);
+        git(std::path::Path::new(&folder), &["checkout", "-q", "-b", "already-other"]);
+        set_archive_script(&scratch, &format!("touch '{}'", marker.display()), &view, cx);
+        let detail = merged(10, "already", &folder, &core, cx);
+        poll(&detail, &core, cx);
+        let (finished, notice) = core.read_with(cx, |core, _| {
+            let notice = core.notice.clone_text().unwrap_or_default();
+            (core.pr_watch.get(&detail.url).finished, notice)
+        });
+        assert!(finished);
+        assert!(
+            notice.contains(
+                "already was not archived: it is no longer on the pull request's branch."
+            ),
+            "{notice}"
+        );
+        assert!(!notice.contains("archive script"), "{notice}");
+        assert!(!marker.exists());
+        assert!(std::path::Path::new(&folder).join("notes.txt").exists());
     }
 
     #[gpui_kit::test]

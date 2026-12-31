@@ -4490,3 +4490,83 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     let mut far = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
     assert_eq!(code(far.archive_worktree(true, true).unwrap_err()), "unsupported_on_host");
 }
+
+#[test]
+fn run_list_and_show_cli_redact_legacy_secrets_and_scrub_disk() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let paths = Paths::new(scratch.dir.path().join("data"));
+    let legacy = serde_json::json!({
+        "runs": [{
+            "id": "run-old-1",
+            "name": "legacy",
+            "repoId": "repo-1",
+            "repoPath": scratch.repo(),
+            "repoName": "repo",
+            "prompt": "do work",
+            "baseLabel": "main",
+            "baseCommit": "1234567890ab",
+            "createdAtMs": 1700000000000_u64,
+            "contestants": [
+                {
+                    "id": "c1",
+                    "agent": "claude",
+                    "worktreeId": "w1",
+                    "worktreeName": "legacy-claude",
+                    "worktreePath": "/tmp/legacy-claude",
+                    "branchName": "legacy-claude",
+                    "agentId": "a1",
+                    "prepareError": "Prepare script failed (exit 1):\nhttps://build:demo-pass@forge.test/app.git"
+                },
+                {
+                    "id": "c2",
+                    "agent": "codex",
+                    "worktreeId": "w2",
+                    "worktreeName": "legacy-codex",
+                    "worktreePath": "/tmp/legacy-codex",
+                    "branchName": "legacy-codex",
+                    "launchError": "https://example.com/file?access_token=demo123"
+                }
+            ]
+        }]
+    });
+    let legacy_bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+
+    let run_cli_cmd = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err, mut stdin) = (Vec::new(), Vec::new(), &b""[..]);
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut stdin };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+
+    // `tempest run list --json` redacts and scrubs disk.
+    std::fs::write(paths.fan_out_runs_file(), &legacy_bytes).unwrap();
+    let (exit, out, err) = run_cli_cmd("run list --json");
+    assert_eq!(exit, 0, "{err}");
+    assert!(!out.contains("demo-pass") && !out.contains("demo123"), "{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["runs"][0]["contestants"][0]["prepareError"],
+        "Prepare script failed (exit 1):\nhttps://…@forge.test/app.git"
+    );
+    assert_eq!(parsed["runs"][0]["contestants"][1]["launchError"], "https://example.com/file?…");
+    let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+    assert!(!disk.contains("demo-pass") && !disk.contains("demo123"), "{disk}");
+
+    // `tempest run show` (text and `--json`) redacts and scrubs disk.
+    std::fs::write(paths.fan_out_runs_file(), &legacy_bytes).unwrap();
+    let (exit, text_out, err) = run_cli_cmd("run show run-old-1");
+    assert_eq!(exit, 0, "{err}");
+    assert!(!text_out.contains("demo-pass") && !text_out.contains("demo123"), "{text_out}");
+    assert!(text_out.contains("https://…@forge.test/app.git"), "{text_out}");
+    assert!(text_out.contains("https://example.com/file?…"), "{text_out}");
+    let disk_after_show = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+    assert!(
+        !disk_after_show.contains("demo-pass") && !disk_after_show.contains("demo123"),
+        "{disk_after_show}"
+    );
+}

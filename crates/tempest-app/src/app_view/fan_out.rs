@@ -1320,6 +1320,7 @@ impl AppView {
                         }
                     }
 
+                    run.redact_secrets();
                     let worktrees = Some(manager.lock().worktrees(&repo.id));
                     FanOutOutcome {
                         repo_id: repo.id,

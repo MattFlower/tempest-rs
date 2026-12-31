@@ -878,8 +878,12 @@ fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
 
 fn hc_error(error: HcError) -> ControlError {
     match error {
-        HcError::Refused { kind, message } => ControlError::new(500, &kind, message),
-        other => ControlError::new(503, "herdr_core_unavailable", other.to_string()),
+        HcError::Refused { kind, message } => {
+            ControlError::new(500, &kind, clean_message(&message))
+        }
+        other => {
+            ControlError::new(503, "herdr_core_unavailable", clean_message(&other.to_string()))
+        }
     }
 }
 
@@ -887,11 +891,12 @@ fn hc_error(error: HcError) -> ControlError {
 /// to be on another. Where it may be running all the same, this says so.
 fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     let failed = |message| ControlError::new(500, "pty_create_failed", message);
+    // Hide secrets and strip escape sequences/control characters for both
+    // refused launches and launches that may have gone through.
+    let reason = clean_message(&error.to_string());
     if !error.may_be_done() {
-        return failed(error.to_string());
+        return failed(reason);
     }
-    // An escape sequence it does not end would take the rest with it.
-    let reason = sanitize_message(&error.to_string());
     let unlisted = match (error.kind(), machine) {
         (Some("unreadable"), _) => {
             " It can be missing there, as the list leaves out what this version cannot read."
@@ -3434,7 +3439,8 @@ impl Control {
             secrets: keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
             known_helpers: None,
         };
-        let failed = |error| ControlError::new(500, "host_launch_failed", error);
+        let failed =
+            |error: String| ControlError::new(500, "host_launch_failed", clean_message(&error));
         let (prepared, prompt_to_save) = crate::host_launch::prepare_host_agent_launch_unsaved(
             &self.hc,
             &request,
@@ -5011,11 +5017,12 @@ impl Control {
 }
 
 /// A run as callers are told of it: without the clones on hosts, as the path of one
-/// can hold a sign-in.
+/// can hold a sign-in, and without secrets in contestant error fields.
 fn to_show(mut run: FanOutRun) -> FanOutRun {
     for contestant in &mut run.contestants {
         contestant.host_repo = None;
     }
+    run.redact_secrets();
     run
 }
 
@@ -5027,7 +5034,7 @@ mod tests {
 
     use super::{
         Caller, REMOTE_HANDSHAKE_SEND_PYTHON, base64_encode, bracketed_paste_setting, busy_doing,
-        cut_short, run_error,
+        cut_short, hc_error, run_error,
     };
 
     /// A stand-in for `hc connect` on a host. It logs what is asked of it, and
@@ -5251,6 +5258,106 @@ os.fsync = slow
         let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"));
         assert_eq!(error.message, "no such program");
         assert!(!error.agent_may_be_running && !error.to_json().contains_key("agentMayBeRunning"));
+    }
+
+    #[test]
+    fn failed_agent_launch_errors_hide_secrets_and_escape_sequences() {
+        let refused = |kind: &str, message: &str| HcError::Refused {
+            kind: kind.into(),
+            message: message.into(),
+        };
+
+        // Launch that may have gone through (`may_be_done() == true`).
+        let may_have = run_error(
+            refused(
+                "unavailable",
+                "lost the line to box during the call: https://build:demo-pass@forge.test/app.git?token=q-secret#frag",
+            ),
+            "a1",
+            Some("box"),
+        );
+        assert!(may_have.agent_may_be_running);
+        assert!(!may_have.message.contains("demo-pass"), "{}", may_have.message);
+        assert!(!may_have.message.contains("q-secret"), "{}", may_have.message);
+        assert!(
+            may_have.message.contains("https://…@forge.test/app.git?…"),
+            "{}",
+            may_have.message
+        );
+        assert!(
+            may_have.message.contains("look for a1 in the list of all agents."),
+            "{}",
+            may_have.message
+        );
+
+        // Escape sequence inside scheme + bare carriage return inside sign-in.
+        let split = run_error(
+            refused(
+                "unavailable",
+                "lost the line to box during the call: https:\x1b[0m//build:cr-pass\r@forge.test/app.git",
+            ),
+            "a1",
+            Some("box"),
+        );
+        assert!(split.agent_may_be_running);
+        assert!(!split.message.contains("cr-pass"), "{}", split.message);
+        assert!(split.message.contains("https://…@forge.test/app.git"), "{}", split.message);
+
+        // Launch that was refused (`may_be_done() == false`).
+        for error in [
+            run_error(
+                refused(
+                    "spawn_failed",
+                    "failed in https://build:demo-pass@forge.test/app.git (Authorization: Bearer top-secret-token)",
+                ),
+                "a1",
+                Some("box"),
+            ),
+            run_error(
+                refused(
+                    "spawn_failed",
+                    r#"failed in https:\/\/build:demo-pass@forge.test/app.git"#,
+                ),
+                "a1",
+                Some("box"),
+            ),
+            run_error(
+                refused(
+                    "spawn_failed",
+                    "failed in https:\x1b[0m//build:demo-pass\r@forge.test/app.git\x1b]0;box",
+                ),
+                "a1",
+                None,
+            ),
+            run_error(
+                HcError::Unavailable(
+                    "socket error for https://build:demo-pass@forge.test/app.git".into(),
+                ),
+                "a1",
+                None,
+            ),
+        ] {
+            assert!(!error.agent_may_be_running);
+            assert!(!error.message.contains("demo-pass"), "{}", error.message);
+            assert!(!error.message.contains("top-secret-token"), "{}", error.message);
+            assert!(!error.message.contains('\x1b'), "{:?}", error.message);
+            assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
+        }
+
+        // `hc_error` (also returned during host launch setup) redacts too.
+        for error in [
+            hc_error(refused(
+                "unavailable",
+                "box is unreachable: https://build:demo-pass@forge.test/app.git",
+            )),
+            hc_error(HcError::Unavailable(
+                "connect https:\x1b[0m//build:demo-pass@forge.test/app.git".into(),
+            )),
+        ] {
+            assert!(!error.message.contains("demo-pass"), "{}", error.message);
+            assert!(!error.message.contains('\x1b'), "{:?}", error.message);
+            assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
+        }
     }
 
     #[test]

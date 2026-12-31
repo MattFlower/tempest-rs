@@ -2925,7 +2925,7 @@ pub fn changes_since(
         stats.additions =
             stats.additions.saturating_add(counted.stdout.trim().parse().unwrap_or(0));
     }
-    let uncommitted = !git_ok_allow_lossy(
+    let mut uncommitted = !git_ok_allow_lossy(
         runner,
         worktree,
         &["status", "--porcelain", "--untracked-files=all"],
@@ -2934,72 +2934,22 @@ pub fn changes_since(
     .stdout
     .trim()
     .is_empty();
+    if !uncommitted {
+        uncommitted = uncommitted_count(runner, worktree)? > 0;
+    }
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
-/// Run in the repository with the path of a worktree: removes it by force, but prints
-/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
-/// file can be saved between two commands for a host.
-const REMOVE_UNCHANGED_SCRIPT: &str = r#"
-changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
-if [ -n "$changes" ]; then echo changed; exit; fi
-exec git worktree remove --force -- "$1""#;
-
-/// How many files in a working copy have changes that are not committed, also
-/// those that the settings there leave out of `git status`.
-pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
-    // Not each file in a folder that is new: there can be more than a host may say.
-    let status = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
-    git_ok(runner, worktree, &status, SLOW)
-        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
-}
-
-/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
-/// prints `G` and the folder of each repository its submodules have, also of those
-/// not checked out just now, and after it `A` and the folder of the one it is or
-/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
-/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
-/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
-/// git makes of one that is in no file. `X`, also for the commit, says that this
-/// could not be read, or not all of it. `U` says that an ignored repository in the
-/// worktree has uncommitted changes. Each ends in a NUL, as does the `.` that comes
-/// last. `!` stands for what could not be looked at, and `S` comes before the
-/// commits of submodules that a repository around them points to, a line for each,
-/// in its index and in its last commit.
+/// Shared POSIX shell helpers for decoding Git C-quoted paths (`unquote`) and
+/// finding tracked files marked `--assume-unchanged` or `--skip-worktree` that
+/// exist on disk and differ from the index (`marked_edits`).
 ///
-/// A submodule that was taken out of the index can still have its repository in its
-/// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked or ignored: of directories, `ls-files --others` lists no
-/// others, and bare repositories are found by their `HEAD` file (whether tracked,
-/// untracked, or ignored). One of those with its repository outside the worktree
-/// can be a worktree of another, which stays; one whose repository is inside the
-/// worktree goes with it.
-///
-/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
-/// but one can have its repository in its own directory. The folders are written
-/// as git does, for git to find them on Windows too.
-const SUBMODULES_SCRIPT: &str = r#"
-mode=${1:-all}
-need_commits=0
-need_uncommitted=0
-case $mode in
-  all) need_commits=1; need_uncommitted=1 ;;
-  commits) need_commits=1 ;;
-  uncommitted) need_uncommitted=1 ;;
-  *) exit 2 ;;
-esac
+/// Files left out by a sparse checkout are also marked `S` (`skip-worktree`),
+/// do not exist on disk, and are skipped.
+const MARKED_EDITS_SH: &str = r#"
 nl='
 '
-is_inside() {
-  case $1 in
-    "$2" | "$2"/*) return 0 ;;
-  esac
-  [ "$2" = / ]
-}
-set_real() {
-  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
-  real=${real%"$nl."}
-}
+tab=$(printf '\t')
 unquote() {
   unquoted=$(printf '%s\n' "$1" | LC_ALL=C awk '
     {
@@ -3012,7 +2962,7 @@ unquote() {
       while (i <= n) {
         c = substr(s, i, 1)
         if (c != "\\") { out = out c; i++; continue }
-        if (i == n) exit 1
+        if (i == n) { bad = 1; exit 1 }
         e = substr(s, i + 1, 1)
         if (e == "\\") { out = out "\\"; i += 2 }
         else if (e == "\"") { out = out "\""; i += 2 }
@@ -3025,15 +2975,249 @@ unquote() {
         else if (e == "v") { out = out "\v"; i += 2 }
         else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
           v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
-          if (v == 0 || v > 255) exit 1
+          if (v == 0 || v > 255) { bad = 1; exit 1 }
           out = out sprintf("%c", v)
           i += 4
-        } else { exit 1 }
+        } else { bad = 1; exit 1 }
       }
       printf "%s\n.", out
     }
   ') || return 1
   unquoted=${unquoted%"$nl."}
+}
+exists_in_wt() {
+  base=$1; rel=$2
+  case $rel in '' | /* | */ | *//* | .. | ../* | */.. | */../* | . | ./* | */. | */./*) return 2 ;; esac
+  cur=$base
+  rest=$rel
+  while :; do
+    case $rest in
+      */*)
+        part=${rest%%/*}
+        rest=${rest#*/}
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then
+          return 1
+        fi
+        if [ ! -x "$cur" ]; then
+          return 2
+        fi
+        ;;
+      *)
+        cur=$cur/$rest
+        [ -e "$cur" ] || [ -L "$cur" ]
+        return $?
+        ;;
+    esac
+  done
+}
+marked_edits() (
+  wt=$1; shift
+  raw=$(git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name --sparse 2>/dev/null)
+  rc=$?
+  if [ "$rc" -eq 129 ]; then
+    raw=$(git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name) || return 1
+  elif [ "$rc" -ne 0 ]; then
+    git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name --sparse >/dev/null
+    return "$rc"
+  fi
+  [ -n "$raw" ] || return 0
+  marked=$(printf '%s\n' "$raw" | LC_ALL=C sed -n -e '/^[Sa-z] 040000 /d' -e 's/^[Sa-z] //p')
+  [ -n "$marked" ] || return 0
+  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/tempest-idx.XXXXXX") || return 1
+  trap 'rm -rf -- "$tmpd"' EXIT
+  printf '%s\n' "$marked" > "$tmpd/marked" || return 1
+  : > "$tmpd/entries" || return 1
+  have_any=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case $line in
+      *"$tab"*) ;;
+      *) return 1 ;;
+    esac
+    meta=${line%%"$tab"*}
+    raw_path=${line#*"$tab"}
+    [ -n "$raw_path" ] || return 1
+    case $meta in
+      [0-7][0-7][0-7][0-7][0-7][0-7]' '[0-9a-f]*' '[0-3]) ;;
+      *) return 1 ;;
+    esac
+    stage=${meta##* }
+    if [ "$stage" != 0 ]; then
+      printf '%s\n' "$raw_path"
+      continue
+    fi
+    case $raw_path in
+      \"*) unquote "$raw_path" || return 1; path=$unquoted ;;
+      *) path=$raw_path ;;
+    esac
+    exists_in_wt "$wt" "$path"
+    ex=$?
+    if [ "$ex" -eq 0 ]; then
+      printf '%s\n' "$line" >> "$tmpd/entries" || return 1
+      have_any=1
+    elif [ "$ex" -ne 1 ]; then
+      return 1
+    fi
+  done < "$tmpd/marked"
+  [ "$have_any" = 1 ] || return 0
+  GIT_INDEX_FILE="$tmpd/index" git -C "$wt" "$@" update-index --index-info < "$tmpd/entries" || return 1
+  GIT_INDEX_FILE="$tmpd/index" git -C "$wt" "$@" -c core.fsmonitor=false -c core.quotePath=true diff --no-ext-diff --no-textconv --ignore-submodules=none --name-only
+)
+"#;
+
+/// Run in a worktree: prints the number of uncommitted entries, including edits
+/// to tracked files marked `--assume-unchanged` or `--skip-worktree`.
+const UNCOMMITTED_COUNT_BODY: &str = r#"
+status=$(git -C . -c core.quotePath=true status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+edits=$(marked_edits .) || exit
+if [ -z "$edits" ]; then
+  if [ -z "$status" ]; then
+    echo 0
+  else
+    printf '%s\n' "$status" | LC_ALL=C awk 'length($0) > 0 { n++ } END { print n + 0 }'
+  fi
+  exit 0
+fi
+if [ -z "$status" ]; then
+  printf '%s\n' "$edits" | LC_ALL=C awk 'length($0) > 0 { n++ } END { print n + 0 }'
+  exit 0
+fi
+{
+  printf '%s\n' "$status" | LC_ALL=C sed 's/^/S/'
+  printf '%s\n' "$edits" | LC_ALL=C sed 's/^/E/'
+} | LC_ALL=C awk '
+  function unq(s,   out, i, n, c, e, v) {
+    if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+      s = substr(s, 2, length(s) - 2)
+      out = ""
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") { out = out c; i++; continue }
+        if (i == n) { bad = 1; exit 1 }
+        e = substr(s, i + 1, 1)
+        if (e == "\\") { out = out "\\"; i += 2 }
+        else if (e == "\"") { out = out "\""; i += 2 }
+        else if (e == "a") { out = out "\a"; i += 2 }
+        else if (e == "b") { out = out "\b"; i += 2 }
+        else if (e == "f") { out = out "\f"; i += 2 }
+        else if (e == "n") { out = out "\n"; i += 2 }
+        else if (e == "r") { out = out "\r"; i += 2 }
+        else if (e == "t") { out = out "\t"; i += 2 }
+        else if (e == "v") { out = out "\v"; i += 2 }
+        else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+          v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
+          if (v == 0 || v > 255) { bad = 1; exit 1 }
+          out = out sprintf("%c", v)
+          i += 4
+        } else { bad = 1; exit 1 }
+      }
+      return out
+    }
+    return s
+  }
+  length($0) > 1 {
+    kind = substr($0, 1, 1)
+    body = substr($0, 2)
+    if (kind == "S") {
+      xy = substr(body, 1, 2)
+      rest = substr(body, 4)
+      if (substr(xy, 1, 1) == "R" || substr(xy, 1, 1) == "C") {
+        if (substr(rest, 1, 1) == "\"") {
+          i = 2
+          n = length(rest)
+          while (i <= n) {
+            c = substr(rest, i, 1)
+            if (c == "\\") { i += 2; continue }
+            if (c == "\"") { break }
+            i++
+          }
+          if (substr(rest, i + 1, 4) == " -> ") rest = substr(rest, i + 5)
+        } else {
+          p = index(rest, " -> ")
+          if (p > 0) rest = substr(rest, p + 4)
+        }
+      }
+      key = unq(rest)
+    } else {
+      key = unq(body)
+    }
+    if (length(key) > 0 && !(key in seen)) {
+      seen[key] = 1
+      count++
+    }
+  }
+  END { if (!bad) print count + 0 }
+'
+"#;
+
+/// Run in the repository with the path of a worktree: removes it by force, but prints
+/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
+/// file can be saved between two commands for a host.
+const REMOVE_UNCHANGED_BODY: &str = r#"
+changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+if [ -n "$changes" ]; then echo changed; exit; fi
+edits=$(marked_edits "$1") || exit
+if [ -n "$edits" ]; then echo changed; exit; fi
+exec git worktree remove --force -- "$1"
+"#;
+
+/// How many files in a working copy have changes that are not committed, also
+/// those that the settings there leave out of `git status` (including tracked
+/// files marked `--assume-unchanged` or `--skip-worktree`).
+pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
+    // Not each file in a folder that is new: there can be more than a host may say.
+    let script = format!("{MARKED_EDITS_SH}{UNCOMMITTED_COUNT_BODY}");
+    let out = runner.run(&["/bin/sh", "-c", &script], Some(worktree), SLOW)?;
+    let text = printed_by("status", out)?;
+    text.trim().parse::<usize>().map_err(|_| "Unexpected output from git status".to_owned())
+}
+
+/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
+/// prints `G` and the folder of each repository its submodules have, also of those
+/// not checked out just now, and after it `A` and the folder of the one it is or
+/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
+/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
+/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
+/// git makes of one that is in no file. `X`, also for the commit, says that this
+/// could not be read, or not all of it. `U` says that a submodule or other
+/// repository in the worktree has uncommitted changes. Each ends in a NUL, as does
+/// the `.` that comes last. `!` stands for what could not be looked at, and `S`
+/// comes before the commits of submodules that a repository around them points to,
+/// a line for each, in its index and in its last commit.
+///
+/// A submodule that was taken out of the index can still have its repository in its
+/// own directory, so those of the last commit are looked at too, and any repository
+/// that is untracked or ignored: of directories, `ls-files --others` lists no
+/// others, and bare repositories are found by their `HEAD` file (whether tracked,
+/// untracked, or ignored). One of those with its repository outside the worktree
+/// can be a worktree of another, which stays; one whose repository is inside the
+/// worktree goes with it.
+///
+/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
+/// but one can have its repository in its own directory. The folders are written
+/// as git does, for git to find them on Windows too.
+const SUBMODULES_SCRIPT_BODY: &str = r#"
+mode=${1:-all}
+need_commits=0
+need_uncommitted=0
+case $mode in
+  all) need_commits=1; need_uncommitted=1 ;;
+  commits) need_commits=1 ;;
+  uncommitted) need_uncommitted=1 ;;
+  *) exit 2 ;;
+esac
+is_inside() {
+  case $1 in
+    "$2" | "$2"/*) return 0 ;;
+  esac
+  [ "$2" = / ]
+}
+set_real() {
+  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
+  real=${real%"$nl."}
 }
 # Scrub free-form text (subjects, clone/pull URLs, author names/emails, branch
 # names) from reflog entries on the host so credentials never leave the host.
@@ -3318,7 +3502,6 @@ stored_if_new() {
   if is_inside "$1" "$own_real/modules"; then return 0; fi
   stored "$2/modules" "$2"
 }
-tab=$(printf '\t')
 cr=$(printf '\r')
 # Said outright, as one whose directory was renamed names the old one.
 in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
@@ -3339,6 +3522,9 @@ checked_out() (
       printf '%s\n' "$tracked" | LC_ALL=C sed -n 's/^H/B/p'
       { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
         LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/O\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+    elif [ "$need_uncommitted" = 1 ]; then
+      { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+        LC_ALL=C sed -n 's/^\(.*\/"\{0,1\}\)$/O\1/p'
     fi
     { in_it "$1" -c core.quotePath=false ls-files --others --ignored --exclude-standard || echo '"/'; } |
       if [ "$need_commits" = 1 ]; then
@@ -3372,9 +3558,19 @@ checked_out() (
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       at=${at%/}
       [ -e "$1/$at/.git" ] || continue
-      if [ "$kind" = I ] && [ "$need_uncommitted" = 1 ]; then
-        changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
-        [ -z "$changes" ] || printf 'U\0'
+      if [ "$need_uncommitted" = 1 ]; then
+        if [ "$kind" = I ]; then
+          changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
+          if [ -n "$changes" ]; then
+            printf 'U\0'
+          else
+            edits=$(marked_edits "$1/$at" --git-dir .git --work-tree .) || { printf '!\0'; continue; }
+            [ -z "$edits" ] || printf 'U\0'
+          fi
+        else
+          edits=$(marked_edits "$1/$at" --git-dir .git --work-tree .) || { printf '!\0'; continue; }
+          [ -z "$edits" ] || printf 'U\0'
+        fi
       fi
       dir=$2
       if [ "$need_commits" = 1 ]; then
@@ -3479,8 +3675,8 @@ fn submodule_work_for(
         (false, false) => unreachable!(),
     };
     let unsure = || "The host could not say what the submodules in it have".to_owned();
-    let out =
-        runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT, "sh", mode], Some(worktree), SLOW)?;
+    let script = format!("{MARKED_EDITS_SH}{SUBMODULES_SCRIPT_BODY}");
+    let out = runner.run(&["/bin/sh", "-c", &script, "sh", mode], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
@@ -3652,7 +3848,7 @@ fn remove_worktree_and_say(
             );
         }
     }
-    if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
+    if need_changes && uncommitted_count(runner, worktree)? > 0 {
         return Err(changed());
     }
     let remove = |force: &[&str]| {
@@ -3668,7 +3864,8 @@ fn remove_worktree_and_say(
             if submodule_work_for(runner, worktree, true, false)?.uncommitted {
                 return Err(changed());
             }
-            let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
+            let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
+            let argv = ["/bin/sh", "-c", &script, "sh", worktree];
             let out = runner.run(&argv, Some(repo), SLOW)?;
             match printed_by("worktree", out)? {
                 said if said.trim() == "changed" => Err(changed()),
@@ -8111,5 +8308,118 @@ mod tests {
                 .succeeded()
         );
         assert_eq!(current_branch(&runner, &wt).unwrap(), None);
+    }
+
+    #[test]
+    fn marked_file_edits_on_host_are_counted_and_keep_worktree() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let repo = format!("{home}/app");
+        let wt = format!("{home}/wt-marked");
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        sh(
+            &runner,
+            &repo,
+            "mkdir -p keep drop \
+             && printf 'orig\\n' > keep/settings.ini \
+             && printf 'crlf\\n' > keep/crlf.txt \
+             && printf 'keep/crlf.txt text eol=crlf\\n' > .gitattributes \
+             && printf 'dollar\\n' > 'keep/$(echo nope).txt' \
+             && printf 'omitted\\n' > drop/omitted.txt \
+             && git add . && git commit -q -m files \
+             && git worktree add -q ../wt-marked",
+        );
+
+        // Sparse-checkout omitted files (`S`, absent on disk) do not count.
+        sh(
+            &runner,
+            &wt,
+            "git sparse-checkout init --cone && git sparse-checkout set keep \
+             && rm keep/crlf.txt && git checkout -q -- keep/crlf.txt \
+             && git update-index --assume-unchanged keep/settings.ini keep/crlf.txt 'keep/$(echo nope).txt'",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(0));
+
+        // Editing an `--assume-unchanged` file with shell metacharacters is counted
+        // and blocks both Unforced and WithCommits removal.
+        sh(&runner, &wt, "printf 'edited\\n' > 'keep/$(echo nope).txt'");
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(1));
+        for removal in [HostRemoval::Unforced, HostRemoval::WithCommits] {
+            let err = remove_worktree(&runner, &repo, &wt, removal, None).unwrap_err();
+            assert!(err.contains("uncommitted changes"), "{removal:?}: {err}");
+        }
+        assert!(Path::new(&wt).join("keep/$(echo nope).txt").exists());
+
+        // Switching to `--skip-worktree` and editing counts too; restoring returns to 0.
+        sh(
+            &runner,
+            &wt,
+            "printf 'dollar\\n' > 'keep/$(echo nope).txt' \
+             && git update-index --no-assume-unchanged keep/settings.ini \
+             && git update-index --skip-worktree keep/settings.ini",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(0));
+        sh(&runner, &wt, "printf 'skip edit\\n' > keep/settings.ini");
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(1));
+        let err = remove_worktree(&runner, &repo, &wt, HostRemoval::Unforced, None).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+
+        // Agreeing to discard changes removes the worktree.
+        assert_eq!(remove_worktree(&runner, &repo, &wt, HostRemoval::WithChanges, None), Ok(None));
+        assert!(!Path::new(&wt).exists());
+
+        // Staged + marked + locally edited files with spaces or ` -> ` in rename sources
+        // must each be counted once rather than double-counted.
+        let wt_dedup = format!("{home}/wt-dedup");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "printf 's1\\n' > 'local settings.ini' \
+                 && printf 'r1\\n' > 'old -> name' \
+                 && git add . && git commit -q -m dedup \
+                 && git worktree add -q {wt_dedup}"
+            ),
+        );
+        sh(
+            &runner,
+            &wt_dedup,
+            "printf 's2\\n' > 'local settings.ini' \
+             && git add 'local settings.ini' \
+             && git update-index --assume-unchanged 'local settings.ini' \
+             && printf 's3\\n' > 'local settings.ini' \
+             && git mv 'old -> name' 'new -> dest' \
+             && git update-index --assume-unchanged 'new -> dest' \
+             && printf 'r2\\n' > 'new -> dest'",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt_dedup), Ok(2));
+
+        // A marked-file edit inside a tracked submodule is reported by `submodule_work`.
+        let wt_sub = format!("{home}/wt-sub-marked");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git -c protocol.file.allow=always submodule -q add {remote} lib \
+                 && git commit -q -m sub \
+                 && git worktree add -q {wt_sub}"
+            ),
+        );
+        sh(
+            &runner,
+            &wt_sub,
+            "git -c protocol.file.allow=always submodule -q update --init \
+             && git -C lib update-index --assume-unchanged a.txt",
+        );
+        assert_eq!(submodule_work(&runner, &wt_sub), Ok(SubmoduleWork::default()));
+        sh(&runner, &format!("{wt_sub}/lib"), "printf 'sub edit\\n' > a.txt");
+        assert_eq!(
+            submodule_work(&runner, &wt_sub),
+            Ok(SubmoduleWork { commits: false, uncommitted: true })
+        );
+        let err =
+            remove_worktree(&runner, &repo, &wt_sub, HostRemoval::WithCommits, None).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert!(Path::new(&wt_sub).join("lib/a.txt").exists());
     }
 }

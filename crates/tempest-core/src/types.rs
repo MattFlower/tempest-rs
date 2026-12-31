@@ -148,7 +148,8 @@ pub enum VcsType {
 
 /// Asks Git for everything in a worktree that is not committed, also what the
 /// user's settings leave out of `git status`: untracked files, and changes in
-/// submodules.
+/// submodules. Files marked `--assume-unchanged` or `--skip-worktree` are
+/// checked separately alongside this in `vcs::has_git_uncommitted_changes`.
 pub(crate) const UNCOMMITTED_STATUS: [&str; 4] =
     ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
 

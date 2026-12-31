@@ -2080,17 +2080,18 @@ impl AppView {
                 None => folder.branch.clone(),
             };
             let mut detail = vec![format!("Its folder on {machine} is removed: {by_git}.")];
-            let ignored_dirty = work.map(|it| it.uncommitted);
+            let sub_dirty = work.map(|it| it.uncommitted);
             let submodules = work.map(|it| it.commits);
-            match (&dirty, ignored_dirty) {
+            match (&dirty, sub_dirty) {
                 (Ok(0), Some(false)) => {}
                 (Ok(0), Some(true)) => detail.push(
-                    "An ignored repository in it has uncommitted changes, which will be lost."
+                    "A submodule or other repository in it has uncommitted changes, which will be \
+                     lost."
                         .to_owned(),
                 ),
                 (Ok(count), Some(true)) => detail.push(format!(
-                    "{count} {} uncommitted changes there, and an ignored repository in it has \
-                     uncommitted changes, which will be lost.",
+                    "{count} {} uncommitted changes there, and a submodule or other repository in \
+                     it has uncommitted changes, which will be lost.",
                     if *count == 1 { "file has" } else { "files have" }
                 )),
                 (Ok(count), Some(false)) if *count > 0 => detail.push(format!(
@@ -2098,9 +2099,9 @@ impl AppView {
                     if *count == 1 { "file has" } else { "files have" }
                 )),
                 (Ok(count), None) if *count > 0 => detail.push(format!(
-                    "{count} {} uncommitted changes there, which will be lost. Whether ignored \
-                     repositories in it have uncommitted changes could not be checked; any there \
-                     are lost.",
+                    "{count} {} uncommitted changes there, which will be lost. Whether a \
+                     submodule or other repository in it has uncommitted changes could not be \
+                     checked; any there are lost.",
                     if *count == 1 { "file has" } else { "files have" }
                 )),
                 _ => detail.push(

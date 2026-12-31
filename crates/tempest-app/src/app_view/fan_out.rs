@@ -4040,6 +4040,7 @@ mod tests {
             app.close_dialog(window, cx);
             assert!(app.dialog.is_some(), "busy Keep dialog must refuse Escape/Cancel");
             app.core.update(cx, |core, _| {
+                core.mark_keep_deleting(sibling.clone());
                 core.hosted.insert(
                     sibling_agent.clone(),
                     Hosted {
@@ -4068,15 +4069,71 @@ mod tests {
         });
         assert!(ran_file.is_file(), "Phase 1 archive script ran before quiescence gate");
         assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted when agent went busy");
+        view.read_with(cx, |app, cx| {
+            assert!(
+                app.core.read(cx).keep_deleting_worktrees.contains(&sibling),
+                "gate refusal before Phase 2 must not clear another operation's deletion guard"
+            );
+        });
 
-        // Case B: Clear hosted agent, submit again -> dirty the open built-in editor
-        // AFTER Submit while Phase 1 is queued -> after the archive script finishes,
-        // the post-script quiescence gate MUST refuse Phase 2 and preserve the buffer!
-        let _ = std::fs::remove_file(&ran_file);
+        // Retrying in the same dialog after the archive script succeeded must not
+        // run the script a second time, even when another gate check refuses it.
         let editor =
             view.read_with(cx, |app, cx| app.core.read(cx).editors.get(&tab_id).unwrap().clone());
         view.update_in(cx, |app, window, cx| {
-            app.core.update(cx, |core, _| core.hosted.clear());
+            app.core.update(cx, |core, _| {
+                core.unmark_keep_deleting(&sibling);
+                core.hosted.clear();
+            });
+            app.submit_dialog(window, cx);
+            assert!(app.dialog.as_ref().is_some_and(|s| s.busy));
+        });
+        editor.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("late unsaved edit\n", window, cx);
+        });
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()));
+        eventually(cx, "quiescence gate refused unsaved editor on retry", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("unsaved editor"))
+                })
+            })
+        });
+        assert_eq!(
+            std::fs::read_to_string(&ran_file).unwrap().lines().count(),
+            1,
+            "retrying in the same dialog must skip an archive script that already succeeded"
+        );
+        assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted with new dirty editor");
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()), "dirty editor must remain intact");
+
+        // Case B: Reopen Keep dialog with a fresh clean editor, submit -> dirty the
+        // editor AFTER Submit while Phase 1 runs -> after the archive script finishes,
+        // the post-script quiescence gate MUST refuse Phase 2 and preserve the buffer!
+        editor.update_in(cx, |ed, window, cx| ed.reload_for_test(window, cx));
+        eventually(cx, "editor reloaded clean", |cx| !editor.read_with(cx, |ed, _| ed.is_dirty()));
+        let _ = std::fs::remove_file(&ran_file);
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
+        });
+        eventually(cx, "archive dialog reopened for Case B", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive {
+                            worktree,
+                            branch: ArchiveBranchState::Ready(_),
+                            from_keep: true,
+                            ..
+                        },
+                        ..
+                    }) if worktree.path == sibling
+                )
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
             app.submit_dialog(window, cx);
             assert!(app.dialog.as_ref().is_some_and(|s| s.busy));
         });
@@ -4095,12 +4152,31 @@ mod tests {
         assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted with new dirty editor");
         assert!(editor.read_with(cx, |ed, _| ed.is_dirty()), "dirty editor must remain intact");
 
-        // Case C: the script itself makes a worktree inside, and writes a file.
-        // The first stops it, and deleting the second is asked about. Trying again
-        // goes on from there each time: the script is not run again.
+        // Case C: Reopen Keep dialog with a script that makes a worktree inside and
+        // writes a file. The nested worktree stops it, deleting the file is asked
+        // about, and a locked worktree fails Phase 2 removal. Trying again in the
+        // same dialog goes on from there each time: the script runs only once.
         drop(editor);
-        view.update(cx, |app, cx| {
+        view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| core.editors.remove(&tab_id));
+            app.close_dialog(window, cx);
+            app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
+        });
+        eventually(cx, "archive dialog reopened for Case C", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive {
+                            worktree,
+                            branch: ArchiveBranchState::Ready(_),
+                            from_keep: true,
+                            ..
+                        },
+                        ..
+                    }) if worktree.path == sibling
+                )
+            })
         });
         let _ = std::fs::remove_file(&ran_file);
         std::fs::write(scratch.repo.join(".git/info/exclude"), ".claude/\n").unwrap();
@@ -4140,6 +4216,7 @@ mod tests {
             })
         });
         assert!(Path::new(&sibling).join("handoff.txt").exists());
+        super::super::test_support::git(Path::new(&sibling), &["worktree", "lock", "."]);
         view.update_in(cx, |app, window, cx| {
             let Some(DialogState { dialog: Dialog::Archive { dirty_confirmed, .. }, .. }) =
                 &mut app.dialog
@@ -4149,6 +4226,16 @@ mod tests {
             *dirty_confirmed = true;
             app.submit_dialog(window, cx);
         });
+        eventually(cx, "locked worktree fails Phase 2 removal", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| !s.busy && s.error.is_some())
+            })
+        });
+        assert!(Path::new(&sibling).exists());
+        assert_eq!(std::fs::read_to_string(&ran_file).unwrap().lines().count(), 1);
+
+        super::super::test_support::git(Path::new(&sibling), &["worktree", "unlock", "."]);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the sibling is deleted", |_| !Path::new(&sibling).exists());
         assert_eq!(std::fs::read_to_string(&ran_file).unwrap().lines().count(), 1);
     }

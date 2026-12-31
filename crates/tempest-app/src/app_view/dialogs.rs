@@ -203,8 +203,8 @@ fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
             worktree.label(),
             reason.script_hint(),
         ),
-        NotArchived::HoldsOthers(why) => why.clone(),
-        NotArchived::Failed(error) => error.0.clone(),
+        NotArchived::HoldsOthers { why, .. } => why.clone(),
+        NotArchived::Failed { error, .. } => error.0.clone(),
     }
 }
 
@@ -6693,7 +6693,8 @@ impl AppCore {
                                     script,
                                 )?
                             };
-                            keep_context.check_winner(client.as_ref()).map_err(VcsError::new)?;
+                            let kept = |error| NotArchived::new(VcsError::new(error), script_ran);
+                            keep_context.check_winner(client.as_ref()).map_err(kept)?;
                             let hc_busy = if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
                                     agent_id: None,
@@ -6713,10 +6714,12 @@ impl AppCore {
                                     .has_live_local_agent_in_worktree(&worktree.path)
                                     .unwrap_or(true)
                             } else if live_mode {
-                                return Err(VcsError::new(
-                                    "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
-                                )
-                                .into());
+                                return Err(NotArchived::new(
+                                    VcsError::new(
+                                        "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                                    ),
+                                    script_ran,
+                                ));
                             } else {
                                 false
                             };
@@ -6726,33 +6729,10 @@ impl AppCore {
                 };
 
                 // Quiescence gate on main thread AFTER archive script, BEFORE destructive commit.
-                let fail_gate = |error: String, cx: &mut gpui_kit::AsyncApp| {
-                    if let Some((view, dialog_id)) = dialog.as_ref() {
-                        let _ = view.update(cx, |app, cx| {
-                            if app.dialog.as_ref().is_some_and(|s| s.id == *dialog_id) {
-                                app.fail_dialog(error, cx);
-                            } else {
-                                app.notice.set(error);
-                                cx.notify();
-                            }
-                        });
-                    } else {
-                        let _ = this.update(cx, |core, cx| core.show_notice(error, cx));
-                    }
-                };
-
                 let (hc_busy, script_ran) = match phase1 {
                     Ok(looked) => looked,
-                    Err(kept @ NotArchived::HoldsOthers(_)) => {
-                        let epochs = std::collections::HashMap::new();
-                        let kept = Err(kept);
-                        Self::finish_archive_worktree(
-                            this, worktree, kept, dialog, true, epochs, cx,
-                        );
-                        return;
-                    }
                     Err(kept) => {
-                        fail_gate(kept_notice(&worktree, &kept), cx);
+                        Self::finish_archive_worktree(this, worktree, Err(kept), dialog, None, cx);
                         return;
                     }
                 };
@@ -6770,10 +6750,9 @@ impl AppCore {
                         return;
                     }
                     if generation != keep_context.generation {
-                        fail_gate(
-                            "Stopped cleanup: this Keep operation is no longer current.".to_owned(),
-                            cx,
-                        );
+                        let msg = "Stopped cleanup: this Keep operation is no longer current.";
+                        let kept = Err(NotArchived::new(VcsError::new(msg), script_ran));
+                        Self::finish_archive_worktree(this, worktree, kept, dialog, None, cx);
                         return;
                     }
                 }
@@ -6842,7 +6821,8 @@ impl AppCore {
                 ) = match gate_result {
                     Ok(tuple) => tuple,
                     Err(err) => {
-                        fail_gate(err, cx);
+                        let kept = Err(NotArchived::new(VcsError::new(err), script_ran));
+                        Self::finish_archive_worktree(this, worktree, kept, dialog, None, cx);
                         return;
                     }
                 };
@@ -7026,8 +7006,7 @@ impl AppCore {
                     worktree,
                     archived.map_err(|error| NotArchived::new(error, script_ran)).flatten(),
                     dialog,
-                    true,
-                    baseline_editor_epochs,
+                    Some(baseline_editor_epochs),
                     cx,
                 );
             })
@@ -7055,8 +7034,7 @@ impl AppCore {
                 .await;
             if let Some(error) = in_the_way.unwrap_or_else(Some) {
                 let kept = Err(NotArchived::new(error, false));
-                let epochs = std::collections::HashMap::new();
-                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+                Self::finish_archive_worktree(this, worktree, kept, dialog, None, cx);
                 return;
             }
             // Typed in while it was looked for changes.
@@ -7068,9 +7046,11 @@ impl AppCore {
                 None
             });
             if let Ok(Some((worktree, dialog))) = unsaved {
-                let kept = Err(NotArchived::Failed(VcsError::new(unsaved_editors_error(false))));
-                let epochs = std::collections::HashMap::new();
-                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+                let kept = Err(NotArchived::Failed {
+                    error: VcsError::new(unsaved_editors_error(false)),
+                    script_ran: false,
+                });
+                Self::finish_archive_worktree(this, worktree, kept, dialog, None, cx);
             }
         })
         .detach();
@@ -7137,15 +7117,7 @@ impl AppCore {
                     .await
             };
             let ended = archived.as_ref().map(|_| ()).map_err(Clone::clone);
-            Self::finish_archive_worktree(
-                this,
-                worktree,
-                archived,
-                dialog,
-                false,
-                std::collections::HashMap::new(),
-                cx,
-            );
+            Self::finish_archive_worktree(this, worktree, archived, dialog, None, cx);
             let _ = tell_end.send(ended);
         })
         .detach();
@@ -7158,8 +7130,7 @@ impl AppCore {
         worktree: Worktree,
         archived: Result<ArchiveOutcome, NotArchived>,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
-        forget_on_ok: bool,
-        baseline_editor_epochs: std::collections::HashMap<String, u64>,
+        keep_commit: Option<std::collections::HashMap<String, u64>>,
         cx: &mut gpui_kit::AsyncApp,
     ) {
         enum ArchiveFollowUp {
@@ -7178,7 +7149,9 @@ impl AppCore {
         }
         let follow_up = this
             .update(cx, |this, cx| {
-                this.unmark_keep_deleting(&worktree.path);
+                if keep_commit.is_some() {
+                    this.unmark_keep_deleting(&worktree.path);
+                }
                 match archived {
                     Ok(ArchiveOutcome {
                         repo_id,
@@ -7191,17 +7164,18 @@ impl AppCore {
                         if let Some(at) = archived.unlinked_at {
                             this.issue_links.remove_as_of(&worktree.path, at);
                         }
-                        let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
-                            this.forget_worktree_preserving_dirty(
-                                &worktree.path,
-                                &baseline_editor_epochs,
-                                cx,
-                            )
-                        } else {
-                            // The rest went before its script ran (`release_worktree`).
-                            this.forget_for_good(&worktree.path, cx);
-                            (std::collections::HashSet::new(), false)
-                        };
+                        let (preserved_detached, preserved_any_dirty) =
+                            if let Some(baseline_editor_epochs) = &keep_commit {
+                                this.forget_worktree_preserving_dirty(
+                                    &worktree.path,
+                                    baseline_editor_epochs,
+                                    cx,
+                                )
+                            } else {
+                                // The rest went before its script ran (`release_worktree`).
+                                this.forget_for_good(&worktree.path, cx);
+                                (std::collections::HashSet::new(), false)
+                            };
                         this.unbind_pr_watches_for_worktree(&worktree.path, cx);
                         this.worktrees.insert(repo_id, worktrees);
                         if this
@@ -7414,14 +7388,17 @@ impl AppCore {
                         cx.notify();
                         return None;
                     };
-                    if let NotArchived::WouldLoseWork { why, script_ran } = &reason
+                    if reason.script_ran()
+                        && let Dialog::Archive { script, .. } = &mut state.dialog
+                    {
+                        // Once the script has succeeded, trying again goes on from there.
+                        *script = ArchiveScript::Skip;
+                    }
+                    if let NotArchived::WouldLoseWork { why, .. } = &reason
                         && let Dialog::Archive {
-                            dirty_warning, dirty_confirmed, script, deleting, uncommitted, submodules, ..
+                            dirty_warning, dirty_confirmed, deleting, uncommitted, submodules, ..
                         } = &mut state.dialog
                     {
-                        if *script_ran {
-                            *script = ArchiveScript::Skip;
-                        }
                         let (removed, remove) = match *deleting {
                             true => ("deleted", "delete"),
                             false => ("archived", "archive"),
@@ -7450,12 +7427,6 @@ impl AppCore {
                         state.error = Some(format!("{now}; confirm below to {remove}."));
                         cx.notify();
                         return Some(app.window_id.clone());
-                    }
-                    if let NotArchived::HoldsOthers(_) = &reason
-                        && let Dialog::Archive { script, .. } = &mut state.dialog
-                    {
-                        // Run again, it could make them again.
-                        *script = ArchiveScript::Skip;
                     }
                     app.fail_dialog(kept_notice(&worktree, &reason), cx);
                     Some(app.window_id.clone())
@@ -9894,6 +9865,66 @@ mod tests {
         assert!(work(&unasked).exists());
         assert!(has_tabs(cx), "it has its tabs back");
         core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn retrying_in_the_archive_dialog_skips_a_script_that_succeeded_and_reruns_one_that_failed(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let locked = add_second_worktree(&scratch, "locked", &view, cx);
+        let runs = scratch.config.join("script-runs");
+        set_archive_script(&scratch, &format!("echo ran >> '{}'", runs.display()), &view, cx);
+        let count = |file: &Path| std::fs::read_to_string(file).unwrap_or_default().lines().count();
+
+        // Script succeeds, then git refuses to remove the locked worktree.
+        git(Path::new(&locked), &["worktree", "lock", "."]);
+        assert_eq!(ask_to_archive(&view, &locked, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the dialog shows the removal error", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| !s.busy && s.error.is_some())
+            })
+        });
+        assert!(Path::new(&locked).exists());
+        assert_eq!(count(&runs), 1);
+
+        // Unlocking and retrying from the same dialog must not run the script again.
+        git(Path::new(&locked), &["worktree", "unlock", "."]);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!Path::new(&locked).exists());
+        assert_eq!(count(&runs), 1);
+
+        // If the archive script itself fails, retrying from the same dialog runs it again.
+        let failing = add_second_worktree(&scratch, "failing", &view, cx);
+        let log = scratch.config.join("script-runs-2");
+        let block = scratch.config.join("script-block");
+        std::fs::write(&block, "block").unwrap();
+        let script = format!("echo ran >> '{}'; [ ! -e '{}' ]", log.display(), block.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        assert_eq!(ask_to_archive(&view, &failing, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the dialog shows the script failure", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy
+                        && s.error.as_deref().is_some_and(|e| e.contains("Archive script failed"))
+                })
+            })
+        });
+        assert!(Path::new(&failing).exists());
+        assert_eq!(count(&log), 1);
+
+        std::fs::remove_file(&block).unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree is archived after script succeeds", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!Path::new(&failing).exists());
+        assert_eq!(count(&log), 2);
     }
 
     #[gpui_kit::test]

@@ -1068,23 +1068,69 @@ impl AppCore {
         })
     }
 
+    /// Hand over a single worktree at `kept_path` (listed by git as
+    /// `listed_path`) from whatever other repository kept it to `repo`, if
+    /// `listed` is newer than what was known of it. Uses the branch from
+    /// `listed` when present (on Git without `-z`, a newline in the path can
+    /// keep the listing from matching). Returns its `ssh://` path when it
+    /// changed hands.
+    pub(super) fn hand_over_made_worktree(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        kept_path: &str,
+        listed_path: &str,
+        listed: &tempest_core::hosts::HostListing,
+    ) -> Option<String> {
+        let path = tempest_core::hosts::host_path(machine, kept_path)?;
+        let owner = self
+            .host_folders
+            .find(&path)
+            .and_then(|folder| folder.repo.clone())
+            .filter(|owner| owner != repo)?;
+        let made = listed.worktrees.iter().find(|worktree| worktree.path == listed_path);
+        let to = (repo, made.and_then(|made| made.branch.as_deref()));
+        self.host_folders
+            .hand_over(machine, &owner, kept_path, Some(to), listed.asked)
+            .then_some(path)
+    }
+
     /// List the worktree at `path`, made on a host, in the sidebar. The record
     /// of its launch goes once that is saved, so that quitting before then
     /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
     /// `sync_host_repos`, which also closes what is open in them.
-    pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
+    ///
+    /// Returns whether `path` replaced a worktree that another repository kept
+    /// there. When it did, the old repository's pull request state and watches
+    /// are forgotten, while `issue_links` is left alone so pickup's own ticket
+    /// is never removed from memory or `issue-links.json`.
+    pub(super) fn keep_on_host(
+        &mut self,
+        path: &str,
+        kept: &KeptOnHost,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let KeptOnHost { repo, on: (target, id), clone_remote, listed, .. } = kept;
         if target.trim().is_empty()
             || id.is_empty()
             || self.host_folders.is_another_machine(&repo.machine, target, id)
         {
-            return;
+            return false;
         }
         self.host_folders.bind_machine(&repo.machine, target, id);
         self.host_folders.saw_remote(&repo.machine, &repo.path, clone_remote.as_ref());
         self.host_folders.add_repo(repo.clone());
         self.settle_linked_worktrees(&repo.machine, &repo.path, listed, Some(path));
-        self.host_folders.add_listed(&repo.machine, &repo.path, listed);
+        let replaced = tempest_core::hosts::parse_host_path(path)
+            .filter(|(machine, _)| *machine == repo.machine)
+            .and_then(|(machine, folder)| {
+                self.hand_over_made_worktree(machine, &repo.path, folder, folder, listed)
+            });
+        let was_replaced = replaced.is_some();
+        if let Some(replaced) = replaced {
+            self.forget_replaced_worktree_prs(&[replaced], cx);
+        }
+        self.host_folders.add_listed_uncontested(&repo.machine, &repo.path, listed);
         // The same path can still be listed as another repository's.
         let found = self.host_folders.find(path);
         let listed = found.is_some_and(|folder| folder.repo.as_deref() == Some(&repo.path));
@@ -1097,6 +1143,7 @@ impl AppCore {
             },
             cx,
         );
+        was_replaced
     }
 
     /// Forget the issues of worktrees that are gone from their hosts, so
@@ -1126,15 +1173,13 @@ impl AppCore {
         .detach();
     }
 
-    /// Forget what was known of worktrees that are gone from their hosts, where
-    /// another repository has one at the same path now, which stays open: their
-    /// issues and pull requests are not the new one's.
-    pub(super) fn forget_replaced_worktrees(
+    /// Forget what was known of worktrees' pull requests where another
+    /// repository has one at the same path now, which stays open.
+    pub(super) fn forget_replaced_worktree_prs(
         &mut self,
         replaced: &[String],
         cx: &mut Context<Self>,
     ) {
-        self.forget_host_issues(replaced, cx);
         for path in replaced {
             self.forget_pr_worktree_state(path);
             self.unbind_pr_watches_for_worktree(path, cx);
@@ -1146,6 +1191,18 @@ impl AppCore {
         if !replaced.is_empty() {
             self.schedule_save(cx);
         }
+    }
+
+    /// Forget what was known of worktrees that are gone from their hosts, where
+    /// another repository has one at the same path now, which stays open: their
+    /// issues and pull requests are not the new one's.
+    pub(super) fn forget_replaced_worktrees(
+        &mut self,
+        replaced: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        self.forget_host_issues(replaced, cx);
+        self.forget_replaced_worktree_prs(replaced, cx);
     }
 }
 

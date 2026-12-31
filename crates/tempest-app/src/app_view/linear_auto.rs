@@ -4590,13 +4590,16 @@ impl AppCore {
                             .insert(Ticket::new(tracker, id, &item.detail.url));
                     }
                     let mut whereabouts = repo_name.clone();
+                    let mut replaced_on_host = false;
                     if let Some(kept) = &item.on_host {
-                        this.keep_on_host(&item.worktree_path, kept, cx);
+                        replaced_on_host = this.keep_on_host(&item.worktree_path, kept, cx);
                         whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
                     if let Some(at) = item.linked_at {
                         let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
                         this.issue_links.insert_as_of(path, issue, at);
+                    } else if replaced_on_host {
+                        this.forget_host_issues(std::slice::from_ref(&item.worktree_path), cx);
                     }
                     if let Some(tab) = item.tab {
                         this.reconcile_linear_tab(item.worktree_path, tab, item.first_prompt, cx);
@@ -13996,5 +13999,209 @@ mod tests {
             "Could not list the worktree of [REDACTED]: [REDACTED] on box is no longer \
              a worktree of this repository."
         );
+    }
+
+    /// Ticket pickup making a worktree on a host at a path another repository
+    /// had forgets the old repository's pull request state and watch, keeps
+    /// pickup's own ticket in memory and in `issue-links.json`, and does not
+    /// forget another path that only happens to be in the listing (such as a
+    /// locked worktree whose folder is gone).
+    #[gpui_kit::test]
+    fn keep_on_host_forgets_old_pr_state_only_for_made_worktree_and_keeps_pickup_ticket(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::{Duration, Instant};
+
+        use tempest_core::hosts::{HostListing, ListedHostWorktree};
+
+        use crate::app_view::ticket_hosts::KeptOnHost;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+        eventually(cx, "pr_watch loaded", |cx| core.read_with(cx, |core, _| core.pr_work.loaded));
+
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let listing = |secs, paths: &[(&str, Option<&str>)]| HostListing {
+            asked: at(secs),
+            answered: at(secs + 1),
+            worktrees: paths
+                .iter()
+                .map(|(p, b)| ListedHostWorktree {
+                    path: (*p).to_owned(),
+                    branch: b.map(str::to_owned),
+                })
+                .collect(),
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+        };
+
+        let task = "ssh://box/w/task";
+        let locked = "ssh://box/w/locked";
+        let pull_task = "https://github.com/o/a/pull/11";
+        let pull_locked = "https://github.com/o/a/pull/12";
+
+        let pickup_ticket = ticket("TEM-200", "b/tem-200").to_linked();
+        let locked_ticket = ticket("TEM-101", "a/tem-101").to_linked();
+
+        // Seed `issue-links.json` as if pickup has already linked its own
+        // ticket `TEM-200` to `task` (and a periodic refresh already read it
+        // into `core.issue_links`), while `/a` still owns both `task` and
+        // `locked` in `host_folders` with PR state and watches.
+        IssueLinkStore::update(&paths, |links| {
+            links.set(task, pickup_ticket.clone());
+            links.set(locked, locked_ticket.clone());
+        })
+        .unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders = Default::default();
+                core.host_folders.bind_machine("box", "ssh-box", "core-box");
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: "/a".into(),
+                    name: "a".into(),
+                    local_repo: None,
+                    origin: None,
+                    managed: false,
+                });
+                let listed_a = listing(
+                    0,
+                    &[
+                        ("/a", Some("main")),
+                        ("/w/task", Some("a-task")),
+                        ("/w/locked", Some("a-locked")),
+                    ],
+                );
+                core.host_folders.add_listed("box", "/a", &listed_a);
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.discovered_branch_heads.insert(task.into(), Some("a-task".into()));
+                core.discovered_branch_heads.insert(locked.into(), Some("a-locked".into()));
+                for (wt, pull) in [(task, pull_task), (locked, pull_locked)] {
+                    let watch = core.pr_watch.entry(pull);
+                    watch.auto_archive = true;
+                    watch.worktree_path = Some(wt.into());
+                }
+            });
+            app.select_worktree(task, window, cx);
+            app.select_worktree(locked, window, cx);
+        });
+        eventually(cx, "old PR states saved in session", |cx| {
+            core.update(cx, |core, cx| {
+                for (wt, pull) in [(task, pull_task), (locked, pull_locked)] {
+                    let open = json!({ "prURL": pull });
+                    core.remember_pr(wt, serde_json::from_value(open).unwrap(), cx);
+                }
+                core.session
+                    .as_ref()
+                    .is_some_and(|s| s.pr_state(task).is_some() && s.pr_state(locked).is_some())
+            })
+        });
+
+        let repo_b = HostRepo {
+            machine: "box".into(),
+            path: "/b".into(),
+            name: "b".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
+        let kept_b = KeptOnHost {
+            repo: repo_b.clone(),
+            on: ("ssh-box".into(), "core-box".into()),
+            remote: None,
+            clone_remote: None,
+            // `/b`'s listing includes both the newly made `/w/task` and a
+            // locked `/w/locked` whose folder is gone.
+            listed: listing(
+                2,
+                &[
+                    ("/b", Some("main")),
+                    ("/w/task", Some("b-task")),
+                    ("/w/locked", Some("b-locked")),
+                ],
+            ),
+        };
+        let replaced = core.update(cx, |core, cx| core.keep_on_host(task, &kept_b, cx));
+        assert!(replaced, "task replaced /a's worktree");
+        cx.run_until_parked();
+
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(task).and_then(|f| f.repo.as_deref()), Some("/b"));
+            // Old PR state and watch for `task` are gone.
+            assert!(!core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_none());
+            assert!(core.session.as_ref().and_then(|s| s.pr_state(task)).is_none());
+            let task_watch = core.pr_watch.get(pull_task);
+            assert!(!task_watch.auto_archive);
+            assert_eq!(task_watch.worktree_path, None);
+            // Pickup's own ticket for `task` is preserved in memory.
+            assert_eq!(core.issue_links.get(task), Some(&pickup_ticket));
+
+            // `/w/locked` was NOT the made worktree: it stays under `/a` with
+            // its PR state, watch, and ticket intact.
+            assert_eq!(core.host_folders.find(locked).and_then(|f| f.repo.as_deref()), Some("/a"));
+            assert!(core.discovered_branch_heads.contains_key(locked));
+            assert!(core.worktree_pr_state(locked).is_some());
+            assert!(core.session.as_ref().and_then(|s| s.pr_state(locked)).is_some());
+            let locked_watch = core.pr_watch.get(pull_locked);
+            assert!(locked_watch.auto_archive);
+            assert_eq!(locked_watch.worktree_path.as_deref(), Some(locked));
+            assert_eq!(core.issue_links.get(locked), Some(&locked_ticket));
+        });
+        // And both tickets stay in `issue-links.json` on disk.
+        let on_disk = IssueLinkStore::load(&paths);
+        assert_eq!(on_disk.get(task), Some(&pickup_ticket));
+        assert_eq!(on_disk.get(locked), Some(&locked_ticket));
+
+        // Re-running `keep_on_host` for the same repo `/b` does NOT forget `/b`'s own PR state.
+        let pull_b = "https://github.com/o/b/pull/99";
+        core.update(cx, |core, cx| {
+            core.discovered_branch_heads.insert(task.into(), Some("b-task".into()));
+            let watch = core.pr_watch.entry(pull_b);
+            watch.auto_archive = true;
+            watch.worktree_path = Some(task.into());
+            core.remember_pr(task, serde_json::from_value(json!({ "prURL": pull_b })).unwrap(), cx);
+            let same_repo = KeptOnHost {
+                listed: listing(4, &[("/b", Some("main")), ("/w/task", Some("b-task"))]),
+                ..kept_b.clone()
+            };
+            assert!(!core.keep_on_host(task, &same_repo, cx));
+        });
+        core.read_with(cx, |core, _| {
+            assert!(core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_some());
+            let watch = core.pr_watch.get(pull_b);
+            assert!(watch.auto_archive && watch.worktree_path.as_deref() == Some(task));
+        });
+
+        // A stale listing from another repo `/c` (asked before `/b`'s `as_of`)
+        // does NOT take `task` over and does NOT forget `/b`'s PR watch or state.
+        let stale_c = KeptOnHost {
+            repo: HostRepo {
+                machine: "box".into(),
+                path: "/c".into(),
+                name: "c".into(),
+                local_repo: None,
+                origin: None,
+                managed: false,
+            },
+            on: ("ssh-box".into(), "core-box".into()),
+            remote: None,
+            clone_remote: None,
+            listed: listing(1, &[("/c", Some("main")), ("/w/task", Some("c-task"))]),
+        };
+        let stale_replaced = core.update(cx, |core, cx| core.keep_on_host(task, &stale_c, cx));
+        assert!(!stale_replaced);
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(task).and_then(|f| f.repo.as_deref()), Some("/b"));
+            assert!(core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_some());
+            let watch = core.pr_watch.get(pull_b);
+            assert!(watch.auto_archive && watch.worktree_path.as_deref() == Some(task));
+        });
     }
 }

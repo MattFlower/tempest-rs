@@ -1406,15 +1406,9 @@ impl AppView {
         self.core.update(cx, |core, cx| {
             // Made where another repository's was, which is gone then.
             let StartedHostWorktree { repo, created, listed, .. } = &started;
-            let path = hosts::host_path(machine, &created.path).unwrap_or_default();
-            let folders = &mut core.host_folders;
-            let owner = folders.find(&path).and_then(|folder| folder.repo.clone());
-            let Some(owner) = owner.filter(|owner| owner != repo) else {
-                return;
-            };
-            let made = listed.worktrees.iter().find(|worktree| worktree.path == created.path);
-            let to = (repo.as_str(), made.and_then(|made| made.branch.as_deref()));
-            if folders.hand_over(machine, &owner, &created.path, Some(to), listed.asked) {
+            if let Some(path) =
+                core.hand_over_made_worktree(machine, repo, &created.path, &created.path, listed)
+            {
                 core.forget_replaced_worktrees(&[path], cx);
             }
         });

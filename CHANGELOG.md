@@ -13,6 +13,27 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.62.0] - 2026-12-30
+
+### Added
+
+- **Tempest can start work for a paired phone.** A phone app that supports it can start an agent in one of your worktrees, or make a new worktree in a repository Tempest already has, with or without an agent. You choose the agent, model, effort and first prompt. The new worktree and agent show up in the sidebar without taking focus. A phone cannot add repositories, and cannot start anything on an SSH host.
+- Agents started from a phone always keep their permission checks, even if the arguments you set for them in Settings turn those off. Claude starts in the default mode from your own Claude settings, or in plan mode. An agent whose checks cannot be guaranteed, such as Pi, is not started, and the phone is told why. The same holds for any agent that one starts with Tempest's tools or the `tempest` command line, and for Scheduled Work: it cannot add, change, enable or run a schedule whose agent works without those checks, and a schedule it adds, edits or enables keeps its permission checks on every run until you set that schedule to bypass them yourself. Your own schedules run as before.
+
+### Fixed
+
+- Launching Claude with a one-word prompt that is also the name of one of its commands, such as `update` or `mcp`, now sends it as the prompt instead of running that command.
+- **Auto-archive on merge or close** could archive a worktree while an agent running without the background host (`TEMPEST_NO_DAEMON=1`) was still working or waiting at a prompt; it now waits until that agent is idle.
+- **Merge when ready** could drop its post-merge notification if Tempest closed before sending it or before the updated watch finished saving, or after a restart if the agent list or an SSH host had not finished reconnecting yet; it could also retry sending after **Merge when ready** had been turned off. It now saves the watch before continuing after a merge, waits for those connections to be ready, keeps the notification pending until sent, avoids re-sending one already delivered to that agent on restart, and stops retrying once **Merge when ready** is turned off.
+- Non-address secret redaction in failed prepare and archive script output now also hides space-separated CLI credential flags (`--token`, `docker login -p`, `curl -u`, `npm config set ...:_authToken`), raw multi-word or punctuation-bearing `env` lines (including values starting with `=`), repeated bare copies of an already-redacted secret in the same trace, qualified `*_PASS`, `*_PWD`, `*_PAT`, and `*_AUTH` variables, indented YAML secret fields, PGP armored private key blocks, short- and empty-payload JWTs, and letter-only `ptk_` / `hf_` tokens, while preserving plain-English `Authorization:` errors, JSON validation arrays like `{"errors":{"password":["This field is required."]}}`, next-line error codes after wrapped `Bearer` headers, and diagnostics after unclosed leading quotes on `env` lines.
+- **Fixed how local oMLX Change Reviews hide, move and send the API key.**
+  - Fixed a bug where local oMLX connection and authentication errors could show the configured API key in Change Review fallback notes or saved review metadata when the key matched part of the server address, appeared inside deeply nested JSON error text, or remained in `changeReviewLocalOmlx.apiKey` or `~/.omlx` settings while another credential was active.
+  - Local oMLX API key redaction now decodes multi-level JSON-escaped error diagnostics (such as upstream JSON nested inside a JSON error string) while keeping unrelated escape sequences intact.
+  - Fixed a bug where updating the local oMLX server address and API key in `config.json` right before or during a Change Review could send the new Keychain key to the previous local server address instead of the matching one.
+  - Change Reviews that migrate a legacy `changeReviewLocalOmlx.apiKey` at review entry now retain the matching endpoint and model snapshot for local preflight instead of falling back to an earlier in-memory endpoint.
+  - Development builds now retry migrating an installed profile's legacy `changeReviewLocalOmlx.apiKey` only when an initial first-launch seed failed to reach Keychain and the development profile still targets the seeded endpoint, preventing re-imports after deliberate Keychain deletion or into independent development profiles.
+  - Compare-and-swap migration rollbacks now verify the Keychain entry still matches the stale key before deleting it, and atomic config writes preserve special Unix mode bits (`setuid`/`setgid`/`sticky`) on existing files when permitted.
+
 ## [0.61.0] - 2026-12-30
 
 ### Added

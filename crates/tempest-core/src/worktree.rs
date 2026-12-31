@@ -3667,6 +3667,52 @@ mod tests {
     }
 
     #[test]
+    fn archiving_keeps_edits_to_assume_unchanged_and_skip_worktree_files() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let fixture = Fixture::new();
+            let repo_path = git_repo(&fixture.root, "app");
+            sh(
+                &repo_path,
+                "printf 'orig\\n' > settings.ini && git add settings.ini && git commit -q -m ini",
+            );
+            // An archive script that edits a marked file stops removal after running.
+            let (mut manager, worktree) =
+                to_archive(&fixture, &repo_path, "printf 'written by script\\n' > settings.ini");
+            let path = Path::new(&worktree.path);
+            sh(path, &format!("git update-index {flag} settings.ini"));
+            assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+
+            let kept = manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            );
+            assert_eq!(
+                kept,
+                Err(NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true }),
+                "{flag}: edit made during archive script must keep worktree"
+            );
+            assert!(manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(path.join("settings.ini")).unwrap(),
+                "written by script\n"
+            );
+
+            // Agreeing to discard changes deletes the worktree without re-running the script.
+            manager
+                .archive_worktree_deleting_branch(
+                    &worktree.id,
+                    None,
+                    &UnsavedWork::Discard { changes: true, submodules: false },
+                    ArchiveScript::Skip,
+                )
+                .unwrap();
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn a_worktree_git_removes_only_in_part_is_archived() {
         let fixture = Fixture::new();
         let repo_path = git_repo(&fixture.root, "app");

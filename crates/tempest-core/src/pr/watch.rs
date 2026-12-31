@@ -19,7 +19,7 @@ use super::checks;
 use super::review::{self, Check, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, PrDefaultsConfig, read_json, to_pretty_json, write_atomic};
 use crate::time::parse_iso8601;
-use crate::types::{UNCOMMITTED_CHANGES, UNCOMMITTED_STATUS, VcsType};
+use crate::types::{UNCOMMITTED_CHANGES, VcsType};
 
 /// How long a head must go without any checks before it is taken to have
 /// none, and merged.
@@ -1064,14 +1064,10 @@ pub fn archive_blocker(
             if current != Some(head_branch) {
                 return Some(OTHER_BRANCH);
             }
-            let Ok(status) = tools.git.output(&UNCOMMITTED_STATUS, worktree) else {
-                return Some(UNSURE);
-            };
-            if status.code != 0 {
-                return Some(UNSURE);
-            }
-            if !status.stdout.trim().is_empty() {
-                return Some(DIRTY);
+            match tools.has_git_uncommitted_changes(worktree) {
+                Ok(true) => return Some(DIRTY),
+                Ok(false) => {}
+                Err(_) => return Some(UNSURE),
             }
             let args = ["merge-base", "--is-ancestor", "HEAD", head_oid];
             let mut answer = tools.git.output(&args, worktree);
@@ -1721,6 +1717,65 @@ mod tests {
         assert_eq!(blocker(&pushed), Some("it has commits that are not in the pull request"));
         assert_eq!(blocker(&later), None);
         assert!(blocker("HEAD").is_some());
+    }
+
+    #[test]
+    fn archive_blocker_detects_marked_file_edits_and_ignores_sparse_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(work)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(work.join("keep")).unwrap();
+        std::fs::create_dir_all(work.join("drop")).unwrap();
+        std::fs::write(work.join("keep/settings.ini"), "orig\n").unwrap();
+        std::fs::write(work.join("drop/omitted.txt"), "omitted\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let blocker = || archive_blocker(&tools, work, VcsType::Git, "main", &head);
+        assert_eq!(blocker(), None);
+
+        // Sparse-checkout omitted files (`S`, not on disk) must not block archiving.
+        git(&["sparse-checkout", "init", "--cone"]);
+        git(&["sparse-checkout", "set", "keep"]);
+        assert!(!work.join("drop/omitted.txt").exists());
+        assert_eq!(blocker(), None);
+
+        // `--assume-unchanged` edit on disk blocks archiving.
+        git(&["update-index", "--assume-unchanged", "keep/settings.ini"]);
+        assert_eq!(blocker(), None);
+        std::fs::write(work.join("keep/settings.ini"), "edited\n").unwrap();
+        assert_eq!(blocker(), Some(UNCOMMITTED_CHANGES));
+        std::fs::write(work.join("keep/settings.ini"), "orig\n").unwrap();
+        assert_eq!(blocker(), None);
+
+        // `--skip-worktree` edit on disk blocks archiving.
+        git(&["update-index", "--no-assume-unchanged", "keep/settings.ini"]);
+        git(&["update-index", "--skip-worktree", "keep/settings.ini"]);
+        assert_eq!(blocker(), None);
+        std::fs::write(work.join("keep/settings.ini"), "skip edited\n").unwrap();
+        assert_eq!(blocker(), Some(UNCOMMITTED_CHANGES));
     }
 
     #[test]

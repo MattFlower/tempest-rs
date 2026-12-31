@@ -13,7 +13,9 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
-pub(crate) use git::{GITLINK_HISTORY, Head, LogText, has_own_commits};
+pub(crate) use git::{
+    GITLINK_HISTORY, Head, LogText, has_git_uncommitted_changes, has_own_commits,
+};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::ffi::OsStr;
@@ -41,7 +43,7 @@ pub struct SubmoduleWork {
     /// Commits or stashes in a submodule or other repository that are on no
     /// remote branch.
     pub commits: bool,
-    /// Uncommitted changes in an ignored repository.
+    /// Uncommitted changes in a submodule or other repository in the worktree.
     pub uncommitted: bool,
 }
 
@@ -595,6 +597,18 @@ impl Tool {
         input: &[u8],
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
         self.run_with_env_raw(args, cwd, &[], Some(input))
+    }
+
+    /// Run with OS-string environment overrides and optional stdin, returning
+    /// raw stdout bytes without lossy UTF-8 conversion.
+    pub(crate) fn output_raw_with_os_env_and_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.run_with_env_raw(args, cwd, env, input)
     }
 
     fn run_with_env(

@@ -2463,9 +2463,13 @@ impl Control {
                 if uncommitted_changes {
                     needed.push(match changes_unknown {
                         None => "This worktree has changes that are not committed, which archiving deletes.".to_owned(),
-                        Some(error) => format!(
-                            "Whether this worktree has changes that are not committed could not be told ({error}). Archiving deletes any it has."
-                        ),
+                        Some(error) => {
+                            let error = clean_message(&error);
+                            let error = error.trim();
+                            format!(
+                                "Whether this worktree has changes that are not committed could not be told ({error}). Archiving deletes any it has."
+                            )
+                        }
                     });
                 }
                 if submodule_commits {
@@ -2498,11 +2502,14 @@ impl Control {
                     note,
                 })
             }
-            Some(ArchiveVerdict::Refused { reason }) => Err(ControlError::new(
-                409,
-                "cannot_archive",
-                format!("Nothing was archived: {reason}"),
-            )),
+            Some(ArchiveVerdict::Refused { reason }) => {
+                let reason = clean_message(&reason);
+                Err(ControlError::new(
+                    409,
+                    "cannot_archive",
+                    format!("Nothing was archived: {}", reason.trim()),
+                ))
+            }
             None => Err(ControlError::new(
                 503,
                 "app_not_answering",

@@ -4407,10 +4407,15 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: true,
-                changes_unknown: Some("fatal: bad index".into()),
+                changes_unknown: Some(
+                    "fatal: authentication failed: Bearer sample-value (https:\x1b[31m//build:s3cret@forge.test/config)"
+                        .into(),
+                ),
                 submodule_commits: false,
             },
-            ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
+            ArchiveVerdict::Refused {
+                reason: "it is the repository's own folder (Bearer refused-secret).".into(),
+            },
             ArchiveVerdict::Archiving,
         ],
     );
@@ -4428,16 +4433,30 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     assert!(!one.archiving && !one.uncommitted_changes);
     assert!(!one.note.contains("not committed"), "{}", one.note);
     assert!(one.note.contains("confirm_busy=true and discard_changes=true"), "{}", one.note);
-    // A confirmation of what it had not been told of is said not to count.
+    // A confirmation of what it had not been told of is said not to count, and
+    // any secrets or escape sequences in `changes_unknown` are hidden from the note.
     let early = inside.archive_worktree(true, true).unwrap();
     assert!(!early.archiving && early.uncommitted_changes);
     assert!(early.note.contains("confirm_busy did not count for them"), "{}", early.note);
-    assert!(early.note.contains("could not be told (fatal: bad index)"), "{}", early.note);
+    for leaked in ["sample-value", "build:", "s3cret", "\x1b"] {
+        assert!(!early.note.contains(leaked), "leaked {leaked:?} in: {}", early.note);
+    }
+    assert!(
+        early.note.contains(
+            "could not be told (fatal: authentication failed: Bearer … (https://…@forge.test/config))"
+        ),
+        "{}",
+        early.note
+    );
     assert!(early.note.contains("discard_changes did not count"), "{}", early.note);
 
     let refused = inside.archive_worktree(true, false).unwrap_err();
     assert_eq!(refused.code, "cannot_archive");
-    assert_eq!(refused.message, "Nothing was archived: it is the repository's own folder.");
+    assert!(!refused.message.contains("refused-secret"), "{}", refused.message);
+    assert_eq!(
+        refused.message,
+        "Nothing was archived: it is the repository's own folder (Bearer …)."
+    );
 
     assert!(inside.archive_worktree(true, true).unwrap().archiving);
     let flags: Vec<_> = app

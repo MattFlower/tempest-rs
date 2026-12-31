@@ -443,13 +443,20 @@ pub struct AgentScreen {
     /// stays the same while only a spinner, a blinking dot or a clock
     /// moves.
     pub screen: String,
-    /// Names this answer exactly, for the next `?since=`. Opaque.
+    /// Names this answer exactly, `colors` included, for the next
+    /// `?since=`. Opaque.
     pub version: String,
-    /// Whether `since` was this `version`. Then there is no `text`.
+    /// Whether `since` was this `version`. Then there is no `text` and
+    /// there are no `colors`.
     pub unchanged: bool,
     /// The screen as plain text, without the spaces at the ends of lines
     /// or the empty lines at the end. Null when `unchanged`.
     pub text: Option<String>,
+    /// How `text` is drawn. Null when that is not known just now, and when
+    /// `unchanged`: draw the text plainly, and never with the colors of
+    /// another answer. Absent from daemons older than Tempest 0.63.
+    #[serde(default)]
+    pub colors: Option<TextColors>,
     /// Whether the top of `text` was cut off for size.
     pub truncated: bool,
     /// The terminal's size in cells.
@@ -465,12 +472,81 @@ pub struct AgentScreen {
     pub input_refused: Option<String>,
 }
 
+/// How the `text` beside it is drawn: its colors, and what is bold, dim and
+/// the like. What no run covers is drawn plainly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TextColors {
+    /// The styles the runs name, by their place here.
+    pub styles: Vec<TextStyle>,
+    /// The runs of each line of `text`, as many lists as `text` has lines
+    /// (it is parted at each `\n`), an empty one for a line that is all
+    /// plain.
+    pub lines: Vec<Vec<StyleRun>>,
+    /// Whether the top lines have no runs only because their colors were
+    /// left out for size, or are not known.
+    pub truncated: bool,
+}
+
+/// A stretch of one line that has one style: `[start, length, style]`.
+/// `start` and `length` count UTF-16 code units of that line, as `NSString`,
+/// Java and JavaScript do, and never part a character. `style` is a place in
+/// `styles`. A line's runs go from left to right and do not overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StyleRun(pub u32, pub u32, pub u32);
+
+/// One way text is drawn. What is absent is not so: no color is the
+/// terminal's own, and the rest are false.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TextStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<TextColor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<TextColor>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub dim: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub underline: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub strikethrough: bool,
+    /// The two colors change places, the terminal's own included.
+    #[serde(skip_serializing_if = "is_false")]
+    pub inverse: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// A color as the program chose it, `{"palette": 2}` or
+/// `{"rgb": "#d77757"}`. A phone takes one that is neither for the
+/// terminal's own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TextColor {
+    /// One of the terminal's 256 colors. 0 to 15 are the theme's (black,
+    /// red, green, yellow, blue, magenta, cyan, white, then the same
+    /// bright), and look as the phone's own theme has them.
+    Palette(u8),
+    /// `#rrggbb`, in lowercase.
+    Rgb(String),
+}
+
 /// `GET /v1/agents/{id}/history`: an agent's screen and what is above it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentHistory {
     pub agent_id: String,
     pub text: String,
+    /// How `text` is drawn. Null when that is not known: draw the text
+    /// plainly. Absent from daemons older than Tempest 0.63.
+    #[serde(default)]
+    pub colors: Option<TextColors>,
     /// Whether the top of `text` was cut off for size.
     pub truncated: bool,
     /// False when there is more above that could not be read just now.

@@ -10,6 +10,7 @@ pub mod api;
 pub mod auth;
 pub mod bonjour;
 pub mod checks;
+pub mod colors;
 pub mod hub;
 pub mod listen;
 pub mod model;

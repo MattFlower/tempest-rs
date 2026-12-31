@@ -939,11 +939,11 @@
         },
         "version": {
           "type": "string",
-          "description": "Names this answer exactly, for the next `?since=`. Opaque."
+          "description": "Names this answer exactly, `colors` included, for the next\n`?since=`. Opaque."
         },
         "unchanged": {
           "type": "boolean",
-          "description": "Whether `since` was this `version`. Then there is no `text`."
+          "description": "Whether `since` was this `version`. Then there is no `text` and\nthere are no `colors`."
         },
         "text": {
           "type": [
@@ -951,6 +951,18 @@
             "null"
           ],
           "description": "The screen as plain text, without the spaces at the ends of lines\nor the empty lines at the end. Null when `unchanged`."
+        },
+        "colors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextColors"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How `text` is drawn. Null when that is not known just now, and when\n`unchanged`: draw the text plainly, and never with the colors of\nanother answer. Absent from daemons older than Tempest 0.63.",
+          "default": null
         },
         "truncated": {
           "type": "boolean",
@@ -1006,6 +1018,140 @@
       ],
       "description": "`GET /v1/agents/{id}/screen`: what is on an agent's screen now."
     },
+    "TextColors": {
+      "type": "object",
+      "properties": {
+        "styles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TextStyle"
+          },
+          "description": "The styles the runs name, by their place here."
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/StyleRun"
+            }
+          },
+          "description": "The runs of each line of `text`, as many lists as `text` has lines\n(it is parted at each `\\n`), an empty one for a line that is all\nplain."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "Whether the top lines have no runs only because their colors were\nleft out for size, or are not known."
+        }
+      },
+      "required": [
+        "styles",
+        "lines",
+        "truncated"
+      ],
+      "description": "How the `text` beside it is drawn: its colors, and what is bold, dim and\nthe like. What no run covers is drawn plainly."
+    },
+    "TextStyle": {
+      "type": "object",
+      "properties": {
+        "foreground": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextColor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "background": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextColor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bold": {
+          "type": "boolean"
+        },
+        "dim": {
+          "type": "boolean"
+        },
+        "italic": {
+          "type": "boolean"
+        },
+        "underline": {
+          "type": "boolean"
+        },
+        "strikethrough": {
+          "type": "boolean"
+        },
+        "inverse": {
+          "type": "boolean",
+          "description": "The two colors change places, the terminal's own included."
+        }
+      },
+      "description": "One way text is drawn. What is absent is not so: no color is the\nterminal's own, and the rest are false."
+    },
+    "TextColor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "palette": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0,
+              "maximum": 255
+            }
+          },
+          "required": [
+            "palette"
+          ],
+          "additionalProperties": false,
+          "description": "One of the terminal's 256 colors. 0 to 15 are the theme's (black,\nred, green, yellow, blue, magenta, cyan, white, then the same\nbright), and look as the phone's own theme has them."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rgb": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "rgb"
+          ],
+          "additionalProperties": false,
+          "description": "`#rrggbb`, in lowercase."
+        }
+      ],
+      "description": "A color as the program chose it, `{\"palette\": 2}` or\n`{\"rgb\": \"#d77757\"}`. A phone takes one that is neither for the\nterminal's own."
+    },
+    "StyleRun": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      ],
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "A stretch of one line that has one style: `[start, length, style]`.\n`start` and `length` count UTF-16 code units of that line, as `NSString`,\nJava and JavaScript do, and never part a character. `style` is a place in\n`styles`. A line's runs go from left to right and do not overlap."
+    },
     "AgentHistory": {
       "type": "object",
       "properties": {
@@ -1014,6 +1160,18 @@
         },
         "text": {
           "type": "string"
+        },
+        "colors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextColors"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How `text` is drawn. Null when that is not known: draw the text\nplainly. Absent from daemons older than Tempest 0.63.",
+          "default": null
         },
         "truncated": {
           "type": "boolean",

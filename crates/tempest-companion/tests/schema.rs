@@ -85,9 +85,10 @@ fn every_fixture_decodes() {
             "auth-challenge.json" => round_trip::<ChallengeReply>(&name, &fixture),
             "auth-session-request.json" => round_trip::<SessionRequest>(&name, &fixture),
             "auth-session.json" => round_trip::<SessionReply>(&name, &fixture),
-            "agent-screen.json" | "agent-screen-prompt.json" | "agent-screen-unchanged.json" => {
-                round_trip::<AgentScreen>(&name, &fixture)
-            }
+            "agent-screen.json"
+            | "agent-screen-prompt.json"
+            | "agent-screen-unchanged.json"
+            | "agent-screen-colors.json" => round_trip::<AgentScreen>(&name, &fixture),
             "agent-history.json" => round_trip::<AgentHistory>(&name, &fixture),
             "send-request.json" => round_trip::<SendRequest>(&name, &fixture),
             "keys-request.json" => round_trip::<KeyRequest>(&name, &fixture),

@@ -34,6 +34,9 @@ use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
 /// How long a call waits for its reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a terminal that has been read may take to say that it can be
+/// watched, when both were asked for at once.
+const WATCHED_WITHIN: Duration = Duration::from_millis(250);
 /// Dialling another machine is a login over the network.
 const MACHINE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -413,6 +416,13 @@ enum Pending {
     /// A call that gave up waiting. If its reply opens a stream after all,
     /// nobody holds it, so it is closed at once.
     Abandoned,
+}
+
+/// A call that was sent, and where its answer comes.
+struct Asked {
+    id: u64,
+    method: String,
+    answer: mpsc::Receiver<Result<Value, HcError>>,
 }
 
 struct Inner {
@@ -1199,6 +1209,22 @@ impl HcClient {
         timeout: Duration,
         until: Option<Instant>,
     ) -> Result<Value, HcError> {
+        let asked = self.ask(method, params, pending, until)?;
+        let timeout = until
+            .map_or(timeout, |until| until.saturating_duration_since(Instant::now()).min(timeout));
+        self.answer(asked, timeout)
+    }
+
+    /// Send a call, unless it is `until` before it can be sent. What it gives
+    /// must be handed to [`Self::answer`]: a stream that opens for a call
+    /// nobody waits for is never closed.
+    fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        pending: impl FnOnce(mpsc::Sender<Result<Value, HcError>>) -> Pending,
+        until: Option<Instant>,
+    ) -> Result<Asked, HcError> {
         if !self.is_connected() {
             return Err(HcError::Disconnected);
         }
@@ -1215,8 +1241,12 @@ impl HcClient {
             self.inner.pending.lock().remove(&id);
             return Err(sent.err().unwrap_or_else(|| HcError::Timeout(method.to_owned())));
         }
-        let timeout = until
-            .map_or(timeout, |until| until.saturating_duration_since(Instant::now()).min(timeout));
+        Ok(Asked { id, method: method.to_owned(), answer: wait })
+    }
+
+    /// Wait `timeout` for the answer to a call that was sent.
+    fn answer(&self, asked: Asked, timeout: Duration) -> Result<Value, HcError> {
+        let Asked { id, method, answer: wait } = asked;
         match wait.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
@@ -1234,7 +1264,7 @@ impl HcClient {
                     }
                     let _ = self.inner.send(&wire::frame(channel as u32, CLOSE, &[]));
                 }
-                Err(HcError::Timeout(method.to_owned()))
+                Err(HcError::Timeout(method))
             }
         }
     }
@@ -1536,6 +1566,46 @@ impl HcClient {
             .ok_or(HcError::Disconnected)
             .and_then(Self::terminal)?;
         Ok((attachment, bound, told))
+    }
+
+    /// Read a terminal, as `terminal.read` with `lines` of history, and have
+    /// it painted for a watcher ([`Self::observe`]) with `painted` lines of
+    /// history. Both are asked for at once, so that there is next to no time
+    /// between them, on another machine too: the read has no colours, and the
+    /// paint is where they are.
+    ///
+    /// Waits `timeout` for the read, which is all that can fail this. The
+    /// watching ends when the attachment is dropped; there is none if the
+    /// terminal could not be watched, as one that has ended cannot.
+    pub fn read_and_watch(
+        &self,
+        terminal: &str,
+        lines: usize,
+        painted: usize,
+        sink: Box<dyn AttachSink>,
+        timeout: Duration,
+    ) -> Result<(Value, Option<Attachment>), HcError> {
+        let watch = json!({
+            "terminal": terminal, "cols": 0, "rows": 0, "history": painted, "observe": true,
+        });
+        let watching =
+            self.ask("terminal.attach", watch, |reply| Pending::Attach(reply, sink), None);
+        let read = self.call_within(
+            "terminal.read",
+            json!({ "terminal": terminal, "lines": lines }),
+            timeout,
+        );
+        // Answered whatever became of the read, or the stream would stay open.
+        let attachment = watching
+            .and_then(|asked| self.answer(asked, WATCHED_WITHIN))
+            .ok()
+            .and_then(|result| result["channel"].as_u64())
+            .map(|channel| Attachment {
+                inner: self.inner.clone(),
+                channel: channel as u32,
+                detached: AtomicBool::new(false),
+            });
+        Ok((read?, attachment))
     }
 
     /// Hear about every change to terminals carrying all of `labels`.

@@ -32,7 +32,7 @@ use tempest_core::placement::{
     self, BusyHere, Candidate, MachineLoad, Placed, Placement, Snapshot, Want,
 };
 use tempest_core::types::VcsType;
-use tempest_core::vcs::{SubmoduleWork, Tool};
+use tempest_core::vcs::{BranchAt, SubmoduleWork, Tool};
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
 use tempest_term::hosted::SessionHost;
 
@@ -2035,7 +2035,8 @@ impl AppView {
         let path = path.to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let runner = bound.clone();
-            let (main, kept) = (repo.clone(), folder.path.clone());
+            let (main, kept, folder_branch) =
+                (repo.clone(), folder.path.clone(), folder.branch.clone());
             // What is deleted is what the user is asked about, wherever a link in
             // its path leads by then.
             let asked = cx
@@ -2047,15 +2048,29 @@ impl AppView {
                         Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
                         Ok(FoundAt::Nothing) | Err(_) => None,
                     };
-                    let there = found.as_ref().map_or(kept.as_str(), |found| &found.path);
-                    let dirty = host_worktrees::uncommitted_count(&runner, there);
+                    let by_git = found.as_ref().map_or(&kept, |found| &found.path).clone();
+                    let branch_name = match &found {
+                        Some(found) => found.branch.as_deref(),
+                        None => folder_branch.as_deref(),
+                    };
+                    // Looked up before checking uncommitted work and before asking,
+                    // so a commit made during the checks or while the dialog is open
+                    // keeps the branch.
+                    let branch = match branch_name {
+                        Some(name) => host_worktrees::branch_target(&runner, &main, name)
+                            .ok()
+                            .flatten()
+                            .map(|at| BranchAt { name: name.to_owned(), at }),
+                        None => None,
+                    };
+                    let dirty = host_worktrees::uncommitted_count(&runner, &by_git);
                     // Also without changes: in a folder that is ignored, git
                     // deletes a repository with the rest.
-                    let work = host_worktrees::submodule_work(&runner, there).ok();
-                    Ok((found.filter(|found| found.path != kept), dirty, work))
+                    let work = host_worktrees::submodule_work(&runner, &by_git).ok();
+                    Ok((by_git, branch, dirty, work))
                 })
                 .await;
-            let (found, dirty, work) = match asked {
+            let (by_git, branch, dirty, work) = match asked {
                 Ok(asked) => asked,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -2067,11 +2082,6 @@ impl AppView {
                     });
                     return;
                 }
-            };
-            let by_git = found.as_ref().map_or(&folder.path, |found| &found.path).clone();
-            let branch = match found {
-                Some(found) => found.branch,
-                None => folder.branch.clone(),
             };
             let mut detail = vec![format!("Its folder on {machine} is removed: {by_git}.")];
             let sub_dirty = work.map(|it| it.uncommitted);
@@ -2122,7 +2132,8 @@ impl AppView {
                     if open == 1 { "is" } else { "are" }
                 ));
             }
-            let with_branch = branch.as_ref().map(|branch| format!("Delete with Branch {branch}"));
+            let with_branch =
+                branch.as_ref().map(|branch| format!("Delete with Branch {}", branch.name));
             let mut answers: Vec<&str> = Vec::new();
             if let Some(with_branch) = &with_branch {
                 answers.push(with_branch);
@@ -2182,7 +2193,7 @@ impl AppView {
                         &main,
                         &there,
                         removal,
-                        delete_branch.as_deref(),
+                        delete_branch.as_ref(),
                     );
                     // If another issue is there by now, only what was known before goes.
                     let mut unlinked_at = asked_at;
@@ -2876,6 +2887,7 @@ mod tests {
                 path: "/w/task".into(),
                 branch: "task".into(),
                 base: None,
+                commit: None,
                 warnings: Vec::new(),
             },
             listed,
@@ -5473,6 +5485,157 @@ mod tests {
         assert!(
             cx.debug_bounds("host-another-machine-box").is_none(),
             "warning disappears once old folders are removed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_host_worktree_or_fan_out_loser_keeps_a_branch_with_a_new_commit(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_core::vcs::BRANCH_MOVED_ERROR;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("branch-move") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home =
+            host.far_home.as_ref().unwrap().path().canonicalize().unwrap().display().to_string();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let clone = format!("{far_home}/app");
+        git(&scratch.repo, &["clone", "-q", ".", &clone]);
+        let wt_dir = format!("{far_home}/wt-late");
+        git(std::path::Path::new(&clone), &["worktree", "add", "-q", "-b", "late", &wt_dir]);
+
+        let machines = host.client.machines().unwrap();
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.machines_answered(cx);
+            });
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), clone.clone(), window, cx);
+        });
+        let wt_ssh = format!("ssh://box{wt_dir}");
+        eventually(cx, "host worktree is listed", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&wt_ssh).is_some())
+        });
+
+        // 1. Delete with Branch: a new commit made while the prompt is open keeps the branch.
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&wt_ssh, window, cx));
+        eventually(cx, "delete prompt is shown", |cx| cx.has_pending_prompt());
+        git(std::path::Path::new(&wt_dir), &["commit", "-q", "--allow-empty", "-m", "late commit"]);
+        let late_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/late"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        cx.simulate_prompt_answer("Delete with Branch late");
+        eventually(cx, "worktree is deleted and branch-kept notice is shown", |cx| {
+            !std::path::Path::new(&wt_dir).exists()
+                && view.read_with(cx, |app, _| {
+                    app.notice.clone_text().is_some_and(|said| said.contains(BRANCH_MOVED_ERROR))
+                })
+        });
+        let after_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/late"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(after_oid, late_oid, "branch with late commit must be preserved");
+
+        // 2. Fan-out Delete with Branches: keeps a loser's branch that got a new
+        //    commit while the prompt was open, and deletes an unchanged loser's branch.
+        let add = |name: &str| {
+            let at = format!("{far_home}/{name}");
+            git(std::path::Path::new(&clone), &["worktree", "add", "-q", "-b", name, &at]);
+            at
+        };
+        let winner = add("win");
+        let moved = add("loser-moved");
+        let same = add("loser-same");
+        let contestant = |name: &str| {
+            let path = format!("ssh://box{far_home}/{name}");
+            serde_json::json!({
+                "id": name, "agent": "claude", "worktreeId": path, "worktreeName": name,
+                "worktreePath": path, "branchName": name, "hostRepo": clone,
+            })
+        };
+        let run = serde_json::json!({
+            "id": "run-branch-move", "name": "run", "repoId": "app", "repoPath": "/app",
+            "repoName": "app", "prompt": "", "baseLabel": "main", "baseCommit": "c0",
+            "createdAtMs": 1,
+            "contestants": [contestant("win"), contestant("loser-moved"), contestant("loser-same")],
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.record_run(run));
+            app.notice.set(String::new());
+            app.keep_contestant("run-branch-move".into(), format!("ssh://box{winner}"), window, cx);
+        });
+        eventually(cx, "host losers prompt is shown", |cx| cx.has_pending_prompt());
+        git(
+            std::path::Path::new(&moved),
+            &["commit", "-q", "--allow-empty", "-m", "late loser commit"],
+        );
+        let moved_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/loser-moved"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        cx.simulate_prompt_answer("Delete with Branches");
+        eventually(cx, "loser worktrees are deleted and moved branch is reported", |cx| {
+            !std::path::Path::new(&moved).exists()
+                && !std::path::Path::new(&same).exists()
+                && view.read_with(cx, |app, _| {
+                    app.notice.clone_text().is_some_and(|said| {
+                        said.contains("loser-moved") && said.contains(BRANCH_MOVED_ERROR)
+                    })
+                })
+        });
+        let kept_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/loser-moved"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(kept_oid, moved_oid, "loser branch with late commit must be preserved");
+        let same_branch = std::process::Command::new("git")
+            .args(["branch", "--list", "loser-same"])
+            .current_dir(&clone)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&same_branch.stdout).trim().is_empty(),
+            "unchanged loser branch should be deleted"
         );
     }
 }

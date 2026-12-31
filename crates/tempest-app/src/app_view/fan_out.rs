@@ -15,7 +15,8 @@ use tempest_control::placement::{ContestantPlacer, ContestantWorktree};
 use tempest_control::service::{Caller, Control, busy_doing, cut_short_message};
 use tempest_control::types::LaunchAgentParams;
 use tempest_core::archive_request::{
-    ArchiveAnswer, ArchiveReport, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
+    ArchiveAnswer, ArchiveReport, ArchiveRequest, ArchiveVerdict, BusyTab, clean_changes_error,
+    from_label, to_label,
 };
 use tempest_core::attention::Activity;
 use tempest_core::fan_out::{
@@ -560,11 +561,19 @@ impl AppCore {
                                 (Ok(false), Ok(SubmoduleWork { uncommitted: false, .. })) => {
                                     Ok(false)
                                 }
-                                (Err(err), _) | (_, Err(err)) => Err(err),
+                                // Clean and bound off the UI thread so large
+                                // stderr cannot stall paint or dispatch.
+                                (Err(err), _) | (_, Err(err)) => Err(clean_changes_error(&err.0)),
                             };
                             // Last, so that it is as fresh as can be.
                             let terminals = host.hosted().map_err(|error| {
-                                format!("what its tabs are doing could not be told ({error}).")
+                                format!(
+                                    "what its tabs are doing could not be told ({}).",
+                                    tempest_core::redact::without_secrets_in_plain_output(
+                                        &error.to_string()
+                                    )
+                                    .trim()
+                                )
                             })?;
                             Ok((terminals, changes, commits))
                         })
@@ -576,7 +585,8 @@ impl AppCore {
             // would be ended unasked. The answer follows. The asking terminal
             // may end before it is there, which says the same.
             let decided = this.update(cx, |this, cx| {
-                let refused = |reason| Some((ArchiveVerdict::Refused { reason }, None, Vec::new()));
+                let refused =
+                    |reason: String| Some((ArchiveVerdict::refused(reason), None, Vec::new()));
                 let (terminals, changes, commits) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
@@ -606,7 +616,6 @@ impl AppCore {
                     None => this.archives_told.get(&terminal_id).cloned().unwrap_or_default(),
                     Some(_) => ArchiveReport::default(),
                 };
-                let changes = changes.map_err(|error| error.0);
                 let now = now_ms();
                 let (verdict, report) =
                     ArchiveVerdict::on(&request, &told, busy, changes, commits, now);
@@ -677,9 +686,9 @@ impl AppCore {
         if worktree.path == worktree.repo_path {
             return Err("this is the repository's own folder, not a worktree of it.".to_owned());
         }
-        let inside: Vec<&str> = all()
+        let inside: Vec<String> = all()
             .filter(|other| holds(&worktree.path, &other.path))
-            .map(|other| other.name.as_str())
+            .map(|other| tempest_core::redact::without_secrets_in_plain_path(&other.name))
             .collect();
         if !inside.is_empty() {
             return Err(format!(
@@ -6216,5 +6225,234 @@ mod archive_tests {
         for other in [&twin, &moved, &moved_unopened] {
             assert!(live(&host, other), "another worktree's goes on");
         }
+    }
+
+    #[gpui_kit::test]
+    fn archive_worktree_hides_git_sign_ins_and_tokens_in_label_and_note(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::config::Paths;
+
+        let Some(host) = ScratchHost::start("archive-redact") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "secret-err", &view, cx);
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        list(&host, &view, cx);
+
+        let root = scratch._dir.path().canonicalize().unwrap();
+        let run_tool_call = |view: &Entity<AppView>,
+                             cx: &mut VisualTestContext,
+                             host: &ScratchHost,
+                             asking: &str,
+                             worktree: &str,
+                             config: &Path| {
+            let client = host.client.clone();
+            let paths = Paths::new(config);
+            let caller = Caller {
+                agent_id: Some("asking".to_owned()),
+                worktree_path: Some(worktree.to_owned()),
+                cwd: worktree.to_owned(),
+                hc_terminal: Some(asking.to_owned()),
+                host: None,
+            };
+            let tool_handle = std::thread::spawn(move || {
+                Control::new(client, paths, caller).archive_worktree(false, false)
+            });
+            // Wait for `Control::archive_worktree` to set `tempest.archive`,
+            // then deliver that label event to the app.
+            let mut seen_request = None;
+            eventually(cx, "archive_worktree sets the request label", |_| {
+                let labels = host.client.get(asking).unwrap().labels;
+                seen_request =
+                    labels.get(labels::ARCHIVE).and_then(|raw| from_label::<ArchiveRequest>(raw));
+                seen_request.is_some()
+            });
+            let request = seen_request.unwrap();
+            raise(asking, request, view, cx);
+            // Pump the app until `Control::archive_worktree` receives the answer.
+            eventually(cx, "archive_worktree finishes", |_| tool_handle.is_finished());
+            tool_handle.join().unwrap().unwrap()
+        };
+
+        // 1. Broken included Git config whose path contains a URL sign-in
+        //    (the TEM-151 + TEM-182 scenario).
+        let broken_dir = root.join("https:").join("build:s3cret@forge.test");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let broken_cfg = broken_dir.join("config");
+        std::fs::write(&broken_cfg, "[broken\nnot valid\n").unwrap();
+        let git_config = scratch.repo.join(".git/config");
+        let original_config = std::fs::read_to_string(&git_config).unwrap();
+        std::fs::write(
+            &git_config,
+            format!("{original_config}\n[include]\n\tpath = {}\n", broken_cfg.display()),
+        )
+        .unwrap();
+
+        // First inspect the raw `tempest.archive-answer` label written on the terminal.
+        let clear_request = |host: &ScratchHost, address: &str| {
+            let none = BTreeMap::from([(labels::ARCHIVE.to_owned(), String::new())]);
+            host.client.label(address, &none).unwrap();
+        };
+        let req1 = ArchiveRequest::new(false, false, now_ms());
+        ask(&host, &asking, req1, &view, cx);
+        let verdict1 = unread_answer(&host, &asking, req1, cx);
+        let raw_label1 = host.client.get(&asking).unwrap().labels[labels::ARCHIVE_ANSWER].clone();
+        take_off_answer(&host, &asking);
+        clear_request(&host, &asking);
+        assert!(
+            matches!(
+                verdict1,
+                ArchiveVerdict::Unconfirmed {
+                    uncommitted_changes: true,
+                    changes_unknown: Some(_),
+                    ..
+                }
+            ),
+            "{verdict1:?}"
+        );
+        for leaked in ["s3cret", "build:"] {
+            assert!(!raw_label1.contains(leaked), "label leaked {leaked:?}: {raw_label1}");
+        }
+        assert!(raw_label1.contains("…@forge.test"), "{raw_label1}");
+
+        // Next run the real `Control::archive_worktree` path and inspect its note.
+        let res1 = run_tool_call(&view, cx, &host, &asking, &worktree, &scratch.config);
+        assert!(!res1.archiving && res1.uncommitted_changes);
+        for leaked in ["s3cret", "build:"] {
+            assert!(!res1.note.contains(leaked), "note leaked {leaked:?}: {}", res1.note);
+        }
+        assert!(res1.note.contains("could not be told"), "{}", res1.note);
+        assert!(res1.note.contains("…@forge.test"), "{}", res1.note);
+
+        // Restore valid git config before testing the git wrapper scenario.
+        std::fs::write(&git_config, original_config).unwrap();
+
+        // 2. Wrapper around `git` that prints a non-address Bearer token, an
+        //    env secret, and a long line ending in a URL sign-in past 300 chars
+        //    when checking uncommitted changes.
+        let real_git = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+        let wrapper = root.join("git-wrapper.sh");
+        let pad = "a".repeat(290);
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *\"status --porcelain\"*|*\"rev-parse --absolute-git-dir\"*)\n\
+                     printf '%s\\n' \
+                       'fatal: authentication failed: Bearer sample-value' \
+                       'GITHUB_TOKEN=tok-secret-99' \
+                       '{pad} https://wrapuser:wrappass@forge.test/repo' >&2\n\
+                     exit 128\n\
+                     ;;\n\
+                 esac\n\
+                 exec '{}' \"$@\"\n",
+                real_git.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.git_path = Some(wrapper.to_string_lossy().into_owned());
+                },
+                cx,
+            );
+        });
+        eventually(cx, "git wrapper config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
+        let reloaded = tempest_core::worktree::WorktreeManager::load(
+            Paths::new(&scratch.config),
+            tempest_core::config::PathResolver::default(),
+            &|_| false,
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.manager = Some(std::sync::Arc::new(parking_lot::Mutex::new(reloaded)));
+            });
+        });
+
+        let req2 = ArchiveRequest::new(false, false, now_ms());
+        ask(&host, &asking, req2, &view, cx);
+        let verdict2 = unread_answer(&host, &asking, req2, cx);
+        let raw_label2 = host.client.get(&asking).unwrap().labels[labels::ARCHIVE_ANSWER].clone();
+        take_off_answer(&host, &asking);
+        clear_request(&host, &asking);
+        assert!(
+            matches!(
+                verdict2,
+                ArchiveVerdict::Unconfirmed {
+                    uncommitted_changes: true,
+                    changes_unknown: Some(_),
+                    ..
+                }
+            ),
+            "{verdict2:?}"
+        );
+        for leaked in ["sample-value", "tok-secret-99", "wrapuser", "wrappass"] {
+            assert!(!raw_label2.contains(leaked), "label leaked {leaked:?}: {raw_label2}");
+        }
+        assert!(raw_label2.contains("Bearer …"), "{raw_label2}");
+
+        let res2 = run_tool_call(&view, cx, &host, &asking, &worktree, &scratch.config);
+        assert!(!res2.archiving && res2.uncommitted_changes);
+        for leaked in ["sample-value", "tok-secret-99", "wrapuser", "wrappass"] {
+            assert!(!res2.note.contains(leaked), "note leaked {leaked:?}: {}", res2.note);
+        }
+        assert!(res2.note.contains("could not be told"), "{}", res2.note);
+        assert!(res2.note.contains("Bearer …"), "{}", res2.note);
+        assert!(Path::new(&worktree).exists() && live(&host, &asking));
+
+        // 3. An unfinished escape sequence in one nested worktree name must not
+        //    erase later blocking worktree names or the recovery instruction.
+        let inner_refusal = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let repo_id = core.repos[0].id.clone();
+                let list = core.worktrees.get_mut(&repo_id).unwrap();
+                let template = list.iter().find(|wt| wt.path == worktree).unwrap().clone();
+                let mut first = template.clone();
+                first.id = "nested-1".to_owned();
+                first.name = "first\x1b]0;".to_owned();
+                first.path = format!("{worktree}/first");
+                let mut second = template.clone();
+                second.id = "nested-2".to_owned();
+                second.name = "second".to_owned();
+                second.path = format!("{worktree}/second");
+                let mut third = template.clone();
+                third.id = "nested-3".to_owned();
+                third.name = "https://build:privatepass\nPASSWORD=abc@forge.test".to_owned();
+                third.path = format!("{worktree}/third");
+                let mut fourth = template.clone();
+                fourth.id = "nested-4".to_owned();
+                fourth.name =
+                    "Deploy https://forge.test/repo PASSWORD=ops@private-suffix".to_owned();
+                fourth.path = format!("{worktree}/fourth");
+                let mut fifth = template;
+                fifth.id = "nested-5".to_owned();
+                fifth.name =
+                    "draft plum-4827 https://forge.test/repo?x=1\nPASSWORD=plum-4827".to_owned();
+                fifth.path = format!("{worktree}/fifth");
+                list.push(first);
+                list.push(second);
+                list.push(third);
+                list.push(fourth);
+                list.push(fifth);
+                ArchiveVerdict::refused(core.archivable_worktree_of("asking").unwrap_err())
+            })
+        });
+        let ArchiveVerdict::Refused { reason } = inner_refusal else {
+            panic!("expected Refused, got {inner_refusal:?}");
+        };
+        for secret in ["privatepass", "private-suffix", "plum-4827"] {
+            assert!(!reason.contains(secret), "leaked {secret:?} in {reason}");
+        }
+        assert!(reason.starts_with("it holds other worktrees (first, second, "), "{reason}");
+        assert!(reason.ends_with("Those have to be archived first."), "{reason}");
     }
 }

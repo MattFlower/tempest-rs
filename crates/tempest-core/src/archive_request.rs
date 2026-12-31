@@ -17,6 +17,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::redact::without_secrets_in_plain_output;
+
 /// How long a request stands. The label outlives an app that never saw it,
 /// so one found later than this is not acted on.
 pub const REQUEST_LIFETIME: Duration = Duration::from_secs(15);
@@ -146,7 +148,22 @@ impl ArchiveReport {
     }
 }
 
+/// Clean and bound an error explaining why uncommitted changes could not be
+/// checked. Callers with a UI thread can run this on a background thread
+/// before passing the result to [`ArchiveVerdict::on`].
+pub fn clean_changes_error(error: &str) -> String {
+    without_secrets_in_plain_output(error).trim().chars().take(ERROR_CHARS).collect()
+}
+
 impl ArchiveVerdict {
+    /// A refusal whose reason has been stripped of secrets and terminal escape
+    /// sequences before it is written to a label or returned to an agent.
+    pub fn refused(reason: impl AsRef<str>) -> ArchiveVerdict {
+        ArchiveVerdict::Refused {
+            reason: without_secrets_in_plain_output(reason.as_ref()).trim().to_owned(),
+        }
+    }
+
     /// What to do about a request, given what archiving would interrupt or
     /// lose and what the asking terminal was `told` before. Also what it has
     /// been told once it has this answer.
@@ -182,10 +199,8 @@ impl ArchiveVerdict {
         if unconfirmed.is_empty() && !loses && !submodule_commits {
             return (ArchiveVerdict::Archiving, report);
         }
-        let changes_unknown = uncommitted_changes
-            .err()
-            .filter(|_| loses)
-            .map(|error| error.trim().chars().take(ERROR_CHARS).collect());
+        let changes_unknown =
+            uncommitted_changes.err().filter(|_| loses).map(|error| clean_changes_error(&error));
         let verdict = ArchiveVerdict::Unconfirmed {
             busy_tabs: unconfirmed.into_iter().map(|(_, tab)| tab).collect(),
             more_busy_tabs,
@@ -359,6 +374,99 @@ mod tests {
         assert_eq!(on(ask(false, true), &told, unknown()).0, ArchiveVerdict::Archiving);
         assert_eq!(on(ask(false, true), &told, Ok(true)).0, ArchiveVerdict::Archiving);
         assert_ne!(on(ask(true, false), &told, unknown()).0, ArchiveVerdict::Archiving);
+    }
+
+    #[test]
+    fn changes_unknown_and_refusals_redact_secrets_before_truncating() {
+        let ghp = "ghp_0123456789abcdef0123456789abcdef0123";
+        let prefix = "x".repeat(ERROR_CHARS - 12);
+        let cases: &[(&str, &[&str], &str)] = &[
+            (
+                "fatal: authentication failed: Bearer sample-value\n",
+                &["sample-value"],
+                "fatal: authentication failed: Bearer …",
+            ),
+            (
+                "fatal: Authorization: Basic dXNlcjpwYXNz; GITHUB_TOKEN=tok-secret-99\n",
+                &["dXNlcjpwYXNz", "tok-secret-99"],
+                "Authorization: Basic …",
+            ),
+            (
+                "fatal: https:\x1b[31m//build:s3\rcret@forge.test/config",
+                &["build:", "s3", "cret", "\x1b"],
+                "https://…@forge.test/config",
+            ),
+            (
+                "fatal: https:\r//build:s3cret@forge.test/config",
+                &["build:", "s3cret", "\r"],
+                "https:\n//…@forge.test/config",
+            ),
+            (
+                r#"{"remote":"https\u003a//build:s3cret@forge.test/repo"}"#,
+                &["build:", "s3cret"],
+                r#"https\u003a//…@forge.test/repo"#,
+            ),
+        ];
+        for &(raw, forbidden, expected) in cases {
+            let (verdict, _) = ArchiveVerdict::on(
+                &ask(false, false),
+                &ArchiveReport::default(),
+                vec![],
+                Err(raw.to_owned()),
+                false,
+                NOW,
+            );
+            let label = to_label(&ArchiveAnswer { id: 1, verdict: verdict.clone() });
+            let ArchiveVerdict::Unconfirmed { changes_unknown: Some(error), .. } = verdict else {
+                panic!("expected changes_unknown for {raw:?}");
+            };
+            for secret in forbidden {
+                assert!(!error.contains(secret), "leaked {secret:?} in {error:?}");
+                assert!(!label.contains(secret), "leaked {secret:?} in label {label:?}");
+            }
+            assert!(error.contains(expected), "{error:?}");
+        }
+
+        // Secrets starting right before the 300-character truncation boundary
+        // must be redacted before truncating so half an address or token cannot
+        // survive unrecognized.
+        for (raw, forbidden) in [
+            (format!("{prefix} https://build:s3cret@forge.test/config"), &["build:", "s3cret"][..]),
+            (format!("{prefix} Bearer sample-value-secret"), &["sample-value"][..]),
+            (format!("{prefix} {ghp}"), &["ghp_0123", ghp][..]),
+        ] {
+            let (verdict, _) = ArchiveVerdict::on(
+                &ask(false, false),
+                &ArchiveReport::default(),
+                vec![],
+                Err(raw),
+                false,
+                NOW,
+            );
+            let label = to_label(&ArchiveAnswer { id: 2, verdict: verdict.clone() });
+            let ArchiveVerdict::Unconfirmed { changes_unknown: Some(error), .. } = verdict else {
+                panic!("expected changes_unknown");
+            };
+            assert!(error.chars().count() <= ERROR_CHARS, "{error}");
+            for secret in forbidden {
+                assert!(!error.contains(secret), "leaked {secret:?} in {error:?}");
+                assert!(!label.contains(secret), "leaked {secret:?} in label {label:?}");
+            }
+        }
+
+        let refused = ArchiveVerdict::refused(
+            "could not inspect https:\x1b[31m//build:s3cret@forge.test/wt (Bearer sample-value)",
+        );
+        let label = to_label(&ArchiveAnswer { id: 3, verdict: refused.clone() });
+        let ArchiveVerdict::Refused { reason } = refused else {
+            panic!("expected Refused");
+        };
+        for secret in ["build:", "s3cret", "sample-value", "\x1b"] {
+            assert!(!reason.contains(secret), "leaked {secret:?} in {reason:?}");
+            assert!(!label.contains(secret), "leaked {secret:?} in label {label:?}");
+        }
+        assert!(reason.contains("https://…@forge.test/wt"), "{reason}");
+        assert!(reason.contains("Bearer …"), "{reason}");
     }
 
     #[test]

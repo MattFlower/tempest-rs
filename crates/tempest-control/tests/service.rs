@@ -601,6 +601,21 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         ),
         "cross_host_unsupported"
     );
+    // What an agent there would run with cannot be checked, from there or here.
+    let checked = |worktree: Option<String>| LaunchAgentParams {
+        agent: Some(AgentKind::Claude),
+        worktree,
+        refuse_bypass: true,
+        ..Default::default()
+    };
+    let there = format!("ssh://buildbox{folder}");
+    assert_eq!(code(host.launch(checked(None)).unwrap_err()), "unsupported_on_host");
+    let mut here = scratch.control(None);
+    assert_eq!(code(here.launch(checked(Some(there.clone()))).unwrap_err()), "unsupported_on_host");
+    assert_eq!(
+        code(here.launch_in_host_worktree(&there, checked(None), &|_: &str| Ok(())).unwrap_err()),
+        "unsupported_on_host"
+    );
     assert_eq!(
         code(host.agents(Some("ssh://otherbox/tmp"), false).unwrap_err()),
         "cross_host_unsupported"

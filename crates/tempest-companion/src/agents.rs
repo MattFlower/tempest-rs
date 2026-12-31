@@ -147,7 +147,7 @@ fn session_of(socket: &Path) -> std::borrow::Cow<'_, str> {
     socket.file_stem().unwrap_or_default().to_string_lossy()
 }
 
-fn delivery_unknown(message: &str) -> Failure {
+pub(crate) fn delivery_unknown(message: &str) -> Failure {
     failure(StatusCode::CONFLICT, "delivery_unknown", message)
 }
 
@@ -226,7 +226,7 @@ fn end_of(text: &str, most: usize) -> (String, bool) {
 }
 
 /// Whether the session that asked for something has been cut off since.
-fn cut_off(ended: &watch::Receiver<()>) -> bool {
+pub(crate) fn cut_off(ended: &watch::Receiver<()>) -> bool {
     ended.has_changed().is_err()
 }
 
@@ -261,7 +261,7 @@ impl Agents {
         Ok(fresh)
     }
 
-    fn connect(&self) -> Result<HcClient, Failure> {
+    pub(crate) fn connect(&self) -> Result<HcClient, Failure> {
         HcClient::connect_socket(&self.core.socket).map_err(|_| core_unavailable())
     }
 
@@ -722,7 +722,7 @@ impl Agents {
 /// does what starts with `!`. Any line may be taken for a message of its
 /// own, and what an agent trims off first (a byte-order mark, in Pi) is not
 /// always what Rust calls white space.
-fn runs_in_a_shell(message: &str) -> bool {
+pub(crate) fn runs_in_a_shell(message: &str) -> bool {
     message.lines().any(|line| {
         // Skip all but what could be the message's first real character.
         let first =

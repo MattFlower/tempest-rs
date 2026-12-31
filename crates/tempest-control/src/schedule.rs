@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Map;
-use tempest_core::agents::PermissionMode;
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::agents::{PermissionMode, bypass_not_ruled_out};
+use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::hosts;
 use tempest_core::schedule::{
     ActiveRunLedger, CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome,
@@ -186,6 +186,35 @@ impl ScheduleEnv<'_> {
         Ok(())
     }
 
+    /// Whether the agent that asks was started with `refuse_bypass`. launchd
+    /// runs what is saved here with no agent to ask about, so it is asked
+    /// now, of the core this store belongs to as well as the one named: the
+    /// caller may have named another.
+    fn caller_refuses_bypass(&self) -> Result<bool, ControlError> {
+        let Some(connect) = self.connect_session else {
+            return Ok(false);
+        };
+        let own = tempest_hc::session_name_for_config_dir(self.paths.root());
+        let named = self.hc_session_override.filter(|named| *named != own);
+        for session in [Some(own.as_str()), named].into_iter().flatten() {
+            let asked = match connect(Some(session), false) {
+                Ok(Some(control)) => control.caller_refuses_bypass(),
+                // No core there, so no agent in it.
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            };
+            match asked {
+                Ok(false) => {}
+                Ok(true) => return Ok(true),
+                // Schedules can be managed with herdr-core down, but not by
+                // an agent that cannot be asked about.
+                Err(error) if in_agent_terminal() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn sync_backend(&self, schedule: &Schedule) -> Result<(), ControlError> {
         if !schedule.enabled {
             self.backend
@@ -208,6 +237,36 @@ impl ScheduleEnv<'_> {
         );
         self.backend.install(&spec).map_err(|err| ControlError::new(500, "scheduler_error", err))
     }
+}
+
+fn in_agent_terminal() -> bool {
+    std::env::var("TEMPEST_AGENT_ID").is_ok_and(|id| !id.trim().is_empty())
+}
+
+/// Why `schedule` cannot be run with its permission checks kept, as far as it
+/// and Tempest's settings tell. The agent's own are looked at when it starts.
+fn without_checks(schedule: &Schedule, config: &AppConfig) -> Option<String> {
+    if schedule.permission_mode == PermissionMode::Bypass {
+        return Some("This schedule is set to bypass all permissions".to_owned());
+    }
+    bypass_not_ruled_out(AgentKind::from(schedule.agent).as_str(), config)
+}
+
+/// `lasting`: the schedule itself is held to its checks, whoever runs it, and
+/// the user may hear of this long after an agent made it so.
+fn bypass_refused(why: &str, lasting: bool) -> ControlError {
+    let lift = match lasting {
+        true => " Only the user can lift that, by setting it to bypass all permissions.",
+        false => "",
+    };
+    ControlError::new(
+        409,
+        "bypass_refused",
+        format!(
+            "{why}. A schedule that an agent started from a phone adds, changes, enables or runs \
+             must keep its permission checks.{lift}"
+        ),
+    )
 }
 
 /// One schedule enriched with computed display metadata for CLI/UI listing.
@@ -472,9 +531,15 @@ pub fn add_schedule(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        refuse_bypass: env.caller_refuses_bypass()?,
         unknown: Map::new(),
     };
     validate_schedule(&schedule).map_err(ControlError::bad_request)?;
+    if schedule.refuse_bypass
+        && let Some(why) = without_checks(&schedule, &AppConfig::load(env.paths))
+    {
+        return Err(bypass_refused(&why, false));
+    }
 
     let store = ScheduleStore::of(env.paths);
     let saved = store.transact(
@@ -505,8 +570,20 @@ pub fn edit_schedule(
     patch: EditScheduleParams,
 ) -> Result<ScheduleMutationResult, ControlError> {
     env.ensure_local("edit")?;
+    let refuse_bypass = env.caller_refuses_bypass()?;
+    edit_schedule_as(env, id_or_name, patch, refuse_bypass)
+}
+
+/// [`edit_schedule`] for a caller that must keep its permission checks, or not.
+fn edit_schedule_as(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+    patch: EditScheduleParams,
+    refuse_bypass: bool,
+) -> Result<ScheduleMutationResult, ControlError> {
     reject_ssh_spec(patch.repo.as_deref())?;
     let store = ScheduleStore::of(env.paths);
+    let config = refuse_bypass.then(|| AppConfig::load(env.paths));
 
     let (saved, _previous) = store.transact(
         |file| {
@@ -592,6 +669,19 @@ pub fn edit_schedule(
             }
             updated.updated_at = now;
             validate_schedule(&updated).map_err(ControlError::bad_request)?;
+            if let Some(config) = &config {
+                // Not one that ran without checks before, either: that is
+                // the user's choice for it, not the agent's to touch.
+                if let Some(why) =
+                    without_checks(&current, config).or_else(|| without_checks(&updated, config))
+                {
+                    return Err(bypass_refused(&why, false));
+                }
+                updated.refuse_bypass = true;
+            } else if patch.permission_mode == Some(PermissionMode::Bypass) {
+                // The user has decided about this one.
+                updated.refuse_bypass = false;
+            }
 
             env.sync_backend(&updated)?;
             let slot = file
@@ -613,17 +703,17 @@ pub fn edit_schedule(
     Ok(ScheduleMutationResult { schedule: saved, launchd_label, next_run_at, permission_warning })
 }
 
-/// Enable or disable (pause) a schedule and update its LaunchAgent.
+/// Enable or disable (pause) a schedule and update its LaunchAgent. Any agent
+/// may pause one: that starts nothing.
 pub fn set_schedule_enabled(
     env: &ScheduleEnv<'_>,
     id_or_name: &str,
     enabled: bool,
 ) -> Result<ScheduleMutationResult, ControlError> {
-    edit_schedule(
-        env,
-        id_or_name,
-        EditScheduleParams { enabled: Some(enabled), ..Default::default() },
-    )
+    env.ensure_local("edit")?;
+    let refuse_bypass = enabled && env.caller_refuses_bypass()?;
+    let patch = EditScheduleParams { enabled: Some(enabled), ..Default::default() };
+    edit_schedule_as(env, id_or_name, patch, refuse_bypass)
 }
 
 /// Uninstall a schedule's LaunchAgent and delete it from `schedules.json`
@@ -944,6 +1034,16 @@ pub fn run_schedule_with_hooks(
         Err(error)
     };
 
+    // Asked here as well as by `launch`, which looks for the caller only in
+    // the session this schedule runs in, and before a worktree is made.
+    let refuse_bypass = match env.caller_refuses_bypass() {
+        Ok(caller_refuses) => schedule.refuse_bypass || caller_refuses,
+        Err(error) => return fail(None, error),
+    };
+    if refuse_bypass && let Some(why) = without_checks(&schedule, &AppConfig::load(env.paths)) {
+        return fail(None, bypass_refused(&why, schedule.refuse_bypass));
+    }
+
     // 3. Connect to this schedule's target herdr-core session (honoring persisted
     //    `hc_session_override` so manual CLI, GUI, and launchd always agree).
     let mut control = match connect_target() {
@@ -1250,6 +1350,8 @@ pub fn run_schedule_with_hooks(
         plan_mode: schedule.permission_mode == PermissionMode::Plan,
         omlx: false,
         permission_mode: Some(schedule.permission_mode),
+        refuse_bypass,
+        request_id: None,
         label: Some(schedule.name.clone()),
         focus: false,
         notify_on_complete: None,
@@ -1267,6 +1369,9 @@ pub fn run_schedule_with_hooks(
             } else {
                 Ok(agent)
             }
+        }
+        Err(error) if error.code == "bypass_refused" => {
+            Err(bypass_refused(&error.message, schedule.refuse_bypass))
         }
         Err(error) => Err(error),
     };

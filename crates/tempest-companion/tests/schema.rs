@@ -12,9 +12,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tempest_companion::api::{
-    AgentHistory, AgentList, AgentScreen, ChallengeReply, ErrorReply, Event, Hello, InputReply,
-    InterruptRequest, KeyRequest, PairReply, PairRequest, PairingCode, SeenReply, SeenRequest,
-    SendRequest, SessionReply, SessionRequest, StreamMessage, TerminalList, WorktreeList,
+    AgentHistory, AgentList, AgentScreen, ChallengeReply, CreateWorktreeRequest, ErrorReply, Event,
+    Hello, InputReply, InterruptRequest, KeyRequest, LaunchOptions, LaunchRequest, PairReply,
+    PairRequest, PairingCode, SeenReply, SeenRequest, SendRequest, SessionReply, SessionRequest,
+    StartReply, StreamMessage, TerminalList, WorktreeList,
 };
 use tempest_companion::schema;
 use tempest_core::companion::store::{
@@ -96,7 +97,11 @@ fn every_fixture_decodes() {
             }
             "seen-request.json" => round_trip::<SeenRequest>(&name, &fixture),
             "seen-reply.json" => round_trip::<SeenReply>(&name, &fixture),
+            "launch-options.json" => round_trip::<LaunchOptions>(&name, &fixture),
+            "launch-request.json" => round_trip::<LaunchRequest>(&name, &fixture),
+            "create-worktree-request.json" => round_trip::<CreateWorktreeRequest>(&name, &fixture),
             "vector-pair.json" | "vector-auth.json" => vector_holds(&name, &fixture),
+            name if name.starts_with("start-reply-") => round_trip::<StartReply>(name, &fixture),
             name if name.starts_with("stream-") => round_trip::<StreamMessage>(name, &fixture),
             name if name.starts_with("event-") => round_trip::<Event>(name, &fixture),
             name if name.starts_with("error-") => round_trip::<ErrorReply>(name, &fixture),

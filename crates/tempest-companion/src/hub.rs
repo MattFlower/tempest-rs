@@ -54,6 +54,8 @@ pub struct Hub {
     epoch: String,
     state: Mutex<State>,
     sender: broadcast::Sender<Event>,
+    /// Held while worktrees are looked for.
+    looking: Mutex<()>,
 }
 
 impl Hub {
@@ -71,6 +73,7 @@ impl Hub {
                 history: VecDeque::new(),
             }),
             sender,
+            looking: Mutex::default(),
         })
     }
 
@@ -209,6 +212,13 @@ impl Hub {
         self.publish(&mut state, false);
     }
 
+    /// Look for worktrees now. One look at a time, so that a list made
+    /// before a worktree was never takes the place of one made after.
+    pub fn look_for_worktrees(&self, paths: &Paths) {
+        let _looking = self.looking.lock();
+        self.set_worktrees(known_worktrees(paths));
+    }
+
     /// What the app saved of its tabs, and its folders on SSH hosts.
     pub fn set_saved(&self, tabs: Option<SavedTabs>, hosts: HostFolders) {
         let mut state = self.state.lock();
@@ -277,7 +287,7 @@ pub fn follow_worktrees(hub: Arc<Hub>, paths: Paths, every: Duration) {
         .name("companion-worktrees".into())
         .spawn(move || {
             loop {
-                hub.set_worktrees(known_worktrees(&paths));
+                hub.look_for_worktrees(&paths);
                 std::thread::sleep(every);
             }
         })

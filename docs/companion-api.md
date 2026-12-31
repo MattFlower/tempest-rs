@@ -345,7 +345,10 @@ All replies are JSON. Times are milliseconds since 1970.
 | `POST /v1/auth/challenge` | no | A nonce to sign | `ChallengeReply` |
 | `POST /v1/auth/session` | no (a signature) | Takes `SessionRequest`; a session token | `SessionReply` |
 | `GET /v1/worktrees` | yes | `{ "worktrees": [Worktree] }` | `WorktreeList` |
+| `POST /v1/worktrees` | yes | Takes `CreateWorktreeRequest`; makes a worktree, with an agent in it if asked (feature `create-worktree`) | `StartReply` |
 | `GET /v1/agents` | yes | `{ "agents": [Agent] }` | `AgentList` |
+| `POST /v1/agents` | yes | Takes `LaunchRequest`; starts an agent in a worktree (feature `launch`) | `StartReply` |
+| `GET /v1/launch-options` | yes | The repositories and agents there are to start with (`launch`) | `LaunchOptions` |
 | `GET /v1/terminals` | yes | `{ "terminals": [Terminal] }` (feature `terminals`) | `TerminalList` |
 | `GET /v1/events` | yes | WebSocket of `Event` messages | `Event` |
 | `GET /v1/terminals/{id}/stream` | yes | WebSocket of one live terminal, an agent's or a shell's (feature `terminal-stream`; typing into it, `terminal-input`) | `StreamMessage` |
@@ -365,7 +368,8 @@ Request bodies are JSON (`Content-Type: application/json`), at most
 { "name": "tempest-companion", "version": "0.29.0",
   "apiVersions": ["v1"],
   "features": ["worktrees", "agents", "events", "pairing", "terminals",
-               "read", "input", "seen", "terminal-stream", "terminal-input"],
+               "read", "input", "seen", "terminal-stream", "terminal-input",
+               "launch", "create-worktree"],
   "shellInput": false }
 ```
 
@@ -397,6 +401,8 @@ Antigravity). Its fields:
 - `parentId` and `createdAt`.
 - `placement` (from 0.37): whether a tab shows it (below).
 - `turn` (from 0.45): how many turns it has finished.
+- `requestId`: the `requestId` a phone started it with ("Starting work"),
+  or null.
 
 See `fixtures/agents.json` for a full example.
 
@@ -1024,6 +1030,223 @@ The phone measures Wi-Fi and Tailscale.
 Nothing a terminal printed and nothing a phone typed is logged or
 written down by the daemon, and no error message carries any of it.
 
+## Starting work
+
+Features `launch` and `create-worktree`, session 9 of the mobile plan,
+designed before the code. A phone starts an agent in a worktree Tempest
+has, or makes a worktree in a repository Tempest has, with or without an
+agent. It cannot add a repository (`docs/companion-exception.md`).
+
+### What there is to start with
+
+`GET /v1/launch-options` answers with:
+
+- `repositories`: `id` (the `repoId` of its worktrees), `name`, `path`,
+  and `vcs` (`git` or `jj`; other words may appear).
+- `agents`: those installed on this Mac, looked for where Tempest looks.
+  Each has its `kind` and `name`, `planMode` (whether it has one), the
+  `efforts` it takes, and `models`: suggestions, each with an `id`, a
+  `name` and, where it has efforts of its own, `efforts`. Any other model
+  name may be typed: the list is what the agent said, or the names that
+  always mean its latest models, and a new model can be missing from it.
+  An empty list means only that nobody said.
+- An agent with `refused` set is installed but cannot be started from a
+  phone. `refused` is an error kind and `message` says why, for people. Show
+  it as unavailable.
+
+Asking Codex and Antigravity for their models takes a second or two, so
+the answer is kept for an hour. One that does not answer in five seconds
+is listed without models.
+
+### Launching, and making a worktree
+
+Both take a `requestId` and the `epoch`, as `send` does, and an
+**agent**: `kind`, `mode` (`normal`, the default, or `plan`), and
+optionally `model`, `effort` and `prompt`.
+
+- `POST /v1/agents` takes a `worktreeId` from `GET /v1/worktrees`.
+- `POST /v1/worktrees` takes a `repoId`, a `name` (one folder name), and
+  optionally a `title`, a `branch` and an agent. `branch` is a `name` and
+  whether it is `existing`; without one the new branch is called what the
+  worktree is. An existing branch must be one the repository has, here or on
+  a remote. A Jujutsu repository takes only an existing bookmark, since a
+  new workspace there has no branch.
+
+There is no way yet to start from a pull request or an issue. When there
+is, it will be another optional field beside `branch`, and `name` stays.
+
+Nothing takes focus on the Mac. An open Tempest gives the new agent a tab
+in the background and lists the new worktree. One opened later lists both,
+and gives the agent its tab when its worktree is first chosen there; until
+then its `placement` is `noTab`. The prompt is the user's own: it carries no header naming
+another agent. The repository's prepare script and `.worktreeinclude` run
+as they do from the desktop.
+
+### Going on, done, failed
+
+Making a worktree can take minutes (a big checkout, a prepare script). So
+both answer within about 20 seconds, whatever has happened by then:
+
+| Answer | Meaning |
+|---|---|
+| 202, `state` `working` | Still going on. **Send the same request again** to go on waiting: it starts nothing |
+| 200, `state` `done` | Done. `worktree`, and `agent` with its `agentId` if one was asked for |
+| 200, `state` `done`, `agentError` | The worktree is made and the agent did not start. `agentError` is an `ApiError`. Offer to launch one in that worktree; do not make the worktree again |
+| an error | Nothing was started, and no worktree was made, unless the kind is `delivery_unknown` |
+
+`agent` is what the lists have, so the phone can open it at once. If the
+daemon has not heard of it yet, only `agentId` is there and the event
+stream brings the rest. `notes` are for people: the prepare script
+failed, the title could not be saved. A phone that goes away meanwhile
+loses nothing: the work goes on, and the same request asks what came of
+it. The new worktree is on the event stream as soon as it is made,
+before its agent.
+
+### Never twice, for starting
+
+The rules are those of "Never twice" above: one id, one outcome, kept for
+an hour, a refusal included. What is different is a **restart of the
+daemon in the middle**, after which it knows nothing of the request and
+answers `epoch_changed`:
+
+- An agent carries the `requestId` it was started with, in herdr-core, so
+  it outlives the daemon. After `epoch_changed` the phone looks in the new
+  `snapshot`: an agent with its `requestId` is the one it asked for. If
+  there is none, none was started.
+- A worktree's name is taken once. If the snapshot has one of that name
+  in that repository, it was made; its agent may not have been, which the
+  rule above tells. Asking again with that name answers `worktree_exists`
+  and never makes a second.
+- So that this is rare, a daemon told to stop (an update, or the switch in
+  Settings → Phone) takes no new work and first finishes what is under way,
+  for up to 15 seconds. A slower prepare script is cut off. The worktree is
+  then there, but not prepared, and nothing says so.
+
+### What a phone cannot say
+
+Everything is checked before git or an agent sees it, and refused with
+`bad_request`:
+
+| Field | Must be |
+|---|---|
+| `repoId`, `worktreeId` | One the daemon gave out, whole. A name or a path is not looked up (`repository_not_found`, `worktree_not_found`) |
+| `name` | Letters, digits, `-` and `_`, at most 100, not starting with `-` |
+| `branch` | A name git allows, at most 200: no leading `-`, `/` or `.`, no `..`, `//`, `@{`, spaces, control characters or any of ``~^:?*[]\(){}<>|&;$'"` ``, and not `HEAD` or `refs/…`. An existing one must be in the repository's own list (`branch_not_found`) |
+| `title` | At most 80 characters on one line, not starting with `-`. It is kept in a file and shown, never given to a command, so `..` and `/` are only text |
+| `model` | Letters, digits and `. _ : / @ + - [ ]`, at most 100, starting with a letter or digit, no `..` |
+| `effort` | One of those on offer for that agent or one of its models |
+| `mode` | `normal` or `plan`, and `plan` only where `planMode` is true |
+| `prompt` | Text. Control characters are dropped, as for `send`. A line starting with `!` is refused with `shell_input_off` unless "Allow typing into shells" is on |
+
+The prompt follows a `--` on the agent's command line, or is the value of
+the one flag that takes it, and all of it is quoted for the shell. It is
+only ever the prompt. Claude runs its own command of that name for a prompt
+of one word, even after the `--` (`update`, `mcp`; tried, 2.1.358), so such
+a prompt is given a space at its end. A prompt starting with `/` is still a slash command
+of the agent's, as it is when typed.
+
+### Never in bypass
+
+An agent started from a phone keeps its permission checks, or is not
+started. There is nothing in the API to ask for bypass with: any `mode`
+but the two is `bad_request`, and a field the daemon does not know does
+nothing. That is not enough, because an agent can be
+put in bypass by the user's own settings, and because **Tempest's own
+default for `claudeArgs` is `--dangerously-skip-permissions`**. So the
+daemon starts agents with `refuse_bypass`
+(`tempest-core::agents::LaunchParams`):
+
+| Agent | The arguments set in Tempest | The agent's own settings |
+|---|---|---|
+| Claude | The flags that mean bypass are left out | `permissions.disableBypassPermissionsMode` is set in the settings file Tempest passes, so `defaultMode: "bypassPermissions"` falls back to a mode that asks, and Shift-Tab cannot reach bypass later (tried, 2.1.358). `claudeArgs` with a `--settings` of its own would replace that file: refused |
+| Codex | If they mean no sandbox, all permission arguments are left out | Codex is asked for its settings in that folder, through the login shell and with the variables it will be started with, since those can set `CODEX_HOME`. `danger-full-access` in any form is refused, and so is a Codex that does not answer. `codexArgs` with a `--profile` cannot be asked about: refused |
+| Antigravity | The same | `toolPermission: "always-proceed"` is `request-review` for this session. `antigravityArgs` with a `--settings` of its own: refused |
+| Mistral Vibe | The same | `VIBE_ENABLE_AUTO_APPROVE=false`, which also keeps it from being switched on later |
+| Pi | | Pi has no permission checks to keep, so it is never started from a phone |
+
+A refusal is `bypass_refused`, with a `message` that names the setting.
+What is not bypass is left as the user has it: with
+`defaultMode: "auto"` in the user's Claude settings, Claude started from a
+phone is in auto mode.
+
+**What it starts is held to the same.** An agent has Tempest's tools
+without being asked about them, `launch_agent` among them. So an agent
+started this way carries the label `tempest.refuse-bypass`, and whatever it
+starts with those tools or the `tempest` command line is started with
+`refuse_bypass`, and the label too. It can start no Pi, and nothing on an
+SSH host.
+
+Scheduled Work starts agents later, from launchd, when there is no agent to
+ask about. So `tempest schedule` looks at who asks:
+
+| The agent asks to | A schedule set to bypass, or for Pi | Any other |
+|---|---|---|
+| `add` one, or `edit` one into it | `bypass_refused` | Saved with `refuseBypass` |
+| `edit` anything of it, or `enable` it | `bypass_refused` | Saved with `refuseBypass` |
+| `run` it | `bypass_refused` | This run is started with `refuse_bypass` |
+| `disable` or `remove` it | As for anyone | As for anyone |
+
+Every run of a schedule saved with `refuseBypass` is started with
+`refuse_bypass`, whoever or whatever starts it. A run that cannot keep its
+checks, because of `codexArgs` say, fails: the user is notified, and the
+reason is in the schedule's history. Only the user (or an agent not held to
+this) can take `refuseBypass` off, by setting the schedule to bypass.
+Schedules no such agent has added, edited or enabled do not have it, and run
+as they always did.
+
+What this does not catch:
+
+- Resuming the conversation later on the Mac, in Tempest or by hand. That
+  start is the Mac's, with the user's own arguments.
+- What an agent runs as a command once its own checks have let it, which
+  could be another agent with any flags, a change to `schedules.json`, or
+  `tempest` told to use another data directory or session, or to forget which
+  agent it is run by.
+- An agent started on the Mac that runs without checks already. A phone
+  can type to it, as before.
+- A wrapper script set as the agent's path, which can do what it likes.
+- Codex and Antigravity can be switched to run without asking later, by
+  whoever types into them (`/permissions`), a phone included. Starting them
+  that way is what is refused.
+- Permission rules that allow everything (`allow: ["Bash"]`). They are the
+  user's own rules, not a mode.
+- Settings changed between the check and the start, a variable only
+  herdr-core's own environment has, and shell start-up files that switch
+  `VIBE_ENABLE_AUTO_APPROVE` back on.
+
+### Where an agent gets its environment
+
+launchd gives the daemon almost none, and what it has is not passed on.
+herdr-core starts the terminal with its own, and the agent runs through
+the user's login shell, as from the desktop. The daemon adds what
+Tempest does: its data directory and session, the variables named in
+Settings → Environment (from the Keychain), the hooks and the MCP server.
+These are the `tempest-hook` and `tempest` beside the daemon's own
+program. git, `jj` and the agents are looked for on the login shell's
+`PATH`, read once when the daemon starts.
+
+One thing is missing, as for an agent started by the `tempest` command
+line: the app's browser token, which only the app can give. Such an
+agent's browser tools ask for a tab opened in Tempest.
+
+herdr-core must be running (`herdr_core_unavailable`). It outlives
+Tempest, but not a restart of the Mac, and the daemon does not start it.
+
+### SSH hosts
+
+Not from a phone, for now: a worktree is always made on this Mac, even
+where Tempest would have chosen a host because the Mac is busy, and
+launching in a host's folder is `host_not_supported`. An agent there runs
+with the host's own settings, which the daemon has no way to check, so
+bypass could not be ruled out. Agents already running on hosts can be read
+and answered as before.
+
+### What is kept, and what is logged
+
+A hash of each request, and what came of it, in memory for an hour. No
+prompt, title or error is logged. herdr-core keeps an agent's command
+line, prompt included, as it does for one started on the Mac.
+
 ## The event stream
 
 `GET /v1/events[?epoch=E&since=N]` upgrades to a WebSocket. The daemon
@@ -1096,12 +1319,20 @@ change. Kinds so far:
 | `agent_needs_input` | 409 | `send` to an agent at a prompt. Nothing was typed | Show the prompt and the keys |
 | `shell_input_off` | 403 | What is typed would or might reach a shell ("Never a shell"), and "Allow typing into shells" is off. On a stream it comes as a `refused` message | Say so, and that Settings → Phone on the Mac allows it; offer no retry |
 | `screen_changed` | 409 | `keys` for a screen that is not there any more. Nothing was pressed | Read and show the screen; let the user decide |
-| `epoch_changed` | 409 | Input carrying another run's `epoch`. Nothing was typed by this request | See "Never twice" |
+| `epoch_changed` | 409 | A request carrying another run's `epoch`. Nothing was typed or started by this request | See "Never twice", and "Never twice, for starting" |
 | `request_id_reused` | 409 | A `requestId` used for something else | A bug in the phone; make a new id |
-| `delivery_unknown` | 409 | It may or may not have been typed | Say so, and show the screen; never retry by itself |
+| `delivery_unknown` | 409 | It may or may not have been typed; or the agent may or may not have started | Say so, and show the screen, or the list of agents; never retry by itself |
 | `multiline_unsafe` | 409 | A message of several lines that cannot be sent safely there now | Offer to send one line |
 | `herdr_core_too_old` | 409 | `send` to an agent while herdr-core older than 0.1.20 is running on its machine, the Mac or an SSH host. Nothing was typed | Show the `message`, which has the command that updates it; keep what was typed |
 | `host_unreachable` | 503 | The machine the agent runs on cannot be reached | Say so; keep what was shown |
+| `repository_not_found`, `worktree_not_found` | 404 | No repository or worktree has that id, or its folder is gone | Fetch the lists again |
+| `branch_not_found` | 404 | The repository has no such existing branch | Say so; offer to make it |
+| `worktree_exists` | 409 | The repository has a worktree of that name | Ask for another name, or open that one |
+| `create_failed` | 409 | git, `jj` or the disk refused. No worktree was made | Show the `message` |
+| `agent_not_available` | 409 | That agent is not installed | Fetch the options again |
+| `bypass_refused` | 409 | The agent would have run without permission checks ("Never in bypass") | Show the `message`, which names the setting |
+| `launch_failed` | 409 | The agent could not be started, and is not running | Show the `message`; offer to try again |
+| `host_not_supported` | 409 | A worktree on an SSH host | Offer no launch there |
 
 More kinds may be added. Treat an unknown kind as `internal`.
 
@@ -1197,7 +1428,8 @@ show, those of the terminal stream included. `tests/streaming.rs` watches
 and types into terminals on a scratch herdr-core. `tests/daemon.rs` pairs the same way before it follows agents on a
 scratch herdr-core. `tests/answering.rs` reads and answers stand-in agents
 on one, on this Mac and through a second core standing in for an SSH
-host. One test is left out of the usual run because it
+host. `tests/starting.rs` starts stand-in agents and makes worktrees in a
+scratch repository. One test is left out of the usual run because it
 listens on the local network for a moment:
 
 ```sh
@@ -1208,6 +1440,6 @@ cargo test -p tempest-companion --test security -- --ignored
 
 These come in later sessions of the mobile plan, as growth:
 
-- `launch` and `worktree create`;
+- a worktree from a pull request or an issue, and on an SSH host;
 - the notification key and push (session 11);
 - the daemon's own connection state on the event stream.

@@ -14,7 +14,9 @@
     "input",
     "seen",
     "terminal-stream",
-    "terminal-input"
+    "terminal-input",
+    "launch",
+    "create-worktree"
   ],
   "shellInput": false
 }

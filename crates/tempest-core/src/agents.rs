@@ -37,6 +37,9 @@ use crate::config::{
 };
 use crate::secrets::SecretStore;
 
+mod no_bypass;
+pub use no_bypass::bypass_not_ruled_out;
+
 /// The Keychain service holding the agents' environment variables, shared
 /// with Tempest 2.
 pub use crate::secrets::ENV_VAR_SERVICE as AGENT_ENV_SERVICE;
@@ -462,26 +465,59 @@ fn run_codex_trust_probe(
     cwd: &str,
     search_path: &str,
 ) -> Option<CodexHookTrust> {
-    let mut child = Command::new(codex)
-        .args(["app-server", "-c", &format!("hooks={hooks_toml}")])
-        .current_dir(cwd)
-        .env("PATH", search_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut server = Command::new(codex);
+    server.args(["app-server", "-c", &format!("hooks={hooks_toml}")]);
+    server.current_dir(cwd).env("PATH", search_path);
+    let params = json!({ "cwds": [cwd] });
+    let answer = ask_codex(server, "hooks/list", params, PROBE_TIMEOUT)?;
+    parse_hooks_list_trust(&answer)
+}
+
+/// Codex's settings in `cwd` with `settings` (`-c key=value`) on its command
+/// line, as it works them out (`config/read`). It is asked the way it is
+/// started, through the login shell and with `env`: either may set the
+/// `CODEX_HOME` its settings are in. `None` when it does not say.
+pub fn codex_config(
+    codex: &Path,
+    settings: &[String],
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+) -> Option<Value> {
+    let mut parts = vec![codex.to_string_lossy().into_owned(), "app-server".to_owned()];
+    parts.extend_from_slice(settings);
+    let command = through_login_shell(&parts);
+    let mut server = Command::new(&command[0]);
+    server.args(&command[1..]).current_dir(cwd).envs(env);
+    let params = json!({ "cwd": cwd, "includeLayers": false });
+    let answer = ask_codex(server, "config/read", params, PROBE_TIMEOUT)?;
+    answer["result"].get("config").cloned()
+}
+
+/// Ask Codex one thing through its app server (`server` starts it), which
+/// reads no session and starts no turn. The whole answer, an error included;
+/// `None` when none came within `timeout`.
+pub fn ask_codex(
+    mut server: Command,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Option<Value> {
+    let mut child =
+        server.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     for message in [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": { "clientInfo": { "name": "tempest", "version": "0" } } }),
         json!({ "jsonrpc": "2.0", "method": "initialized" }),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "hooks/list", "params": { "cwds": [cwd] } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params }),
     ] {
-        stdin.write_all(format!("{message}\n").as_bytes()).ok()?;
+        // One that has ended already says nothing either.
+        if stdin.write_all(format!("{message}\n").as_bytes()).is_err() {
+            break;
+        }
     }
-    stdin.flush().ok()?;
+    let _ = stdin.flush();
 
     // Read on another thread, so a Codex that never answers can be given up on.
     let (answer, wait) = std::sync::mpsc::channel();
@@ -490,16 +526,15 @@ fn run_codex_trust_probe(
             if let Ok(message) = serde_json::from_str::<Value>(&line)
                 && message["id"] == 2
             {
-                let _ = answer.send(parse_hooks_list_trust(&message));
+                let _ = answer.send(message);
                 return;
             }
         }
-        let _ = answer.send(None);
     });
-    let trust = wait.recv_timeout(PROBE_TIMEOUT).ok().flatten();
+    let answer = wait.recv_timeout(timeout).ok();
     let _ = child.kill();
     let _ = child.wait();
-    trust
+    answer
 }
 
 /// [`run_codex_trust_probe`], remembered per Codex binary and hook
@@ -660,18 +695,20 @@ pub fn antigravity_default_tempest_permissions() -> serde_json::Map<String, Valu
 fn read_antigravity_permissions_with_tempest(
     path: &Path,
 ) -> Option<serde_json::Map<String, Value>> {
+    if matches!(path.try_exists(), Ok(false)) {
+        return Some(antigravity_default_tempest_permissions());
+    }
+    antigravity_permissions_with_tempest(&read_antigravity_settings(path)?)
+}
+
+/// What is in the user's Antigravity settings file, if it can be read.
+fn read_antigravity_settings(path: &Path) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     // Open non-blocking so a FIFO at `settings.json` cannot hang agent launch
     // before `is_file()` rejects non-regular files.
     let file =
-        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Some(antigravity_default_tempest_permissions());
-            }
-            Err(_) => return None,
-        };
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
     if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return None;
     }
@@ -681,8 +718,7 @@ fn read_antigravity_permissions_with_tempest(
     {
         return None;
     }
-    let text = String::from_utf8(bytes).ok()?;
-    antigravity_permissions_with_tempest(&text)
+    String::from_utf8(bytes).ok()
 }
 
 /// The `--settings` JSON that trusts `worktree_path` for this `agy`
@@ -1903,6 +1939,10 @@ pub struct LaunchParams {
     /// Explicit permission mode for scheduled runs; `None` inherits the user's
     /// configured extra arguments unchanged.
     pub permission_mode: Option<PermissionMode>,
+    /// Start the agent only if it keeps its permission checks, whatever the
+    /// configured arguments and its own settings say
+    /// ([`ResolveError::Bypass`] when that cannot be made sure of).
+    pub refuse_bypass: bool,
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -1917,6 +1957,12 @@ pub struct LaunchParams {
 /// How to ask Codex for hook trust. Replaceable so tests need no Codex.
 pub type CodexTrustProbe<'a> = &'a dyn Fn(&Path, &str, &str) -> Option<CodexHookTrust>;
 
+/// How to ask Codex for its settings ([`codex_config`]): the binary, the
+/// settings on its command line, where it would run, and the variables it
+/// would be given.
+pub type CodexConfigProbe<'a> =
+    &'a dyn Fn(&Path, &[String], &str, &BTreeMap<String, String>) -> Option<Value>;
+
 /// Builds agent command lines from the user's settings.
 pub struct AgentLauncher<'a> {
     pub config: &'a AppConfig,
@@ -1928,6 +1974,8 @@ pub struct AgentLauncher<'a> {
     /// Where the agents' environment variables are kept.
     pub secrets: Option<&'a dyn SecretStore>,
     pub codex_trust: Option<CodexTrustProbe<'a>>,
+    /// Needed to start Codex with [`LaunchParams::refuse_bypass`].
+    pub codex_config: Option<CodexConfigProbe<'a>>,
     /// The `tempest` binary, which serves Tempest's MCP tools to agents
     /// (`tempest mcp`). Without it agents run without those tools.
     pub mcp_binary: Option<&'a Path>,
@@ -1956,6 +2004,7 @@ impl<'a> AgentLauncher<'a> {
             hook_binary: None,
             secrets: None,
             codex_trust: None,
+            codex_config: None,
             mcp_binary: None,
             antigravity_root: None,
             antigravity_user_settings: None,
@@ -2058,6 +2107,12 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn claude(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        no_bypass::check(params)?;
+        let user_args = if params.refuse_bypass {
+            no_bypass::claude_args(&self.config.claude_args, params.plan_mode)?
+        } else {
+            self.config.claude_args.clone()
+        };
         if params.use_omlx {
             self.omlx_binary()?;
         }
@@ -2088,8 +2143,13 @@ impl<'a> AgentLauncher<'a> {
             self.hook_binary,
             mcp_config.is_some() && include_tempest,
             mcp_config.is_some() && params.with_channel,
-        )
-        .map(|mut value| {
+        );
+        let settings = if params.refuse_bypass {
+            Some(no_bypass::lock_claude_settings(settings))
+        } else {
+            settings
+        };
+        let settings = settings.map(|mut value| {
             // oMLX injects `{"useAutoModeDuringPlan":false}` only when the
             // caller does not pass `--settings`. Preserve that safeguard in
             // Tempest's merged settings file so local prefill does not time out
@@ -2100,14 +2160,19 @@ impl<'a> AgentLauncher<'a> {
                 map.insert("useAutoModeDuringPlan".to_owned(), Value::Bool(false));
             }
             value
-        })
-        .and_then(|value| write_settings_file(self.paths, &value).ok());
+        });
+        let settings = settings.and_then(|value| write_settings_file(self.paths, &value).ok());
+        if params.refuse_bypass && settings.is_none() {
+            return Err(ResolveError::Bypass(
+                "The settings file that keeps Claude out of bypass could not be written".to_owned(),
+            ));
+        }
         if let Some(settings) = &settings {
             parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
         }
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
-            if params.with_channel && !claude_args_configure_channels(&self.config.claude_args) {
+            if params.with_channel && !claude_args_configure_channels(&user_args) {
                 parts.extend([
                     "--dangerously-load-development-channels".to_owned(),
                     format!("server:{PR_CHANNEL_SERVER_NAME}"),
@@ -2116,7 +2181,7 @@ impl<'a> AgentLauncher<'a> {
         }
         let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
-            let (head, tail) = strip_claude_permission_args(&self.config.claude_args);
+            let (head, tail) = strip_claude_permission_args(&user_args);
             parts.extend(head);
             trailing_user_args = tail;
             match mode {
@@ -2139,7 +2204,7 @@ impl<'a> AgentLauncher<'a> {
             if params.plan_mode {
                 parts.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
             }
-            parts.extend(self.config.claude_args.iter().cloned());
+            parts.extend(user_args);
         }
         if !params.use_omlx
             && let Some(model) = &params.model
@@ -2155,7 +2220,15 @@ impl<'a> AgentLauncher<'a> {
                 parts.push(prompt.clone());
             }
         } else {
-            Self::push_prompt(&mut parts, "--", &params.prompt);
+            // Claude takes the name of one of its commands for that command
+            // even after the `--`: `update`, `mcp`. A space makes it a prompt.
+            let word = |prompt: &String| {
+                prompt.starts_with(|first: char| first.is_ascii_alphabetic())
+                    && prompt.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            };
+            let prompt = params.prompt.clone().filter(|prompt| !prompt.is_empty());
+            let prompt = prompt.map(|p| if word(&p) { format!("{p} ") } else { p });
+            Self::push_prompt(&mut parts, "--", &prompt);
         }
         let command_parts = if params.use_omlx {
             self.wrap_omlx("claude", &parts[1..], params.model.as_deref())?
@@ -2269,11 +2342,21 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn codex(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        no_bypass::check(params)?;
         if params.use_omlx {
             self.omlx_binary()?;
         }
         let codex = self.binary("codex", &self.config.codex_path)?;
-        let user_args = self.config.codex_args.clone().unwrap_or_default();
+        let mut user_args = self.config.codex_args.clone().unwrap_or_default();
+        let env = self.secret_env(&self.config.codex_env_var_names);
+        if params.refuse_bypass {
+            user_args = no_bypass::codex_args(&user_args)?;
+            let settings = no_bypass::codex_config_args(&user_args)?;
+            let config = self
+                .codex_config
+                .and_then(|ask| ask(Path::new(&codex), &settings, &params.worktree_path, &env));
+            no_bypass::check_codex_config(config.as_ref())?;
+        }
         let mut parts = vec![codex.clone()];
         match (&params.session_id, params.resume) {
             (Some(id), _) => parts.extend(["resume".to_owned(), id.clone()]),
@@ -2370,7 +2453,7 @@ impl<'a> AgentLauncher<'a> {
         };
         Ok(AgentCommand {
             command: self.wrap_command(&command_parts),
-            env: self.secret_env(&self.config.codex_env_var_names),
+            env,
             hooks_active,
             hooks_disabled_reason,
             mcp_active,
@@ -2383,6 +2466,11 @@ impl<'a> AgentLauncher<'a> {
                 "oMLX is not supported for Antigravity (supported harnesses: Claude, Codex, Pi, Mistral Vibe)"
                     .to_owned(),
             ));
+        }
+        no_bypass::check(params)?;
+        let mut user_args = self.config.antigravity_args.clone().unwrap_or_default();
+        if params.refuse_bypass {
+            user_args = no_bypass::antigravity_args(&user_args)?;
         }
         let mut parts = vec![self.binary("agy", &self.config.antigravity_path)?];
         match (&params.session_id, params.resume) {
@@ -2454,25 +2542,37 @@ impl<'a> AgentLauncher<'a> {
             }
         }
 
-        let user_args = self.config.antigravity_args.clone().unwrap_or_default();
         if !antigravity_args_override_settings(&user_args) {
-            let permissions = if mcp_active {
-                let default_path;
-                let settings_path = match self.antigravity_user_settings {
-                    Some(path) => path,
-                    None => {
-                        default_path = home_dir().join(".gemini/antigravity-cli/settings.json");
-                        &default_path
-                    }
-                };
-                read_antigravity_permissions_with_tempest(settings_path)
-            } else {
-                None
+            let default_path;
+            let settings_path = match self.antigravity_user_settings {
+                Some(path) => path,
+                None => {
+                    default_path = home_dir().join(".gemini/antigravity-cli/settings.json");
+                    &default_path
+                }
             };
+            let permissions =
+                mcp_active.then(|| read_antigravity_permissions_with_tempest(settings_path));
+            let permissions = permissions.flatten();
             // Pass merged permission rules through a private 0600 file rather
             // than inline JSON so user rules never appear in argv or session
             // daemon launch metadata (or hit per-argument length limits).
-            if let Some(permissions) = permissions {
+            if params.refuse_bypass {
+                let own = read_antigravity_settings(settings_path).and_then(|text| {
+                    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+                });
+                let mut value =
+                    antigravity_session_settings_value(&params.worktree_path, permissions)
+                        .unwrap_or_else(|| json!({}));
+                value["toolPermission"] =
+                    json!(no_bypass::antigravity_tool_permission(own.as_ref()));
+                let path = write_antigravity_settings_file(self.paths, &value).map_err(|error| {
+                    ResolveError::Bypass(format!(
+                        "The settings file that keeps Antigravity asking could not be written: {error}"
+                    ))
+                })?;
+                parts.extend(["--settings".to_owned(), path.to_string_lossy().into_owned()]);
+            } else if let Some(permissions) = permissions {
                 if let Some(value) =
                     antigravity_session_settings_value(&params.worktree_path, Some(permissions))
                 {
@@ -2516,6 +2616,9 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn pi(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.refuse_bypass {
+            return no_bypass::pi();
+        }
         if params.use_omlx {
             self.omlx_binary()?;
         }
@@ -2638,7 +2741,14 @@ impl<'a> AgentLauncher<'a> {
             }
         }
 
-        let user_args = self.config.vibe_args.clone().unwrap_or_default();
+        no_bypass::check(params)?;
+        let mut user_args = self.config.vibe_args.clone().unwrap_or_default();
+        let mut env = self.secret_env(&self.config.vibe_env_var_names);
+        if params.refuse_bypass {
+            user_args = no_bypass::vibe_args(&user_args);
+            let (name, value) = no_bypass::VIBE_LOCK;
+            env.insert(name.to_owned(), value.to_owned());
+        }
         if !vibe_args_has_trust(&user_args) {
             parts.push("--trust".to_owned());
         }
@@ -2694,7 +2804,7 @@ impl<'a> AgentLauncher<'a> {
         };
         Ok(AgentCommand {
             command: self.wrap_command(&command_parts),
-            env: self.secret_env(&self.config.vibe_env_var_names),
+            env,
             hooks_active,
             hooks_disabled_reason,
             mcp_active,
@@ -2784,6 +2894,112 @@ mod tests {
     /// The value following a flag in the shell line.
     fn value_after<'a>(line: &'a str, flag: &str) -> &'a str {
         line.split(&format!("'{flag}' '")).nth(1).unwrap().split('\'').next().unwrap()
+    }
+
+    #[test]
+    fn an_agent_that_must_not_be_in_bypass_is_not_or_does_not_start() {
+        let mut fixture = Fixture::new();
+        let params = LaunchParams {
+            worktree_path: "/ws/app".into(),
+            prompt: Some("--dangerously-skip-permissions".into()),
+            refuse_bypass: true,
+            ..Default::default()
+        };
+        // Everything the user could have set in Tempest, its default for
+        // Claude included.
+        assert_eq!(fixture.config.claude_args, ["--dangerously-skip-permissions"]);
+        fixture.config.codex_args = Some(vec!["--yolo".into()]);
+        fixture.config.antigravity_args = Some(vec!["--dangerously-skip-permissions".into()]);
+        fixture.config.vibe_args = Some(vec!["--auto-approve".into()]);
+        std::fs::write(&fixture.agy_user_settings, r#"{"toolPermission":"always-proceed"}"#)
+            .unwrap();
+
+        let settings_of = |line: &str| -> Value {
+            let path = value_after(line, "--settings").to_owned();
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let claude = fixture.launcher().claude(&params).unwrap();
+        let line = shell_line(&claude);
+        // Only as the prompt.
+        assert_eq!(line.matches("--dangerously").count(), 1, "{line}");
+        assert!(line.ends_with("'--' '--dangerously-skip-permissions'"), "{line}");
+        let settings = settings_of(line);
+        assert_eq!(settings["permissions"]["disableBypassPermissionsMode"], "disable");
+        assert!(!line.contains("--permission-mode"), "the user's default mode holds: {line}");
+        let plan = LaunchParams { plan_mode: true, ..params.clone() };
+        let claude = fixture.launcher().claude(&plan).unwrap();
+        assert_eq!(value_after(shell_line(&claude), "--permission-mode"), "plan");
+
+        // Codex is asked, and must answer.
+        let codex = |config: Option<Value>| {
+            let ask =
+                |_: &Path, _: &[String], _: &str, _: &BTreeMap<String, String>| config.clone();
+            let launcher = AgentLauncher { codex_config: Some(&ask), ..fixture.launcher() };
+            launcher.codex(&params)
+        };
+        let line = codex(Some(json!({ "sandbox_mode": null }))).unwrap();
+        assert!(!shell_line(&line).contains("--yolo"));
+        for bad in [None, Some(json!({ "sandbox_mode": "danger-full-access" }))] {
+            assert!(matches!(codex(bad), Err(ResolveError::Bypass(_))));
+        }
+        assert!(matches!(fixture.launcher().codex(&params), Err(ResolveError::Bypass(_))));
+
+        let agy = fixture.launcher().antigravity(&params).unwrap();
+        let line = shell_line(&agy);
+        assert_eq!(settings_of(line)["toolPermission"], "request-review");
+        assert_eq!(value_after(line, "--prompt-interactive"), "--dangerously-skip-permissions");
+        assert_eq!(line.matches("--dangerously").count(), 1, "{line}");
+
+        let vibe = fixture.launcher().vibe(&params).unwrap();
+        assert!(!shell_line(&vibe).contains("--auto-approve"));
+        assert_eq!(vibe.env["VIBE_ENABLE_AUTO_APPROVE"], "false");
+
+        assert!(matches!(fixture.launcher().pi(&params), Err(ResolveError::Bypass(_))));
+        // Settings that would take the place of the lock.
+        fixture.config.claude_args = vec!["--settings".into(), "mine.json".into()];
+        fixture.config.antigravity_args = Some(vec!["--settings".into(), "mine.json".into()]);
+        assert!(matches!(fixture.launcher().claude(&params), Err(ResolveError::Bypass(_))));
+        assert!(matches!(fixture.launcher().antigravity(&params), Err(ResolveError::Bypass(_))));
+        let both = LaunchParams { permission_mode: Some(PermissionMode::Bypass), ..params.clone() };
+        assert!(matches!(fixture.launcher().vibe(&both), Err(ResolveError::Bypass(_))));
+    }
+
+    #[test]
+    fn a_prompt_of_one_word_is_not_one_of_claudes_commands() {
+        let fixture = Fixture::new();
+        let ends = |prompt: &str| {
+            let params = LaunchParams { prompt: Some(prompt.into()), ..Default::default() };
+            let line = fixture.launcher().claude(&params).unwrap();
+            shell_line(&line).rsplit_once("'--' ").unwrap().1.to_owned()
+        };
+        assert_eq!(ends("update"), "'update '");
+        assert_eq!(ends("setup-token"), "'setup-token '");
+        assert_eq!(ends("fix the build"), "'fix the build'");
+        assert_eq!(ends("/status"), "'/status'");
+    }
+
+    #[test]
+    fn codex_is_asked_for_its_settings_with_what_it_is_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = dir.path().join("codex");
+        // Answers with where it would look, and in what order it was asked.
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in *config/read*)
+    echo "{\"id\":2,\"result\":{\"config\":{\"home\":\"$CODEX_HOME\",\"in\":\"$PWD\",\"args\":\"$*\"}}}";;
+  esac
+done
+"#;
+        std::fs::write(&codex, script).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let env = BTreeMap::from([("CODEX_HOME".to_owned(), "/else/where".to_owned())]);
+        let settings = ["-c".to_owned(), "a=1".to_owned()];
+        let config = codex_config(&codex, &settings, &cwd, &env).unwrap();
+        assert_eq!(
+            config,
+            json!({ "home": "/else/where", "in": cwd, "args": "app-server -c a=1" })
+        );
     }
 
     #[test]

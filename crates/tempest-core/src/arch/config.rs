@@ -214,73 +214,26 @@ pub(super) fn resolved_shell_env() -> BTreeMap<String, String> {
     shell_env(crate::config::resolved_path())
 }
 
-/// Strip ANSI/CSI/OSC/DCS terminal escape sequences and C0 control characters
-/// (preserving `\n` and `\t`) so terminal formatting cannot split credential
-/// tokens before redaction or inject escapes into terminal output.
-fn strip_escapes(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'[' => {
-                    i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                }
-                b']' | b'P' | b'_' | b'^' | b'X' => {
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                _ => {
-                    if let Some(ch) = input[i..].chars().next() {
-                        i += ch.len_utf8();
-                    }
-                }
-            }
-            continue;
-        }
-        let ch = input[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        if ch == '\n' || ch == '\t' || (!ch.is_control() && ch != '\u{007f}') {
-            out.push(ch);
-        }
-    }
-    out
+/// Redact address and non-address secrets and strip terminal escape sequences
+/// and control characters (preserving `\n` and `\t`, normalizing other line
+/// breaks to `\n`) before persisting or displaying Gardener diagnostics.
+pub(super) fn redact_verification(text: &str) -> String {
+    crate::redact::without_secrets_in_plain_output(text)
 }
 
-pub(super) fn redact_verification(text: &str) -> String {
-    use std::sync::LazyLock;
-    static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?ix)
-        \bauthorization\s*:\s*[^\r\n]+
-        | \bbearer[\t\x20]+[^\s,;"']+
-        | \b(?:sk-|ghp_|github_pat_|xoxb-)[a-z0-9_-]+
-        | \bAKIA[A-Z0-9]{16}\b
-        | \b[\w.-]*(?:secret|token|password|api[_-]?key|access[_-]?key)[\w.-]*[\t\x20]*=[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;,]+)
-    "#).unwrap()
-    });
-    let clean = strip_escapes(text);
-    SECRET.replace_all(&clean, "[REDACTED]").into_owned()
+/// Join two captured command streams without adding an extra blank line when
+/// `first` already ends with a newline, while ensuring `second` starts on its
+/// own line when `first` did not.
+pub(super) fn join_streams(first: &str, second: &str) -> String {
+    if first.is_empty() {
+        second.to_owned()
+    } else if second.is_empty() {
+        first.to_owned()
+    } else if first.ends_with('\n') {
+        format!("{first}{second}")
+    } else {
+        format!("{first}\n{second}")
+    }
 }
 
 impl RatchetFile {

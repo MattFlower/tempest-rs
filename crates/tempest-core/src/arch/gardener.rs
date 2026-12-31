@@ -317,12 +317,11 @@ fn prepare(tree: &Path, cmd: &str, search_path: &str, timeout: Duration) -> Resu
     }
     if result.exit_code != Some(0) {
         // Saved in the run report and shown in the app, as gate output is.
-        return Err(super::gates::redact_verification(&format!(
-            "Worktree prepare failed ({:?}): {} {}",
-            result.exit_code,
-            result.stderr.trim(),
-            result.stdout.trim()
-        )));
+        // Redact the raw streams before prepending the summary prefix so
+        // column-0 detectors (env dumps, YAML fields, CLI credential traces)
+        // still see each stream's lines.
+        let output = redact_verification(&join_streams(&result.stderr, &result.stdout));
+        return Err(format!("Worktree prepare failed ({:?}): {}", result.exit_code, output.trim()));
     }
     Ok(())
 }
@@ -663,7 +662,7 @@ pub fn garden_with(
                 });
             if let Err(reason) = outcome.and(evidence) {
                 r.status = "discarded".into();
-                r.detail = reason;
+                r.detail = redact_verification(&reason);
                 let _lock = super::lock_workspace(&common)?;
                 let result = triage::remember(
                     &root,
@@ -694,7 +693,7 @@ pub fn garden_with(
             Ok(())
         };
         if let Err(error) = process() {
-            r.detail = format!("{} {error}", r.detail).trim().into();
+            r.detail = redact_verification(format!("{} {error}", r.detail).trim());
             r.status = "error".into();
             triage::remember(
                 &root,
@@ -1037,10 +1036,61 @@ mod tests {
     #[test]
     fn a_failed_prepare_does_not_repeat_credentials() {
         let t = tempfile::tempdir().unwrap();
-        let cmd = "echo api_token=private-one >&2; echo 'Bearer private-two'; echo kept; exit 1";
+        let cmd = concat!(
+            "echo 'DATABASE_PASSWORD=correct horse' >&2; ",
+            "echo api_token=private-one >&2; ",
+            "echo 'https://example.com/file?X-Amz-Signature=abcdef123456' >&2; ",
+            "echo 'https://user:secret-pass@host/repo.git' >&2; ",
+            "echo '+ PASSWORD=demo-pass-99' >&2; ",
+            "echo 'curl -u alice:s3cret-curl https://api.example/v1'; ",
+            "echo 'Bearer private-two'; ",
+            "echo '{\"url\":\"https:\\/\\/build:json-pw@forge.test\\/file?sig=json-sig\"}'; ",
+            "printf 'auth failed for demo-\\033[31mpass-99\\033[0m\\n'; ",
+            "echo kept; exit 1"
+        );
         let err = prepare(t.path(), cmd, "", Duration::from_secs(10)).unwrap_err();
-        assert!(!err.contains("private-one") && !err.contains("private-two"), "{err}");
-        assert!(err.contains("[REDACTED]") && err.contains("kept"), "{err}");
+        for leaked in [
+            "correct",
+            "horse",
+            "private-one",
+            "abcdef123456",
+            "secret-pass",
+            "demo-pass-99",
+            "s3cret-curl",
+            "private-two",
+            "json-pw",
+            "json-sig",
+        ] {
+            assert!(!err.contains(leaked), "leaked {leaked:?} in: {err}");
+        }
+        assert!(err.contains("https://example.com/file?…"), "{err}");
+        assert!(err.contains("https://…@host/repo.git"), "{err}");
+        assert!(err.contains("https://…@forge.test/file?…"), "{err}");
+        assert!(err.contains("api_token=…"), "{err}");
+        assert!(err.contains("Bearer …"), "{err}");
+        assert!(err.contains("kept"), "{err}");
+
+        // An unterminated progress message on one stream keeps the other
+        // stream's column-0 credential fields intact for redaction.
+        let split_progress = prepare(
+            t.path(),
+            "printf 'loading ' >&2; printf 'password: plum-cabin\\n'; exit 1",
+            "",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(!split_progress.contains("plum-cabin"), "{split_progress}");
+        assert!(split_progress.contains("password: …"), "{split_progress}");
+
+        let reverse_progress = prepare(
+            t.path(),
+            "printf 'Loading...'; printf 'Authorization: Basic YWxpY2U6c2VjcmV0\\n' >&2; exit 1",
+            "",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(!reverse_progress.contains("YWxpY2U6c2VjcmV0"), "{reverse_progress}");
+        assert!(reverse_progress.contains("Authorization: Basic …"), "{reverse_progress}");
     }
     #[test]
     fn prepare_has_null_stdin_captures_output_and_times_out() {

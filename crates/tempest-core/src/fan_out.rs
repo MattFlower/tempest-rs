@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
+use crate::redact::without_secrets_in_output;
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
 use crate::worktree::is_valid_worktree_name;
@@ -1119,6 +1120,27 @@ pub struct FanOutContestant {
 }
 
 impl FanOutContestant {
+    /// Scrub sign-ins, tokens, and other secrets from `prepare_error` and
+    /// `launch_error` in place. Returns `true` if either field changed.
+    pub fn redact_secrets(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(err) = &mut self.prepare_error {
+            let clean = without_secrets_in_output(err);
+            if clean != *err {
+                *err = clean;
+                changed = true;
+            }
+        }
+        if let Some(err) = &mut self.launch_error {
+            let clean = without_secrets_in_output(err);
+            if clean != *err {
+                *err = clean;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn display_label(&self) -> String {
         ContestantSpec::new(self.agent, self.model.clone(), self.effort.clone()).display_label()
     }
@@ -1186,6 +1208,18 @@ pub struct ContestantIncludeDiscrepancy {
 }
 
 impl FanOutRun {
+    /// Scrub secrets from every contestant's `prepare_error` and
+    /// `launch_error` in place. Returns `true` if any field changed.
+    pub fn redact_secrets(&mut self) -> bool {
+        let mut changed = false;
+        for contestant in &mut self.contestants {
+            if contestant.redact_secrets() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Short form of the base commit hash for display (UTF-8 char-boundary safe).
     pub fn short_base_commit(&self) -> String {
         self.base_commit.chars().take(8).collect()
@@ -1265,7 +1299,107 @@ pub struct FanOutStore {
 
 const RUNS_LOCK: &str = ".fan-out-runs.lock";
 
+fn scrub_store_json(value: &mut serde_json::Value) -> bool {
+    let Some(runs) = value.get_mut("runs").and_then(serde_json::Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for run in runs {
+        let Some(contestants) =
+            run.get_mut("contestants").and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for contestant in contestants {
+            let Some(obj) = contestant.as_object_mut() else {
+                continue;
+            };
+            for key in ["prepareError", "launchError"] {
+                if let Some(serde_json::Value::String(text)) = obj.get_mut(key) {
+                    let clean = without_secrets_in_output(text);
+                    if clean != *text {
+                        *text = clean;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 impl FanOutStore {
+    /// Scrub secrets from every stored run in place. Returns `true` if any
+    /// field changed.
+    pub fn redact_secrets(&mut self) -> bool {
+        let mut changed = false;
+        for run in &mut self.runs {
+            if run.redact_secrets() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Read and parse `fan-out-runs.json` without acquiring `RUNS_LOCK` or
+    /// rewriting disk, returning the redacted store alongside whether any
+    /// loaded record contained unredacted secrets.
+    fn load_strict_raw(paths: &Paths) -> std::io::Result<(Self, bool)> {
+        let Some(bytes) =
+            read_private_file_bounded(paths.root(), "fan-out-runs.json", MAX_STORE_BYTES)?
+        else {
+            return Ok((Self::default(), false));
+        };
+        let mut store: Self = serde_json::from_slice(&bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Corrupt fan-out-runs.json (refusing to overwrite): {e}"),
+            )
+        })?;
+        let dirty = store.redact_secrets();
+        Ok((store, dirty))
+    }
+
+    /// Rewrite `fan-out-runs.json` atomically while `RUNS_LOCK` is held,
+    /// scrubbing only `prepareError` and `launchError` fields in place so
+    /// unknown keys survive and runs are never evicted on read.
+    fn scrub_on_disk_locked(paths: &Paths) -> std::io::Result<()> {
+        let Some(bytes) =
+            read_private_file_bounded(paths.root(), "fan-out-runs.json", MAX_STORE_BYTES)?
+        else {
+            return Ok(());
+        };
+        // Refuse to rewrite corrupt files.
+        let _: Self = serde_json::from_slice(&bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Corrupt fan-out-runs.json (refusing to overwrite): {e}"),
+            )
+        })?;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        if !scrub_store_json(&mut value) {
+            return Ok(());
+        }
+        let encoded = match serde_json::to_vec_pretty(&value) {
+            Ok(pretty) if pretty.len() <= MAX_STORE_BYTES => pretty,
+            Ok(_) => {
+                let compact = serde_json::to_vec(&value).map_err(std::io::Error::other)?;
+                if compact.len() > MAX_STORE_BYTES {
+                    return Ok(());
+                }
+                compact
+            }
+            Err(err) => return Err(std::io::Error::other(err)),
+        };
+        write_private_atomic(paths.root(), "fan-out-runs.json", &encoded)
+    }
+
+    fn scrub_on_disk(paths: &Paths) -> std::io::Result<()> {
+        let _lock = acquire_private_lock(paths, RUNS_LOCK)?;
+        Self::scrub_on_disk_locked(paths)
+    }
+
     /// Lenient read for display: missing or unparseable files yield an empty store.
     pub fn load(paths: &Paths) -> Self {
         Self::load_strict(paths).unwrap_or_default()
@@ -1273,20 +1407,16 @@ impl FanOutStore {
 
     /// Fallible read used before mutations: returns empty ONLY when the file
     /// does not exist (`NotFound`), refuses symlinks/FIFOs/foreign files via
-    /// bounded nonblocking `openat`, and returns an error on corrupt JSON so a
-    /// malformed file never wipes existing run history.
+    /// bounded nonblocking `openat`, returns an error on corrupt JSON so a
+    /// malformed file never wipes existing run history, and redacts any secrets
+    /// in `prepareError` / `launchError` (scrubbing older files on disk
+    /// best-effort).
     pub fn load_strict(paths: &Paths) -> std::io::Result<Self> {
-        let Some(bytes) =
-            read_private_file_bounded(paths.root(), "fan-out-runs.json", MAX_STORE_BYTES)?
-        else {
-            return Ok(Self::default());
-        };
-        serde_json::from_slice(&bytes).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Corrupt fan-out-runs.json (refusing to overwrite): {e}"),
-            )
-        })
+        let (store, dirty) = Self::load_strict_raw(paths)?;
+        if dirty {
+            let _ = Self::scrub_on_disk(paths);
+        }
+        Ok(store)
     }
 
     /// Save atomically with `0600` permissions to `fan-out-runs.json`,
@@ -1306,6 +1436,7 @@ impl FanOutStore {
         pinned_run_id: Option<&str>,
     ) -> std::io::Result<()> {
         let mut candidate = self.clone();
+        candidate.redact_secrets();
         let bytes = loop {
             let encoded = serde_json::to_vec_pretty(&candidate).map_err(std::io::Error::other)?;
             if encoded.len() <= max_bytes {
@@ -1374,7 +1505,10 @@ impl FanOutStore {
     /// against any concurrent `mark_kept` from another window or CLI process.
     pub fn read_locked(paths: &Paths) -> std::io::Result<(File, Self)> {
         let lock = acquire_private_lock(paths, RUNS_LOCK)?;
-        let store = Self::load_strict(paths)?;
+        let (store, dirty) = Self::load_strict_raw(paths)?;
+        if dirty {
+            let _ = Self::scrub_on_disk_locked(paths);
+        }
         Ok((lock, store))
     }
 
@@ -1399,7 +1533,7 @@ impl FanOutStore {
         F: FnOnce(&mut Self),
     {
         let _lock = acquire_private_lock(paths, RUNS_LOCK)?;
-        let mut store = Self::load_strict(paths)?;
+        let (mut store, _dirty) = Self::load_strict_raw(paths)?;
         mutate(&mut store);
         store.save_with_budget(paths, max_bytes, pinned_run_id)?;
         Ok(store)
@@ -2813,5 +2947,143 @@ mod tests {
         FanOutStore::append_run(&paths, run.clone()).unwrap();
         let reloaded = FanOutStore::load(&paths);
         assert_eq!(reloaded.runs[0], run);
+    }
+
+    #[test]
+    fn store_redacts_legacy_secrets_on_load_read_locked_and_save_and_scrubs_disk() {
+        let legacy_json = r#"{
+            "runs": [
+                {
+                    "id": "run-legacy",
+                    "name": "demo",
+                    "repoId": "repo-1",
+                    "repoPath": "/tmp/repo",
+                    "repoName": "repo",
+                    "prompt": "test prompt",
+                    "baseLabel": "main",
+                    "baseCommit": "abcdef123456",
+                    "createdAtMs": 1700000000000,
+                    "futureRunField": "preserve-me",
+                    "contestants": [
+                        {
+                            "id": "c1",
+                            "agent": "claude",
+                            "worktreeId": "w1",
+                            "worktreeName": "demo-claude",
+                            "worktreePath": "/tmp/w1",
+                            "branchName": "demo-claude",
+                            "agentId": "a1",
+                            "prepareError": "Prepare script failed (exit 1):\nfatal: https://build:demo-pass@forge.test/app.git",
+                            "futureContestantField": 7
+                        },
+                        {
+                            "id": "c2",
+                            "agent": "codex",
+                            "worktreeId": "w2",
+                            "worktreeName": "demo-codex",
+                            "worktreePath": "/tmp/w2",
+                            "branchName": "demo-codex",
+                            "launchError": "fetch failed: https://example.com/file?access_token=demo123\nAuthorization: Bearer secret-token-1234567890"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::write(paths.fan_out_runs_file(), legacy_json).unwrap();
+
+        let loaded = FanOutStore::load(&paths);
+        assert_eq!(loaded.runs.len(), 1);
+        let c1 = &loaded.runs[0].contestants[0];
+        let c2 = &loaded.runs[0].contestants[1];
+        assert_eq!(
+            c1.prepare_error.as_deref(),
+            Some("Prepare script failed (exit 1):\nfatal: https://…@forge.test/app.git")
+        );
+        let launch_err = c2.launch_error.as_deref().unwrap();
+        assert!(!launch_err.contains("demo123") && !launch_err.contains("secret-token-1234567890"));
+        assert!(launch_err.contains("https://example.com/file?…"), "{launch_err}");
+
+        // Legacy secrets are scrubbed from disk while preserving unknown fields and 0600 mode.
+        let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+        assert!(!disk.contains("demo-pass"), "{disk}");
+        assert!(!disk.contains("demo123"), "{disk}");
+        assert!(!disk.contains("secret-token-1234567890"), "{disk}");
+        assert!(disk.contains("https://…@forge.test/app.git"), "{disk}");
+        assert!(disk.contains("https://example.com/file?…"), "{disk}");
+        assert!(disk.contains(r#""futureRunField": "preserve-me""#), "{disk}");
+        assert!(disk.contains(r#""futureContestantField": 7"#), "{disk}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                std::fs::metadata(paths.fan_out_runs_file()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "scrubbed fan-out-runs.json must be mode 0600");
+        }
+
+        // `read_locked` redacts and scrubs without deadlocking on RUNS_LOCK.
+        let dir_locked = tempfile::tempdir().unwrap();
+        let paths_locked = Paths::new(dir_locked.path());
+        std::fs::write(paths_locked.fan_out_runs_file(), legacy_json).unwrap();
+        let (guard, locked_store) = FanOutStore::read_locked(&paths_locked).unwrap();
+        drop(guard);
+        assert!(
+            !locked_store.runs[0].contestants[0]
+                .prepare_error
+                .as_deref()
+                .unwrap()
+                .contains("demo-pass")
+        );
+        let disk_locked = std::fs::read_to_string(paths_locked.fan_out_runs_file()).unwrap();
+        assert!(!disk_locked.contains("demo-pass") && !disk_locked.contains("demo123"));
+
+        // `append_run` redacts incoming runs before saving.
+        let dir_save = tempfile::tempdir().unwrap();
+        let paths_save = Paths::new(dir_save.path());
+        let mut run = loaded.runs[0].clone();
+        run.contestants[0].prepare_error =
+            Some("https://ci:fresh-secret@forge.test/repo.git".into());
+        run.contestants[1].launch_error = Some("https://example.com/dl?token=fresh-token".into());
+        let saved = FanOutStore::append_run(&paths_save, run).unwrap();
+        assert_eq!(
+            saved.runs[0].contestants[0].prepare_error.as_deref(),
+            Some("https://…@forge.test/repo.git")
+        );
+        assert_eq!(
+            saved.runs[0].contestants[1].launch_error.as_deref(),
+            Some("https://example.com/dl?…")
+        );
+        let disk_save = std::fs::read_to_string(paths_save.fan_out_runs_file()).unwrap();
+        assert!(!disk_save.contains("fresh-secret") && !disk_save.contains("fresh-token"));
+
+        // Read-only config directory still returns redacted records in memory without failing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = tempfile::tempdir().unwrap();
+            let ro_paths = Paths::new(ro_dir.path());
+            std::fs::write(ro_paths.fan_out_runs_file(), legacy_json).unwrap();
+            std::fs::set_permissions(ro_dir.path(), std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+            let ro_loaded = FanOutStore::load_strict(&ro_paths).unwrap();
+            std::fs::set_permissions(ro_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            assert!(
+                !ro_loaded.runs[0].contestants[0]
+                    .prepare_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("demo-pass")
+            );
+            assert!(
+                !ro_loaded.runs[0].contestants[1]
+                    .launch_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("demo123")
+            );
+        }
     }
 }

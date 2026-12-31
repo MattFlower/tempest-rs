@@ -5017,11 +5017,12 @@ impl Control {
 }
 
 /// A run as callers are told of it: without the clones on hosts, as the path of one
-/// can hold a sign-in.
+/// can hold a sign-in, and without secrets in contestant error fields.
 fn to_show(mut run: FanOutRun) -> FanOutRun {
     for contestant in &mut run.contestants {
         contestant.host_repo = None;
     }
+    run.redact_secrets();
     run
 }
 

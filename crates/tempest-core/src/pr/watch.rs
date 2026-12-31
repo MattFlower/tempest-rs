@@ -928,22 +928,52 @@ pub fn fetch(
 /// Why a worktree is not archived when looking for unsaved work failed.
 pub const UNSURE: &str = "it could not be told whether it has unsaved work";
 
-/// Why archiving a worktree would lose work, if it would: changes not
-/// committed, or commits that are not in the pull request's head (which
-/// deleting the branch would drop). `None` when it is safe.
+/// Why a worktree is not archived when it is no longer on the pull request's
+/// branch.
+pub const OTHER_BRANCH: &str = "it is no longer on the pull request's branch";
+
+/// Why archiving a worktree would lose work, if it would: it is no longer on
+/// the pull request's branch, has changes not committed, or has commits that
+/// are not in the pull request's head (which deleting the branch would drop).
+/// `None` when it is safe.
 pub fn archive_blocker(
     tools: &Tools,
     worktree: &Path,
     vcs: VcsType,
+    head_branch: &str,
     head_oid: &str,
 ) -> Option<&'static str> {
     const DIRTY: &str = UNCOMMITTED_CHANGES;
     const AHEAD: &str = "it has commits that are not in the pull request";
+    if head_branch.is_empty() {
+        return Some(OTHER_BRANCH);
+    }
     if !review::is_commit_oid(head_oid) {
         return Some(UNSURE);
     }
     match vcs {
         VcsType::Git => {
+            let Ok((code, stdout, stderr)) =
+                tools.git.output_raw(&["symbolic-ref", "-q", "HEAD"], worktree)
+            else {
+                return Some(UNSURE);
+            };
+            let current = match code {
+                0 => {
+                    let Ok(text) = std::str::from_utf8(&stdout) else {
+                        return Some(OTHER_BRANCH);
+                    };
+                    let reference = text.strip_suffix('\n').unwrap_or(text);
+                    let reference = reference.strip_suffix('\r').unwrap_or(reference);
+                    reference.strip_prefix("refs/heads/").filter(|branch| !branch.is_empty())
+                }
+                // Exit 1 with no stderr is `git symbolic-ref -q` for a detached HEAD.
+                1 if stderr.trim().is_empty() => None,
+                _ => return Some(UNSURE),
+            };
+            if current != Some(head_branch) {
+                return Some(OTHER_BRANCH);
+            }
             let Ok(status) = tools.git.output(&UNCOMMITTED_STATUS, worktree) else {
                 return Some(UNSURE);
             };
@@ -985,6 +1015,31 @@ pub fn archive_blocker(
                 let output = tools.jj.output(&args, worktree).ok()?;
                 (output.code == 0).then(|| !output.stdout.trim().is_empty())
             };
+            let bookmarks_on = |rev: &str| {
+                let template = r#"local_bookmarks.map(|b| json(b.name()) ++ "\n").join("")"#;
+                let args = [
+                    "log",
+                    "-r",
+                    rev,
+                    "--no-graph",
+                    "--color=never",
+                    "-T",
+                    template,
+                    "--ignore-working-copy",
+                ];
+                let output = tools.jj.output(&args, worktree).ok()?;
+                if output.code != 0 {
+                    return None;
+                }
+                let mut names = Vec::new();
+                for line in output.stdout.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    names.push(serde_json::from_str::<String>(line).ok()?);
+                }
+                Some(names)
+            };
             // The working-copy commit holds what git would call uncommitted;
             // this also brings it up to date with the files.
             let diff = tools.jj.output(&["diff", "-r", "@", "--summary"], worktree);
@@ -992,12 +1047,29 @@ pub fn archive_blocker(
                 Ok(output) if output.code == 0 => !output.stdout.trim().is_empty(),
                 _ => return Some(UNSURE),
             };
+            let Some(at_in_head) = in_head("@") else {
+                return Some(UNSURE);
+            };
+            let Some(at_bookmarks) = bookmarks_on("@") else {
+                return Some(UNSURE);
+            };
+            let on_branch = if !at_bookmarks.is_empty() {
+                at_bookmarks.iter().any(|name| name == head_branch)
+            } else if at_in_head {
+                false
+            } else {
+                let Some(parent_bookmarks) = bookmarks_on("@-") else {
+                    return Some(UNSURE);
+                };
+                parent_bookmarks.iter().any(|name| name == head_branch)
+            };
+            if !on_branch {
+                return Some(OTHER_BRANCH);
+            }
             // A pull request opened from a working copy with work in it is
             // that very commit.
-            match in_head("@") {
-                Some(true) => return None,
-                Some(false) => {}
-                None => return Some(UNSURE),
+            if at_in_head {
+                return None;
             }
             if changed {
                 return Some(DIRTY);
@@ -1539,11 +1611,20 @@ mod tests {
             &crate::config::AppConfig::default(),
             &crate::config::PathResolver::default(),
         );
-        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Git, head);
+        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Git, "main", head);
         assert_eq!(blocker(&pushed), None);
         std::fs::write(work.join("a"), "changed").unwrap();
         assert_eq!(blocker(&pushed), Some("it has uncommitted changes"));
         git(&["checkout", "-q", "--", "a"]);
+        // Switched to another branch at a commit in the pull request.
+        git(&["checkout", "-q", "-b", "maintenance"]);
+        assert_eq!(blocker(&pushed), Some(OTHER_BRANCH));
+        // Detached HEAD at a commit in the pull request.
+        git(&["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(blocker(&pushed), Some(OTHER_BRANCH));
+        git(&["checkout", "-q", "main"]);
+        assert_eq!(blocker(&pushed), None);
+        assert_eq!(archive_blocker(&tools, work, VcsType::Git, "", &pushed), Some(OTHER_BRANCH));
         // A commit made after the pull request's head.
         let later = commit("b");
         assert_eq!(blocker(&pushed), Some("it has commits that are not in the pull request"));
@@ -1579,13 +1660,14 @@ mod tests {
             |rev: &str| jj(&["log", "-r", rev, "--no-graph", "-T", "commit_id"]).unwrap();
         std::fs::write(work.join("a"), "a").unwrap();
         jj(&["describe", "-m", "work"]);
+        jj(&["bookmark", "create", "feature", "-r", "@"]);
         // The pull request was opened from `@` itself, with work in it.
         let head = commit_of("@");
         let tools = Tools::new(
             &crate::config::AppConfig::default(),
             &crate::config::PathResolver::default(),
         );
-        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Jj, head);
+        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Jj, "feature", head);
         assert_eq!(blocker(&head), None);
         // More work on top of it is not in the pull request.
         std::fs::write(work.join("a"), "changed").unwrap();
@@ -1595,6 +1677,112 @@ mod tests {
         let later = commit_of("@-");
         assert_eq!(blocker(&later), None);
         assert_eq!(blocker(&head), Some("it has commits that are not in the pull request"));
+        // Switched to another bookmark pointing at a commit in the pull request.
+        jj(&["bookmark", "create", "maintenance", "-r", "@-"]);
+        jj(&["bookmark", "delete", "feature"]);
+        assert_eq!(blocker(&later), Some(OTHER_BRANCH));
+        jj(&["edit", "maintenance"]);
+        assert_eq!(blocker(&later), Some(OTHER_BRANCH));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jj_archive_blocker_checks_bookmarks_on_working_copy_and_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let fake_jj = dir.path().join("fake-jj");
+        let script = format!(
+            r#"#!/bin/sh
+state="{}"
+if [ "$1" = "diff" ]; then
+    cat "$state/diff"
+    exit 0
+fi
+rev=""
+tmpl=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -r) rev="$2"; shift 2 ;;
+        -T) tmpl="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ "$tmpl" = "commit_id" ]; then
+    case "$rev" in
+        "@ & "*) cat "$state/in_head_at"; exit 0 ;;
+        "@- & "*) cat "$state/in_head_parent"; exit 0 ;;
+    esac
+else
+    if [ -f "$state/fail_bookmarks" ]; then
+        exit 1
+    fi
+    case "$rev" in
+        "@") cat "$state/bookmarks_at"; exit 0 ;;
+        "@-") cat "$state/bookmarks_parent"; exit 0 ;;
+    esac
+fi
+exit 1
+"#,
+            state.display()
+        );
+        std::fs::write(&fake_jj, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_jj).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_jj, perms).unwrap();
+
+        let config = crate::config::AppConfig {
+            jj_path: Some(fake_jj.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &crate::config::PathResolver::default());
+        let set = |name: &str, value: &str| std::fs::write(state.join(name), value).unwrap();
+        let oid = "abcdef1234567";
+        let check = || archive_blocker(&tools, dir.path(), VcsType::Jj, "feature", oid);
+
+        // `@` itself is in the PR and carries `feature`.
+        set("diff", "M a\n");
+        set("in_head_at", "abcdef1234567\n");
+        set("in_head_parent", "");
+        set("bookmarks_at", "\"feature\"\n");
+        set("bookmarks_parent", "");
+        assert_eq!(check(), None);
+
+        // Multiple bookmarks including `feature` (e.g. fast-forward merged `main`) still match.
+        set("bookmarks_at", "\"feature\"\n\"main\"\n");
+        assert_eq!(check(), None);
+
+        // Switched `@` to another bookmark at a commit in the PR.
+        set("bookmarks_at", "\"maintenance\"\n");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+
+        // Bookmark removed from `@` while `@` is in the PR.
+        set("bookmarks_at", "");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+
+        // Empty `@` on top of `@-` carrying `feature` (`jj new` after pushing).
+        set("diff", "");
+        set("in_head_at", "");
+        set("in_head_parent", "abcdef1234567\n");
+        set("bookmarks_at", "");
+        set("bookmarks_parent", "\"feature\"\n");
+        assert_eq!(check(), None);
+
+        // Empty `@` on top of `@-` carrying another bookmark in the PR (`jj new maintenance`).
+        set("bookmarks_parent", "\"maintenance\"\n");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+
+        // Uncommitted changes on top of `feature` report dirty, while on `maintenance` report branch.
+        set("diff", "M a\n");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+        set("bookmarks_parent", "\"feature\"\n");
+        assert_eq!(check(), Some(UNCOMMITTED_CHANGES));
+
+        // Failing bookmark query fails closed with `UNSURE`.
+        set("fail_bookmarks", "1");
+        assert_eq!(check(), Some(UNSURE));
     }
 
     #[test]

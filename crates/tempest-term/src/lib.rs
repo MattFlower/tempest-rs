@@ -9,6 +9,7 @@ pub mod hosted;
 pub mod keys;
 pub mod mouse;
 pub mod osc;
+pub mod paint;
 pub mod palette;
 mod serialize;
 

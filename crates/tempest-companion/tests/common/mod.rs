@@ -58,7 +58,7 @@ raw() {
 menu() {
   # A dot that blinks, as Claude's does.
   if [ "$dot" = '⏺' ]; then dot=' '; else dot='⏺'; fi
-  printf '\033[H\033[2J%s Running %s\r\n\r\n Do you want to run %s?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n esc to cancel\r\n' "$dot" "$1" "$1"
+  printf '\033[H\033[2J\033[38;5;174m%s\033[0m Running %s\r\n\r\n \033[1mDo you want to run %s?\033[0m\r\n \033[38;2;87;105;247m❯ 1. Yes\033[0m\r\n   2. No\r\n\r\n \033[2mesc to cancel\033[0m\r\n' "$dot" "$1" "$1"
 }
 ask() {
   status blocked:kind=permission
@@ -68,6 +68,17 @@ ask() {
   done
   printf '\033[H\033[2J'
   status working
+}
+# A question whose colour changes and whose words do not.
+hues() {
+  hue=1
+  status blocked:kind=permission
+  while :; do
+    printf '\033[H\033[2J\033[3%dmRun this?\033[0m\r\n ❯ 1. Yes\r\n   2. No\r\n' $hue; raw
+    case "$k" in 1) echo "yes hues" >> "$log"; break;; esac
+    hue=$((3 - hue))
+  done
+  printf '\033[H\033[2J'
 }
 # Ctrl-C clears the line, as in an agent, and does not end it.
 trap '' INT
@@ -81,7 +92,8 @@ while IFS= read -r line; do
     ask) ask one;;
     twice) ask one; ask two;;
     long) n=0; while [ $n -lt 2 ]; do raw; [ "$k" = esc ] && n=$((n + 1)); done;;
-    lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); echo "row $i"; done;;
+    lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); printf '\033[3%dmrow %d\033[0m\n' $((i % 8)) $i; done;;
+    hues) hues;;
     bang) printf '\033[H\033[2J! ';;
     trust) status idle; printf '\033[H\033[2J Trust this?\n › 1. Yes\n   2. No\n'; IFS= read -r x; echo "trusted $x" >> "$log";;
     become-a-shell) status idle; trap - INT; exec /bin/sh -i;;

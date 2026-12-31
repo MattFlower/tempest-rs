@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempest_control::service::{Caller, Control, Withdrawal};
 use tempest_control::text::sanitize_message;
 use tempest_control::types::{AgentKind, ControlError, SendMessageParams};
@@ -24,6 +24,7 @@ use tempest_hc::{HcClient, HcError, HcTerminal, labels};
 use tokio::sync::watch;
 
 use crate::api::{AgentHistory, AgentScreen, AgentStatus, Key, SeenReply};
+use crate::colors::{self, TRIES};
 use crate::hub::{CoreAddress, Hub};
 use crate::program::is_the_agent;
 use crate::screen::{Fingerprint, exact, in_shell_mode, looks_like_a_prompt};
@@ -32,9 +33,13 @@ use crate::server::Failure;
 /// The most of a screen, and of a history, that is sent.
 const MAX_SCREEN: usize = 64 * 1024;
 const MAX_HISTORY: usize = 256 * 1024;
+/// The most of the colours of each, as JSON.
+const MAX_SCREEN_COLORS: usize = 64 * 1024;
+const MAX_HISTORY_COLORS: usize = 256 * 1024;
 /// Lines of history: asked for, and at most.
 pub const HISTORY_LINES: usize = 300;
 const MAX_LINES: usize = 1000;
+const SCREEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Reading history may mean scrolling through a program's own.
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a key waits for a person to stop typing on the Mac.
@@ -212,9 +217,9 @@ pub(crate) fn changed() -> Failure {
     failure(StatusCode::CONFLICT, "agent_changed", "Another terminal has this agent's place now")
 }
 
-/// The end of `text`, whole lines, within `most` bytes; and whether any
-/// was cut off.
-fn end_of(text: &str, most: usize) -> (String, bool) {
+/// The end of `text`, whole lines, within `most` bytes; and how many lines
+/// were cut off above it.
+fn end_of(text: &str, most: usize) -> (String, usize) {
     let text: Vec<&str> = text.trim_end().lines().map(str::trim_end).collect();
     let mut from = text.len();
     let mut size = 0;
@@ -222,7 +227,7 @@ fn end_of(text: &str, most: usize) -> (String, bool) {
         from -= 1;
         size += text[from].len() + 1;
     }
-    (text[from..].join("\n"), from > 0)
+    (text[from..].join("\n"), from)
 }
 
 /// Whether the session that asked for something has been cut off since.
@@ -364,21 +369,34 @@ impl Agents {
     // --- Reading ---
 
     pub fn screen(&self, id: &str, since: Option<&str>) -> Result<AgentScreen, Failure> {
-        // The turn, and what counts as the same screen, from before the
-        // screen is read: what changes in between then counts as unseen.
-        let known = self.hub.agent(id);
-        let typed = self.typed(id);
         let client = self.client()?;
-        let (terminal, kind) = self.find(&client, id)?;
-        let address = &terminal.address;
-        let text = client.read(address, 0).map_err(|error| core_failure(error, address))?;
-        let screen = self.fingerprint(typed, &terminal, kind, &text).token();
+        let mut tries = TRIES;
+        let (known, typed, terminal, kind, read) = loop {
+            // The turn, and what counts as the same screen, from before the
+            // screen is read: what changes in between then counts as unseen.
+            let known = self.hub.agent(id);
+            let typed = self.typed(id);
+            let (terminal, kind) = self.find(&client, id)?;
+            let read = colors::read(&client, &terminal, 0, SCREEN_TIMEOUT)
+                .map_err(|error| core_failure(error, &terminal.address))?;
+            tries -= 1;
+            // All of it afresh, so that the colours are never of another text.
+            if !read.changed || tries == 0 {
+                break (known, typed, terminal, kind, read);
+            }
+        };
+        // Whatever is told from the screen is told from its text alone. A
+        // change of colour is no other screen to press a key on.
+        let text = read.text();
+        let screen = self.fingerprint(typed, &terminal, kind, text).token();
         let shells = self.shell_input();
         let refused = may_type(&terminal, kind, shells)
-            .and_then(|()| if shells { Ok(()) } else { not_in_shell_mode(&text) })
+            .and_then(|()| if shells { Ok(()) } else { not_in_shell_mode(text) })
             .err()
             .map(|Failure(_, kind, _)| kind.to_owned());
-        let (text, truncated) = end_of(&text, MAX_SCREEN);
+        let (text, cut) = end_of(text, MAX_SCREEN);
+        let colors =
+            read.looks.and_then(|looks| colors::colors(&looks, cut, &text, MAX_SCREEN_COLORS));
         let (status, needs, turn) = match known {
             Some(agent) => (agent.status, agent.needs, agent.turn.unwrap_or(0)),
             // Launched this moment: the hub has yet to hear of it.
@@ -387,6 +405,7 @@ impl Agents {
         };
         let version = exact(&[
             &text,
+            &serde_json::to_string(&colors).unwrap_or_default(),
             &screen,
             &format!("{status:?} {needs:?} {turn} {refused:?} {}", terminal.cols),
         ]);
@@ -398,7 +417,8 @@ impl Agents {
             version,
             unchanged,
             text: (!unchanged).then_some(text),
-            truncated,
+            colors: colors.filter(|_| !unchanged),
+            truncated: cut > 0,
             columns: terminal.cols,
             rows: terminal.rows,
             status,
@@ -417,20 +437,26 @@ impl Agents {
         let lines = if scrolls { lines.min(MAX_LINES) } else { 0 };
         let lock = self.pressing_lock(id);
         let _pressing = lock.lock();
-        let read = client
-            .call_within(
-                "terminal.read",
-                json!({ "terminal": terminal.address, "lines": lines }),
-                HISTORY_TIMEOUT,
-            )
-            .map_err(|error| core_failure(error, &terminal.address))?;
-        let (text, truncated) = end_of(read["text"].as_str().unwrap_or_default(), MAX_HISTORY);
-        let complete = read["complete"].as_bool().unwrap_or(true);
+        let mut tries = TRIES;
+        let read = loop {
+            let read = colors::read(&client, &terminal, lines, HISTORY_TIMEOUT)
+                .map_err(|error| core_failure(error, &terminal.address))?;
+            tries -= 1;
+            if !read.changed || tries == 0 {
+                break read;
+            }
+        };
+        let (text, cut) = end_of(read.text(), MAX_HISTORY);
+        let answer = &read.answer;
+        let complete = answer["complete"].as_bool().unwrap_or(true);
         Ok(AgentHistory {
             agent_id: id.to_owned(),
+            colors: read
+                .looks
+                .and_then(|looks| colors::colors(&looks, cut, &text, MAX_HISTORY_COLORS)),
             text,
-            truncated,
-            complete: complete && scrolls && read["why"] == Value::Null,
+            truncated: cut > 0,
+            complete: complete && scrolls && answer["why"] == Value::Null,
         })
     }
 
@@ -801,10 +827,10 @@ mod tests {
 
     #[test]
     fn the_end_of_a_long_text_is_kept() {
-        assert_eq!(end_of("a  \nb\n\n  \n", 100), ("a\nb".to_owned(), false));
-        assert_eq!(end_of("one\ntwo\nthree", 10), ("two\nthree".to_owned(), true));
-        assert_eq!(end_of("", 10), (String::new(), false));
+        assert_eq!(end_of("a  \nb\n\n  \n", 100), ("a\nb".to_owned(), 0));
+        assert_eq!(end_of("one\ntwo\nthree", 10), ("two\nthree".to_owned(), 1));
+        assert_eq!(end_of("", 10), (String::new(), 0));
         let (text, cut) = end_of(&"é".repeat(100), 50);
-        assert!(text.is_empty() && cut);
+        assert!(text.is_empty() && cut == 1);
     }
 }

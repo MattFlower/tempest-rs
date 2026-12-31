@@ -7807,6 +7807,7 @@ dependencies = [
  "tempest-control",
  "tempest-core",
  "tempest-hc",
+ "tempest-term",
  "tempfile",
  "tokio",
  "tokio-rustls",

@@ -1,0 +1,168 @@
+{
+  "agentId": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f84",
+  "epoch": "5e1f0c9a3b7d",
+  "screen": "5e1f0c9a3b7d.0.9f2c44d1a07be3586c1f90ab.1.5b0e7a31c2d94f86e7150c3a.77d1f3a2b9c04e58a6d1f2c3",
+  "version": "c41d7e09b2f5a8360d9e1b74",
+  "unchanged": false,
+  "text": "✻ Welcome to Claude\n日本語 ok 📁👩‍👩‍👧 é 🇩🇪 ❤️ end\ndim italic under curly struck inverse\nto the edge\n\nplain",
+  "colors": {
+    "styles": [
+      {
+        "background": {
+          "palette": 2
+        }
+      },
+      {
+        "dim": true
+      },
+      {
+        "italic": true
+      },
+      {
+        "underline": true
+      },
+      {
+        "strikethrough": true
+      },
+      {
+        "inverse": true
+      },
+      {
+        "foreground": {
+          "palette": 3
+        }
+      },
+      {
+        "foreground": {
+          "palette": 13
+        }
+      },
+      {
+        "foreground": {
+          "palette": 2
+        }
+      },
+      {
+        "foreground": {
+          "palette": 1
+        }
+      },
+      {
+        "foreground": {
+          "palette": 200
+        }
+      },
+      {
+        "foreground": {
+          "rgb": "#d77757"
+        }
+      },
+      {
+        "bold": true
+      },
+      {
+        "foreground": {
+          "palette": 6
+        },
+        "background": {
+          "palette": 4
+        }
+      }
+    ],
+    "lines": [
+      [
+        [
+          0,
+          1,
+          11
+        ],
+        [
+          2,
+          7,
+          12
+        ],
+        [
+          13,
+          6,
+          13
+        ]
+      ],
+      [
+        [
+          0,
+          3,
+          6
+        ],
+        [
+          7,
+          10,
+          7
+        ],
+        [
+          18,
+          1,
+          8
+        ],
+        [
+          25,
+          2,
+          9
+        ],
+        [
+          28,
+          3,
+          10
+        ]
+      ],
+      [
+        [
+          0,
+          3,
+          1
+        ],
+        [
+          4,
+          6,
+          2
+        ],
+        [
+          11,
+          5,
+          3
+        ],
+        [
+          17,
+          5,
+          3
+        ],
+        [
+          23,
+          6,
+          4
+        ],
+        [
+          30,
+          7,
+          5
+        ]
+      ],
+      [
+        [
+          0,
+          11,
+          0
+        ]
+      ],
+      [],
+      []
+    ],
+    "truncated": false
+  },
+  "truncated": false,
+  "columns": 60,
+  "rows": 12,
+  "status": "idle",
+  "needs": null,
+  "turn": 0,
+  "inputRefused": null
+}

@@ -518,13 +518,14 @@ get here is marked "tried".
 | `GET /v1/agents/{id}/screen[?since=VERSION]` | `AgentScreen`: what is on its screen now, as text |
 | `GET /v1/agents/{id}/history[?lines=N]` | `AgentHistory`: the screen and up to N lines (300 unless said, at most 1,000) above it |
 
-- **Text, with no colours.** At most 64 KiB of screen and 256 KiB of
-  history; what is over is cut from the top, and `truncated` says so.
+- **Text, and its colours beside it** ("Colours" below). At most 64 KiB
+  of screen and 256 KiB of history; what is over is cut from the top, and
+  `truncated` says so.
 - **The phone polls `screen`** about once a second while it has the agent
   open, and at once after its own input or an `agent` event for it.
   `since` is the `version` of the last answer: if nothing has changed the
-  answer is `unchanged` with no text, a few hundred bytes. There is no
-  "screen changed" event, because:
+  answer is `unchanged` with no text and no colours, a few hundred bytes.
+  There is no "screen changed" event, because:
   - herdr-core announces no output, so to send one the daemon would have
     to hold the terminal's byte stream open. That is session 8's.
   - A working agent's screen changes several times a second (a spinner, a
@@ -545,6 +546,86 @@ get here is marked "tried".
 - `inputRefused` says beforehand whether input would be refused, with the
   error kind it would get (`shell_input_off`, `agent_not_running`); null
   when it would be taken.
+
+### Colours
+
+From 0.63, `AgentScreen` and `AgentHistory` have `colors` beside `text`.
+Every answer has them when they are known. There is no setting, no feature
+in `hello` and nothing to ask for. `text` is what it always was, so an app
+that does not know the field loses nothing.
+
+```json
+"text": "⏺ Done\nplain\n日本 📁 x",
+"colors": {
+  "styles": [
+    { "foreground": { "palette": 2 } },
+    { "foreground": { "rgb": "#d77757" }, "bold": true }
+  ],
+  "lines": [ [[0, 1, 1]], [], [[0, 2, 0], [3, 2, 1]] ],
+  "truncated": false
+}
+```
+
+- **`lines`** has one list for each line of `text`, parted at `\n`: always
+  as many as there are lines, and an empty one for a plain line.
+- **A run is `[start, length, style]`.** `start` and `length` count UTF-16
+  code units of that line, as `NSString`, Java and JavaScript do: `日` is
+  one, `📁` two. A run never parts a character. Runs go from left to right
+  and do not overlap; what none covers is plain.
+- **`style`** is a place in `styles`. The order there means nothing.
+- **A style** has `foreground` and `background`, and `bold`, `dim`,
+  `italic`, `underline`, `strikethrough` and `inverse`. What is absent is
+  the terminal's own colour, or false. `inverse` is for the phone to carry
+  out, since it takes in the terminal's own colours.
+- **A colour** is `{"palette": 0…255}` or `{"rgb": "#rrggbb"}`, as the
+  program chose it. 0 to 15 are for the phone's own theme to fill in.
+- **`colors.truncated`** says that the top lines have no runs only because
+  theirs were left out. It is not the `truncated` beside `text`.
+
+**When there are none.** `colors` is null, and the phone draws the text
+plainly, never with the colours of another answer:
+
+- when the answer is `unchanged`;
+- when the agent has ended;
+- in the `history` of a program with a screen of its own, when herdr-core
+  read it by scrolling (Claude with `"tui": "fullscreen"`). Its `screen`
+  has them;
+- when the terminal changed between text and colours three times running,
+  as one that prints without a pause does. A working agent's does not;
+- when they did not come within 250 ms, or came with more than 4 MiB.
+
+**How they are read.** herdr-core reads a terminal out as text only, and
+has the colours in what it paints for a viewer. So the daemon asks for the
+text and for a paint in one go, as a watcher that neither types nor sizes
+the terminal ("How it watches" below), and stops watching once the paint is
+in. It gives the colours only if the paint has exactly that text; if not, it
+reads both again. No connection is kept for it and nothing new listens.
+
+**What they do not touch.** `screen`, the check for a prompt and the check
+for shell mode go by the text alone, so another colour never refuses a key.
+`version` covers the colours, so a phone that polls hears of them.
+
+**Limits.** The colours are at most 64 KiB of JSON for a screen and 256 KiB
+for a history. What is over is left out from the top, whole lines at a
+time. When `text` itself is cut, the two are cut at the same line.
+
+**Not carried:** blinking and hidden text, the kind and colour of an
+underline, and a background that goes on past the end of a line's text.
+
+What a poll costs, on loopback, for a page like Claude's on 120 by 40.
+Measured by `tests/coloring.rs` (`cargo test --release -p tempest-companion
+--test coloring -- --ignored --nocapture`), 300 polls each, herdr-core
+0.1.22, three runs (one of the terminal that never stops):
+
+| | Before | With colours |
+|---|---|---|
+| `screen`, idle, median | 0.96–1.39 ms | 1.58–1.66 ms |
+| `screen`, drawing about 12 times a second, median | 1.32–1.41 ms | 1.59–1.70 ms |
+| `history?lines=300` of those two, median | 0.92–1.33 ms | 1.47–1.64 ms |
+| 95th, all of the above | 1.27–1.84 ms | 1.66–2.16 ms |
+| `screen`, printing without a pause, median (nearly all without colours) | 1.30 ms | 1.68 ms |
+| Size of a `screen` answer | 1.5 KB | 2.2 KB |
+| Size of an `unchanged` one | 310 bytes | 324 bytes |
 
 ### Answering
 
@@ -724,7 +805,8 @@ decide; it never retries by itself.
    (Antigravity, Pi, one that has reported nothing, or a screen that looks
    like a prompt), that is the whole screen. Otherwise (Claude or Codex
    working or idle) it is only the input box and what is below it, so
-   that output scrolling by does not refuse Shift-Tab.
+   that output scrolling by does not refuse Shift-Tab. Colours do not
+   count.
 
 "What moves by itself", which is left out of the comparison:
 
@@ -766,8 +848,8 @@ in the foreground gets `shell_input_off`: it cannot be told from a shell.
 
 ### What is kept, and what is logged
 
-Nothing of a screen, a message or a key is logged or written down by the
-daemon. (`Control::send` records a message in the agent's inbox file on the
+Nothing of a screen, its colours, a message or a key is logged or written
+down by the daemon. (`Control::send` records a message in the agent's inbox file on the
 Mac, as it does for one from the command line.)
 
 ## Live terminals
@@ -1428,7 +1510,8 @@ show, those of the terminal stream included. `tests/streaming.rs` watches
 and types into terminals on a scratch herdr-core. `tests/daemon.rs` pairs the same way before it follows agents on a
 scratch herdr-core. `tests/answering.rs` reads and answers stand-in agents
 on one, on this Mac and through a second core standing in for an SSH
-host. `tests/starting.rs` starts stand-in agents and makes worktrees in a
+host. `tests/coloring.rs` checks the colours against programs that print
+known ones. `tests/starting.rs` starts stand-in agents and makes worktrees in a
 scratch repository. One test is left out of the usual run because it
 listens on the local network for a moment:
 

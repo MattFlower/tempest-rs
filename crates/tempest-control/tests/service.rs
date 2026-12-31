@@ -4407,10 +4407,15 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: true,
-                changes_unknown: Some("fatal: bad index".into()),
+                changes_unknown: Some(
+                    "fatal: authentication failed: Bearer sample-value (https:\x1b[31m//build:s3cret@forge.test/config)"
+                        .into(),
+                ),
                 submodule_commits: false,
             },
-            ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
+            ArchiveVerdict::Refused {
+                reason: "it is the repository's own folder (Bearer refused-secret).".into(),
+            },
             ArchiveVerdict::Archiving,
         ],
     );
@@ -4428,16 +4433,30 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     assert!(!one.archiving && !one.uncommitted_changes);
     assert!(!one.note.contains("not committed"), "{}", one.note);
     assert!(one.note.contains("confirm_busy=true and discard_changes=true"), "{}", one.note);
-    // A confirmation of what it had not been told of is said not to count.
+    // A confirmation of what it had not been told of is said not to count, and
+    // any secrets or escape sequences in `changes_unknown` are hidden from the note.
     let early = inside.archive_worktree(true, true).unwrap();
     assert!(!early.archiving && early.uncommitted_changes);
     assert!(early.note.contains("confirm_busy did not count for them"), "{}", early.note);
-    assert!(early.note.contains("could not be told (fatal: bad index)"), "{}", early.note);
+    for leaked in ["sample-value", "build:", "s3cret", "\x1b"] {
+        assert!(!early.note.contains(leaked), "leaked {leaked:?} in: {}", early.note);
+    }
+    assert!(
+        early.note.contains(
+            "could not be told (fatal: authentication failed: Bearer … (https://…@forge.test/config))"
+        ),
+        "{}",
+        early.note
+    );
     assert!(early.note.contains("discard_changes did not count"), "{}", early.note);
 
     let refused = inside.archive_worktree(true, false).unwrap_err();
     assert_eq!(refused.code, "cannot_archive");
-    assert_eq!(refused.message, "Nothing was archived: it is the repository's own folder.");
+    assert!(!refused.message.contains("refused-secret"), "{}", refused.message);
+    assert_eq!(
+        refused.message,
+        "Nothing was archived: it is the repository's own folder (Bearer …)."
+    );
 
     assert!(inside.archive_worktree(true, true).unwrap().archiving);
     let flags: Vec<_> = app
@@ -4489,4 +4508,84 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     let client = HcClient::connect_socket(&scratch.socket).unwrap();
     let mut far = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
     assert_eq!(code(far.archive_worktree(true, true).unwrap_err()), "unsupported_on_host");
+}
+
+#[test]
+fn run_list_and_show_cli_redact_legacy_secrets_and_scrub_disk() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let paths = Paths::new(scratch.dir.path().join("data"));
+    let legacy = serde_json::json!({
+        "runs": [{
+            "id": "run-old-1",
+            "name": "legacy",
+            "repoId": "repo-1",
+            "repoPath": scratch.repo(),
+            "repoName": "repo",
+            "prompt": "do work",
+            "baseLabel": "main",
+            "baseCommit": "1234567890ab",
+            "createdAtMs": 1700000000000_u64,
+            "contestants": [
+                {
+                    "id": "c1",
+                    "agent": "claude",
+                    "worktreeId": "w1",
+                    "worktreeName": "legacy-claude",
+                    "worktreePath": "/tmp/legacy-claude",
+                    "branchName": "legacy-claude",
+                    "agentId": "a1",
+                    "prepareError": "Prepare script failed (exit 1):\nhttps://build:demo-pass@forge.test/app.git"
+                },
+                {
+                    "id": "c2",
+                    "agent": "codex",
+                    "worktreeId": "w2",
+                    "worktreeName": "legacy-codex",
+                    "worktreePath": "/tmp/legacy-codex",
+                    "branchName": "legacy-codex",
+                    "launchError": "https://example.com/file?access_token=demo123"
+                }
+            ]
+        }]
+    });
+    let legacy_bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+
+    let run_cli_cmd = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err, mut stdin) = (Vec::new(), Vec::new(), &b""[..]);
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut stdin };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+
+    // `tempest run list --json` redacts and scrubs disk.
+    std::fs::write(paths.fan_out_runs_file(), &legacy_bytes).unwrap();
+    let (exit, out, err) = run_cli_cmd("run list --json");
+    assert_eq!(exit, 0, "{err}");
+    assert!(!out.contains("demo-pass") && !out.contains("demo123"), "{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed["runs"][0]["contestants"][0]["prepareError"],
+        "Prepare script failed (exit 1):\nhttps://…@forge.test/app.git"
+    );
+    assert_eq!(parsed["runs"][0]["contestants"][1]["launchError"], "https://example.com/file?…");
+    let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+    assert!(!disk.contains("demo-pass") && !disk.contains("demo123"), "{disk}");
+
+    // `tempest run show` (text and `--json`) redacts and scrubs disk.
+    std::fs::write(paths.fan_out_runs_file(), &legacy_bytes).unwrap();
+    let (exit, text_out, err) = run_cli_cmd("run show run-old-1");
+    assert_eq!(exit, 0, "{err}");
+    assert!(!text_out.contains("demo-pass") && !text_out.contains("demo123"), "{text_out}");
+    assert!(text_out.contains("https://…@forge.test/app.git"), "{text_out}");
+    assert!(text_out.contains("https://example.com/file?…"), "{text_out}");
+    let disk_after_show = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+    assert!(
+        !disk_after_show.contains("demo-pass") && !disk_after_show.contains("demo123"),
+        "{disk_after_show}"
+    );
 }

@@ -13,7 +13,9 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
-pub(crate) use git::{GITLINK_HISTORY, Head, LogText, has_own_commits};
+pub(crate) use git::{
+    GITLINK_HISTORY, Head, LogText, has_git_uncommitted_changes, has_own_commits,
+};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::ffi::OsStr;
@@ -23,7 +25,10 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, PathResolver};
-use crate::redact::{without_secrets_in_output, without_secrets_in_path};
+use crate::redact::{
+    without_secrets_in_command, without_secrets_in_output, without_secrets_in_path,
+    without_secrets_in_plain_output,
+};
 use crate::types::VcsType;
 
 /// Error message marker returned when a clean-only removal encounters
@@ -41,7 +46,7 @@ pub struct SubmoduleWork {
     /// Commits or stashes in a submodule or other repository that are on no
     /// remote branch.
     pub commits: bool,
-    /// Uncommitted changes in an ignored repository.
+    /// Uncommitted changes in a submodule or other repository in the worktree.
     pub uncommitted: bool,
 }
 
@@ -473,12 +478,33 @@ pub(crate) fn symlink_modified_ms(path: &Path) -> Option<i64> {
     system_time_ms(std::fs::symlink_metadata(path).ok()?.modified().ok()?)
 }
 
+/// Decode stderr bytes preserving standalone 8-bit C1 control bytes
+/// (`0x80..=0x9F`, such as raw CSI `0x9B`) as their C1 Unicode scalars
+/// (`U+0080..=U+009F`) instead of `U+FFFD`, so escape stripping and redaction
+/// still recognize raw 8-bit terminal escapes.
+fn decode_stderr_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        match chunk.invalid() {
+            [] => {}
+            // Only a standalone 8-bit C1 byte (not a continuation byte of a
+            // truncated UTF-8 sequence like `[0xE2, 0x9D]`) maps to C1.
+            [byte] if (0x80..=0x9F).contains(byte) => out.push(char::from(*byte)),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
 /// Clean text that a local VCS tool printed on stderr before returning or
 /// embedding it in an error message: sign-ins, queries, fragments, and
-/// token-like path segments in any address (including single-slash and
-/// escaped-slash forms) are replaced with `…`.
+/// token-like path segments in any address (including single-slash,
+/// escaped-slash, and escape- or CR-split forms), as well as non-address
+/// secrets (auth headers, `Bearer` tokens, secret assignments, well-known
+/// token prefixes, JWTs, and PEM private keys), are replaced with `…`.
 fn clean_stderr(bytes: &[u8]) -> String {
-    without_secrets_in_output(&String::from_utf8_lossy(bytes))
+    without_secrets_in_plain_output(&decode_stderr_bytes(bytes))
 }
 
 /// Clean stderr captured with a byte cap of `max_bytes` (having read up to
@@ -493,15 +519,11 @@ fn clean_bounded_stderr(bytes: &[u8], max_bytes: u64) -> String {
 }
 
 /// Format a command invocation (`binary arg1 arg2 ...`) for an error message,
-/// cleaning each argument independently so an address in one argument cannot
+/// redacting split credential flags and bare copies across arguments while
+/// keeping address redaction per argument so an address in one argument cannot
 /// swallow `@` in a later argument (such as `jj -r @-`).
 pub(crate) fn redacted_command(binary: &str, args: &[&str]) -> String {
-    let mut shown = without_secrets_in_path(binary);
-    for arg in args {
-        shown.push(' ');
-        shown.push_str(&without_secrets_in_path(arg));
-    }
-    shown
+    without_secrets_in_command(binary, args)
 }
 
 fn resolve_error(error: impl std::fmt::Display) -> VcsError {
@@ -595,6 +617,18 @@ impl Tool {
         input: &[u8],
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
         self.run_with_env_raw(args, cwd, &[], Some(input))
+    }
+
+    /// Run with OS-string environment overrides and optional stdin, returning
+    /// raw stdout bytes without lossy UTF-8 conversion.
+    pub(crate) fn output_raw_with_os_env_and_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.run_with_env_raw(args, cwd, env, input)
     }
 
     fn run_with_env(
@@ -1412,6 +1446,89 @@ mod tests {
             .unwrap_err();
         assert!(!prefix_err.0.contains("s3cret"), "{}", prefix_err.0);
         assert!(prefix_err.0.contains("what it said was cut off"), "{}", prefix_err.0);
+
+        // Tool::run also hides non-address secrets from both stderr and command
+        // arguments (`Bearer` tokens, `Authorization` headers, secret assignments,
+        // and provider tokens).
+        let ghp = "ghp_0123456789abcdef0123456789abcdef0123";
+        let non_addr_err = sh
+            .run(
+                &[
+                    "-c",
+                    &format!(
+                        "printf '%s\\n' \
+                         'fatal: authentication failed: Bearer sample-value' \
+                         'Authorization: Basic dXNlcjpwYXNz' \
+                         'GITHUB_TOKEN=secret-token-12345' \
+                         'rejected {ghp}' >&2; exit 128"
+                    ),
+                    "--",
+                    "http.extraHeader=Authorization: Bearer arg-bearer-123",
+                    &format!("/tmp/{ghp}/repo"),
+                ],
+                &root,
+            )
+            .unwrap_err();
+        for leaked in ["sample-value", "dXNlcjpwYXNz", "secret-token-12345", ghp, "arg-bearer-123"]
+        {
+            assert!(!non_addr_err.0.contains(leaked), "leaked {leaked:?} in: {}", non_addr_err.0);
+        }
+        assert!(
+            non_addr_err.0.contains("fatal: authentication failed: Bearer …"),
+            "{}",
+            non_addr_err.0
+        );
+        assert!(non_addr_err.0.contains("Authorization: Basic …"), "{}", non_addr_err.0);
+        assert!(non_addr_err.0.contains("GITHUB_TOKEN=…"), "{}", non_addr_err.0);
+        assert!(non_addr_err.0.contains("rejected …"), "{}", non_addr_err.0);
+        assert!(
+            non_addr_err.0.contains("http.extraHeader=Authorization: Bearer …"),
+            "{}",
+            non_addr_err.0
+        );
+        assert!(non_addr_err.0.contains("/tmp/…/repo"), "{}", non_addr_err.0);
+
+        // Split credential flags (`--token value`), bare copies across args,
+        // password assignments after a URL in an arg, raw 8-bit CSI (`0x9B`),
+        // and CR-split schemes are all hidden.
+        let emit = root.join("emit-split-secrets.sh");
+        std::fs::write(
+            &emit,
+            "printf 'fatal: https:\\23331m//build:s3cret@forge.test/cfg\\nhttps:\\r//cruser:crpass@forge.test/cfg\\n' >&2\nexit 128\n",
+        )
+        .unwrap();
+        let emit_path = emit.to_string_lossy().into_owned();
+        let split_err = sh
+            .run(
+                &[
+                    &emit_path,
+                    "--token",
+                    "split-flag-secret",
+                    "split-flag-secret",
+                    "Deploy https://forge.test/repo PASSWORD=ops@private-suffix",
+                ],
+                &root,
+            )
+            .unwrap_err();
+        for leaked in
+            ["s3cret", "build:", "cruser", "crpass", "split-flag-secret", "private-suffix"]
+        {
+            assert!(!split_err.0.contains(leaked), "leaked {leaked:?} in: {}", split_err.0);
+        }
+        assert!(split_err.0.contains("https://…@forge.test/cfg"), "{}", split_err.0);
+        assert!(split_err.0.contains("https:\n//…@forge.test/cfg"), "{}", split_err.0);
+        assert!(split_err.0.contains("--token … …"), "{}", split_err.0);
+        assert!(
+            split_err.0.contains("Deploy https://forge.test/repo PASSWORD=…"),
+            "{}",
+            split_err.0
+        );
+
+        // Truncated UTF-8 bytes whose continuation byte is in 0x80..=0x9F
+        // (such as E2 9D) must decode to U+FFFD rather than a C1 OSC introducer
+        // that would swallow the rest of the diagnostic.
+        let truncated_utf8 = clean_stderr(b"bad path \xe2\x9d: permission denied");
+        assert_eq!(truncated_utf8, "bad path \u{FFFD}: permission denied");
 
         // detect_vcs hides sign-ins in a non-repository path.
         let not_repo = root.join("https:").join("build:s3cret@forge.test");

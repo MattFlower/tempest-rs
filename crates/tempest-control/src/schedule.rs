@@ -24,8 +24,9 @@ use tempest_core::agents::{PermissionMode, bypass_not_ruled_out};
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::hosts;
 use tempest_core::redact::{
-    CollectedSecrets, without_secrets_in_output, without_secrets_in_output_with_extra,
-    without_secrets_in_path,
+    CollectedSecrets, without_secrets_in_output_fields_with_extra,
+    without_secrets_in_output_with_extra, without_secrets_in_plain_output,
+    without_secrets_in_plain_path,
 };
 use tempest_core::schedule::{
     ActiveRunLedger, CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome,
@@ -833,13 +834,15 @@ pub fn run_schedule_with_hooks(
     let store = ScheduleStore::of(env.paths);
     let history = HistoryStore::of(env.paths);
     let file = store.load();
-    let schedule = file
-        .find(id_or_name)
-        .cloned()
-        .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+    let schedule = file.find(id_or_name).cloned().map_err(|msg| {
+        ControlError::not_found("schedule_not_found", without_secrets_in_plain_output(&msg))
+    })?;
     // Validate the persisted schedule before acquiring locks or causing side effects
     // (guards against hand-edited schedules.json containing path-like IDs or SSH paths).
-    validate_schedule(&schedule).map_err(ControlError::bad_request)?;
+    validate_schedule(&schedule)
+        .map_err(|msg| ControlError::bad_request(without_secrets_in_plain_output(&msg)))?;
+    let safe_schedule_name =
+        without_secrets_in_plain_path(&schedule.name).replace(['\r', '\n'], " ");
     let max_concurrent = file.effective_max_concurrent_runs();
 
     let now = opts.now_ms.unwrap_or_else(now_ms);
@@ -921,7 +924,7 @@ pub fn run_schedule_with_hooks(
             ControlError::new(
                 500,
                 "lock_failed",
-                without_secrets_in_output(&format!("Could not acquire schedule lock: {err}")),
+                without_secrets_in_plain_output(&format!("Could not acquire schedule lock: {err}")),
             )
         })?
     else {
@@ -962,7 +965,7 @@ pub fn run_schedule_with_hooks(
                 let error = ControlError::new(
                     500,
                     "schedule_state_error",
-                    without_secrets_in_output(&format!(
+                    without_secrets_in_plain_output(&format!(
                         "Could not read durable schedule state for '{}': {err}",
                         schedule.id
                     )),
@@ -978,7 +981,7 @@ pub fn run_schedule_with_hooks(
                 );
                 let _ = history.append(&record);
                 env.notifier.notify(
-                    &format!("Tempest schedule failed: {}", schedule.name),
+                    &format!("Tempest schedule failed: {safe_schedule_name}"),
                     record.error.as_deref().unwrap_or(&error.message),
                 );
                 return Err(error);
@@ -1062,7 +1065,7 @@ pub fn run_schedule_with_hooks(
     let fail = |worktree_path: Option<String>,
                 mut error: ControlError|
      -> Result<RunScheduleResult, ControlError> {
-        error.message = without_secrets_in_output(&error.message);
+        error.message = without_secrets_in_plain_output(&error.message);
         let record = make_record(
             trigger,
             scheduled_for.clone(),
@@ -1074,7 +1077,7 @@ pub fn run_schedule_with_hooks(
         );
         let _ = history.append(&record);
         env.notifier.notify(
-            &format!("Tempest schedule failed: {}", schedule.name),
+            &format!("Tempest schedule failed: {safe_schedule_name}"),
             record.error.as_deref().unwrap_or(&error.message),
         );
         Err(error)
@@ -1108,7 +1111,7 @@ pub fn run_schedule_with_hooks(
                 ControlError::new(
                     500,
                     "lock_failed",
-                    without_secrets_in_output(&format!(
+                    without_secrets_in_plain_output(&format!(
                         "Could not acquire concurrency gate: {err}"
                     )),
                 )
@@ -1287,7 +1290,9 @@ pub fn run_schedule_with_hooks(
             ControlError::new(
                 500,
                 "lock_failed",
-                without_secrets_in_output(&format!("Could not reserve concurrency slot: {err}")),
+                without_secrets_in_plain_output(&format!(
+                    "Could not reserve concurrency slot: {err}"
+                )),
             )
         })?;
         ledger.runs.insert(run_id.clone(), target_session.clone());
@@ -1314,7 +1319,7 @@ pub fn run_schedule_with_hooks(
                         "workspace_not_found",
                         format!(
                             "Worktree directory no longer exists: {}",
-                            without_secrets_in_path(worktree_path)
+                            without_secrets_in_plain_path(worktree_path)
                         ),
                     ),
                 );
@@ -1332,7 +1337,7 @@ pub fn run_schedule_with_hooks(
                             "repo_not_found",
                             format!(
                                 "Repository is no longer configured in Tempest: {}",
-                                without_secrets_in_path(&schedule.repo_path)
+                                without_secrets_in_plain_path(&schedule.repo_path)
                             ),
                         ),
                     );
@@ -1544,7 +1549,20 @@ pub fn run_schedule_with_hooks(
             None => msg,
         });
     }
+    let mut prepare_script_error = prepare_script_error;
+    {
+        let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+        if let Some(warning) = record.warning.as_mut() {
+            fields.push(warning);
+        }
+        if let Some(prep) = prepare_script_error.as_mut() {
+            fields.push(prep);
+        }
+        without_secrets_in_output_fields_with_extra(&mut fields, &prepare_secrets);
+    }
     record.redact_secrets_with_extra(&prepare_secrets);
+    let mut launched = launched;
+    launched.worktree_path = without_secrets_in_plain_path(&launched.worktree_path);
     Ok(RunScheduleResult { record, agent: Some(launched), prepare_script_error })
 }
 

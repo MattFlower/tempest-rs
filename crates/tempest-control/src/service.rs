@@ -900,11 +900,17 @@ fn hc_error(error: HcError) -> ControlError {
 
 /// Why the terminal of the agent `id` was not started, on `machine` if it was
 /// to be on another. Where it may be running all the same, this says so.
-fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
+fn run_error(
+    error: HcError,
+    id: &str,
+    machine: Option<&str>,
+    known_secrets: &[String],
+) -> ControlError {
     let failed = |message| ControlError::new(500, "pty_create_failed", message);
-    // Hide secrets and strip escape sequences/control characters for both
-    // refused launches and launches that may have gone through.
-    let reason = clean_message(&error.to_string());
+    // Hide secrets (including configured Keychain values forwarded to this
+    // launch) and strip escape sequences/control characters for both refused
+    // launches and launches that may have gone through.
+    let reason = clean_message_with_secrets(&error.to_string(), known_secrets);
     if !error.may_be_done() {
         return failed(reason);
     }
@@ -937,9 +943,65 @@ fn cannot_check_on_host() -> ControlError {
 /// before converting bare `\r` into `\n` so neither escape sequences inside a
 /// scheme nor a carriage return inside a sign-in can bypass redaction.
 fn clean_message(text: &str) -> String {
-    let hidden = tempest_core::redact::without_secrets_in_output(text);
+    clean_message_with_secrets(text, &[])
+}
+
+/// Like [`clean_message`], also hiding known secret values (such as Keychain
+/// variables forwarded to an agent launch) even if a diagnostic quotes them
+/// without a header, assignment, or token prefix.
+fn clean_message_with_secrets(text: &str, known_secrets: &[String]) -> String {
+    let hidden =
+        tempest_core::redact::without_secrets_in_output_with_known(text, known_secrets);
     let plain = crate::text::strip_escapes_and_controls(&hidden);
-    tempest_core::redact::without_secrets_in_output(&plain).replace('\r', "\n")
+    tempest_core::redact::without_secrets_in_output_with_known(&plain, known_secrets)
+        .replace('\r', "\n")
+}
+
+/// Secret values injected from the Keychain into a launch environment, named
+/// by [`tempest_core::agents::GIVEN_ENV_NAMES`].
+fn env_secret_values(env: &BTreeMap<String, String>) -> Vec<String> {
+    let Some(names) = env.get(tempest_core::agents::GIVEN_ENV_NAMES) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some(value) = env.get(name)
+            && !value.is_empty()
+            && !values.iter().any(|existing| existing == value)
+        {
+            values.push(value.clone());
+        }
+    }
+    values
+}
+
+/// Secret values configured for `agent` in `secrets` (used so host launch
+/// setup failures redact them even before `command.env` is constructed).
+fn configured_agent_secrets(
+    config: &AppConfig,
+    agent: AgentKind,
+    secrets: Option<&dyn tempest_core::secrets::SecretStore>,
+) -> Vec<String> {
+    let Some(store) = secrets else {
+        return Vec::new();
+    };
+    let names = match agent {
+        AgentKind::Claude => config.claude_env_var_names.as_deref(),
+        AgentKind::Codex => config.codex_env_var_names.as_deref(),
+        AgentKind::Pi => config.pi_env_var_names.as_deref(),
+        AgentKind::Antigravity => config.antigravity_env_var_names.as_deref(),
+        AgentKind::Vibe => config.vibe_env_var_names.as_deref(),
+    };
+    let mut values = Vec::new();
+    for name in names.unwrap_or(&[]) {
+        if let Ok(Some(value)) = store.get(name)
+            && !value.is_empty()
+            && !values.iter().any(|existing| existing == &value)
+        {
+            values.push(value);
+        }
+    }
+    values
 }
 
 /// Why a fan-out run ended early (`message`), and of which contestants `unsure`
@@ -3291,6 +3353,7 @@ impl Control {
             }
         }
 
+        let launch_secrets = env_secret_values(&env);
         let terminal = self
             .hc
             .run(RunParams {
@@ -3302,7 +3365,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| run_error(error, &terminal_id, None))?;
+            .map_err(|error| run_error(error, &terminal_id, None, &launch_secrets))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3457,8 +3520,18 @@ impl Control {
             secrets: keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
             known_helpers: None,
         };
-        let failed =
-            |error: String| ControlError::new(500, "host_launch_failed", clean_message(&error));
+        let mut launch_secrets = configured_agent_secrets(
+            &config,
+            agent,
+            keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
+        );
+        let failed = |error: String| {
+            ControlError::new(
+                500,
+                "host_launch_failed",
+                clean_message_with_secrets(&error, &launch_secrets),
+            )
+        };
         let (prepared, prompt_to_save) = crate::host_launch::prepare_host_agent_launch_unsaved(
             &self.hc,
             &request,
@@ -3470,7 +3543,7 @@ impl Control {
                 approved_target: Some(&live.target),
             },
         )
-        .map_err(failed)?;
+        .map_err(&failed)?;
         let command = prepared.command;
         let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
@@ -3485,6 +3558,18 @@ impl Control {
         env.extend(self.host_env.clone());
         // Only the app mints browser capabilities for host terminals.
         env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.into(), String::new());
+        for secret in env_secret_values(&env) {
+            if !launch_secrets.iter().any(|existing| existing == &secret) {
+                launch_secrets.push(secret);
+            }
+        }
+        let failed = |error: String| {
+            ControlError::new(
+                500,
+                "host_launch_failed",
+                clean_message_with_secrets(&error, &launch_secrets),
+            )
+        };
 
         let mut terminal_labels = BTreeMap::from([
             (labels::OWNER.to_owned(), "1".to_owned()),
@@ -3532,7 +3617,7 @@ impl Control {
                 rows: ROWS,
                 on: Some(machine.to_owned()),
             })
-            .map_err(|error| run_error(error, &terminal_id, Some(machine)))?;
+            .map_err(|error| run_error(error, &terminal_id, Some(machine), &launch_secrets))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3768,6 +3853,7 @@ impl Control {
             }
         }
 
+        let launch_secrets = env_secret_values(&env);
         let terminal = self
             .hc
             .run(RunParams {
@@ -3779,7 +3865,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| run_error(error, &terminal_id, None))?;
+            .map_err(|error| run_error(error, &terminal_id, None, &launch_secrets))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -5052,7 +5138,7 @@ mod tests {
 
     use super::{
         Caller, REMOTE_HANDSHAKE_SEND_PYTHON, base64_encode, bracketed_paste_setting, busy_doing,
-        cut_short, hc_error, run_error,
+        cut_short, env_secret_values, hc_error, run_error,
     };
 
     /// A stand-in for `hc connect` on a host. It logs what is asked of it, and
@@ -5245,7 +5331,7 @@ os.fsync = slow
             kind: kind.into(),
             message: message.into(),
         };
-        let error = run_error(HcError::Disconnected, "a1", None);
+        let error = run_error(HcError::Disconnected, "a1", None, &[]);
         assert!(error.agent_may_be_running);
         assert_eq!(
             error.message,
@@ -5256,24 +5342,24 @@ os.fsync = slow
 
         // The list does not have every agent, so that it is not there may say nothing.
         let lost = refused("unavailable", "lost the line to box during the call");
-        let error = run_error(lost, "a1", Some("box"));
+        let error = run_error(lost, "a1", Some("box"), &[]);
         assert!(error.agent_may_be_running);
         assert!(error.message.ends_with("It is listed only while box is connected."), "{error}");
-        let error = run_error(refused("unreadable", "no address."), "a1", None);
+        let error = run_error(refused("unreadable", "no address."), "a1", None, &[]);
         assert!(error.agent_may_be_running && error.message.starts_with("no address. The agent"));
         assert!(error.message.contains("It can be missing there"), "{error}");
 
         let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");
-        let error = run_error(unended, "a1", Some("box"));
+        let error = run_error(unended, "a1", Some("box"), &[]);
         let shown = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
         assert!(shown.contains("during the call. The agent may") && shown.contains("for a1 in"));
         // One that is ended, in any of the ways there are, takes nothing with it.
         for title in ["\u{1b}]0;box\u{9c}", "\u{1b}]0;box\u{7}", "\u{9d}0;box\u{9c}"] {
-            let error = run_error(refused("unavailable", &format!("{title}reset")), "a1", None);
+            let error = run_error(refused("unavailable", &format!("{title}reset")), "a1", None, &[]);
             assert!(error.message.starts_with("reset. The agent may"), "{error}");
         }
 
-        let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"));
+        let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"), &[]);
         assert_eq!(error.message, "no such program");
         assert!(!error.agent_may_be_running && !error.to_json().contains_key("agentMayBeRunning"));
     }
@@ -5293,6 +5379,7 @@ os.fsync = slow
             ),
             "a1",
             Some("box"),
+            &[],
         );
         assert!(may_have.agent_may_be_running);
         assert!(!may_have.message.contains("demo-pass"), "{}", may_have.message);
@@ -5316,6 +5403,7 @@ os.fsync = slow
             ),
             "a1",
             Some("box"),
+            &[],
         );
         assert!(split.agent_may_be_running);
         assert!(!split.message.contains("cr-pass"), "{}", split.message);
@@ -5330,6 +5418,7 @@ os.fsync = slow
                 ),
                 "a1",
                 Some("box"),
+                &[],
             ),
             run_error(
                 refused(
@@ -5338,6 +5427,7 @@ os.fsync = slow
                 ),
                 "a1",
                 Some("box"),
+                &[],
             ),
             run_error(
                 refused(
@@ -5346,6 +5436,7 @@ os.fsync = slow
                 ),
                 "a1",
                 None,
+                &[],
             ),
             run_error(
                 refused(
@@ -5354,6 +5445,7 @@ os.fsync = slow
                 ),
                 "a1",
                 None,
+                &[],
             ),
             run_error(
                 HcError::Unavailable(
@@ -5361,6 +5453,7 @@ os.fsync = slow
                 ),
                 "a1",
                 None,
+                &[],
             ),
         ] {
             assert!(!error.agent_may_be_running);
@@ -5368,6 +5461,35 @@ os.fsync = slow
             assert!(!error.message.contains("top-secret-token"), "{}", error.message);
             assert!(!error.message.contains('\x1b'), "{:?}", error.message);
             assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
+        }
+
+        // Configured Keychain secret values forwarded to the launch are hidden even
+        // when a diagnostic quotes the bare value alone.
+        let mut env = BTreeMap::new();
+        env.insert(tempest_core::agents::GIVEN_ENV_NAMES.to_owned(), "BUILD_TOKEN,FLAG".to_owned());
+        env.insert("BUILD_TOKEN".to_owned(), "orchid-417".to_owned());
+        env.insert("FLAG".to_owned(), "1".to_owned());
+        let known = env_secret_values(&env);
+        for error in [
+            run_error(refused("spawn_failed", "invalid credential 'orchid-417'"), "a1", None, &known),
+            run_error(
+                refused(
+                    "unavailable",
+                    "lost line during the call: invalid credential 'orc\x1b[0mhid-417'",
+                ),
+                "a1",
+                Some("box"),
+                &known,
+            ),
+            run_error(
+                refused("spawn_failed", r#"invalid credential "orchid\u002d417""#),
+                "a1",
+                None,
+                &known,
+            ),
+        ] {
+            assert!(!error.message.contains("orchid-417"), "{}", error.message);
+            assert!(error.message.contains("invalid credential"), "{}", error.message);
         }
 
         // `hc_error` (also returned during host launch setup) redacts too.

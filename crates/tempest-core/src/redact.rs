@@ -951,7 +951,39 @@ pub fn page_without_secrets(url: &str) -> String {
 /// `\u0023`, ...), as JSON may have it, which that would not know for one.
 /// One with nothing to hide stays as it was written.
 pub fn without_secrets_in_output(said: &str) -> String {
-    let (outside, extra) = redact_non_address_secrets(said, true, &[]);
+    without_secrets_in_output_with_known(said, &[])
+}
+
+/// Like [`without_secrets_in_output`], also redacting known configured secret
+/// values (such as forwarded Keychain variables) even when a diagnostic quotes
+/// a value on its own without a recognizable header, assignment, or token
+/// prefix. Very short (`< 4` characters) and benign flag-like values are
+/// skipped so ordinary error text is not corrupted.
+pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]) -> String {
+    let mut known: Vec<String> = Vec::new();
+    let mut push_known = |val: &str| {
+        if val.len() <= 4096
+            && val.chars().count() >= 4
+            && !is_benign_value(val)
+            && !is_bare_address_prefix(val)
+            && !known.iter().any(|existing| existing == val)
+        {
+            known.push(val.to_owned());
+        }
+    };
+    for secret in known_secrets {
+        push_known(secret);
+        let trimmed = secret.trim();
+        if trimmed != secret {
+            push_known(trimmed);
+        }
+    }
+    let (outside, mut extra) = redact_non_address_secrets(said, true, &known);
+    for secret in known {
+        if !extra.iter().any(|existing| existing == &secret) {
+            extra.push(secret);
+        }
+    }
     let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
     let addresses: String = outside
         .split_inclusive('\n')
@@ -5065,5 +5097,30 @@ mod tests {
         ] {
             assert_eq!(without_secrets_in_output(safe), safe, "preserved: {safe:?}");
         }
+    }
+
+    #[test]
+    fn known_configured_secrets_are_redacted_even_when_quoted_alone() {
+        let secrets = vec!["orchid-417".to_owned(), "p4ss".to_owned(), "1".to_owned(), "true".to_owned()];
+        assert_eq!(
+            without_secrets_in_output_with_known("invalid credential 'orchid-417'", &secrets),
+            "invalid credential '…'"
+        );
+        assert_eq!(
+            without_secrets_in_output_with_known(
+                r#"invalid credential "orchid\u002d417""#,
+                &secrets
+            ),
+            r#"invalid credential "…""#
+        );
+        assert_eq!(
+            without_secrets_in_output_with_known("bad token 'p4ss' (code 1, true)", &secrets),
+            "bad token '…' (code 1, true)"
+        );
+        // Short (< 8 chars) secrets respect word boundaries so ordinary words stay intact.
+        assert_eq!(
+            without_secrets_in_output_with_known("bypassed p4ssword check", &secrets),
+            "bypassed p4ssword check"
+        );
     }
 }

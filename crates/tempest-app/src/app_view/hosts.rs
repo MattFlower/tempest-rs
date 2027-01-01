@@ -6699,7 +6699,7 @@ mod tests {
         use super::super::test_support::{app_on_repo, eventually};
         use crate::host_fs::test_support::ScratchHost;
         use tempest_core::host_helpers::HostTarget;
-        use tempest_hc::labels;
+        use tempest_hc::{RunParams, labels};
         use tempest_term::hosted::SessionHost;
 
         let Some(host) = ScratchHost::start_with_isolated_home("shell-path") else {
@@ -6788,8 +6788,17 @@ mod tests {
                 .is_ok_and(|screen| screen.contains(&expected_banner))
         });
 
+        // What the machine starts when asked for no program: herdr-core reports
+        // the shell it chose, not an empty `argv`.
+        let plain_shell = host
+            .client
+            .run(RunParams { on: Some(host.machine.clone()), ..Default::default() })
+            .unwrap()
+            .argv;
+        assert_ne!(first_term.argv, plain_shell);
+
         // 2. When helpers have a VersionMismatch, a new shell tab launches the
-        //    machine's plain shell (`argv` empty) without prepending helpers.
+        //    machine's plain shell without prepending helpers.
         let target = HostTarget::local().unwrap_or(HostTarget::DarwinAarch64);
         let mismatch_id = view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
@@ -6813,9 +6822,9 @@ mod tests {
         eventually(cx, "mismatch shell terminal is live", |_| {
             find_terminal(&mismatch_id).is_some_and(|t| t.is_live())
         });
-        assert!(find_terminal(&mismatch_id).unwrap().argv.is_empty());
+        assert_eq!(find_terminal(&mismatch_id).unwrap().argv, plain_shell);
 
-        // 3. When helpers are Missing, a new shell tab also launches with empty `argv`.
+        // 3. When helpers are Missing, a new shell tab also launches the plain shell.
         let missing_id = view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
                 core.host_helpers.insert(
@@ -6835,7 +6844,7 @@ mod tests {
         eventually(cx, "missing shell terminal is live", |_| {
             find_terminal(&missing_id).is_some_and(|t| t.is_live())
         });
-        assert!(find_terminal(&missing_id).unwrap().argv.is_empty());
+        assert_eq!(find_terminal(&missing_id).unwrap().argv, plain_shell);
 
         // 4. A transient helper probe Error is retried once when opening a new
         //    shell tab, recovering Ready status and putting helpers on PATH.

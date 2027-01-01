@@ -163,7 +163,8 @@ pub struct HcTerminal {
     pub pid: Option<u32>,
     #[serde(default)]
     pub cwd: String,
-    /// What it was started with.
+    /// What it was started with. The shell the core chose, for one started
+    /// with an empty [`RunParams::argv`].
     #[serde(default)]
     pub argv: Vec<String>,
     #[serde(default)]

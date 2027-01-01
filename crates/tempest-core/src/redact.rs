@@ -73,9 +73,9 @@ fn without_secrets_line_tracked(tracked: Tracked) -> Tracked {
 /// `…`).
 pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) {
     let tracked = Tracked::new(said, 0);
-    let tracked = redact_non_address_secrets_tracked(tracked, true);
+    let (tracked, extra) = redact_non_address_secrets_tracked(tracked, true, &[]);
     let tracked = without_address_secrets_tracked(tracked);
-    let tracked = redact_non_address_secrets_tracked(tracked, false);
+    let (tracked, _) = redact_non_address_secrets_tracked(tracked, false, &extra);
     let mut surviving = vec![false; said.len()];
     for orig in tracked.origin.into_iter().flatten() {
         surviving[orig] = true;
@@ -106,8 +106,8 @@ fn without_address_secrets(said: &str) -> String {
 
 /// Result of [`without_secrets_in_output_with_surviving`]: the redacted output,
 /// the per-byte surviving mask over the raw input, and (when any line needed
-/// `\/` unescaping) the per-line unescaped text with its own surviving mask so
-/// known-secret matchers see both literal backslashes and unescaped URLs.
+/// JSON address unescaping) the per-line unescaped text with its own surviving
+/// mask so known-secret matchers see both literal escapes and unescaped URLs.
 pub(crate) struct RedactedOutput {
     pub clean: String,
     pub raw_surviving: Vec<bool>,
@@ -117,7 +117,7 @@ pub(crate) struct RedactedOutput {
 /// [`without_secrets_in_output`], alongside surviving-byte masks for raw and
 /// (when used) slash-unescaped lines.
 pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
-    let outside = redact_non_address_secrets_tracked(Tracked::new(said, 0), true);
+    let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut unescaped_buf = String::with_capacity(outside.text.len());
     let mut unescaped_stage = Tracked::with_capacity(outside.text.len());
@@ -168,13 +168,13 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
         }
         line_start = line_end;
     }
-    let final_raw = redact_non_address_secrets_tracked(raw_stage, false);
+    let (final_raw, _) = redact_non_address_secrets_tracked(raw_stage, false, &extra);
     let mut raw_surviving = vec![false; said.len()];
     for orig in final_raw.origin.into_iter().flatten() {
         raw_surviving[orig] = true;
     }
     let unescaped = any_unescaped.then(|| {
-        let final_unesc = redact_non_address_secrets_tracked(unescaped_stage, false);
+        let (final_unesc, _) = redact_non_address_secrets_tracked(unescaped_stage, false, &extra);
         let mut surv = vec![false; unescaped_buf.len()];
         for orig in final_unesc.origin.into_iter().flatten() {
             surv[orig] = true;
@@ -271,9 +271,22 @@ pub(crate) fn is_single_slash_scheme(scheme: &str) -> bool {
 }
 
 /// The scheme of an address, given the text up to its `://` or `:/`.
+/// A preceding JSON Unicode escape for a non-scheme character (such as
+/// `\u0022https` or `\u003essh`) is not part of the scheme.
 fn scheme_at_end(before: &str) -> &str {
     let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
-    before.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default()
+    let raw = before.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default();
+    let prefix = &before[..before.len() - raw.len()];
+    if prefix.ends_with('\\')
+        && let Some(hex) = raw.strip_prefix('u').and_then(|s| s.get(..4))
+        && hex.len() == 4
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(code) = u16::from_str_radix(hex, 16)
+        && char::from_u32(u32::from(code)).is_some_and(|c| !is_in_scheme(c))
+    {
+        return &raw[5..];
+    }
+    raw
 }
 
 /// Whether all after the sign-in of an address with this scheme is a path,
@@ -288,15 +301,68 @@ fn ends_address(c: char) -> bool {
 }
 
 /// Where an address ends that `text` starts in the middle of: at the first
-/// space, or mark that none has in it. Git puts an address it names between
-/// apostrophes, but one can have an apostrophe of its own, as in `/o'brien/`.
-/// So the last one ends it, and only if no letter or digit follows it.
+/// space, or mark that none has in it (including JSON-escaped closing
+/// delimiters like `\u0022`, `\u003c/`, `\u003e`, without rewriting them). Git
+/// puts an address it names between apostrophes, but one can have an apostrophe
+/// of its own, as in `/o'brien/`. So a trailing literal `'` (with no letter or
+/// digit after it) or a JSON-escaped `\u0027` right at the end closes it.
 fn address_end(text: &str) -> usize {
-    let end = text.find(ends_address).unwrap_or(text.len());
-    match text[..end].rfind('\'') {
-        Some(quote) if !text[quote..end].contains(char::is_alphanumeric) => quote,
-        _ => end,
+    let end = find_address_end_delimiter(text);
+    trim_trailing_apostrophe(text, end)
+}
+
+/// If `slice` ends with a JSON-escaped apostrophe (`\+u0027`, case-insensitive),
+/// returns the byte offset where that escape begins; otherwise `slice.len()`.
+fn trim_trailing_escaped_apostrophe(slice: &str) -> usize {
+    let end = slice.len();
+    if let Some(candidate) = end.checked_sub(5).and_then(|s| slice.get(s..end))
+        && candidate.starts_with('u')
+        && candidate[1..].eq_ignore_ascii_case("0027")
+    {
+        let mut start = end - 5;
+        while start > 0 && slice.as_bytes()[start - 1] == b'\\' {
+            start -= 1;
+        }
+        if start < end - 5 {
+            return start;
+        }
     }
+    end
+}
+
+/// Trim a trailing literal `'` (when no alphanumeric follows it before `end`)
+/// or a JSON-escaped `\u0027` (with one or more backslashes) sitting directly
+/// at `end`.
+fn trim_trailing_apostrophe(text: &str, end: usize) -> usize {
+    let slice = &text[..end];
+    if let Some(quote) = slice.rfind('\'')
+        && !slice[quote + 1..].contains(char::is_alphanumeric)
+    {
+        return quote;
+    }
+    trim_trailing_escaped_apostrophe(slice)
+}
+
+fn find_address_end_delimiter(text: &str) -> usize {
+    let mut scan = 0;
+    while scan < text.len() {
+        let Some(rel) = text[scan..].find(|c: char| ends_address(c) || c == '\\') else {
+            return text.len();
+        };
+        let pos = scan + rel;
+        if text.as_bytes()[pos] != b'\\' {
+            return pos;
+        }
+        if escaped_closes_address(&text[pos..]) {
+            return pos;
+        }
+        let mut next = pos + 1;
+        while next < text.len() && text.as_bytes()[next] == b'\\' {
+            next += 1;
+        }
+        scan = next;
+    }
+    text.len()
 }
 
 /// Hide the sign-in of the first address on `line` up to its matching `@`
@@ -429,26 +495,349 @@ fn without_query_and_tokens(address: &str) -> String {
     dst.text
 }
 
-/// Where the `://` (or known `scheme:/`) at `colon` ends, its slashes escaped
-/// with `\` or not.
+/// If `text` begins with one or more backslashes followed by a JSON escape for
+/// an address-syntax ASCII character (`\/` or `\uXXXX` for `:`, `/`, `@`, `?`,
+/// `#`, `&`), returns `(decoded_char, consumed_bytes)`.
+///
+/// Prose and markup terminators (`"`, `<`, `>`, `'`, `` ` ``) are not decoded
+/// into output text: turning `\u0022` into a literal `"` can break valid JSON,
+/// and turning `\u003e` inside a query (`?q=x\u003ey&sig=...`) into `>` would
+/// stop query redaction early.
+fn escaped_address_char(text: &str) -> Option<(char, usize)> {
+    let bytes = text.as_bytes();
+    let mut slashes = 0;
+    while slashes < bytes.len() && bytes[slashes] == b'\\' {
+        slashes += 1;
+    }
+    if slashes == 0 || slashes >= bytes.len() {
+        return None;
+    }
+    if bytes[slashes] == b'/' {
+        return Some(('/', slashes + 1));
+    }
+    if bytes[slashes] == b'u' {
+        let hex = text.get(slashes + 1..slashes + 5)?;
+        if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let code = u16::from_str_radix(hex, 16).ok()?;
+            let ch = match code {
+                0x0023 => '#',
+                0x0026 => '&',
+                0x002f => '/',
+                0x003a => ':',
+                0x003f => '?',
+                0x0040 => '@',
+                _ => return None,
+            };
+            return Some((ch, slashes + 5));
+        }
+    }
+    None
+}
+
+/// If `text` begins with one or more backslashes followed by a JSON Unicode
+/// escape for a delimiter (`"`, `'`, `<`, `>`, `` ` ``), returns
+/// `(decoded_char, consumed_bytes)` for boundary recognition without rewriting
+/// it into output text.
+fn escaped_delimiter_char(text: &str) -> Option<(char, usize)> {
+    let bytes = text.as_bytes();
+    let mut slashes = 0;
+    while slashes < bytes.len() && bytes[slashes] == b'\\' {
+        slashes += 1;
+    }
+    if slashes == 0 || slashes >= bytes.len() || bytes[slashes] != b'u' {
+        return None;
+    }
+    let hex = text.get(slashes + 1..slashes + 5)?;
+    if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let ch = match u16::from_str_radix(hex, 16).ok()? {
+            0x0022 => '"',
+            0x0027 => '\'',
+            0x003c => '<',
+            0x003e => '>',
+            0x0060 => '`',
+            _ => return None,
+        };
+        return Some((ch, slashes + 5));
+    }
+    None
+}
+
+/// Whether `rest` (right after a JSON-escaped `\u0022`, `` \u0060 ``, or
+/// `\u003e`) clearly leaves the address rather than continuing a structured
+/// query value. Punctuation such as `,`, `;`, `:`, `)`, `]`, and `}` is
+/// deliberately excluded so JSON- or list-valued queries like
+/// `?q={\u0022a\u0022:\u0022secret\u0022,\u0022b\u0022:\u0022secret2\u0022}`
+/// or `?q=[\u0022a\u0022]&sig=demo` are never split early and leaked.
+fn follows_closing_delimiter(rest: &str) -> bool {
+    let Some(first) = rest.chars().next() else {
+        return true;
+    };
+    first.is_whitespace()
+        || matches!(first, '"' | '>' | '<')
+        || matches!(escaped_delimiter_char(rest), Some(('"' | '>' | '<', _)))
+}
+
+/// Whether `text` begins with a JSON-escaped delimiter (`\u0022`, `\u0060`,
+/// `\u003e`, or `\u003c/` closing a tag) that closes an address in prose
+/// without being rewritten into output text. Apostrophes (`\u0027`) are left
+/// out because `'` can appear inside URL paths (such as `/items',old/...`).
+/// Refuses to stop inside query expressions such as `?q=x\u003ey&sig=...` or
+/// `?q=\u0022a\u0022&sig=...`.
+fn escaped_closes_address(text: &str) -> bool {
+    let Some((ch, len)) = escaped_delimiter_char(text) else {
+        return false;
+    };
+    let rest = &text[len..];
+    match ch {
+        '"' | '`' | '>' => follows_closing_delimiter(rest),
+        '<' => strip_escaped_slash(rest).is_some(),
+        _ => false,
+    }
+}
+
+fn escaped_colon_len(text: &str) -> Option<usize> {
+    if text.starts_with(':') {
+        return Some(1);
+    }
+    match escaped_address_char(text) {
+        Some((':', len)) => Some(len),
+        _ => None,
+    }
+}
+
+fn strip_escaped_slash(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix('/') {
+        return Some(rest);
+    }
+    match escaped_address_char(text) {
+        Some(('/', len)) => Some(&text[len..]),
+        _ => None,
+    }
+}
+
+/// Where the `://` (or known `scheme:/`) at `colon` ends, its colon or slashes
+/// JSON-escaped (`\/`, `\u002f`, `\u003a`, ...) or not.
 fn escaped_address_after(text: &str, colon: usize) -> Option<usize> {
-    let after_one = text[colon + 1..].trim_start_matches('\\').strip_prefix('/')?;
-    if let Some(after_two) = after_one.trim_start_matches('\\').strip_prefix('/') {
+    let colon_len = escaped_colon_len(&text[colon..])?;
+    let after_one = strip_escaped_slash(&text[colon + colon_len..])?;
+    if let Some(after_two) = strip_escaped_slash(after_one) {
         return Some(text.len() - after_two.len());
     }
     is_single_slash_scheme(scheme_at_end(&text[..colon])).then_some(text.len() - after_one.len())
 }
 
-/// Where the `://` (or known `scheme:/`) of the first address in `text` ends,
-/// its slashes escaped with `\` or not.
-pub fn first_address_prefix_end(text: &str) -> Option<usize> {
-    text.match_indices(':').find_map(|(colon, _)| escaped_address_after(text, colon))
+/// Next `(colon, after)` of an address prefix (`://` or known `scheme:/`,
+/// JSON-escaped or not) starting at or after `scan`.
+fn find_next_escaped_address(text: &str, mut scan: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    while scan < bytes.len() {
+        let rel = text[scan..].find([':', '\\'])?;
+        let pos = scan + rel;
+        if let Some(after) = escaped_address_after(text, pos) {
+            return Some((pos, after));
+        }
+        if bytes[pos] == b'\\' {
+            let mut next = pos + 1;
+            while next < bytes.len() && bytes[next] == b'\\' {
+                next += 1;
+            }
+            scan = next;
+        } else {
+            scan = pos + 1;
+        }
+    }
+    None
 }
 
-/// `text` with `\\+/` unescaped to `/` inside each address (`://` or known
-/// `scheme:/`, slashes escaped or not). When `stop_at_text_end` is true, each
-/// address ends where one in prose does; otherwise it runs to the end of
-/// `text`, for a standalone path.
+/// Where the `://` (or known `scheme:/`) of the first address in `text` ends,
+/// its colon or slashes JSON-escaped (`\/`, `\u002f`, `\u003a`, ...) or not.
+pub fn first_address_prefix_end(text: &str) -> Option<usize> {
+    find_next_escaped_address(text, 0).map(|(_, after)| after)
+}
+
+/// Next `(at, len)` of a literal `@` or JSON-escaped `@` (`\u0040`, with one
+/// or more leading backslashes) starting at or after `scan`.
+fn find_next_escaped_at(text: &str, mut scan: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    while scan < bytes.len() {
+        let rel = text[scan..].find(['@', '\\'])?;
+        let pos = scan + rel;
+        if bytes[pos] == b'@' {
+            return Some((pos, 1));
+        }
+        if let Some(('@', len)) = escaped_address_char(&text[pos..]) {
+            return Some((pos, len));
+        }
+        let mut next = pos + 1;
+        while next < bytes.len() && bytes[next] == b'\\' {
+            next += 1;
+        }
+        scan = next;
+    }
+    None
+}
+
+fn strip_word_prefixes_escaped(mut text: &str) -> &str {
+    loop {
+        let next = strip_word_prefixes(text);
+        if let Some((ch, len)) = escaped_delimiter_char(next)
+            && matches!(ch, '\'' | '"' | '<' | '`')
+        {
+            text = &next[len..];
+        } else {
+            return next;
+        }
+    }
+}
+
+fn has_non_delimiter_text_escaped(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c));
+        if let Some(after_sgr) = strip_leading_sgr(text) {
+            text = after_sgr;
+            continue;
+        }
+        if let Some((ch, len)) = escaped_delimiter_char(text)
+            && matches!(ch, '\'' | '"' | '<' | '`')
+        {
+            text = &text[len..];
+            continue;
+        }
+        return !text.is_empty();
+    }
+}
+
+/// The last `@` or JSON-escaped `@` (`\u0040`) in `text` that does not belong
+/// to a word starting with `@` (unless an address starts inside that word).
+fn find_last_non_word_at(text: &str) -> Option<(usize, usize)> {
+    if !text.contains(['@', '\\']) {
+        return None;
+    }
+    let mut last = None;
+    let mut pos = 0;
+    while pos < text.len() {
+        let ws = text[pos..].find(|c: char| !c.is_whitespace()).unwrap_or(text.len() - pos);
+        pos += ws;
+        if pos >= text.len() {
+            break;
+        }
+        let word_end = text[pos..].find(char::is_whitespace).map_or(text.len(), |i| pos + i);
+        let word = &text[pos..word_end];
+        let stripped = strip_word_prefixes_escaped(word);
+        let stripped_offset = word_end - stripped.len();
+        let starts_at =
+            stripped.starts_with('@') || matches!(escaped_address_char(stripped), Some(('@', _)));
+        let scan_from = if starts_at {
+            match find_next_escaped_address(&text[..word_end], stripped_offset) {
+                Some((_, after)) => after,
+                None => word_end,
+            }
+        } else {
+            stripped_offset
+        };
+        let mut scan = scan_from;
+        while let Some((at, len)) = find_next_escaped_at(&text[..word_end], scan) {
+            last = Some((at, len));
+            scan = at + len;
+        }
+        pos = word_end;
+    }
+    last
+}
+
+fn token_has_valid_host(scheme: &str, tail: &str) -> bool {
+    fn first_word(s: &str) -> &str {
+        s.split(char::is_whitespace).next().unwrap_or_default()
+    }
+    starts_with_valid_host(scheme, first_word(tail))
+        || tail
+            .match_indices('@')
+            .any(|(i, _)| starts_with_valid_host(scheme, first_word(&tail[i + 1..])))
+}
+
+/// Whether every address starting in `span` (including `leading_scheme` at
+/// offset 0 when `Some`) has a recognizable host right after its prefix or
+/// after an `@` in `span`.
+fn all_addresses_have_valid_host(leading_scheme: Option<&str>, span: &str) -> bool {
+    if let Some(scheme) = leading_scheme {
+        let after_prefix = if span.starts_with("://") { 3 } else { 2 };
+        if !token_has_valid_host(scheme, &span[after_prefix..]) {
+            return false;
+        }
+    }
+    address_starts(span).all(|start| {
+        if leading_scheme.is_some() && start.colon == 0 {
+            return true;
+        }
+        token_has_valid_host(start.scheme, &span[start.after..])
+    })
+}
+
+fn push_unescaped_range(src: &Tracked, start: usize, end: usize, dst: &mut Tracked) {
+    let text = &src.text;
+    let mut cur = start;
+    while cur < end {
+        if text.as_bytes()[cur] == b'\\' {
+            if let Some((ch, len)) = escaped_address_char(&text[cur..end]) {
+                dst.text.push(ch);
+                dst.origin.push(src.origin[cur + len - 1]);
+                cur += len;
+                continue;
+            }
+            let mut next = cur + 1;
+            while next < end && text.as_bytes()[next] == b'\\' {
+                next += 1;
+            }
+            dst.push_slice(src, cur..next);
+            cur = next;
+        } else {
+            let next = text[cur..end].find('\\').map_or(end, |i| cur + i);
+            dst.push_slice(src, cur..next);
+            cur = next;
+        }
+    }
+}
+
+fn push_unescaped_address_token(src: &Tracked, start: usize, dst: &mut Tracked) -> usize {
+    let text = &src.text;
+    let mut cur = start;
+    while cur < text.len() {
+        if text.as_bytes()[cur] == b'\\' {
+            if let Some((ch, len)) = escaped_address_char(&text[cur..]) {
+                dst.text.push(ch);
+                dst.origin.push(src.origin[cur + len - 1]);
+                cur += len;
+                continue;
+            }
+            if escaped_closes_address(&text[cur..]) {
+                return cur;
+            }
+            let mut next = cur + 1;
+            while next < text.len() && text.as_bytes()[next] == b'\\' {
+                next += 1;
+            }
+            dst.push_slice(src, cur..next);
+            cur = next;
+        } else {
+            let ch = text[cur..].chars().next().expect("valid utf-8 boundary");
+            if ends_address(ch) {
+                return cur;
+            }
+            let next = text[cur..]
+                .find(|c: char| c == '\\' || ends_address(c))
+                .map_or(text.len(), |i| cur + i);
+            dst.push_slice(src, cur..next);
+            cur = next;
+        }
+    }
+    cur
+}
+
+/// `text` with JSON address escapes (`\/`, `\u002f`, `\u003a`, `\u0040`,
+/// `\u003f`, `\u0023`, ...) unescaped inside each address (`://` or known
+/// `scheme:/`, escaped or not). When `stop_at_text_end` is true, each address
+/// ends where one in prose does (or after a closing `@` / `\u0040`); otherwise
+/// it runs to the end of `text`, for a standalone path.
 fn unescape_addresses(text: &str, stop_at_text_end: bool) -> String {
     unescape_addresses_tracked(&Tracked::new(text, 0), stop_at_text_end).text
 }
@@ -458,48 +847,74 @@ fn unescape_addresses_tracked(src: &Tracked, stop_at_text_end: bool) -> Tracked 
     let mut dst = Tracked::with_capacity(text.len());
     let mut pushed = 0;
     let mut scan = 0;
-    while let Some(rel) = text[scan..].find(':') {
-        let colon = scan + rel;
-        if escaped_address_after(text, colon).is_none() {
-            scan = colon + 1;
-            continue;
+    let mut last_non_word_at: Option<Option<(usize, usize)>> = None;
+    let mut next_at: Option<(usize, usize)> = None;
+    let mut next_at_scanned = 0usize;
+    let mut find_at = |from: usize| -> Option<(usize, usize)> {
+        if let Some((pos, len)) = next_at
+            && pos >= from
+        {
+            return Some((pos, len));
         }
-        let end = if stop_at_text_end {
-            colon + text[colon..].find(ends_address).unwrap_or(text.len() - colon)
-        } else {
-            text.len()
-        };
+        if next_at_scanned <= from {
+            next_at = find_next_escaped_at(text, from);
+            next_at_scanned = next_at.map_or(text.len(), |(pos, _)| pos);
+        }
+        next_at.filter(|&(pos, _)| pos >= from)
+    };
+    while let Some((colon, _)) = find_next_escaped_address(text, scan) {
         dst.push_slice(src, pushed..colon);
-        let mut cur = colon;
-        while cur < end {
-            if text.as_bytes()[cur] == b'\\' {
-                let mut slash = cur;
-                while slash < end && text.as_bytes()[slash] == b'\\' {
-                    slash += 1;
-                }
-                if slash < end && text.as_bytes()[slash] == b'/' {
-                    dst.push_slice(src, slash..slash + 1);
-                    cur = slash + 1;
-                    continue;
-                }
-                dst.push_slice(src, cur..slash);
-                cur = slash;
+        if !stop_at_text_end {
+            push_unescaped_range(src, colon, text.len(), &mut dst);
+            pushed = text.len();
+            break;
+        }
+        let scheme = scheme_at_end(&text[..colon]);
+        let dst_token_start = dst.text.len();
+        let mut cur = push_unescaped_address_token(src, colon, &mut dst);
+        let mut valid_host_end =
+            all_addresses_have_valid_host(Some(scheme), &dst.text[dst_token_start..])
+                .then_some(cur);
+        let last_at = *last_non_word_at.get_or_insert_with(|| find_last_non_word_at(text));
+        loop {
+            let next_target = if let Some((at, at_len)) = find_at(cur)
+                && !valid_host_end.is_some_and(|end| has_non_delimiter_text_escaped(&text[end..at]))
+            {
+                Some((at, at_len))
+            } else if let Some((at, at_len)) = last_at
+                && at >= cur
+            {
+                Some((at, at_len))
             } else {
-                let next = text[cur..end].find('\\').map_or(end, |i| cur + i);
-                dst.push_slice(src, cur..next);
-                cur = next;
+                None
+            };
+            let Some((at, at_len)) = next_target else {
+                break;
+            };
+            let before_range_dst = dst.text.len();
+            push_unescaped_range(src, cur, at + at_len, &mut dst);
+            let after_at_dst = dst.text.len();
+            cur = push_unescaped_address_token(src, at + at_len, &mut dst);
+            if !all_addresses_have_valid_host(None, &dst.text[before_range_dst..]) {
+                valid_host_end = None;
+            } else if valid_host_end.is_none() {
+                if token_has_valid_host(scheme, &dst.text[after_at_dst..]) {
+                    valid_host_end = Some(cur);
+                }
+            } else if address_starts(&dst.text[before_range_dst..]).next().is_some() {
+                valid_host_end = Some(cur);
             }
         }
-        pushed = end;
-        scan = end;
+        pushed = cur;
+        scan = cur;
     }
     dst.push_slice(src, pushed..text.len());
     dst
 }
 
-/// Apply `hide` to `text` as written and after unescaping `\\+/` inside
-/// addresses, picking whichever hides more while leaving text with nothing to
-/// hide as it was written.
+/// Apply `hide` to `text` as written and after unescaping JSON address escapes
+/// inside addresses, picking whichever hides more while leaving text with
+/// nothing to hide as it was written.
 fn hide_with_unescaped(
     text: &str,
     stop_at_text_end: bool,
@@ -548,22 +963,24 @@ pub fn page_without_secrets(url: &str) -> String {
 }
 
 /// [`without_secrets`], for what a script printed, or a name that can be
-/// anything: also of an address written with `https:\/\/` (or `https:\/`), as
-/// JSON may have it, which that would not know for one.
+/// anything: also of an address written with JSON escapes (`https:\/\/`,
+/// `https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`, `\u0023`, ...), which
+/// that would not know for one.
 /// One with nothing to hide stays as it was written.
 pub fn without_secrets_in_output(said: &str) -> String {
-    let outside = redact_non_address_secrets(said, true);
+    let (outside, extra) = redact_non_address_secrets(said, true, &[]);
     let addresses: String = outside
         .split_inclusive('\n')
         .map(|line| hide_with_unescaped(line, true, without_address_secrets))
         .collect();
-    redact_non_address_secrets(&addresses, false)
+    redact_non_address_secrets(&addresses, false, &extra).0
 }
 
 /// [`without_secrets`], for a standalone path or name that can be anything:
 /// addresses in it do not end at spaces, quotes, angle brackets, backticks or
-/// line breaks, and slashes escaped with `\` are read as `/` where that hides
-/// more. One with nothing to hide stays as it was written.
+/// line breaks, and JSON escapes (`\/`, `\u002f`, `\u003a`, `\u0040`,
+/// `\u003f`, `\u0023`, ...) are read where that hides more. One with nothing to
+/// hide stays as it was written.
 pub fn without_secrets_in_path(path: &str) -> String {
     hide_with_unescaped(path, false, without_secrets_whole)
 }
@@ -691,6 +1108,10 @@ fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
         let closes_address = match c {
             '\'' | '"' | '`' | '>' => !rest.starts_with(char::is_alphanumeric),
             '<' => rest.starts_with('/'),
+            '\\' => {
+                (i == 0 || token.as_bytes()[i - 1] != b'\\')
+                    && escaped_closes_address(&token[i..end])
+            }
             '\x1b' => strip_leading_sgr(&token[i..end])
                 .is_some_and(|after| !after.starts_with(char::is_alphanumeric)),
             _ => false,
@@ -700,16 +1121,25 @@ fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
             break;
         }
     }
-    let mut authority = &token[..end];
-    while let Some(last) = authority.chars().next_back() {
-        let strip = matches!(last, ',' | ';' | ')' | '}')
-            || (last == ']' && !authority.starts_with('['))
-            || (last == '.' && !authority.ends_with(".."));
-        if !strip {
-            break;
+    fn strip_trailing_punct(mut s: &str) -> &str {
+        while let Some(last) = s.chars().next_back() {
+            let strip = matches!(last, ',' | ';' | ')' | '}')
+                || (last == ']' && !s.starts_with('['))
+                || (last == '.' && !s.ends_with(".."));
+            if !strip {
+                break;
+            }
+            s = &s[..s.len() - last.len_utf8()];
         }
-        authority = &authority[..authority.len() - last.len_utf8()];
+        s
     }
+    let authority = strip_trailing_punct(&token[..end]);
+    let trimmed = trim_trailing_escaped_apostrophe(authority);
+    let authority = if trimmed < authority.len() {
+        strip_trailing_punct(&authority[..trimmed])
+    } else {
+        authority
+    };
     authority == "…" || is_valid_host_port(authority)
 }
 
@@ -1094,19 +1524,26 @@ fn build_views(text: &str) -> Vec<TextView<'_>> {
     views
 }
 
-/// Find merged non-address secret byte ranges across `text`. When
-/// `skip_unclosed_address` is true, secrets sitting inside an unclosed address
-/// on the same line (such as `https://user:token=foo@host` or
-/// `https://a.test/?access_token=s3cret`) are deferred so address redaction
-/// handles the whole address first.
-fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Vec<Range<usize>> {
+/// Find merged non-address secret byte ranges across `text`, alongside the
+/// concrete non-deferred secret values extracted in this pass (so a subsequent
+/// pass after address redaction can still mask bare repeats that overlapped an
+/// address prefix). When `skip_unclosed_address` is true, secrets sitting
+/// inside an unclosed address on the same line (such as
+/// `https://user:token=foo@host` or `https://a.test/?access_token=s3cret`) are
+/// deferred so address redaction handles the whole address first.
+fn find_non_address_secret_ranges(
+    text: &str,
+    skip_unclosed_address: bool,
+    extra_values: &[String],
+) -> (Vec<Range<usize>>, Vec<String>) {
     if text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let views = build_views(text);
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut local: Vec<Range<usize>> = Vec::new();
     let mut extracted_values: Vec<String> = Vec::new();
+    let mut deferred_values: Vec<String> = Vec::new();
     for view in &views {
         local.clear();
         let s = view.text();
@@ -1134,26 +1571,38 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
             {
                 continue;
             }
-            if skip_unclosed_address && in_unclosed_address(text, orig.start) {
-                continue;
-            }
+            let deferred = skip_unclosed_address && in_unclosed_address(text, orig.start);
             // Track concrete non-PEM secret values found in this trace so a
-            // later bare copy (e.g. `+ PASSWORD=demo-pass\n+ auth demo-pass`)
-            // is redacted too.
-            if idx >= pem_end && extracted_values.len() < 64 {
+            // later bare copy (e.g. `+ PASSWORD=demo-pass\n+ auth demo-pass`,
+            // or a query token repeated bare on another line) is redacted too.
+            // Keep deferred address values in their own budget so many query
+            // parameters cannot displace an ordinary password assignment.
+            if idx >= pem_end {
                 let candidate = &s[range];
-                if is_trackable_secret_value(candidate)
+                let has_room =
+                    if deferred { deferred_values.len() < 64 } else { extracted_values.len() < 64 };
+                if has_room
+                    && is_trackable_secret_value(candidate)
                     && !extracted_values.iter().any(|existing| existing == candidate)
+                    && !deferred_values.iter().any(|existing| existing == candidate)
+                    && !extra_values.iter().any(|existing| existing == candidate)
                 {
-                    extracted_values.push(candidate.to_owned());
+                    if deferred {
+                        deferred_values.push(candidate.to_owned());
+                    } else {
+                        extracted_values.push(candidate.to_owned());
+                    }
                 }
+            }
+            if deferred {
+                continue;
             }
             found.push(orig);
         }
     }
     // Redact later bare occurrences of secrets already identified in this text.
-    if !extracted_values.is_empty() {
-        for secret in &extracted_values {
+    if !extracted_values.is_empty() || !deferred_values.is_empty() || !extra_values.is_empty() {
+        for secret in extracted_values.iter().chain(&deferred_values).chain(extra_values) {
             let short = secret.chars().count() < 8;
             for (hit_start, _) in text.match_indices(secret.as_str()) {
                 let hit_end = hit_start + secret.len();
@@ -1167,7 +1616,10 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
                         continue;
                     }
                 }
-                if skip_unclosed_address && in_unclosed_address(text, hit_start) {
+                if skip_unclosed_address
+                    && (in_unclosed_address(text, hit_start)
+                        || overlaps_address_prefix(text, hit_start..hit_end))
+                {
                     continue;
                 }
                 found.push(hit_start..hit_end);
@@ -1175,7 +1627,7 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
         }
     }
     if found.is_empty() {
-        return found;
+        return (found, extracted_values);
     }
     found.sort_by_key(|r| (r.start, r.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
@@ -1185,7 +1637,7 @@ fn find_non_address_secret_ranges(text: &str, skip_unclosed_address: bool) -> Ve
             _ => merged.push(range),
         }
     }
-    merged
+    (merged, extracted_values)
 }
 
 /// Whether an extracted secret value is specific enough to safely redact bare
@@ -1208,11 +1660,17 @@ fn is_trackable_secret_value(val: &str) -> bool {
             .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/' | b'+' | b'.' | b'='))
 }
 
-/// Redact non-address secrets across `text`.
-fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String {
-    let merged = find_non_address_secret_ranges(text, skip_unclosed_address);
+/// Redact non-address secrets across `text`, returning the redacted text and
+/// the concrete non-deferred secret values found in this pass.
+fn redact_non_address_secrets(
+    text: &str,
+    skip_unclosed_address: bool,
+    extra_values: &[String],
+) -> (String, Vec<String>) {
+    let (merged, extracted) =
+        find_non_address_secret_ranges(text, skip_unclosed_address, extra_values);
     if merged.is_empty() {
-        return text.to_owned();
+        return (text.to_owned(), extracted);
     }
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -1222,14 +1680,19 @@ fn redact_non_address_secrets(text: &str, skip_unclosed_address: bool) -> String
         at = range.end;
     }
     out.push_str(&text[at..]);
-    out
+    (out, extracted)
 }
 
 /// Redact non-address secrets across `src`, preserving original-byte provenance.
-fn redact_non_address_secrets_tracked(src: Tracked, skip_unclosed_address: bool) -> Tracked {
-    let merged = find_non_address_secret_ranges(&src.text, skip_unclosed_address);
+fn redact_non_address_secrets_tracked(
+    src: Tracked,
+    skip_unclosed_address: bool,
+    extra_values: &[String],
+) -> (Tracked, Vec<String>) {
+    let (merged, extracted) =
+        find_non_address_secret_ranges(&src.text, skip_unclosed_address, extra_values);
     if merged.is_empty() {
-        return src;
+        return (src, extracted);
     }
     let mut dst = Tracked::with_capacity(src.text.len());
     let mut at = 0;
@@ -1239,16 +1702,40 @@ fn redact_non_address_secrets_tracked(src: Tracked, skip_unclosed_address: bool)
         at = range.end;
     }
     dst.push_slice(&src, at..src.text.len());
-    dst
+    (dst, extracted)
+}
+
+/// Whether `range` overlaps the `scheme://` or `scheme:/` prefix of any
+/// address on its line (literal or JSON-escaped), so a bare-copy secret scan
+/// cannot erase an address prefix before address redaction runs.
+fn overlaps_address_prefix(text: &str, range: Range<usize>) -> bool {
+    let line_start = text[..range.start].rfind('\n').map_or(0, |nl| nl + 1);
+    let line_end = text[range.end..].find('\n').map_or(text.len(), |nl| range.end + nl);
+    let line = &text[line_start..line_end];
+    if !line.contains([':', '\\']) {
+        return false;
+    }
+    let mut scan = 0;
+    while let Some((colon, after)) = find_next_escaped_address(line, scan) {
+        let scheme = scheme_at_end(&line[..colon]);
+        let prefix_start = line_start + colon - scheme.len();
+        let prefix_end = line_start + after;
+        if prefix_start < range.end && range.start < prefix_end {
+            return true;
+        }
+        scan = after;
+    }
+    false
 }
 
 /// Whether `offset` sits inside an unclosed address on its line (e.g. between
 /// `https://` and `@`, or inside an address's path/query), including addresses
-/// written with JSON-escaped slashes (`https:\/\/`).
+/// written with JSON escapes (`https:\/\/`, `https:\u002f\u002f`, `\u003a`,
+/// `\u0040`, ...).
 fn in_unclosed_address(text: &str, offset: usize) -> bool {
     let line_start = text[..offset].rfind('\n').map_or(0, |nl| nl + 1);
     let prefix = &text[line_start..offset];
-    if !prefix.contains(':') {
+    if !prefix.contains([':', '\\']) {
         return false;
     }
     let plain = unescape_addresses(prefix, true);
@@ -1262,11 +1749,33 @@ fn in_unclosed_address(text: &str, offset: usize) -> bool {
     })
 }
 
+fn find_ends_address_or_escaped(text: &str) -> Option<usize> {
+    let mut scan = 0;
+    while scan < text.len() {
+        let rel = text[scan..].find(|c: char| ends_address(c) || c == '\\')?;
+        let pos = scan + rel;
+        if text.as_bytes()[pos] != b'\\' {
+            return Some(pos);
+        }
+        if let Some((ch, _)) = escaped_delimiter_char(&text[pos..])
+            && ends_address(ch)
+        {
+            return Some(pos);
+        }
+        let mut next = pos + 1;
+        while next < text.len() && text.as_bytes()[next] == b'\\' {
+            next += 1;
+        }
+        scan = next;
+    }
+    None
+}
+
 /// Whether `tail` (from right after `scheme://`, `scheme:/`, or `@`) ends its
 /// address with a recognizable host before the end of `tail` — including a
 /// single-label internal host that has already entered its path (`registry/pkg`).
 fn is_closed_before_secret(scheme: &str, tail: &str) -> bool {
-    let Some(end) = tail.find(ends_address) else {
+    let Some(end) = find_ends_address_or_escaped(tail) else {
         return false;
     };
     let token = &tail[..end];
@@ -3264,14 +3773,358 @@ mod tests {
     }
 
     #[test]
+    fn json_unicode_escaped_addresses_are_redacted() {
+        for (said, shown) in [
+            // TEM-180: `\u002f` / `\u002F` slashes in JSON output
+            (
+                r#"{"url":"https:\u002f\u002fexample.com/build?access_token=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\u002fexample.com/build?sig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002F\u002Fexample.com\u002Fbuild?sig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\/\u002fexample.com/build?sig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\/example.com/build?sig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\\u002f\\u002fexample.com\\u002fbuild\\u003fsig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            // Escaped `:` (`\u003a` / `\u003A`)
+            (
+                r#"{"url":"https\u003a//example.com/build?sig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https\u003A\u002F\u002Fexample.com\u002Fbuild\u003Fsig=demo123"}"#,
+                r#"{"url":"https://example.com/build?…"}"#,
+            ),
+            (
+                r#"{"url":"https\\u003a\\u002f\\u002falice\\u003as3cret\\u0040example.test\\u002fapp"}"#,
+                r#"{"url":"https://…@example.test/app"}"#,
+            ),
+            // TEM-180 comment: escaped `@` (`\u0040`)
+            (r"https:\/\/alice:s3cret\u0040example.test/app", "https://…@example.test/app"),
+            (r"https://alice:s3cret\u0040example.test/app", "https://…@example.test/app"),
+            (
+                r#"{"url":"https:\u002f\u002falice:s3cret\u0040example.test\u002fapp"}"#,
+                r#"{"url":"https://…@example.test/app"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\u002falice:my pass\u0040example.test\u002fsecret1234567890ab"}"#,
+                r#"{"url":"https://…@example.test/…"}"#,
+            ),
+            (
+                r#"{"url":"https://alice:my\"pass\u0040example.test/app"}"#,
+                r#"{"url":"https://…@example.test/app"}"#,
+            ),
+            (
+                r#"{"url":"https://alice:my\u0022pass\u0040example.test/app"}"#,
+                r#"{"url":"https://…@example.test/app"}"#,
+            ),
+            (
+                r"GET https:\/\/me:s3cret \u0040example.test\/app returned 403 while installing \u0040team\/tool",
+                r"GET https://…@example.test/app returned 403 while installing \u0040team\/tool",
+            ),
+            (
+                r"GET https:\/\/registry.example\/pkg?sig=t0k3n returned 403 while installing \u0040team\/tool",
+                r"GET https://registry.example/pkg?… returned 403 while installing \u0040team\/tool",
+            ),
+            (
+                r"GET https:\/\/a.test\/pkg @foo/https:\/\/me:s3cret\u0040b.test\/x",
+                "GET https://…@b.test/x",
+            ),
+            // Escaped `?`, `#`, and `/` before token segments
+            (
+                r#"{"url":"https://example.com\u003fsig=demo123"}"#,
+                r#"{"url":"https://example.com?…"}"#,
+            ),
+            (r#"{"url":"https://example.com/a\u003fp=1"}"#, r#"{"url":"https://example.com/a?…"}"#),
+            (
+                r#"{"url":"https://example.com\u0023sig=demo123"}"#,
+                r#"{"url":"https://example.com#…"}"#,
+            ),
+            (r#"{"url":"https://example.com/a\u0023p=1"}"#, r#"{"url":"https://example.com/a#…"}"#),
+            (
+                r#"{"url":"https://example.com\u002fsecret1234567890ab"}"#,
+                r#"{"url":"https://example.com/…"}"#,
+            ),
+            // Single-slash known schemes
+            (
+                r"/srv/https:\u002falice:s3cret\u0040example.test\u002fapp",
+                "/srv/https:/…@example.test/app",
+            ),
+            (
+                r"/srv/https\u003a\u002fexample.test\u002fapp\u003ftoken=t0k3n",
+                "/srv/https:/example.test/app?…",
+            ),
+            // HTML-safe JSON escapes (`&`, `<`, `>`, `"`, `'`) — never emit
+            // literal `"`, `<`, or `>` that could break JSON or truncate a query,
+            // while recognizing closing escapes as address boundaries.
+            (
+                r#"{"html":"\u003ca href=\u0022https:\u002f\u002fexample.com/build?a=1\u0026sig=demo123\u0022\u003eclick\u003c/a\u003e"}"#,
+                r#"{"html":"\u003ca href=\u0022https://example.com/build?…\u0022\u003eclick\u003c/a\u003e"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\u002fexample.test/search?q=x\u003ey&sig=demo123"}"#,
+                r#"{"url":"https://example.test/search?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\u002fexample.test/search?q=1\u003e-2&sig=demo123"}"#,
+                r#"{"url":"https://example.test/search?…"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\u002fexample.test/search?q=\u0022foo\u0022&sig=demo123"}"#,
+                r#"{"url":"https://example.test/search?…"}"#,
+            ),
+            (
+                r#"{"html":"\u003ca\u003ehttps:\u002f\u002fexample.com\u002fbuild\u002fa1b2c3d4e5f6a7b8c9d0\u003c/a\u003e"}"#,
+                r#"{"html":"\u003ca\u003ehttps://example.com/build/…\u003c/a\u003e"}"#,
+            ),
+            (
+                r#"{"msg":"\u003chttps://a.test\u003eNPM_TOKEN=part1@part2"}"#,
+                r#"{"msg":"\u003chttps://a.test\u003eNPM_TOKEN=…"}"#,
+            ),
+            // Short release names and quoted hosts stay visible
+            (
+                r"https:\u002f\u002fa.test/release2026\u0022",
+                r"https:\u002f\u002fa.test/release2026\u0022",
+            ),
+            (
+                r"GET \u0022https:\u002f\u002fa.test\u0022 returned 404 while installing \u0040team/tool",
+                r"GET \u0022https:\u002f\u002fa.test\u0022 returned 404 while installing \u0040team/tool",
+            ),
+            // Nested unclosed address inside a valid outer host
+            (r"https://a.test/https://alice:s3cret more \u0040b.test", "https://…@b.test"),
+            (
+                r"https://a.test/https://alice:s3cret more \u0040b.test/https://bob:pw2 more \u0040c.test",
+                "https://…@c.test",
+            ),
+            // Escaped opening delimiter before single-slash or SSH scheme
+            (
+                r"href=\u0022https\u003a\u002falice:s3cret\u0040example.test/app\u0022",
+                r"href=\u0022https:/…@example.test/app\u0022",
+            ),
+            (
+                r"\u003essh:\u002f\u002fbox/srv/a1b2c3d4e5f6a7b8c9d0/app",
+                r"\u003essh:\u002f\u002fbox/srv/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            // Escaped apostrophe in path or username does not terminate early,
+            // while a trailing escaped apostrophe closes a quoted URL cleanly.
+            (
+                r"https://example.test/items\u0027,old/a1b2c3d4e5f6a7b8c9d0",
+                r"https://example.test/items\u0027,old/…",
+            ),
+            (
+                r#"{"url":"https://example.test/artists/o\u0027,jr/a1b2c3d4e5f6a7b8c9d0"}"#,
+                r#"{"url":"https://example.test/artists/o\u0027,jr/…"}"#,
+            ),
+            (r"https://alice.test\u0027:orchid-7391 more @example.test", "https://…@example.test"),
+            (
+                r"\u0027https://a.test\u0027 NPM_TOKEN=part1@part2",
+                r"\u0027https://a.test\u0027 NPM_TOKEN=…",
+            ),
+            (
+                r"\u0027(endpoint https://a.test)\u0027 NPM_TOKEN=part1@part2",
+                r"\u0027(endpoint https://a.test)\u0027 NPM_TOKEN=…",
+            ),
+            (
+                r"href=\u0027https://example.test/?q=1\u0027 title=ok",
+                r"href=\u0027https://example.test/?…\u0027 title=ok",
+            ),
+            (
+                r"GET \u0027https://a.test/release2026\u0027",
+                r"GET \u0027https://a.test/release2026\u0027",
+            ),
+            (
+                r"GET \u0027https://a.test\u0027 returned 404 while installing @team/tool",
+                r"GET \u0027https://a.test\u0027 returned 404 while installing @team/tool",
+            ),
+            (
+                r"GET \u0027https://a.test\u0027, returned 404 while installing @team/tool",
+                r"GET \u0027https://a.test\u0027, returned 404 while installing @team/tool",
+            ),
+            (r"GET 'https://a.test/abcdefgh123456\u0027!'", "GET 'https://a.test/…'"),
+            (r"https://alice.test\u0027:!! blue orchid @example.test", "https://…@example.test"),
+            (r"https://sam:p@a.test\u0027\u0027 cedar @example.test", "https://…@example.test"),
+            (
+                r#"{"url":"https://a.test/users/o\u0027?!!$$"}"#,
+                r#"{"url":"https://a.test/users/o\u0027?…"}"#,
+            ),
+            (
+                r"https://a.test/search?filter=\u0022owner\u0022:private-account",
+                "https://a.test/search?…",
+            ),
+            (
+                r#"{"url":"https://a.test/search?q={\u0022id\u0022:739104}"}"#,
+                r#"{"url":"https://a.test/search?…"}"#,
+            ),
+            (
+                r#"{"url":"https://a.test/search?q={\u0022a\u0022:\u0022secret\u0022,\u0022b\u0022:\u0022secret2\u0022}"}"#,
+                r#"{"url":"https://a.test/search?…"}"#,
+            ),
+            // Deferred query secret repeated bare on another line, without
+            // overwriting a URL scheme prefix, while bare repeats of ordinary
+            // URL/scheme-shaped passwords are still redacted after address pass
+            (
+                "https\\u003a\\u002f\\u002fexample.test/?access_token=demo-pass\nretrying with demo-pass",
+                "https://example.test/?…\nretrying with …",
+            ),
+            ("https://alice:s3cret@a.test/?token=https://", "https://…@a.test/?…"),
+            (
+                "PASSWORD=https://private.example/invite\nretrying with https://private.example/invite",
+                "PASSWORD=…\nretrying with …",
+            ),
+            (
+                "PASSWORD=build-42\nopening build-42://example.test",
+                "PASSWORD=…\nopening …://example.test",
+            ),
+            (
+                r"https\u003a\u002f\u002fuser\u003atoken=foo@forge.test/app",
+                "https://…@forge.test/app",
+            ),
+            (
+                r"ssh:\u002f\u002fa.test https:\u002f\u002fb.test\u002f\u003fpin=\u0040123",
+                "ssh://…@…",
+            ),
+            // Surrounding non-address escapes stay intact
+            (
+                r"'s/a\/b/c/' for https:\u002f\u002fme:x\u0040a.test\u002fb",
+                r"'s/a\/b/c/' for https://…@a.test/b",
+            ),
+            (
+                r"https:\u002f\u002fme:x\u0040a.test\u002fb for 's/a\/b/c/'",
+                r"https://…@a.test/b for 's/a\/b/c/'",
+            ),
+            // Benign escaped addresses with nothing to hide stay as written
+            (
+                r#"{"url":"https:\u002f\u002fexample.com/build"}"#,
+                r#"{"url":"https:\u002f\u002fexample.com/build"}"#,
+            ),
+            (
+                r#"{"url":"https\u003a\u002f\u002fexample.com\u002fbuild"}"#,
+                r#"{"url":"https\u003a\u002f\u002fexample.com\u002fbuild"}"#,
+            ),
+            (
+                r#"{"html":"\u003ca\u003ehttps:\u002f\u002fexample.com/build\u003c/a\u003e"}"#,
+                r#"{"html":"\u003ca\u003ehttps:\u002f\u002fexample.com/build\u003c/a\u003e"}"#,
+            ),
+            (
+                r"ssh:\u002f\u002fbox\u002fsrv\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+                r"ssh:\u002f\u002fbox\u002fsrv\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+            ),
+            (
+                r"C:\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+                r"C:\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+            ),
+            (
+                r"C\u003a\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+                r"C\u003a\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+            ),
+            (
+                r"GET https:\u002f\u002fregistry.example\u002fpkg returned 403 while installing \u0040team\/tool",
+                r"GET https:\u002f\u002fregistry.example\u002fpkg returned 403 while installing \u0040team\/tool",
+            ),
+        ] {
+            assert_eq!(without_secrets_in_output(said), shown, "in_output: {said}");
+            assert_eq!(
+                without_secrets_in_output_with_surviving(said).clean,
+                shown,
+                "with_surviving: {said}"
+            );
+            assert_eq!(without_secrets_in_output(shown), shown, "idempotent: {shown}");
+            if said.starts_with('{') {
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(shown).is_ok(),
+                    "valid JSON stayed valid: {shown}"
+                );
+            }
+        }
+
+        // Many deferred query values must not exhaust repeat tracking for a
+        // later ordinary password assignment.
+        let mut trace = String::new();
+        for i in 0..64 {
+            trace.push_str(&format!("https://a.test/?access_token=query-{i:03}\n"));
+        }
+        trace.push_str("PASSWORD=orchid-7391\nretrying with orchid-7391");
+        let cleaned = without_secrets_in_output(&trace);
+        assert!(!cleaned.contains("orchid-7391"), "{cleaned}");
+        assert!(cleaned.ends_with("PASSWORD=…\nretrying with …"), "{cleaned}");
+
+        // Standalone paths (`without_secrets_in_path`)
+        for (path, shown) in [
+            (r"https:\/\/alice:s3cret\u0040example.test/app", "https://…@example.test/app"),
+            (
+                r"/srv/https:\u002f\u002falice:s3cret\u0040example.test\u002fapp",
+                "/srv/https://…@example.test/app",
+            ),
+            (
+                r"/srv/https\u003a\u002f\u002falice:s3cret\u0040example.test\u002fmy team\u002fapp\u003ftoken=t0k3n",
+                "/srv/https://…@example.test/my team/app?…",
+            ),
+            (
+                r"/srv/https:\u002fexample.test\u002fmy team\u002fapp\u0023secret=1",
+                "/srv/https:/example.test/my team/app#…",
+            ),
+            (
+                r"C:\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+                r"C:\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
+            ),
+        ] {
+            assert_eq!(without_secrets_in_path(path), shown, "in_path: {path}");
+            assert_eq!(without_secrets_in_path(shown), shown, "idempotent: {shown}");
+        }
+
+        // `first_address_prefix_end`
+        assert_eq!(
+            first_address_prefix_end(r"/srv/https:\u002f\u002fexample.test"),
+            Some(r"/srv/https:\u002f\u002f".len())
+        );
+        assert_eq!(
+            first_address_prefix_end(r"/srv/https\u003A\u002F\u002Fexample.test"),
+            Some(r"/srv/https\u003A\u002F\u002F".len())
+        );
+        assert_eq!(
+            first_address_prefix_end(r"/srv/https\u003a\u002fexample.test"),
+            Some(r"/srv/https\u003a\u002f".len())
+        );
+        assert_eq!(
+            first_address_prefix_end(r"href=\u0022https\u003a\u002fexample.test"),
+            Some(r"href=\u0022https\u003a\u002f".len())
+        );
+        assert_eq!(first_address_prefix_end(r"C:\u002fUsers\u002fme"), None);
+        assert_eq!(first_address_prefix_end(r"C\u003a\u002fUsers\u002fme"), None);
+    }
+
+    #[test]
     fn non_address_redaction_stays_linear_on_adversarial_input() {
         let start = std::time::Instant::now();
         for text in [
             format!("Bearer {}", "\\".repeat(200_000)),
             "aaaaaaaaaaaaaa1bearer\n".repeat(10_000),
             format!("NPM_TOKEN={}", "a".repeat(200_000)),
+            ":\\".repeat(100_000),
+            r"\u002f".repeat(50_000),
+            format!("https://a.test{}", ",".repeat(65_536)),
         ] {
             let _ = without_secrets_in_output(&text);
+        }
+        for text in [
+            format!("{}{}", "https://a.test/x ".repeat(10_000), " @team/tool".repeat(5_000)),
+            format!("https://a.test/x returned {}", "@".repeat(50_000)),
+        ] {
+            let _ = unescape_addresses(&text, true);
         }
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }

@@ -1149,6 +1149,29 @@ fn ask_for_path(runner: &dyn HostRunner, dir: &str, which: &str) -> Result<Optio
 }
 
 /// Ask git about the repository whose main checkout `repo` should be, itself
+/// or through a link. `Ok(None)` when the host answered that it is not one
+/// (missing, not a directory, plain folder, or a worktree of another checkout);
+/// `Err` when the host could not be asked (including permission errors).
+pub fn probe_main_checkout_if_present(
+    runner: &dyn HostRunner,
+    repo: &str,
+) -> Result<Option<RepoProbe>, String> {
+    match probe_repo(runner, repo) {
+        Ok(Some(probe)) => Ok(leads_to(runner, repo, &probe.main)?.then_some(probe)),
+        Ok(None) => Ok(None),
+        Err(error) => {
+            // Only ask whether the folder is gone after running git in it failed:
+            // a present checkout at its canonical path never puts `repo` in argv,
+            // and `is_there` distinguishes missing/non-directory from permission errors.
+            if is_there(runner, repo) == Ok(Some(false)) {
+                return Ok(None);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Ask git about the repository whose main checkout `repo` should be, itself
 /// or through a link. `Err` when it is not one, such as when a worktree of
 /// another checkout has taken its place.
 pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoProbe, String> {
@@ -1157,7 +1180,7 @@ pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoPr
     {
         return Ok(probe);
     }
-    Err(format!("{repo} is not a Git repository's main checkout"))
+    Err(format!("{} is not a Git repository's main checkout", shown_host_path(repo)))
 }
 
 /// Ask git about a clone Tempest remembers, for a worktree nobody chose it for.
@@ -2407,16 +2430,7 @@ fn create_worktree_in(
         (false, Some(start)) => Some(base_named(runner, new.repo, start, fetch_failed)?),
         (false, None) => Some(default_base(runner, new.repo)?),
     };
-    if let Some(found) = found
-        && probe_main_checkout(runner, new.repo)? != *found
-    {
-        // Neither remote is said: it can have that machine's token in it.
-        return Err(format!(
-            "{} was replaced or got another remote just now, and may be another project, so no \
-             worktree was made in it",
-            one_line(new.repo)
-        ));
-    }
+    check_unchanged(runner, new.repo, found)?;
     let commit = match &base {
         Some(base) => {
             let object = if base == "HEAD" {
@@ -2650,12 +2664,55 @@ pub fn taken_names(runner: &dyn HostRunner, repo: &str) -> Result<TakenNames, St
     Ok(TakenNames { worktrees, branches })
 }
 
+/// Stop if `repo` is no longer the main checkout `found` saw earlier.
+fn check_unchanged(
+    runner: &dyn HostRunner,
+    repo: &str,
+    found: Option<&RepoProbe>,
+) -> Result<(), String> {
+    if let Some(found) = found
+        && probe_main_checkout(runner, repo)? != *found
+    {
+        // Neither remote is said: it can have that machine's token in it.
+        return Err(format!(
+            "{} was replaced or got another remote just now, and may be another project, so no \
+             worktree was made in it",
+            shown_host_path(repo)
+        ));
+    }
+    Ok(())
+}
+
 /// Make a worktree of `repo` on a machine at exactly `commit`, on a new
 /// branch: what a fan-out contestant there starts from. The commit must
 /// be there already ([`ensure_commit`]).
 pub fn create_worktree_at_commit(
     runner: &dyn HostRunner,
     repo: &str,
+    name: &str,
+    branch: &str,
+    commit: &str,
+) -> Result<CreatedHostWorktree, String> {
+    create_worktree_at_commit_in(runner, repo, None, name, branch, commit)
+}
+
+/// Like [`create_worktree_at_commit`], stopping if `repo` is no longer the
+/// main checkout `accepted` saw earlier.
+pub fn create_worktree_at_commit_checked(
+    runner: &dyn HostRunner,
+    repo: &str,
+    accepted: &RepoProbe,
+    name: &str,
+    branch: &str,
+    commit: &str,
+) -> Result<CreatedHostWorktree, String> {
+    create_worktree_at_commit_in(runner, repo, Some(accepted), name, branch, commit)
+}
+
+fn create_worktree_at_commit_in(
+    runner: &dyn HostRunner,
+    repo: &str,
+    found: Option<&RepoProbe>,
     name: &str,
     branch: &str,
     commit: &str,
@@ -2675,14 +2732,17 @@ pub fn create_worktree_at_commit(
     if state.code != Some(1) {
         return Err(format!("There is already something at {dest}"));
     }
+    check_unchanged(runner, repo, found)?;
     let parent = dest.rsplit_once('/').map_or("/", |(parent, _)| parent);
     let made = runner.run(&["mkdir", "-p", "--", parent], None, QUICK)?;
     if !made.succeeded() {
         return Err(made.reason());
     }
+    check_unchanged(runner, repo, found)?;
+    let git_repo = found.map_or(repo, |found| found.main.as_str());
     git_ok(
         runner,
-        repo,
+        git_repo,
         &["worktree", "add", "--no-track", "-b", branch, "--", &dest, commit],
         SLOW,
     )?;
@@ -4874,6 +4934,102 @@ mod tests {
         );
         assert_eq!(changes_since(&old, &made2.path, &gen_base).as_ref(), Ok(&changed2));
         drop(dir);
+    }
+
+    #[test]
+    fn create_worktree_at_commit_checked_stops_if_the_clone_was_replaced() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        sh(&runner, &home, &format!("git clone -q {remote} fork"));
+        sh(&runner, &format!("{home}/app"), "git remote set-url origin git@forge.test:team/App");
+        sh(
+            &runner,
+            &format!("{home}/fork"),
+            "git remote set-url origin git@forge.test:someone/App",
+        );
+        let commit = head_commit(&runner, &format!("{home}/app")).unwrap();
+        let current = format!("{home}/current");
+        let lead_to = |project: &str| {
+            let _ = std::fs::remove_file(&current);
+            std::os::unix::fs::symlink(format!("{home}/{project}"), &current).unwrap();
+        };
+
+        lead_to("app");
+        let accepted = probe_main_checkout(&runner, &current).unwrap();
+
+        // 1. Replaced by a fork that shares the base commit.
+        lead_to("fork");
+        let error = create_worktree_at_commit_checked(
+            &runner, &current, &accepted, "c1", "run-c1", &commit,
+        )
+        .unwrap_err();
+        assert!(error.starts_with(&format!("{current} was replaced")), "{error}");
+        assert_eq!(ref_exists(&runner, &format!("{home}/fork"), "refs/heads/run-c1"), Ok(false));
+        assert!(!std::path::Path::new(&worktree_dest(&home, &current, "c1")).exists());
+        let parent_dir = std::path::Path::new(&worktree_dest(&home, &current, "c1"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(!parent_dir.exists(), "refused checkout should not create parent dir");
+
+        // 2. Same folder, but its remote was changed to a fork.
+        lead_to("app");
+        sh(&runner, &format!("{home}/app"), "git remote set-url origin git@forge.test:someone/App");
+        let error = create_worktree_at_commit_checked(
+            &runner, &current, &accepted, "c1", "run-c1", &commit,
+        )
+        .unwrap_err();
+        assert!(error.starts_with(&format!("{current} was replaced")), "{error}");
+        assert_eq!(ref_exists(&runner, &format!("{home}/app"), "refs/heads/run-c1"), Ok(false));
+
+        // 3. Restored to the accepted remote: succeeds.
+        sh(&runner, &format!("{home}/app"), "git remote set-url origin git@forge.test:team/App");
+        let made = create_worktree_at_commit_checked(
+            &runner, &current, &accepted, "c1", "run-c1", &commit,
+        )
+        .unwrap();
+        assert_eq!(made.branch, "run-c1");
+        assert_eq!(head_commit(&runner, &made.path), Ok(commit));
+
+        // 4. Sign-ins in the clone's path are hidden in the replacement error.
+        let secret_link = format!("{home}/me:s3cret@forge.test");
+        std::os::unix::fs::symlink(format!("{home}/app"), &secret_link).unwrap();
+        let accepted_secret = probe_main_checkout(&runner, &secret_link).unwrap();
+        std::fs::remove_file(&secret_link).unwrap();
+        std::os::unix::fs::symlink(format!("{home}/fork"), &secret_link).unwrap();
+        let error = create_worktree_at_commit_checked(
+            &runner,
+            &secret_link,
+            &accepted_secret,
+            "c2",
+            "run-c2",
+            &made.base.unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.contains("was replaced"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+
+        // 5. `probe_main_checkout` hides path sign-ins on plain folders, and
+        //    `probe_main_checkout_if_present` tells missing from inaccessible.
+        let secret_plain = format!("{home}/me:orchid@forge.test/plain");
+        std::fs::create_dir_all(&secret_plain).unwrap();
+        let plain_err = probe_main_checkout(&runner, &secret_plain).unwrap_err();
+        assert!(plain_err.contains("is not a Git repository's main checkout"), "{plain_err}");
+        assert!(!plain_err.contains("orchid"), "{plain_err}");
+        assert_eq!(
+            probe_main_checkout_if_present(&runner, &format!("{home}/no-such-dir")),
+            Ok(None)
+        );
+
+        use std::os::unix::fs::PermissionsExt;
+        let locked = format!("{home}/locked");
+        let hidden = format!("{locked}/app");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = probe_main_checkout_if_present(&runner, &hidden);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(denied.is_err(), "unsearchable parent must not be reported as missing: {denied:?}");
     }
 
     /// A name can really have U+FFFD in it, the character that stands for bytes

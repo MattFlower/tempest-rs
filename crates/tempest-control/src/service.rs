@@ -2825,18 +2825,12 @@ impl Control {
             });
             reservation.consume_one();
 
-            let (agent_id, launch_error) = match launched {
-                Ok(result) => (Some(result.id), None),
-                Err(error) => {
-                    if error.agent_may_be_running {
-                        unsure.push(format!("{}: {}", created.worktree_name, error.message));
-                    }
-                    (None, Some(error.message))
-                }
+            let (agent_id, raw_launch_error, agent_may_be_running) = match launched {
+                Ok(result) => (Some(result.id), None, false),
+                Err(error) => (None, Some(error.message), error.agent_may_be_running),
             };
 
-            let is_initial = run.contestants.is_empty();
-            run.contestants.push(FanOutContestant {
+            let mut contestant = FanOutContestant {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent: planned.spec.agent,
                 model: planned.spec.model,
@@ -2849,9 +2843,16 @@ impl Control {
                 host_repo: created.host_repo,
                 agent_id,
                 prepare_error: created.prepare_error,
-                launch_error,
+                launch_error: raw_launch_error,
                 worktree_include: created.include_report,
-            });
+            };
+            contestant.redact_secrets_with_extra(&created.prepare_secrets);
+            if agent_may_be_running && let Some(clean_err) = contestant.launch_error.as_deref() {
+                unsure.push(format!("{}: {clean_err}", contestant.worktree_name));
+            }
+
+            let is_initial = run.contestants.is_empty();
+            run.contestants.push(contestant);
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {
                 return Err(cut_short(

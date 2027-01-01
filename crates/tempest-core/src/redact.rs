@@ -996,13 +996,48 @@ pub fn page_without_secrets(url: &str) -> String {
     format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
 }
 
-/// [`without_secrets`], for what a script printed, or a name that can be
-/// anything: also of an address written with `https:\/\/` (or `https:\/`) or
-/// JSON Unicode escapes (`https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`,
-/// `\u0023`, ...), as JSON may have it, which that would not know for one.
-/// One with nothing to hide stays as it was written.
-pub fn without_secrets_in_output(said: &str) -> String {
-    without_secrets_in_output_with_known(said, &[])
+/// Secret values extracted while redacting one piece of text, keeping ordinary
+/// secret assignments/headers/flags in their own budget separate from deferred
+/// URL query parameters so many query tokens can never displace a password.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CollectedSecrets {
+    ordinary: Vec<String>,
+    deferred: Vec<String>,
+}
+
+impl std::fmt::Debug for CollectedSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CollectedSecrets")
+            .field("ordinary_len", &self.ordinary.len())
+            .field("deferred_len", &self.deferred.len())
+            .finish()
+    }
+}
+
+impl CollectedSecrets {
+    pub fn is_empty(&self) -> bool {
+        self.ordinary.is_empty() && self.deferred.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        for val in other.ordinary {
+            if self.ordinary.len() < 64 && !self.ordinary.iter().any(|e| e == &val) {
+                self.ordinary.push(val);
+            }
+        }
+        for val in other.deferred {
+            if self.deferred.len() < 64
+                && !self.ordinary.iter().any(|e| e == &val)
+                && !self.deferred.iter().any(|e| e == &val)
+            {
+                self.deferred.push(val);
+            }
+        }
+    }
+
+    fn as_extra_list(&self) -> Vec<String> {
+        self.ordinary.iter().chain(&self.deferred).cloned().collect()
+    }
 }
 
 fn filter_known_secrets(known_secrets: &[String]) -> Vec<String> {
@@ -1027,6 +1062,55 @@ fn filter_known_secrets(known_secrets: &[String]) -> Vec<String> {
     known
 }
 
+/// [`without_secrets_in_output`], also returning the secret values extracted
+/// from `said` so a sibling field (such as a later launch error) can redact
+/// bare copies of those secrets too.
+pub fn without_secrets_in_output_collecting(said: &str) -> (String, CollectedSecrets) {
+    let (outside, mut collected) = redact_non_address_secrets_split(said, true, &[]);
+    let pass1_extra = collected.as_extra_list();
+    let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
+    let addresses: String = outside
+        .split_inclusive('\n')
+        .map(|line| hide_with_unescaped(line, true, without_address_secrets))
+        .collect();
+    let json_addresses =
+        redact_json_escaped_addresses_tracked(Tracked::new(&addresses, 0), false).text;
+    let (final_text, second) =
+        redact_non_address_secrets_split(&json_addresses, false, &pass1_extra);
+    collected.merge_from(second);
+    (final_text, collected)
+}
+
+/// [`without_secrets_in_output`], additionally masking bare copies of secrets
+/// previously extracted from a related field (such as a prepare script error).
+pub fn without_secrets_in_output_with_extra(
+    said: &str,
+    extra_secrets: &CollectedSecrets,
+) -> String {
+    if extra_secrets.is_empty() {
+        return without_secrets_in_output(said);
+    }
+    let extra_in = extra_secrets.as_extra_list();
+    let (outside, mut collected) = redact_non_address_secrets_split(said, true, &extra_in);
+    let mut pass2_extra = extra_in;
+    for val in collected.as_extra_list() {
+        if !pass2_extra.iter().any(|existing| existing == &val) {
+            pass2_extra.push(val);
+        }
+    }
+    let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
+    let addresses: String = outside
+        .split_inclusive('\n')
+        .map(|line| hide_with_unescaped(line, true, without_address_secrets))
+        .collect();
+    let json_addresses =
+        redact_json_escaped_addresses_tracked(Tracked::new(&addresses, 0), false).text;
+    let (final_text, second) =
+        redact_non_address_secrets_split(&json_addresses, false, &pass2_extra);
+    collected.merge_from(second);
+    final_text
+}
+
 /// Like [`without_secrets_in_output`], also redacting known configured secret
 /// values (such as forwarded Keychain variables) even when a diagnostic quotes
 /// a value on its own without a recognizable header, assignment, or token
@@ -1048,6 +1132,65 @@ pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]
     let json_addresses =
         redact_json_escaped_addresses_tracked(Tracked::new(&addresses, 0), false).text;
     redact_non_address_secrets(&json_addresses, false, &extra).0
+}
+
+/// [`without_secrets`], for what a script printed, or a name that can be
+/// anything: also of an address written with `https:\/\/` (or `https:\/`) or
+/// JSON Unicode escapes (`https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`,
+/// `\u0023`, ...), as JSON may have it, which that would not know for one.
+/// One with nothing to hide stays as it was written.
+pub fn without_secrets_in_output(said: &str) -> String {
+    without_secrets_in_output_collecting(said).0
+}
+
+/// Apply [`without_secrets_in_output`] across a group of related fields from
+/// one record (such as `prepareError` and `launchError`, or `error` and
+/// `warning`), sharing extracted secret values across sibling fields so a
+/// credential labeled in one field is also masked if repeated bare in another.
+/// Returns `true` if any field changed.
+pub fn without_secrets_in_output_fields(fields: &mut [&mut String]) -> bool {
+    without_secrets_in_output_fields_with_extra(fields, &CollectedSecrets::default())
+}
+
+/// Like [`without_secrets_in_output_fields`], also applying any secret values
+/// already extracted from an earlier stage (such as a local prepare script).
+pub fn without_secrets_in_output_fields_with_extra(
+    fields: &mut [&mut String],
+    extra_secrets: &CollectedSecrets,
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    if fields.len() == 1 {
+        let clean = without_secrets_in_output_with_extra(fields[0], extra_secrets);
+        if clean != *fields[0] {
+            *fields[0] = clean;
+            return true;
+        }
+        return false;
+    }
+    let mut first_pass: Vec<String> = Vec::with_capacity(fields.len());
+    let mut shared = extra_secrets.clone();
+    for field in fields.iter() {
+        let (clean, extracted) = without_secrets_in_output_collecting(field);
+        first_pass.push(clean);
+        shared.merge_from(extracted);
+    }
+    let mut changed = false;
+    for (field, first) in fields.iter_mut().zip(first_pass) {
+        let clean = if shared.is_empty() {
+            first
+        } else {
+            // Re-run on the original field text so overlapping credentials
+            // across sibling fields merge cleanly before replacement.
+            without_secrets_in_output_with_extra(field, &shared)
+        };
+        if clean != **field {
+            **field = clean;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Like [`without_secrets_in_output`], for plain text carried in labels or
@@ -1276,15 +1419,36 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         if arg == "login" {
             saw_login = true;
         }
+        let mut curl_expects_next_user = false;
+        if is_curl && let Some((val_offset, attached)) = curl_short_user_flag(arg) {
+            if !attached.is_empty() {
+                if !attached.starts_with('<')
+                    && !is_benign_value(attached)
+                    && !is_shell_var_reference("-u", attached)
+                {
+                    per_part_ranges[i].push(val_offset..arg.len());
+                    push_into(
+                        &mut exact_arg_secrets,
+                        &deferred_exact_secrets,
+                        &mut all_extracted,
+                        &deferred_extracted,
+                        attached,
+                    );
+                }
+                continue;
+            }
+            curl_expects_next_user = true;
+        }
         let Some(&next) = parts.get(i + 1) else { continue };
         let expects_secret = if arg.eq_ignore_ascii_case("bearer") {
             !is_bearer_prose_word(next)
+        } else if curl_expects_next_user {
+            true
         } else if !arg.contains('=') {
             if let Some(flag) = arg.strip_prefix("--") {
                 is_secret_key_name(flag) || (is_curl && flag.eq_ignore_ascii_case("user"))
             } else {
-                (is_curl && arg == "-u")
-                    || (is_login_cli && saw_login && arg == "-p")
+                (is_login_cli && saw_login && arg == "-p")
                     || arg.ends_with(":_authToken")
                     || arg.ends_with(":_auth")
                     || arg.ends_with(":_password")
@@ -2305,6 +2469,30 @@ fn is_trackable_secret_value(val: &str) -> bool {
         && trimmed
             .bytes()
             .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/' | b'+' | b'.' | b'='))
+}
+
+/// Redact non-address secrets across `text`, keeping ordinary and deferred
+/// extracted secret values in separate budgets.
+fn redact_non_address_secrets_split(
+    text: &str,
+    skip_unclosed_address: bool,
+    extra_values: &[String],
+) -> (String, CollectedSecrets) {
+    let (merged, values) =
+        find_non_address_secret_ranges_with_values(text, skip_unclosed_address, extra_values);
+    let collected = CollectedSecrets { ordinary: values.extracted, deferred: values.deferred };
+    if merged.is_empty() {
+        return (text.to_owned(), collected);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for range in merged {
+        out.push_str(&text[at..range.start]);
+        out.push('…');
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    (out, collected)
 }
 
 /// Redact non-address secrets across `text`, returning the redacted text and
@@ -3887,6 +4075,211 @@ fn is_cli_flag_prose_word(word: &str) -> bool {
     )
 }
 
+/// Curl short options that take no argument and may therefore be grouped before
+/// `-u` (e.g. `-sualice:pass`, `-fsSu alice:pass`) without matching flags that
+/// take a filename or payload (`-out.txt`, `-duser=1`).
+const CURL_NO_ARG_SHORT_FLAGS: &[u8] = b"46BafgGiIjJklLMnNOpqRsSvVZ#";
+
+/// If `arg` is a curl short `-u` flag — either standalone (`-u`, `-ualice:pw`)
+/// or grouped after no-argument short options (`-su`, `-sualice:pw`) — return
+/// `(value_byte_offset, attached_value)`.
+fn curl_short_user_flag(arg: &str) -> Option<(usize, &str)> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.starts_with('-') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && CURL_NO_ARG_SHORT_FLAGS.contains(&bytes[idx]) {
+        idx += 1;
+    }
+    if bytes.get(idx) == Some(&b'u') {
+        let val_offset = 1 + idx + 1;
+        Some((val_offset, &arg[val_offset..]))
+    } else {
+        None
+    }
+}
+
+/// Scan the remainder of an already-opened whole-argument quoted shell token
+/// (such as Bash xtrace `'-ualice:my secret'` or `'-ualice:a'\''b'`) starting
+/// at `val_start` inside `quote` (`'`, `"`, or `$'`).
+fn scan_in_quoted_arg(text: &str, val_start: usize, quote: &str) -> (usize, usize) {
+    let (closing_q, close) = match quote {
+        "'" => (b'\'', scan_outer_quoted_end_multiline(text, val_start, b'\'')),
+        "$'" => (b'\'', scan_quoted_string_end_multiline(text, val_start, b'\'')),
+        _ => (b'"', scan_quoted_string_end_multiline(text, val_start, b'"')),
+    };
+    let after_close =
+        if text.as_bytes().get(close) == Some(&closing_q) { close + 1 } else { close };
+    let word_end = scan_shell_word_tail(text, after_close);
+    if word_end > after_close {
+        if text.as_bytes().get(word_end - 1) == Some(&closing_q) {
+            return (val_start, word_end - 1);
+        }
+        return (val_start, word_end);
+    }
+    (val_start, close)
+}
+
+/// Scan one shell word inside a `curl` command line starting at `start`,
+/// advancing across quoted segments (`'...'`, `"..."`, `$'...'`) and backslash
+/// escapes on the same line until whitespace or a shell command separator
+/// (`;`, `&`, `|`, `` ` ``, `)`).
+fn scan_curl_word_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`') {
+            break;
+        }
+        if b == b'\\' && pos + 1 < bytes.len() {
+            if matches!(bytes[pos + 1], b'\r' | b'\n') {
+                break;
+            }
+            pos = advance_escaped_char(text, pos);
+            continue;
+        }
+        if text[pos..].starts_with("$'") {
+            pos += 2;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                if bytes[pos] == b'\\'
+                    && pos + 1 < bytes.len()
+                    && !matches!(bytes[pos + 1], b'\r' | b'\n')
+                {
+                    pos = advance_escaped_char(text, pos);
+                    continue;
+                }
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    break;
+                }
+                pos += text[pos..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if b == b'\'' {
+            pos += 1;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            pos += 1;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                if bytes[pos] == b'\\'
+                    && pos + 1 < bytes.len()
+                    && !matches!(bytes[pos + 1], b'\r' | b'\n')
+                {
+                    pos = advance_escaped_char(text, pos);
+                    continue;
+                }
+                if bytes[pos] == b'"' {
+                    pos += 1;
+                    break;
+                }
+                pos += text[pos..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        pos += text[pos..].chars().next().unwrap().len_utf8();
+    }
+    pos
+}
+
+/// True when `flag` is a `curl` option that consumes the following argv element
+/// as its non-`-u` value (e.g. `--data '-upload report'`), so a quoted payload
+/// starting with `-u` is not mistaken for a credential option.
+fn curl_option_takes_separate_value(flag: &str) -> bool {
+    if let Some(long) = flag.strip_prefix("--") {
+        if long.contains('=') {
+            return false;
+        }
+        return matches!(
+            long,
+            "data"
+                | "data-ascii"
+                | "data-binary"
+                | "data-raw"
+                | "data-urlencode"
+                | "json"
+                | "header"
+                | "form"
+                | "form-string"
+                | "request"
+                | "output"
+                | "user-agent"
+                | "referer"
+                | "cookie"
+                | "cookie-jar"
+                | "upload-file"
+                | "config"
+                | "write-out"
+                | "max-time"
+                | "connect-timeout"
+                | "proxy"
+                | "proxy-user"
+                | "url"
+                | "resolve"
+                | "connect-to"
+                | "cert"
+                | "key"
+                | "cacert"
+                | "dump-header"
+                | "range"
+                | "interface"
+                | "retry"
+                | "retry-delay"
+                | "retry-max-time"
+                | "oauth2-bearer"
+                | "aws-sigv4"
+                | "unix-socket"
+                | "abstract-unix-socket"
+        );
+    }
+    let Some(rest) = flag.strip_prefix('-') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && CURL_NO_ARG_SHORT_FLAGS.contains(&bytes[idx]) {
+        idx += 1;
+    }
+    idx + 1 == bytes.len()
+        && matches!(
+            bytes[idx],
+            b'A' | b'b'
+                | b'c'
+                | b'C'
+                | b'd'
+                | b'D'
+                | b'e'
+                | b'E'
+                | b'F'
+                | b'H'
+                | b'K'
+                | b'm'
+                | b'o'
+                | b'Q'
+                | b'r'
+                | b't'
+                | b'T'
+                | b'U'
+                | b'w'
+                | b'x'
+                | b'X'
+                | b'y'
+                | b'Y'
+                | b'z'
+        )
+}
+
 /// Detector 4b: space-separated credentials in `set -x` / CLI command traces:
 /// - `--<secret-flag> <value>` (`+ some-cli --token demo-token-12345`)
 /// - `npm config set <secret-key> <value>` / `:_authToken <value>`
@@ -3937,18 +4330,131 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
 
     // 2. Command-specific short credential flags (`curl -u`/`--user` and
     // container/registry `login -p`).
-    static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b[^\r\n]*?(?:\s(?:-u|--user)[ \t]+|\s--user=)").unwrap()
-    });
-    for m in CURL_USER.find_iter(text) {
-        let val_start = m.end();
-        if val_start >= text.len() || text[val_start..].starts_with(['-', '<', '\r', '\n']) {
+    static CURL_CMD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b").unwrap());
+    let mut scanned_until = 0usize;
+    let bytes = text.as_bytes();
+    for m in CURL_CMD.find_iter(text) {
+        if m.start() < scanned_until {
             continue;
         }
-        let (redact_start, redact_end) = scan_assignment_value(text, val_start);
-        if redact_start < redact_end && !is_benign_value(&text[redact_start..redact_end]) {
-            out.push(redact_start..redact_end);
+        let mut pos = m.end();
+        let mut expect_user_value = false;
+        let mut skip_next_arg = false;
+        while pos < bytes.len() {
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            if pos >= bytes.len()
+                || matches!(bytes[pos], b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`')
+            {
+                break;
+            }
+            let word_start = pos;
+            let word_end = scan_curl_word_end(text, word_start);
+            if word_end == word_start {
+                break;
+            }
+            pos = word_end;
+
+            if expect_user_value {
+                expect_user_value = false;
+                if !text[word_start..].starts_with(['-', '<', '\r', '\n']) {
+                    let (redact_start, redact_end) = scan_assignment_value(text, word_start);
+                    if redact_start < redact_end
+                        && !is_benign_value(&text[redact_start..redact_end])
+                    {
+                        out.push(redact_start..redact_end);
+                    }
+                    pos = pos.max(redact_end);
+                }
+                continue;
+            }
+
+            if skip_next_arg {
+                skip_next_arg = false;
+                continue;
+            }
+
+            let word = &text[word_start..word_end];
+            if word == "--" {
+                break;
+            }
+
+            let (outer_quote, flag_start, closing_q) = if word.starts_with("$'") {
+                (Some("$'"), word_start + 2, Some(b'\''))
+            } else if word.starts_with('\'') {
+                (Some("'"), word_start + 1, Some(b'\''))
+            } else if word.starts_with('"') {
+                (Some("\""), word_start + 1, Some(b'"'))
+            } else {
+                (None, word_start, None)
+            };
+
+            let flag_end = match closing_q {
+                Some(q) if word_end > flag_start && bytes[word_end - 1] == q => word_end - 1,
+                _ => word_end,
+            };
+            let flag_text = &text[flag_start..flag_end];
+
+            if flag_text == "--user" {
+                expect_user_value = true;
+                continue;
+            }
+            if let Some(attached) = flag_text.strip_prefix("--user=") {
+                if !attached.is_empty() && !attached.starts_with('<') {
+                    let val_start = flag_start + "--user=".len();
+                    let (redact_start, redact_end) = match outer_quote {
+                        Some(q) => scan_in_quoted_arg(text, val_start, q),
+                        None => scan_assignment_value(text, val_start),
+                    };
+                    if redact_start < redact_end
+                        && !is_benign_value(&text[redact_start..redact_end])
+                    {
+                        out.push(redact_start..redact_end);
+                    }
+                    if redact_end > pos {
+                        pos = redact_end;
+                        if let Some(q) = closing_q
+                            && bytes.get(pos) == Some(&q)
+                        {
+                            pos += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((val_offset, attached)) = curl_short_user_flag(flag_text) {
+                if attached.is_empty() {
+                    expect_user_value = true;
+                } else if !attached.starts_with('<') {
+                    let val_start = flag_start + val_offset;
+                    let (redact_start, redact_end) = match outer_quote {
+                        Some(q) => scan_in_quoted_arg(text, val_start, q),
+                        None => scan_assignment_value(text, val_start),
+                    };
+                    if redact_start < redact_end
+                        && !is_benign_value(&text[redact_start..redact_end])
+                    {
+                        out.push(redact_start..redact_end);
+                    }
+                    if redact_end > pos {
+                        pos = redact_end;
+                        if let Some(q) = closing_q
+                            && bytes.get(pos) == Some(&q)
+                        {
+                            pos += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if curl_option_takes_separate_value(flag_text) {
+                skip_next_arg = true;
+            }
         }
+        scanned_until = scanned_until.max(pos);
     }
 
     static LOGIN_PASS: LazyLock<Regex> = LazyLock::new(|| {
@@ -4395,6 +4901,52 @@ mod tests {
                 "+ docker login -u alice -p … registry.example",
             ),
             ("+ curl -u alice:s3cret https://api.example/v1", "+ curl -u … https://api.example/v1"),
+            (
+                "+ curl -ualice:demo-pass https://forge.test/api",
+                "+ curl -u… https://forge.test/api",
+            ),
+            (
+                "+ curl -s -u'alice:my secret' https://forge.test/api",
+                "+ curl -s -u'…' https://forge.test/api",
+            ),
+            (
+                "+ curl -u\"alice:my secret\" https://forge.test/api",
+                "+ curl -u\"…\" https://forge.test/api",
+            ),
+            ("+ curl -u:demo-pass https://forge.test/api", "+ curl -u… https://forge.test/api"),
+            ("+ curl -u-pass:123 https://forge.test/api", "+ curl -u… https://forge.test/api"),
+            (
+                "+ curl '-ualice:demo pass' https://forge.test/api",
+                "+ curl '-u…' https://forge.test/api",
+            ),
+            (
+                "+ curl \"-ualice:demo pass\" https://forge.test/api",
+                "+ curl \"-u…\" https://forge.test/api",
+            ),
+            (
+                "+ curl $'-ualice:demo pass' https://forge.test/api",
+                "+ curl $'-u…' https://forge.test/api",
+            ),
+            (
+                r"+ curl '-ualice:a'\''b' https://forge.test/api",
+                "+ curl '-u…' https://forge.test/api",
+            ),
+            (
+                "+ curl '--user=alice:demo pass' https://forge.test/api",
+                "+ curl '--user=…' https://forge.test/api",
+            ),
+            (
+                "+ curl -sualice:demo-pass https://forge.test/api",
+                "+ curl -su… https://forge.test/api",
+            ),
+            (
+                "+ curl '-sualice:demo pass' https://forge.test/api",
+                "+ curl '-su…' https://forge.test/api",
+            ),
+            (
+                "+ curl -fsSu alice:demo-pass https://forge.test/api",
+                "+ curl -fsSu … https://forge.test/api",
+            ),
             (
                 "+ curl --user 'alice:my secret' https://api.example/v1",
                 "+ curl --user '…' https://api.example/v1",
@@ -5086,6 +5638,100 @@ mod tests {
         assert_eq!(
             without_secrets_in_command("jj", &["/tmp/https://forge.test/ws", "-r", "@-"],),
             "jj /tmp/https://forge.test/ws -r @-"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["-ualice:demo-pass", "https://forge.test/api", "alice:demo-pass"],
+            ),
+            "curl -u… https://forge.test/api …"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["-sualice:demo-pass", "https://forge.test/api", "alice:demo-pass"],
+            ),
+            "curl -su… https://forge.test/api …"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["-su", "alice:demo-pass", "https://forge.test/api"],
+            ),
+            "curl -su … https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_command("curl", &["-out.txt", "https://forge.test/api"]),
+            "curl -out.txt https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -u -v https://forge.test/api"),
+            "+ curl -u -v https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl --url https://forge.test/api"),
+            "+ curl --url https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -out.txt https://forge.test/api"),
+            "+ curl -out.txt https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -duser=1 https://forge.test/api"),
+            "+ curl -duser=1 https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl --data '-upload report' -ualice:orchid-7391 https://forge.test"
+            ),
+            "+ curl --data '-upload report' -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl -sd '-upload report' -ualice:orchid-7391 https://forge.test"
+            ),
+            "+ curl -sd '-upload report' -u… https://forge.test"
+        );
+    }
+
+    #[test]
+    fn cross_field_redaction_preserves_ordinary_budget_and_handles_overlapping_secrets() {
+        // F1: 70 deferred query tokens in field 0 must not displace a password in field 1.
+        let mut prepare = String::new();
+        for i in 0..70 {
+            prepare.push_str(&format!("https://example.test/r{i}?access_token=qtok_{i:04}\n"));
+        }
+        prepare.push_str("retrying with orchid-7391");
+        let mut launch = "PASSWORD=orchid-7391".to_owned();
+        let mut fields = [&mut prepare, &mut launch];
+        assert!(without_secrets_in_output_fields(&mut fields));
+        assert!(!prepare.contains("orchid-7391"), "{prepare}");
+        assert!(prepare.ends_with("retrying with …"), "{prepare}");
+        assert_eq!(launch, "PASSWORD=…");
+
+        // F5: Overlapping credentials across sibling fields must not leave a suffix visible.
+        let mut error = "PASSWORD=shared123\nrejected shared123-private".to_owned();
+        let mut warning = "PASSWORD=shared123-private".to_owned();
+        let mut fields = [&mut error, &mut warning];
+        assert!(without_secrets_in_output_fields(&mut fields));
+        assert!(!error.contains("private") && !error.contains("shared123"), "{error}");
+        assert_eq!(error, "PASSWORD=…\nrejected …");
+        assert_eq!(warning, "PASSWORD=…");
+
+        // F3/F6: Secrets collected during prepare-script redaction clean a later bare launch error,
+        // and Debug formatting CollectedSecrets never prints the plaintext values.
+        let (clean_prepare, prepare_secrets) = without_secrets_in_output_collecting(
+            "Prepare script failed (exit 1):\nPASSWORD=demo-pass-42",
+        );
+        assert_eq!(clean_prepare, "Prepare script failed (exit 1):\nPASSWORD=…");
+        let debug_repr = format!("{prepare_secrets:?}");
+        assert!(!debug_repr.contains("demo-pass-42"), "{debug_repr}");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "authentication rejected for demo-pass-42",
+                &prepare_secrets
+            ),
+            "authentication rejected for …"
         );
     }
 

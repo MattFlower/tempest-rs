@@ -27,7 +27,8 @@ use crate::issue::one_line;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
-    first_address_prefix_end, without_secrets, without_secrets_in_output, without_secrets_in_path,
+    CollectedSecrets, first_address_prefix_end, without_secrets, without_secrets_in_output,
+    without_secrets_in_output_collecting, without_secrets_in_path,
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
@@ -3839,14 +3840,93 @@ impl HostRemoval {
     }
 }
 
-/// Whether a rebase or bisect under way in any worktree of the repository at
-/// `$1` (its `--git-common-dir`) is of the branch `$2`. Exits 0 if so, 1 if
-/// not, and 2 if state files or directories could not be inspected.
-const REBASE_OR_BISECT_SCRIPT: &str = "\
+/// Delete a local branch on a host in a single script so checkout, rebase/bisect,
+/// ref deletion, post-delete verification, and config cleanup do not span multiple
+/// network round-trips.
+///
+/// Arguments: `$1` = `--git-common-dir`, `$2` = branch name, `$3` = expected commit,
+/// `$4` = repository main checkout path, `$5` = POSIX ERE matching local config keys
+/// of `branch.<name>`.
+///
+/// Exit codes:
+/// - `0`: deleted (and local branch config removed when unchanged and not recreated).
+/// - `10`: checked out in a worktree (stdout is its path, without trailing newline).
+/// - `11`: a worktree is in the middle of a rebase or bisect of this branch.
+/// - `12`: `git update-ref --no-deref -d` failed (stderr has git's message).
+/// - `13`: checked out in a worktree during deletion and restoring the ref failed (stdout is path).
+/// - `14`: rebase/bisect started during deletion and restoring the ref failed.
+/// - `15`: post-delete verification failed and restoring the ref failed.
+/// - `16`: a checkout or index update is in progress in a worktree (stdout is its path).
+/// - `17`: a checkout or index update was in progress during deletion and restoring failed (stdout is path).
+/// - any other non-zero code: inspection error (fail closed).
+const DELETE_BRANCH_SCRIPT: &str = "\
+nl='
+'
+cr=$(printf '\\r')
 common=$1
 branch=$2
+at=$3
+repo=$4
+cfg_re=$5
 ref=\"refs/heads/$branch\"
-check() {
+
+head_in() {
+  dir=$1
+  [ -r \"$dir\" ] && [ -x \"$dir\" ] || exit 2
+  [ -e \"$dir/HEAD\" ] || return 1
+  out=$(git --git-dir=\"$dir\" symbolic-ref -q HEAD 2>/dev/null && echo .)
+  rc=$?
+  case $rc in
+    0) [ \"${out%\"$nl.\"}\" = \"$ref\" ] && return 0 ;;
+    1) return 1 ;;
+    *) exit 2 ;;
+  esac
+  return 1
+}
+
+worktree_path_of() {
+  dir=$1
+  if [ \"$dir\" = \"$common\" ]; then
+    printf '%s\\n' \"$repo\"
+    return 0
+  fi
+  if [ -r \"$dir/gitdir\" ]; then
+    gd=$(cat -- \"$dir/gitdir\" && echo .) || exit 2
+    gd=${gd%\"$nl.\"}
+    gd=${gd%\"$cr\"}
+    gd=${gd%/.git}
+    if [ -n \"$gd\" ]; then
+      if resolved=$(CDPATH= cd -P -- \"$dir\" 2>/dev/null && CDPATH= cd -P -- \"$gd\" 2>/dev/null && pwd -P && echo .); then
+        printf '%s\\n' \"${resolved%\"$nl.\"}\"
+      else
+        printf '%s\\n' \"$gd\"
+      fi
+      return 0
+    fi
+  fi
+  printf '%s\\n' \"$dir\"
+}
+
+check_checked_out() {
+  if head_in \"$common\"; then
+    worktree_path_of \"$common\"
+    return 0
+  fi
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      if head_in \"$dir\"; then
+        worktree_path_of \"$dir\"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+check_file() {
   [ -e \"$1\" ] || return 1
   [ -f \"$1\" ] || return 1
   [ -r \"$1\" ] || exit 2
@@ -3856,53 +3936,252 @@ check() {
   done < \"$1\" || exit 2
   return 1
 }
+
 check_sub() {
   [ -d \"$1\" ] || return 0
   [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
 }
-check_dir() {
+
+check_state_dir() {
   [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
   check_sub \"$1/rebase-merge\"
   check_sub \"$1/rebase-apply\"
-  check \"$1/rebase-merge/head-name\" \"$ref\" ||
-  check \"$1/rebase-apply/head-name\" \"$ref\" ||
-  check \"$1/rebase-merge/update-refs\" \"$ref\" ||
-  check \"$1/BISECT_START\" \"$branch\"
+  check_file \"$1/rebase-merge/head-name\" \"$ref\" ||
+  check_file \"$1/rebase-apply/head-name\" \"$ref\" ||
+  check_file \"$1/rebase-merge/update-refs\" \"$ref\" ||
+  check_file \"$1/BISECT_START\" \"$branch\"
 }
-check_dir \"$common\" && exit 0
-if [ -d \"$common/worktrees\" ]; then
-  [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
-  for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
-    case $dir in */. | */..) continue ;; esac
-    [ -d \"$dir\" ] || continue
-    check_dir \"$dir\" && exit 0
-  done
-fi
-exit 1";
 
-fn is_rebased_or_bisected(
-    runner: &dyn HostRunner,
-    repo: &str,
-    branch: &str,
-) -> Result<bool, String> {
-    let Some(common) = ask_for_path(runner, repo, "--git-common-dir")? else {
-        return Err(format!("{repo} is not a git repository"));
-    };
-    let argv = ["/bin/sh", "-c", REBASE_OR_BISECT_SCRIPT, "_", &common, branch];
-    let out = runner.run(&argv, Some(repo), QUICK)?;
-    match out.code {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        None => Err("Checking rebase or bisect state took too long".to_owned()),
-        Some(_) => {
-            let reason = out.reason();
-            Err(if reason.is_empty() {
-                "Could not check whether a rebase or bisect is under way".to_owned()
-            } else {
-                reason
-            })
+check_rebased_or_bisected() {
+  check_state_dir \"$common\" && return 0
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      check_state_dir \"$dir\" && return 0
+    done
+  fi
+  return 1
+}
+
+dump_branch_config() {
+  git config --local --null --get-regexp \"$cfg_re\" 2>/dev/null
+  rc=$?
+  case $rc in
+    0) printf '0' ;;
+    1) printf '1' ;;
+    *) printf 'E' ;;
+  esac
+}
+
+read_branch_config() {
+  out=$(dump_branch_config | LC_ALL=C od -An -v -tx1 | tr -d ' \\t\\n') || return 1
+  case $out in
+    *30) printf '%s' \"$out\"; return 0 ;;
+    31) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+restore_if_absent() {
+  if git update-ref --no-deref \"$ref\" \"$at\" \"\" 2>/dev/null; then
+    return 0
+  fi
+  git show-ref --verify --quiet \"$ref\"
+}
+
+check_dir_busy() {
+  dir=$1
+  [ -r \"$dir\" ] && [ -x \"$dir\" ] || exit 2
+  check_sub \"$dir/reftable\"
+  [ -e \"$dir/index.lock\" ] || [ -e \"$dir/HEAD.lock\" ] || [ -e \"$dir/reftable/tables.list.lock\" ]
+}
+
+check_busy() {
+  if check_dir_busy \"$common\"; then
+    worktree_path_of \"$common\"
+    return 0
+  fi
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      if check_dir_busy \"$dir\"; then
+        worktree_path_of \"$dir\"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+wait_until_quiet() {
+  busy=$(check_busy && echo .)
+  rc=$?
+  case $rc in
+    0) ;;
+    1) return 1 ;;
+    *) exit 2 ;;
+  esac
+  if sleep 0.05 2>/dev/null; then
+    step=0.05
+    tries=40
+  else
+    step=1
+    tries=2
+  fi
+  while [ \"$tries\" -gt 0 ]; do
+    busy=$(check_busy && echo .)
+    rc=$?
+    case $rc in
+      0) ;;
+      1)
+        sleep \"$step\"
+        busy=$(check_busy && echo .)
+        rc=$?
+        case $rc in
+          0) ;;
+          1) return 1 ;;
+          *) exit 2 ;;
+        esac
+        ;;
+      *) exit 2 ;;
+    esac
+    tries=$((tries - 1))
+    [ \"$tries\" -gt 0 ] && sleep \"$step\"
+  done
+  printf '%s\\n' \"${busy%\"$nl.\"}\"
+  return 0
+}
+
+pre_check_head() {
+  busy=$(wait_until_quiet && echo .)
+  rc=$?
+  case $rc in
+    0) printf '%s' \"${busy%\"$nl.\"}\"; exit 16 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+
+  used=$(check_checked_out && echo .)
+  rc=$?
+  case $rc in
+    0) printf '%s' \"${used%\"$nl.\"}\"; exit 10 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+}
+
+post_check_head() {
+  busy=$(wait_until_quiet && echo .)
+  rc=$?
+  case $rc in
+    0)
+      if restore_if_absent; then
+        printf '%s' \"${busy%\"$nl.\"}\"
+        exit 16
+      fi
+      printf '%s' \"${busy%\"$nl.\"}\"
+      exit 17
+      ;;
+    1) ;;
+    *)
+      if restore_if_absent; then
+        exit 2
+      fi
+      exit 15
+      ;;
+  esac
+
+  used=$(check_checked_out && echo .)
+  rc=$?
+  case $rc in
+    0)
+      if restore_if_absent; then
+        printf '%s' \"${used%\"$nl.\"}\"
+        exit 10
+      fi
+      printf '%s' \"${used%\"$nl.\"}\"
+      exit 13
+      ;;
+    1) ;;
+    *)
+      if restore_if_absent; then
+        exit 2
+      fi
+      exit 15
+      ;;
+  esac
+}
+
+pre_check_head
+
+check_rebased_or_bisected
+rc=$?
+case $rc in
+  0) exit 11 ;;
+  1) ;;
+  *) exit 2 ;;
+esac
+
+pre_check_head
+
+has_cfg=0
+if before_cfg=$(read_branch_config) && [ -n \"$before_cfg\" ]; then
+  has_cfg=1
+fi
+
+if ! git update-ref --no-deref -d \"$ref\" \"$at\"; then
+  exit 12
+fi
+
+post_check_head
+
+check_rebased_or_bisected
+rc=$?
+case $rc in
+  0)
+    if restore_if_absent; then
+      exit 11
+    fi
+    exit 14
+    ;;
+  1) ;;
+  *)
+    if restore_if_absent; then
+      exit 2
+    fi
+    exit 15
+    ;;
+esac
+
+post_check_head
+
+if [ \"$has_cfg\" -eq 1 ]; then
+  git show-ref --verify --quiet \"$ref\"
+  if [ $? -eq 1 ]; then
+    if after_cfg=$(read_branch_config) && [ \"$after_cfg\" = \"$before_cfg\" ]; then
+      git config --local --remove-section \"branch.$branch\" 2>/dev/null || :
+    fi
+  fi
+fi
+exit 0";
+
+/// Escape POSIX ERE metacharacters in `text` for `git config --get-regexp`.
+fn escape_posix_ere(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '.' | '[' | ']' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '|' | '(' | ')' | '\\'
+        ) {
+            out.push('\\');
         }
+        out.push(ch);
     }
+    out
 }
 
 /// Delete a local branch in `repo` only if it still points to `branch.at`,
@@ -3917,37 +4196,76 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
         return Err("The branch's commit was not valid".to_owned());
     }
     // `git branch -D` cannot be told which commit is expected. What it does
-    // besides is done here: it keeps a branch another worktree is on or
-    // will go back to, and removes the branch's settings.
-    let reference = format!("refs/heads/{name}");
-    let used_at = git_ok(
-        runner,
-        repo,
-        &["for-each-ref", "--format=%(refname)%00%(worktreepath)", &reference],
-        QUICK,
-    )?;
-    let prefix = format!("{reference}\0");
-    if let Some(rest) = used_at.strip_prefix(&prefix) {
-        let path = printed_path(rest);
-        if !path.is_empty() {
-            return Err(format!("it is checked out at {}", shown_host_path(path)));
+    // besides is done here in one host script: it keeps a branch another
+    // worktree is on or will go back to (re-checking and restoring if a
+    // checkout or rebase slipped in before `update-ref -d`), and removes the
+    // branch's settings only if it had settings before deletion and was not
+    // recreated afterwards.
+    let Some(common) = ask_for_path(runner, repo, "--git-common-dir")? else {
+        return Err(format!("{repo} is not a git repository"));
+    };
+    let cfg_re = format!("^branch\\.{}\\.[^.]+$", escape_posix_ere(name));
+    let argv = ["/bin/sh", "-c", DELETE_BRANCH_SCRIPT, "_", &common, name, at, repo, &cfg_re];
+    let out = runner.run(&argv, Some(repo), QUICK)?;
+    match out.code {
+        Some(0) => Ok(()),
+        Some(10) => {
+            out.require_complete_utf8("checking branch worktrees")?;
+            Err(format!("it is checked out at {}", shown_host_path(&out.stdout)))
+        }
+        Some(11) => Err("a worktree is in the middle of a rebase or bisect of it".to_owned()),
+        Some(12) => {
+            let moved = matches!(
+                branch_target(runner, repo, name),
+                Ok(Some(now)) if !now.eq_ignore_ascii_case(at)
+            );
+            if moved {
+                return Err(BRANCH_MOVED_ERROR.to_owned());
+            }
+            let reason = out.reason();
+            Err(if reason.is_empty() { "git update-ref failed".to_owned() } else { reason })
+        }
+        Some(13) => {
+            let where_checked_out = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!(
+                "it was deleted while checked out {where_checked_out} and could not be restored (previous commit: {at})"
+            ))
+        }
+        Some(14) => Err(format!(
+            "it was deleted while a worktree started a rebase or bisect of it and could not be restored (previous commit: {at})"
+        )),
+        Some(15) => Err(format!(
+            "it was deleted, could not be verified afterwards, and could not be restored (previous commit: {at})"
+        )),
+        Some(16) => {
+            let where_busy = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!("a checkout or index update is in progress {where_busy}"))
+        }
+        Some(17) => {
+            let where_busy = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!(
+                "it was deleted while a checkout or index update was in progress {where_busy} and could not be restored (previous commit: {at})"
+            ))
+        }
+        None => Err("Deleting the branch took too long".to_owned()),
+        Some(_) => {
+            let reason = out.reason();
+            Err(if reason.is_empty() {
+                "Could not check whether the branch is in use".to_owned()
+            } else {
+                reason
+            })
         }
     }
-    if is_rebased_or_bisected(runner, repo, name)? {
-        return Err("a worktree is in the middle of a rebase or bisect of it".to_owned());
-    }
-    let args = ["update-ref", "--no-deref", "-d", &reference, at];
-    if let Err(error) = git_ok(runner, repo, &args, QUICK) {
-        let moved = matches!(
-            branch_target(runner, repo, name),
-            Ok(Some(now)) if !now.eq_ignore_ascii_case(at)
-        );
-        return Err(if moved { BRANCH_MOVED_ERROR.to_owned() } else { error });
-    }
-    // Fails when the branch had no settings.
-    let section = format!("branch.{name}");
-    let _ = git(runner, repo, &["config", "--local", "--remove-section", &section], QUICK);
-    Ok(())
 }
 
 /// Remove a worktree from a machine: its directory, and its branch when
@@ -4047,6 +4365,17 @@ pub fn run_prepare_script(
     script: &str,
     worktree: &str,
 ) -> Result<Option<String>, String> {
+    run_prepare_script_collecting(runner, script, worktree)
+        .map(|opt| opt.map(|(message, _secrets)| message))
+}
+
+/// Like [`run_prepare_script`], also returning the extracted secret values from
+/// the script output so a sibling launch error can mask bare copies too.
+pub fn run_prepare_script_collecting(
+    runner: &dyn HostRunner,
+    script: &str,
+    worktree: &str,
+) -> Result<Option<(String, CollectedSecrets)>, String> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
     // As one, in the order it was written: an address can be written partly to
     // each, and its sign-in is only found in the whole.
@@ -4063,11 +4392,14 @@ pub fn run_prepare_script(
         None => String::new(),
     };
     let said = format!("{}{}", whole(&out.stdout), whole(&out.stderr));
-    let said = without_secrets_in_output(&said);
-    Ok(Some(match out.code {
-        Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
-        None => "Prepare script did not finish in time".to_owned(),
-    }))
+    let (said, secrets) = without_secrets_in_output_collecting(&said);
+    Ok(Some((
+        match out.code {
+            Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
+            None => "Prepare script did not finish in time".to_owned(),
+        },
+        secrets,
+    )))
 }
 
 /// [`run_prepare_script`] unless `script` is blank. Returns what went wrong,
@@ -8779,5 +9111,488 @@ mod tests {
         );
         assert!(branch_target(&runner, &repo, "plain").unwrap().is_some());
         assert_eq!(branch_target(&runner, &repo, nbsp_branch).unwrap(), None);
+    }
+
+    /// A host runner whose `git` wrapper runs a shell hook right before or after
+    /// `git update-ref --no-deref -d`, for deterministic race tests.
+    struct GitHook<'a> {
+        runner: &'a dyn HostRunner,
+        path: String,
+    }
+
+    impl<'a> GitHook<'a> {
+        fn new(runner: &'a dyn HostRunner, home: &str, name: &str, body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = format!("{home}/hook-{name}");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{body}\n");
+            let git_bin = format!("{bin}/git");
+            std::fs::write(&git_bin, script).unwrap();
+            std::fs::set_permissions(&git_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!("PATH={bin}:{}", std::env::var("PATH").unwrap());
+            Self { runner, path }
+        }
+    }
+
+    impl HostRunner for GitHook<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let env = ["env", &self.path];
+            self.runner.run(&[&env, argv].concat(), cwd, within)
+        }
+    }
+
+    #[test]
+    fn concurrent_checkout_or_rebase_during_branch_delete_restores_the_branch() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+
+        let other = format!("{home}/other");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git branch topic && git config --local branch.topic.remote origin \
+                 && git worktree add -q -d {other}"
+            ),
+        );
+        let at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        let seen = BranchAt { name: "topic".into(), at: at.clone() };
+
+        // 1. Another worktree checks out `topic` right between the pre-check
+        //    and `git update-ref --no-deref -d`: post-check restores `topic`
+        //    to `at` and preserves its config.
+        let wt1 = format!("{home}/wt1");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt1}"));
+        let checkout_hook = GitHook::new(
+            &runner,
+            &home,
+            "checkout",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   git -C '{other}' checkout -q topic\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&checkout_hook, &repo, &wt1, HostRemoval::Unforced, Some(&seen))
+            .unwrap()
+            .expect("concurrent checkout keeps the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at));
+        assert_eq!(current_branch(&runner, &other).unwrap().as_deref(), Some("topic"));
+        assert_eq!(head_commit(&runner, &other).unwrap(), at);
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 2. Another worktree checks out `topic` before `update-ref -d` AND
+        //    makes a new commit before the post-check restores: the restore
+        //    never overwrites the newer commit.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt2 = format!("{home}/wt2");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt2}"));
+        let commit_after_del_hook = GitHook::new(
+            &runner,
+            &home,
+            "checkout-commit",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   git -C '{other}' checkout -q topic\n\
+                   git \"$@\" || exit $?\n\
+                   git -C '{other}' commit -q --allow-empty -m 'committed after delete'\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(
+            &commit_after_del_hook,
+            &repo,
+            &wt2,
+            HostRemoval::Unforced,
+            Some(&seen),
+        )
+        .unwrap()
+        .expect("concurrent checkout + commit keeps the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        let after_commit = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_ne!(after_commit, at, "restore must never clobber a newer commit");
+        assert_eq!(head_commit(&runner, &other).unwrap(), after_commit);
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 3. Another worktree starts a rebase of `topic` right before
+        //    `update-ref -d`: post-check restores `topic` and reports rebase.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let at2 = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        let seen2 = BranchAt { name: "topic".into(), at: at2.clone() };
+        let other_gitdir =
+            ask_for_path(&runner, &other, "--git-dir").unwrap().expect("worktree gitdir");
+        let wt3 = format!("{home}/wt3");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt3}"));
+        let rebase_hook = GitHook::new(
+            &runner,
+            &home,
+            "rebase",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   mkdir -p '{other_gitdir}/rebase-merge'\n\
+                   printf 'refs/heads/topic\\n' > '{other_gitdir}/rebase-merge/head-name'\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&rebase_hook, &repo, &wt3, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("concurrent rebase keeps the branch");
+        assert!(err.contains("rebase or bisect"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 4. If restoring the ref after a concurrent checkout fails (e.g. a
+        //    lock conflict leaves the ref absent), report that it was deleted
+        //    and could not be restored instead of claiming it survived.
+        std::fs::remove_dir_all(format!("{other_gitdir}/rebase-merge")).unwrap();
+        let wt4 = format!("{home}/wt4");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt4}"));
+        let fail_restore_hook = GitHook::new(
+            &runner,
+            &home,
+            "fail-restore",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   git -C '{other}' checkout -q topic\n\
+                 elif [ \"$1 $2\" = 'update-ref --no-deref' ] && [ \"$3\" = 'refs/heads/topic' ] && [ \"$5\" = '' ]; then\n\
+                   echo 'fatal: cannot lock ref' >&2\n\
+                   exit 128\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err =
+            remove_worktree(&fail_restore_hook, &repo, &wt4, HostRemoval::Unforced, Some(&seen2))
+                .unwrap()
+                .expect("failed restore reports an error");
+        assert!(err.contains("could not be restored"), "{err}");
+        assert!(err.contains(&at2), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap(), None);
+
+        // 5. Even if stdout from a failed restore (exit 13) is not valid UTF-8,
+        //    the recovery commit ID is still reported.
+        struct LossyRestore<'a>(&'a dyn HostRunner);
+        impl HostRunner for LossyRestore<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if argv.get(2) == Some(&DELETE_BRANCH_SCRIPT) {
+                    return Ok(RunOutput {
+                        code: Some(13),
+                        stdout: "/srv/bad-\u{FFFD}".to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                        stdout_lossy: true,
+                    });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let lossy_err = delete_branch(&LossyRestore(&runner), &repo, &seen2)
+            .expect_err("lossy restore failure still returns recovery error");
+        assert!(lossy_err.contains("could not be restored"), "{lossy_err}");
+        assert!(lossy_err.contains(&at2), "{lossy_err}");
+        assert!(!lossy_err.contains('\u{FFFD}'), "{lossy_err}");
+
+        // 6. An in-flight checkout holding `index.lock` while `update-ref -d`
+        //    runs, and only attaching HEAD after `index.lock` clears, is waited
+        //    out, detected, and restored without losing the branch.
+        sh(&runner, &repo, &format!("git update-ref refs/heads/topic {at2}"));
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt5 = format!("{home}/wt5");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt5}"));
+        let inflight_hook = GitHook::new(
+            &runner,
+            &home,
+            "inflight-checkout",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   : > '{other_gitdir}/index.lock'\n\
+                   (sleep 0.2; rm -f '{other_gitdir}/index.lock'; git --git-dir='{other_gitdir}' symbolic-ref HEAD refs/heads/topic) </dev/null >/dev/null 2>&1 &\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&inflight_hook, &repo, &wt5, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("in-flight checkout keeps and restores the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+        assert_eq!(current_branch(&runner, &other).unwrap().as_deref(), Some("topic"));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 7. A persistent `index.lock` in another worktree fails closed before
+        //    deleting the ref.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt6 = format!("{home}/wt6");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt6}"));
+        std::fs::write(format!("{other_gitdir}/index.lock"), b"").unwrap();
+        let err = remove_worktree(&runner, &repo, &wt6, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("persistent index.lock refuses branch deletion");
+        std::fs::remove_file(format!("{other_gitdir}/index.lock")).unwrap();
+        assert!(err.contains("in progress"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+    }
+
+    #[test]
+    fn recreating_a_branch_before_config_cleanup_preserves_its_settings() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+
+        // 1. Deleted branch had NO local config, and another process recreates
+        //    it with tracking settings right after `update-ref -d`.
+        let wt1 = format!("{home}/recreate-nocfg");
+        sh(&runner, &repo, &format!("git worktree add -q --no-track -b fresh {wt1} HEAD"));
+        let fresh_at = branch_target(&runner, &repo, "fresh").unwrap().unwrap();
+        let hook1 = GitHook::new(
+            &runner,
+            &home,
+            "recreate-nocfg",
+            "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/fresh' ]; then\n\
+               git \"$@\" || exit $?\n\
+               git branch fresh HEAD\n\
+               git config --local branch.fresh.remote upstream\n\
+               git config --local branch.fresh.merge refs/heads/fresh\n\
+               exit 0\n\
+             fi\n\
+             exec git \"$@\"",
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook1,
+                &repo,
+                &wt1,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "fresh".into(), at: fresh_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.fresh.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "upstream"
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.fresh.merge"], QUICK)
+                .unwrap()
+                .trim(),
+            "refs/heads/fresh"
+        );
+
+        // 2. Deleted branch DID have local config, and another process recreates
+        //    it right after `update-ref -d` (even with the same `remote` value).
+        let wt2 = format!("{home}/recreate-withcfg");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b tracked {wt2} HEAD \
+                 && git config --local branch.tracked.remote origin"
+            ),
+        );
+        let tracked_at = branch_target(&runner, &repo, "tracked").unwrap().unwrap();
+        let hook2 = GitHook::new(
+            &runner,
+            &home,
+            "recreate-withcfg",
+            "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/tracked' ]; then\n\
+               git \"$@\" || exit $?\n\
+               git branch tracked HEAD\n\
+               git config --local branch.tracked.remote origin\n\
+               git config --local branch.tracked.merge refs/heads/tracked\n\
+               exit 0\n\
+             fi\n\
+             exec git \"$@\"",
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook2,
+                &repo,
+                &wt2,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "tracked".into(), at: tracked_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.tracked.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.tracked.merge"], QUICK)
+                .unwrap()
+                .trim(),
+            "refs/heads/tracked"
+        );
+
+        // 3. Regex metacharacters in branch name clean up only that exact
+        //    branch's config section and leave sibling sub-branches untouched.
+        let special = "feat/1.0+fix(a)";
+        let sibling = "feat/1.0+fix(a).sub";
+        let wt3 = format!("{home}/special-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b '{special}' {wt3} HEAD \
+                 && git branch '{sibling}' \
+                 && git config --local 'branch.{special}.remote' origin \
+                 && git config --local 'branch.{sibling}.remote' upstream"
+            ),
+        );
+        let special_at = branch_target(&runner, &repo, special).unwrap().unwrap();
+        assert_eq!(
+            remove_worktree(
+                &runner,
+                &repo,
+                &wt3,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: special.into(), at: special_at }),
+            ),
+            Ok(None)
+        );
+        assert!(
+            git(&runner, &repo, &["config", "--local", &format!("branch.{special}.remote")], QUICK)
+                .unwrap()
+                .code
+                != Some(0)
+        );
+        assert_eq!(
+            git_ok(
+                &runner,
+                &repo,
+                &["config", "--local", &format!("branch.{sibling}.remote")],
+                QUICK
+            )
+            .unwrap()
+            .trim(),
+            "upstream"
+        );
+
+        // 4. A multiline config value cannot collide with a separate entry added
+        //    before config cleanup (`--null` preserves NUL record boundaries).
+        let wt4 = format!("{home}/multiline-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b multi {wt4} HEAD \
+                 && git config --local branch.multi.description \"$(printf 'first\\nbranch.multi.remote origin')\""
+            ),
+        );
+        let multi_at = branch_target(&runner, &repo, "multi").unwrap().unwrap();
+        let hook4 = GitHook::new(
+            &runner,
+            &home,
+            "multiline-cfg",
+            "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/multi' ]; then\n\
+               git \"$@\" || exit $?\n\
+               git config --local branch.multi.description first\n\
+               git config --local branch.multi.remote origin\n\
+               exit 0\n\
+             fi\n\
+             exec git \"$@\"",
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook4,
+                &repo,
+                &wt4,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "multi".into(), at: multi_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.multi.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 5. Repeated 16-byte blocks in a config value (e.g. 128 vs 144 'A's)
+        //    must not collapse in `od` and hide a settings edit.
+        let wt5 = format!("{home}/repeat-wt");
+        let a128 = "A".repeat(128);
+        let a144 = "A".repeat(144);
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b repeat {wt5} HEAD \
+                 && git config --local branch.repeat.description '{a128}'"
+            ),
+        );
+        let repeat_at = branch_target(&runner, &repo, "repeat").unwrap().unwrap();
+        let hook5 = GitHook::new(
+            &runner,
+            &home,
+            "repeat-cfg",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/repeat' ]; then\n\
+                   git \"$@\" || exit $?\n\
+                   git config --local branch.repeat.description '{a144}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook5,
+                &repo,
+                &wt5,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "repeat".into(), at: repeat_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.repeat.description"], QUICK)
+                .unwrap()
+                .trim(),
+            a144
+        );
     }
 }

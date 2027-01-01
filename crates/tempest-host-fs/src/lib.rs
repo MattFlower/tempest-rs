@@ -1098,7 +1098,11 @@ pub fn hc_error(machine: &str, error: HcError) -> String {
 }
 
 fn stderr_reason(stderr: &[u8]) -> String {
-    tempest_core::hosts::shown_reason(&String::from_utf8_lossy(stderr)).trim().to_owned()
+    tempest_core::redact::without_secrets_in_output_with_path_headers(&String::from_utf8_lossy(
+        stderr,
+    ))
+    .trim()
+    .to_owned()
 }
 
 fn shown_path(path: &str) -> String {
@@ -2069,7 +2073,11 @@ done";
             .exec_sh(scripts::PRESENT_FILES_SCRIPT, &names, Some(remote_worktree))
             .map_err(|error| hc_error(&self.machine, error))?;
         if out.timed_out || !out.succeeded() {
-            return Err(format!("Could not look in {remote_worktree} on {}.", self.machine));
+            return Err(format!(
+                "Could not look in {} on {}.",
+                shown_path(remote_worktree),
+                self.machine
+            ));
         }
         let listing = String::from_utf8_lossy(&out.stdout);
         // Only what was asked about.
@@ -3262,7 +3270,8 @@ impl RemoteGit {
         let top = top.trim_end_matches('/');
         if phys.is_empty() || top.is_empty() || phys != top {
             return Err(VcsError::new(format!(
-                "This folder is inside a Git repository rooted at {top}. Add the repository root folder to use Git here."
+                "This folder is inside a Git repository rooted at {}. Add the repository root folder to use Git here.",
+                shown_path(top)
             )));
         }
         *self.verified_root.lock() = true;
@@ -3292,15 +3301,15 @@ impl RemoteGit {
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(VcsError::new(format!(
-                "git {} timed out on {}",
-                args.join(" "),
+                "{} timed out on {}",
+                tempest_core::redact::without_secrets_in_command("git", args),
                 self.machine
             )));
         }
         if out.truncated {
             return Err(VcsError::new(format!(
-                "git {} output was truncated (over 8 MB) on {}",
-                args.join(" "),
+                "{} output was truncated (over 8 MB) on {}",
+                tempest_core::redact::without_secrets_in_command("git", args),
                 self.machine
             )));
         }
@@ -4196,13 +4205,14 @@ impl GitHost for RemoteGit {
         let Some(relative) = self.safe_relative(spec.file_path) else {
             return Err(RestoreDiscardError::InvalidBackup(format!(
                 "Path escapes the worktree: {}",
-                spec.file_path
+                shown_path(spec.file_path)
             )));
         };
         if spec.exclusive_new_file.is_some() && relative.split('/').any(is_protected_vcs_component)
         {
             return Err(RestoreDiscardError::InvalidBackup(format!(
-                "Refusing to restore into protected VCS metadata path: {relative}"
+                "Refusing to restore into protected VCS metadata path: {}",
+                shown_path(relative)
             )));
         }
         let (body_bytes, exclusive_mode, exclusive_gid) = match spec.exclusive_new_file {
@@ -4351,7 +4361,7 @@ impl GitHost for RemoteGit {
                     let err = match code.as_str() {
                         "target_changed" => RestoreDiscardError::MachineMismatch,
                         "does_not_apply" => RestoreDiscardError::DoesNotApply {
-                            file_path: spec.file_path.to_owned(),
+                            file_path: shown_path(spec.file_path),
                             detail: message,
                         },
                         _ => RestoreDiscardError::Vcs(VcsError::new(if message.is_empty() {
@@ -4944,6 +4954,27 @@ mod tests {
             "/srv/Authorization: Basic …"
         );
         assert_eq!(shown_path("/srv/X-Api-Key: orchid-pass/orchid-pass"), "/srv/X-Api-Key: …");
+        assert_eq!(
+            shown_path("/srv/Authorization=Basic dXNlcjpwYXNz"),
+            "/srv/Authorization=Basic …"
+        );
+        assert_eq!(
+            stderr_reason(b"cd: /srv/Authorization=Basic dXNlcjpwYXNz: No such file or directory"),
+            "cd: /srv/Authorization=Basic … No such file or directory"
+        );
+        assert_eq!(
+            tempest_core::redact::without_secrets_in_command(
+                "git",
+                &[
+                    "diff",
+                    "--",
+                    "apikey=orchid-pass",
+                    "/srv/Authorization: Basic dXNlcjpwYXNz",
+                    "dXNlcjpwYXNz",
+                ],
+            ),
+            "git diff -- apikey=… /srv/Authorization: Basic … …"
+        );
         let (mut sink, rx) = DiscardHelperSink::new();
         sink.data(
             b"READ_ERR:docs/Authorization: Basic dXNlcjpwYXNz is too large to diff.;ACK:ERR:error: docs/Authorization: Basic dXNlcjp/wYXNz: patch does not apply;",

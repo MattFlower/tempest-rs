@@ -36,7 +36,9 @@ impl HostImageFolder<'_> {
                 format!(
                     "{}: {}",
                     self.machine,
-                    tempest_core::redact::without_secrets_in_output(&error.to_string())
+                    tempest_core::redact::without_secrets_in_output_with_path_headers(
+                        &error.to_string()
+                    )
                 )
             })?;
         if out.timed_out {
@@ -52,7 +54,9 @@ impl HostImageFolder<'_> {
             } else {
                 raw.as_ref()
             };
-            let said = tempest_core::redact::without_secrets_in_output(kept).trim().to_owned();
+            let said = tempest_core::redact::without_secrets_in_output_with_path_headers(kept)
+                .trim()
+                .to_owned();
             return Err(if said.is_empty() { format!("{} refused", self.machine) } else { said });
         }
         String::from_utf8(out.stdout).map_err(|_| "its folder's name is not text".to_owned())

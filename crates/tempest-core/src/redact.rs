@@ -1378,24 +1378,33 @@ pub fn without_secrets_in_output(said: &str) -> String {
     without_secrets_in_output_collecting(said).0
 }
 
-/// Extract secrets from a search query (including percent-encoded forms such as
-/// `apikey%3Ddemo-pass`) so sibling Sources rows can mask bare copies too.
+/// Extract secrets from a search query or source target (including
+/// up to two layers of percent-encoding such as `apikey%3Ddemo-pass` or
+/// `apikey%253Ddemo-pass`, and URL sign-ins) so sibling Sources rows can mask
+/// bare copies too.
 pub fn collect_search_query_secrets(query: &str, out: &mut CollectedSecrets) {
     let (_, raw_secrets) = without_secrets_in_output_collecting(query);
     out.merge_from(raw_secrets);
-    if query.contains('%') {
-        let decoded = percent_decode(query);
-        if decoded != query {
-            let (_, dec_secrets) = without_secrets_in_output_collecting(&decoded);
-            out.merge_from(dec_secrets);
+    let mut current = std::borrow::Cow::Borrowed(query);
+    for _ in 0..2 {
+        if !current.contains('%') {
+            break;
         }
+        let decoded = percent_decode(&current);
+        if decoded == current {
+            break;
+        }
+        let (_, dec_secrets) = without_secrets_in_output_collecting(&decoded);
+        out.merge_from(dec_secrets);
+        current = std::borrow::Cow::Owned(decoded);
     }
 }
 
 /// Redact secrets from a search query shown or opened in Sources, also
-/// catching percent-encoded credentials (such as `apikey%3Ddemo-pass` or
+/// catching percent-encoded credentials (up to two encoding layers, such as
+/// `apikey%3Ddemo-pass`, `apikey%253Ddemo-pass`, or
 /// `Authorization%3A%20Basic%20...`) and bare copies of secrets extracted from
-/// sibling queries in the same session.
+/// sibling Sources rows in the same session.
 pub fn without_secrets_in_search_query(query: &str, extra_secrets: &CollectedSecrets) -> String {
     let clean = without_secrets_in_output_with_extra(query, extra_secrets);
     if !clean.contains('%') {
@@ -1413,21 +1422,32 @@ pub fn without_secrets_in_search_query(query: &str, extra_secrets: &CollectedSec
         }
         let end = clean[pos..].find(char::is_whitespace).map_or(clean.len(), |rel| pos + rel);
         let tok = &clean[pos..end];
+        let mut replaced = false;
         if tok.contains('%') {
-            let dec = percent_decode(tok);
-            if dec != tok {
+            let mut cur = std::borrow::Cow::Borrowed(tok);
+            for _ in 0..2 {
+                if !cur.contains('%') {
+                    break;
+                }
+                let dec = percent_decode(&cur);
+                if dec == cur {
+                    break;
+                }
                 let (_, extracted) = without_secrets_in_output_collecting(&dec);
                 token_secrets.merge_from(extracted);
                 let dec_clean = without_secrets_in_output_with_extra(&dec, extra_secrets);
                 if dec_clean != dec {
                     out.push_str(&dec_clean);
                     changed = true;
-                    pos = end;
-                    continue;
+                    replaced = true;
+                    break;
                 }
+                cur = std::borrow::Cow::Owned(dec);
             }
         }
-        out.push_str(tok);
+        if !replaced {
+            out.push_str(tok);
+        }
         pos = end;
     }
     let merged = if token_secrets.is_empty() {
@@ -1439,14 +1459,20 @@ pub fn without_secrets_in_search_query(query: &str, extra_secrets: &CollectedSec
     };
     let candidate =
         if changed { without_secrets_in_output_with_extra(&out, merged.as_ref()) } else { clean };
-    if candidate.contains('%') {
-        let dec = percent_decode(&candidate);
-        if dec != candidate {
-            let dec_clean = without_secrets_in_output_with_extra(&dec, merged.as_ref());
-            if dec_clean != dec {
-                return dec_clean;
-            }
+    let mut cur = std::borrow::Cow::Borrowed(candidate.as_str());
+    for _ in 0..2 {
+        if !cur.contains('%') {
+            break;
         }
+        let dec = percent_decode(&cur);
+        if dec == cur {
+            break;
+        }
+        let dec_clean = without_secrets_in_output_with_extra(&dec, merged.as_ref());
+        if dec_clean != dec {
+            return dec_clean;
+        }
+        cur = std::borrow::Cow::Owned(dec);
     }
     candidate
 }
@@ -1779,58 +1805,179 @@ pub fn without_secrets_in_output_with_path_headers(said: &str) -> String {
     redact_slash_separated_headers(&cleaned)
 }
 
-/// Redact header-form secrets inside `/`-separated path components that prose
-/// redaction skipped because of the preceding `/`, including headers whose
-/// value spans across a `/` (such as base64 Basic credentials) and bare repeats
-/// across components.
+/// Redact header-form and assignment-form secrets inside `/`-separated path
+/// components that prose redaction skipped because of the preceding `/`,
+/// including values starting with or spanning across a `/` (such as base64
+/// Basic credentials) and bare repeats across components.
 fn redact_slash_separated_headers(cleaned: &str) -> String {
-    if !cleaned.contains(':') || !cleaned.contains('/') {
-        return cleaned.to_owned();
+    redact_slash_separated_headers_collecting(cleaned).0
+}
+
+fn trailing_ascii_ident(s: &str, allow_underscore: bool) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &s[start..]
+}
+
+fn has_dangling_secret_prefix(part: &str) -> bool {
+    let trimmed = part.trim_end_matches([' ', '\t']);
+    if let Some(before_delim) = trimmed.strip_suffix([':', '=']) {
+        let key_part = before_delim.trim_end_matches([' ', '\t']);
+        let key = trailing_ascii_ident(key_part, true);
+        if !key.is_empty() && (is_secret_header_name(key) || is_secret_key_name(key)) {
+            return true;
+        }
+    }
+    if trimmed.len() < part.len() {
+        let word = trailing_ascii_ident(trimmed, false);
+        if AUTH_SCHEMES.iter().any(|scheme| word.eq_ignore_ascii_case(scheme)) {
+            let word_start = trimmed.len() - word.len();
+            let before_scheme = trimmed[..word_start].trim_end_matches([' ', '\t']);
+            if let Some(before_delim) = before_scheme.strip_suffix([':', '=']) {
+                let key_part = before_delim.trim_end_matches([' ', '\t']);
+                let key = trailing_ascii_ident(key_part, true);
+                if !key.is_empty() && is_auth_header(key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `part` is a scheme-less `user:pass@host` path component (such as
+/// `alice:orchid-password=west@forge`), whose `@host` delimiter must stay
+/// intact so segment-level sign-in redaction can hide the entire sign-in
+/// (including the username and password prefix) rather than only a trailing
+/// `password=...` substring.
+fn looks_like_part_signin(part: &str) -> bool {
+    let Some((creds, host)) = part.rsplit_once('@') else {
+        return false;
+    };
+    let Some((user, _)) = creds.split_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.starts_with(char::is_whitespace)
+        && !creds.contains(char::is_whitespace)
+        && !creds.ends_with(':')
+        && !is_secret_header_name(user)
+}
+
+fn redact_slash_separated_headers_collecting(cleaned: &str) -> (String, CollectedSecrets) {
+    if !cleaned.contains('/') || !cleaned.contains([':', '=']) {
+        return (cleaned.to_owned(), CollectedSecrets::default());
     }
     let mut out = String::with_capacity(cleaned.len());
     let mut collected = CollectedSecrets::default();
     let mut offset = 0usize;
-    for (idx, part) in cleaned.split('/').enumerate() {
-        let tail = &cleaned[offset..];
-        offset += part.len() + 1;
-        if idx > 0 {
+    let mut first_part = true;
+    loop {
+        if !first_part {
             out.push('/');
         }
-        if !part.contains(':') {
+        first_part = false;
+        let tail = &cleaned[offset..];
+        let (part, has_more) = match tail.find('/') {
+            Some(slash) => (&tail[..slash], true),
+            None => (tail, false),
+        };
+        if !part.contains([':', '=']) || looks_like_part_signin(part) {
             out.push_str(part);
+            if !has_more {
+                break;
+            }
+            offset += part.len() + 1;
             continue;
         }
-        let has_more = tail.len() > part.len();
         let mut raw_spans_slash = false;
         if has_more {
-            let mut seg_headers = Vec::new();
-            find_secret_headers_and_json_fields(part, &mut seg_headers);
-            raw_spans_slash = seg_headers
-                .iter()
-                .any(|r| part[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t')));
+            let mut seg_ranges = Vec::new();
+            if part.contains(':') {
+                find_secret_headers_and_json_fields(part, &mut seg_ranges);
+            }
+            if part.contains('=') {
+                find_secret_assignments(part, &mut seg_ranges);
+            }
+            raw_spans_slash =
+                seg_ranges.iter().any(|r| part[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t')))
+                    || has_dangling_secret_prefix(part);
         }
         if raw_spans_slash {
-            let mut tail_headers = Vec::new();
-            find_secret_headers_and_json_fields(tail, &mut tail_headers);
-            if tail_headers.iter().any(|r| {
-                r.start < part.len()
-                    && r.end > part.len()
-                    && tail[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t'))
-            }) {
-                let (_, part_secrets) = redact_non_address_secrets_split(part, false, &[]);
-                collected.merge_from(part_secrets);
-                let (hidden, tail_secrets) = redact_non_address_secrets_split(tail, false, &[]);
-                collected.merge_from(tail_secrets);
-                out.push_str(&hidden);
-                break;
+            let mut tail_ranges = Vec::new();
+            if part.contains(':') {
+                find_secret_headers_and_json_fields(tail, &mut tail_ranges);
+            }
+            if part.contains('=') {
+                find_secret_assignments(tail, &mut tail_ranges);
+            }
+            if let Some(span_end) = tail_ranges
+                .iter()
+                .filter(|r| r.start <= part.len() && r.end > part.len())
+                .map(|r| r.end)
+                .max()
+            {
+                // Do not swallow a later `/`-component that begins its own
+                // header or assignment (e.g. `.../Authorization=Basic ...`).
+                let mut stop_at = None;
+                let mut scan_pos = part.len() + 1;
+                while scan_pos < span_end {
+                    let next_slash = tail[scan_pos..span_end].find('/').map(|rel| scan_pos + rel);
+                    let seg_end = next_slash.unwrap_or(span_end);
+                    let seg = &tail[scan_pos..seg_end];
+                    if let Some((lhs, _)) = seg.trim_end_matches('=').split_once([':', '=']) {
+                        let key = trailing_ascii_ident(lhs.trim_end_matches([' ', '\t']), true);
+                        if !key.is_empty()
+                            && (is_secret_header_name(key) || is_secret_key_name(key))
+                        {
+                            stop_at = Some(scan_pos - 1);
+                            break;
+                        }
+                    }
+                    let Some(slash) = next_slash else { break };
+                    scan_pos = slash + 1;
+                }
+                let consumed = match stop_at {
+                    Some(cut) if cut > part.len() => cut,
+                    Some(_) => 0,
+                    None => tail[span_end..].find('/').map_or(tail.len(), |rel| span_end + rel),
+                };
+                if consumed > part.len() {
+                    let chunk = &tail[..consumed];
+                    let (_, part_secrets) = redact_non_address_secrets_split(part, false, &[]);
+                    collected.merge_from(part_secrets);
+                    let (hidden, chunk_secrets) =
+                        redact_non_address_secrets_split(chunk, false, &[]);
+                    collected.merge_from(chunk_secrets);
+                    out.push_str(&hidden);
+                    if consumed == tail.len() {
+                        break;
+                    }
+                    offset += consumed + 1;
+                    continue;
+                }
             }
         }
         let (hidden, seg_secrets) = redact_non_address_secrets_split(part, false, &[]);
         collected.merge_from(seg_secrets);
         out.push_str(&hidden);
+        if !has_more {
+            break;
+        }
+        offset += part.len() + 1;
     }
     let extra = collected.as_extra_list();
-    if extra.is_empty() { out } else { redact_non_address_secrets(&out, false, &extra).0 }
+    let final_out =
+        if extra.is_empty() { out } else { redact_non_address_secrets(&out, false, &extra).0 };
+    (final_out, collected)
 }
 
 fn without_secrets_in_path_surviving(path: &str) -> Vec<bool> {
@@ -2193,6 +2340,18 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
                 &val,
             );
         }
+        if idx > 0 && part.contains('/') && part.contains([':', '=']) {
+            let (_, slash_secrets) = redact_slash_separated_headers_collecting(part);
+            for val in slash_secrets.as_extra_list() {
+                push_into(
+                    &mut deferred_exact_secrets,
+                    &exact_arg_secrets,
+                    &mut deferred_extracted,
+                    &all_extracted,
+                    &val,
+                );
+            }
+        }
     }
     exact_arg_secrets.extend(deferred_exact_secrets);
     all_extracted.extend(deferred_extracted);
@@ -2260,6 +2419,8 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
             out
         };
         let path_clean = without_secrets_in_path(&redacted);
+        let path_clean =
+            if idx > 0 { redact_slash_separated_headers(&path_clean) } else { path_clean };
         let part_clean = redact_non_address_secrets(&path_clean, false, &all_extracted).0;
         cleaned.push_str(&part_clean);
     }
@@ -3079,18 +3240,32 @@ fn find_non_address_secret_ranges_with_values(
             if idx >= pem_end {
                 let candidate = &s[range.clone()];
                 register_candidate(candidate, deferred);
-                // For YAML single-quoted scalars (`'team''privatepart'`), also
-                // track the unescaped form (`team'privatepart`) so bare repeats
-                // match the decoded value too.
+                // For YAML quoted scalars (`'team''privatepart'`,
+                // `"blue\x41orchid"`, multiline `'orchid7\n  privatepart'`,
+                // including after an auth scheme like `'Authorization': "Basic abcd\x41orchid"`),
+                // also track the YAML-decoded / folded spelling so bare repeats
+                // match the parsed value too.
                 if (pem_end..headers_end).contains(&idx)
-                    && range.start > 0
-                    && s.as_bytes()[range.start - 1] == b'\''
-                    && s.as_bytes().get(range.end) == Some(&b'\'')
-                    && candidate.contains("''")
+                    && let Some(&closing_q @ (b'\'' | b'"')) = s.as_bytes().get(range.end)
                 {
-                    let unescaped = candidate.replace("''", "'");
-                    if !unescaped.is_empty() && unescaped != candidate {
-                        register_candidate(&unescaped, deferred);
+                    if closing_q == b'\'' && candidate.contains("''") {
+                        let unescaped = candidate.replace("''", "'");
+                        if !unescaped.is_empty() && unescaped != candidate {
+                            register_candidate(&unescaped, deferred);
+                        }
+                    }
+                    if closing_q == b'"' && candidate.contains("\\x") {
+                        let decoded = decode_yaml_hex_escapes(candidate);
+                        if !decoded.is_empty() && decoded != candidate {
+                            register_candidate(&decoded, deferred);
+                        }
+                    }
+                    if candidate.contains(['\n', '\r'])
+                        && let Some(folded) = fold_yaml_multiline_scalar(candidate, closing_q)
+                        && !folded.is_empty()
+                        && folded != candidate
+                    {
+                        register_candidate(&folded, deferred);
                     }
                 }
                 // For `curl -u user:pass`, also track the password portion by
@@ -3985,7 +4160,36 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
         let Some(&first) = text.as_bytes().get(val_pos) else { continue };
         match first {
             b'"' | b'\'' => {
-                push_quoted_json_value(text, val_pos, first, is_auth_header(name), false, out);
+                // Support YAML quoted keys (`'X-Api-Key': 'team''privatepart'`
+                // or multiline `'X-Api-Key': 'orchid\n  privatepart'`) when the
+                // quoted key starts a YAML line and the quoted scalar ends its
+                // line (optionally followed by a `#` comment).
+                let mut handled_yaml = false;
+                if is_yaml_line_key_start(text, kq_m.start()) {
+                    let key_indent = line_indent_at(text, kq_m.start());
+                    let content_start = val_pos + 1;
+                    let close = scan_yaml_quoted_end(text, content_start, first, key_indent);
+                    if text.as_bytes().get(close) == Some(&first)
+                        && yaml_trailing_ends_line(text, close + 1)
+                    {
+                        let mut span_start = content_start;
+                        let mut keep = true;
+                        if is_auth_header(name) {
+                            match strip_auth_scheme_prefix(&text[span_start..close]) {
+                                Some(skip) => span_start += skip,
+                                None => keep = false,
+                            }
+                        }
+                        let val = &text[span_start..close];
+                        if keep && !is_benign_value(val) {
+                            out.push(span_start..close);
+                        }
+                        handled_yaml = true;
+                    }
+                }
+                if !handled_yaml {
+                    push_quoted_json_value(text, val_pos, first, is_auth_header(name), false, out);
+                }
             }
             b'[' => {
                 let is_header = is_auth_header(name) || is_cookie_header(name);
@@ -4077,32 +4281,37 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
         // the closing quote so nothing inside or after an internal quote leaks.
         let mut yaml_unquoted_resume: Option<usize> = None;
         if at_yaml_key_start
-            && !is_auth_header(name)
-            && !is_cookie_header(name)
             && outer_quote.is_none()
             && let Some(&q @ (b'"' | b'\'')) = text.as_bytes().get(val_start)
         {
+            let key_indent = line_indent_at(text, name_m.start());
             let content_start = val_start + 1;
-            let close = scan_yaml_quoted_end(text, content_start, q);
+            let close = scan_yaml_quoted_end(text, content_start, q, key_indent);
             let has_close = text.as_bytes().get(close) == Some(&q);
-            let ends_line = has_close && {
-                let rest = &text[close + 1..];
-                let eol = rest.find(['\r', '\n']).unwrap_or(rest.len());
-                let trailing = &rest[..eol];
-                let ws_trimmed = trailing.trim_start_matches([' ', '\t']);
-                ws_trimmed.is_empty()
-                    || (ws_trimmed.len() < trailing.len() && ws_trimmed.starts_with('#'))
-            };
+            let ends_line = has_close && yaml_trailing_ends_line(text, close + 1);
             if ends_line {
-                let val = &text[content_start..close];
-                if !is_benign_value(val)
-                    && !is_shell_var_reference(name, val)
-                    && !matches!(
-                        val.trim().to_ascii_lowercase().as_str(),
-                        "missing" | "required" | "not set" | "empty" | "unset"
-                    )
+                let mut span_start = content_start;
+                let mut keep = true;
+                if is_auth_header(name) {
+                    match strip_auth_scheme_prefix(&text[span_start..close]) {
+                        Some(skip) => span_start += skip,
+                        None => keep = false,
+                    }
+                }
+                let val = &text[span_start..close];
+                if keep
+                    && !val.trim().is_empty()
+                    && val.trim() != "…"
+                    && (is_auth_header(name)
+                        || is_cookie_header(name)
+                        || (!is_benign_value(val)
+                            && !is_shell_var_reference(name, val)
+                            && !matches!(
+                                val.trim().to_ascii_lowercase().as_str(),
+                                "missing" | "required" | "not set" | "empty" | "unset"
+                            )))
                 {
-                    out.push(content_start..close);
+                    out.push(span_start..close);
                 }
                 continue;
             }
@@ -4320,16 +4529,142 @@ fn advance_escaped_char(text: &str, backslash_pos: usize) -> usize {
     }
 }
 
+/// Byte indentation (spaces/tabs) before `pos` on its line.
+fn line_indent_at(text: &str, pos: usize) -> usize {
+    let line_start = text[..pos].rfind('\n').map_or(0, |nl| nl + 1);
+    text[line_start..pos].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count()
+}
+
+/// Whether `text[after_quote..]` ends the YAML scalar on its line (only
+/// horizontal whitespace, optionally followed by a `#` YAML comment).
+fn yaml_trailing_ends_line(text: &str, after_quote: usize) -> bool {
+    let rest = &text[after_quote..];
+    let eol = rest.find(['\r', '\n']).unwrap_or(rest.len());
+    let trailing = &rest[..eol];
+    let ws_trimmed = trailing.trim_start_matches([' ', '\t']);
+    ws_trimmed.is_empty() || (ws_trimmed.len() < trailing.len() && ws_trimmed.starts_with('#'))
+}
+
+/// Decode YAML `\xHH` hex escapes (and `\\`/`\"`) inside a double-quoted YAML
+/// scalar so bare repeats of the decoded value match too.
+fn decode_yaml_hex_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'x' if i + 3 < bytes.len() => {
+                    if let Some(hex) = s.get(i + 2..i + 4)
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        && let Ok(code) = u8::from_str_radix(hex, 16)
+                    {
+                        out.push(char::from(code));
+                        i += 4;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Fold a multiline YAML quoted scalar into its decoded single-line value
+/// (collapsing single line breaks plus surrounding horizontal whitespace into
+/// one space, honoring `''` in single quotes and `\xHH` / escaped line breaks
+/// in double quotes) so bare repeats of the parsed value match too.
+fn fold_yaml_multiline_scalar(candidate: &str, quote: u8) -> Option<String> {
+    let mut out = String::with_capacity(candidate.len());
+    let bytes = candidate.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            let trailing_bs = out.bytes().rev().take_while(|&b| b == b'\\').count();
+            let escaped_break = quote == b'"' && trailing_bs % 2 == 1;
+            if escaped_break {
+                out.pop();
+            } else {
+                while out.ends_with([' ', '\t']) {
+                    out.pop();
+                }
+            }
+            let mut breaks = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    breaks += 1;
+                    i += 2;
+                } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    breaks += 1;
+                    i += 1;
+                } else if matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !escaped_break {
+                if breaks == 1 {
+                    out.push(' ');
+                } else if breaks > 1 {
+                    return None;
+                }
+            }
+            continue;
+        }
+        let ch = candidate[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let decoded = match quote {
+        b'\'' if out.contains("''") => out.replace("''", "'"),
+        b'"' if out.contains('\\') => decode_yaml_hex_escapes(&out),
+        _ => out,
+    };
+    (!decoded.contains(['\n', '\r'])).then_some(decoded)
+}
+
 /// Scan the end of a quoted YAML scalar starting at `start` (right after its
-/// opening quote `quote`), honoring `\"` inside double quotes and YAML doubled
-/// `''` apostrophes inside single quotes.
-fn scan_yaml_quoted_end(text: &str, start: usize, quote: u8) -> usize {
+/// opening quote `quote`), honoring `\"` inside double quotes, YAML doubled
+/// `''` apostrophes inside single quotes, and indented multiline YAML
+/// continuations (only when a matching closing quote is reached before an
+/// unindented line; otherwise falls back to the first line break).
+fn scan_yaml_quoted_end(text: &str, start: usize, quote: u8, key_indent: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
+    let mut first_eol: Option<usize> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' || b == b'\r' {
-            return i;
+            if first_eol.is_none() {
+                first_eol = Some(i);
+            }
+            let next_line =
+                if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 };
+            let next_indent =
+                bytes[next_line..].iter().take_while(|&&c| matches!(c, b' ' | b'\t')).count();
+            let after_indent = next_line + next_indent;
+            let is_blank =
+                after_indent < bytes.len() && matches!(bytes[after_indent], b'\r' | b'\n');
+            if !is_blank && next_indent <= key_indent {
+                return first_eol.unwrap();
+            }
+            i = after_indent;
+            continue;
         }
         if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
             i = advance_escaped_char(text, i);
@@ -4344,7 +4679,7 @@ fn scan_yaml_quoted_end(text: &str, start: usize, quote: u8) -> usize {
         }
         i += 1;
     }
-    i
+    first_eol.unwrap_or(i)
 }
 
 /// Scan the end of a quoted string body starting at `start` (right after the
@@ -4839,6 +5174,7 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
                         .take_while(|b| matches!(b, b' ' | b'\t'))
                         .count();
                     let mut cred_start = redact_end + ws;
+                    let mut is_folded = false;
                     if ws == 0
                         || cred_start >= text.len()
                         || text[cred_start..].starts_with(['\r', '\n'])
@@ -4863,11 +5199,18 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
                         {
                             continue;
                         }
+                        is_folded = true;
                     }
                     had_auth_scheme = true;
                     let is_multi_param = matches!(
                         raw_val.to_ascii_lowercase().as_str(),
-                        "digest" | "oauth" | "aws4-hmac-sha256" | "mac" | "hawk" | "signature"
+                        "digest"
+                            | "oauth"
+                            | "aws4-hmac-sha256"
+                            | "mac"
+                            | "hawk"
+                            | "signature"
+                            | "vapid"
                     );
                     if is_multi_param {
                         let mut end = scan_unquoted_header_end(text, cred_start);
@@ -4878,6 +5221,9 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
                         redact_end = end;
                     } else {
                         let (cs, ce) = scan_assignment_value(text, cred_start);
+                        if is_folded && looks_like_independent_kv(&text[cs..ce]) {
+                            continue;
+                        }
                         redact_start = cs;
                         redact_end = ce;
                     }
@@ -4932,6 +5278,66 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
                         had_auth_scheme = skip > 0;
                         redact_start += skip;
                     }
+                    None if outer_quote.is_none()
+                        && !val_has_own_quote
+                        && AUTH_SCHEMES
+                            .iter()
+                            .any(|known| raw_val.trim().eq_ignore_ascii_case(known)) =>
+                    {
+                        // Support column-zero uppercase folded assignments
+                        // (`AUTHORIZATION=Basic\n  dXNlcjpwYXNz`, including
+                        // trailing spaces after the scheme).
+                        let ws = text[redact_end..]
+                            .bytes()
+                            .take_while(|b| matches!(b, b' ' | b'\t'))
+                            .count();
+                        let rest = &text[redact_end + ws..];
+                        let Some(after_break) = rest
+                            .strip_prefix("\r\n")
+                            .or_else(|| rest.strip_prefix('\n'))
+                            .or_else(|| rest.strip_prefix('\r'))
+                        else {
+                            continue;
+                        };
+                        let indent =
+                            after_break.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+                        if indent == 0 {
+                            continue;
+                        }
+                        let cred_start = text.len() - after_break.len() + indent;
+                        if cred_start >= text.len() || text[cred_start..].starts_with(['\r', '\n'])
+                        {
+                            continue;
+                        }
+                        had_auth_scheme = true;
+                        let is_multi_param = matches!(
+                            raw_val.trim().to_ascii_lowercase().as_str(),
+                            "digest"
+                                | "oauth"
+                                | "aws4-hmac-sha256"
+                                | "mac"
+                                | "hawk"
+                                | "signature"
+                                | "vapid"
+                        );
+                        if is_multi_param {
+                            let mut end = scan_unquoted_header_end(text, cred_start);
+                            while end > cred_start
+                                && matches!(text.as_bytes()[end - 1], b' ' | b'\t')
+                            {
+                                end -= 1;
+                            }
+                            redact_start = cred_start;
+                            redact_end = end;
+                        } else {
+                            let (cs, ce) = scan_assignment_value(text, cred_start);
+                            if looks_like_independent_kv(&text[cs..ce]) {
+                                continue;
+                            }
+                            redact_start = cs;
+                            redact_end = ce;
+                        }
+                    }
                     None => continue,
                 }
             }
@@ -4952,6 +5358,18 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
             out.push(extra);
         }
     }
+}
+
+/// Whether `val` looks like an independent `KEY=value` assignment (such as
+/// `HOME=/Users/me`) rather than a Base64 credential with trailing `=` padding.
+fn looks_like_independent_kv(val: &str) -> bool {
+    let Some((lhs, rhs)) = val.split_once('=') else {
+        return false;
+    };
+    lhs.len() >= 2
+        && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
+        && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !rhs.trim_matches('=').is_empty()
 }
 
 /// Scan the value of a column-0 `ALL_CAPS_ENV=...` line (`env` / `printenv`
@@ -8658,6 +9076,168 @@ mod tests {
                 "X-Api-Key: 'team''privatepart'\nwhy was team'privatepart rejected"
             ),
             "X-Api-Key: '…'\nwhy was … rejected"
+        );
+        // Plain path with `Authorization=` assignment after `/`, including base64 `/` span.
+        assert_eq!(
+            without_secrets_in_plain_path("/srv/Authorization=Basic dXNlcjpwYXNz"),
+            "/srv/Authorization=Basic …"
+        );
+        assert_eq!(
+            without_secrets_in_plain_path("/srv/Authorization=Basic dXNlcjp/wYXNz"),
+            "/srv/Authorization=Basic …"
+        );
+        // Quoted YAML key with doubled apostrophes and multiline quoted YAML scalars.
+        assert_eq!(
+            without_secrets_in_output(
+                "'X-Api-Key': 'team''privatepart'\nwhy was team'privatepart rejected"
+            ),
+            "'X-Api-Key': '…'\nwhy was … rejected"
+        );
+        assert_eq!(
+            without_secrets_in_output("X-Api-Key: 'team''east\n  privatepart'"),
+            "X-Api-Key: '…'"
+        );
+        assert_eq!(
+            without_secrets_in_output("'X-Api-Key': 'orchid\n  privatepart'"),
+            "'X-Api-Key': '…'"
+        );
+        // Unclosed quote before an unindented next key does not swallow the next line.
+        assert_eq!(
+            without_secrets_in_output("X-Api-Key: 'unclosed\nother_key: visible"),
+            "X-Api-Key: …\nother_key: visible"
+        );
+        // YAML double-quoted hex escapes share their decoded spelling with bare repeats.
+        assert_eq!(
+            without_secrets_in_output(
+                "rejected blueAorchid\npassword: \"blue\\x41orchid\" # rotated"
+            ),
+            "rejected …\npassword: \"…\" # rotated"
+        );
+        // Column-zero uppercase folded `AUTHORIZATION=Basic` assignment.
+        assert_eq!(
+            without_secrets_in_output("AUTHORIZATION=Basic\n  dXNlcjpwYXNz"),
+            "AUTHORIZATION=Basic\n  …"
+        );
+        assert_eq!(
+            without_secrets_in_output("AUTHORIZATION=Basic \n  dXNlcjpwYXNz"),
+            "AUTHORIZATION=Basic \n  …"
+        );
+        assert_eq!(
+            without_secrets_in_output("AUTHORIZATION=Basic\n  HOME=/Users/me"),
+            "AUTHORIZATION=Basic\n  HOME=/Users/me"
+        );
+        assert_eq!(
+            without_secrets_in_output("AUTHORIZATION=Basic\nHOME=/Users/me"),
+            "AUTHORIZATION=Basic\nHOME=/Users/me"
+        );
+        // Multiline YAML quoted Authorization and Cookie headers (unquoted keys) and long scalars.
+        assert_eq!(
+            without_secrets_in_output("headers:\n  Authorization: \"Bearer abc\n    defprivate\""),
+            "headers:\n  Authorization: \"Bearer …\""
+        );
+        assert_eq!(
+            without_secrets_in_output("headers:\n  Cookie: \"sid=abc\n    defprivate\""),
+            "headers:\n  Cookie: \"…\""
+        );
+        let long_yaml =
+            format!("X-Api-Key: 'first\n{}  lastsecret'", "  middleline0123456789\n".repeat(40));
+        assert_eq!(without_secrets_in_output(&long_yaml), "X-Api-Key: '…'");
+        // Multiline YAML scalar registers its folded spelling for bare repeats.
+        assert_eq!(
+            without_secrets_in_output(
+                "'X-Api-Key': 'orchid7\n  privatepart'\nrejected orchid7 privatepart"
+            ),
+            "'X-Api-Key': '…'\nrejected …"
+        );
+        // Quoted Authorization with hex escape registers decoded credential.
+        assert_eq!(
+            without_secrets_in_output(
+                "'Authorization': \"Basic abcd\\x41orchid\"\nrejected abcdAorchid"
+            ),
+            "'Authorization': \"Basic …\"\nrejected …"
+        );
+        // Slash-separated Basic credentials starting with `/` or followed by diagnostic prose.
+        assert_eq!(
+            without_secrets_in_output_with_path_headers(
+                "/srv/Authorization=Basic dXNlcjp/wYXNz permission denied"
+            ),
+            "/srv/Authorization=Basic … permission denied"
+        );
+        assert_eq!(
+            without_secrets_in_output_with_path_headers("/srv/Authorization=Basic /2FiY2Q="),
+            "/srv/Authorization=Basic …"
+        );
+        // Command redaction shares credentials extracted from slash-prefixed path args.
+        assert_eq!(
+            without_secrets_in_command(
+                "git",
+                &["diff", "--", "/srv/Authorization=Basic abcd1234xyz", "abcd1234xyz"],
+            ),
+            "git diff -- /srv/Authorization=Basic … …"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "git",
+                &["diff", "--", "/srv/X-Api-Key: orchid-pass", "orchid-pass"],
+            ),
+            "git diff -- /srv/X-Api-Key: … …"
+        );
+        // Non-ASCII stderr and paths never panic in slash-header scanning.
+        for non_ascii in [
+            "fatal: Kein Git-Repository (bis zum Einhängepunkt /)",
+            "mkdir: impossible de créer le répertoire « /srv/x »",
+            "mkdir: /srv/café=/child: Permission denied",
+            "/Users/josé:/tmp",
+        ] {
+            assert_eq!(without_secrets_in_output_with_path_headers(non_ascii), non_ascii);
+        }
+        // Multiple slash-separated Authorization assignments on one line both redact.
+        assert_eq!(
+            without_secrets_in_output_with_path_headers(
+                "/srv/Authorization=Basic abc/def/Authorization=Basic orchid-pass"
+            ),
+            "/srv/Authorization=Basic …/Authorization=Basic …"
+        );
+        // Nested secrets inside multiline/quoted YAML scalars still register for bare repeats.
+        assert_eq!(
+            without_secrets_in_output(
+                "X-Api-Key: 'outer\n  X-Api-Key: orchid-inner\n  end'\nrejected orchid-inner"
+            ),
+            "X-Api-Key: '…'\nrejected …"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "'password': '{\"password\":\"orchid-7391\"}'\nrejected orchid-7391"
+            ),
+            "'password': '…'\nrejected …"
+        );
+        // Escaped trailing backslash in double-quoted YAML folds newline to a space.
+        assert_eq!(
+            without_secrets_in_output("password: \"alpha\\\\\n  beta\"\nrejected alpha\\ beta"),
+            "password: \"…\"\nrejected …"
+        );
+        // Folded VAPID authorization parameters stay redacted.
+        assert_eq!(
+            without_secrets_in_output("AUTHORIZATION=vapid\n  t=signed-token-123, k=pub-key-456"),
+            "AUTHORIZATION=vapid\n  …"
+        );
+        // Quoted Authorization passphrase is redacted rather than treated as unquoted prose.
+        assert_eq!(
+            without_secrets_in_output("Authorization: \"orchid garden lantern\""),
+            "Authorization: \"…\""
+        );
+        // Double-percent-encoded search query and literal-term preservation.
+        assert_eq!(
+            without_secrets_in_search_query("a%2Fb apikey%253Dorchid-pass", &empty),
+            "a%2Fb apikey=…"
+        );
+        let preserved_search =
+            without_secrets_in_search_query("a%2Fb apikey%3D%22%62lue orchid%22", &empty);
+        assert!(
+            preserved_search.starts_with("a%2Fb ")
+                && !preserved_search.contains("blue")
+                && !preserved_search.contains("orchid"),
+            "{preserved_search}"
         );
     }
 }

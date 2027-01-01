@@ -1836,6 +1836,25 @@ fn has_dangling_secret_prefix(part: &str) -> bool {
     false
 }
 
+/// Whether `part` is a scheme-less `user:pass@host` path component (such as
+/// `alice:orchid-password=west@forge`), whose `@host` delimiter must stay
+/// intact so segment-level sign-in redaction can hide the entire sign-in
+/// (including the username and password prefix) rather than only a trailing
+/// `password=...` substring.
+fn looks_like_part_signin(part: &str) -> bool {
+    let Some((creds, host)) = part.rsplit_once('@') else {
+        return false;
+    };
+    let Some((user, _)) = creds.split_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.starts_with(char::is_whitespace)
+        && !creds.contains(char::is_whitespace)
+        && !creds.ends_with(':')
+        && !is_secret_header_name(user)
+}
+
 fn redact_slash_separated_headers_collecting(cleaned: &str) -> (String, CollectedSecrets) {
     if !cleaned.contains('/') || !cleaned.contains([':', '=']) {
         return (cleaned.to_owned(), CollectedSecrets::default());
@@ -1854,7 +1873,7 @@ fn redact_slash_separated_headers_collecting(cleaned: &str) -> (String, Collecte
             Some(slash) => (&tail[..slash], true),
             None => (tail, false),
         };
-        if !part.contains([':', '=']) {
+        if !part.contains([':', '=']) || looks_like_part_signin(part) {
             out.push_str(part);
             if !has_more {
                 break;

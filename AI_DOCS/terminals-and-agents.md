@@ -225,8 +225,11 @@ unsaved changes, and because archiving takes what it shows with it.
   worktree's path now, so it misses those of a worktree not shown since the app
   started and of a renamed one. Ending by terminal id would also end another
   worktree's terminal with the same id.
-- The branch is always kept. The repository's own folder, a worktree that holds
-  others and folders on SSH hosts are refused, whatever is confirmed.
+- The branch is always kept. The repository's own folder and a worktree that holds
+  others are refused, whatever is confirmed.
+- **On an SSH host** the same tool, labels and answers are used: herdr-core carries
+  the labels between the two cores. What differs is in `ssh-hosts.md`, "An agent
+  archiving its worktree there".
 
 ## What archiving may delete
 

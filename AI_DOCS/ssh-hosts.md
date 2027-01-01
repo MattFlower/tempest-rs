@@ -1111,6 +1111,8 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - `start_change_review`, `wait_for_change_review`, `handle_follow_up` and the
     `change-review` prompt, as `TEMPEST_CHANGE_REVIEW` says: the review runs on
     the host (`change-review.md`, "On SSH hosts").
+  - `archive_worktree`: deletes the caller's worktree on that host (see "An agent
+    archiving its worktree there" below).
 - **Refused with a clear error (`unsupported_on_host`)**:
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
@@ -1118,6 +1120,36 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - Cross-host targets (`ssh://<other_machine>/…` or replying to an agent on
     another machine) are refused with `cross_host_unsupported` / clear
     `agent_not_found` messages.
+
+## An agent archiving its worktree there
+
+`archive_worktree` on a host goes as it does here (`terminals-and-agents.md`, "An
+agent archiving its worktree": the labels, what has to be confirmed and for how
+long), with these differences:
+
+- **The app deletes the worktree as the sidebar's × does** (`HostDeletion::run`,
+  shared with `remove_host_worktree`), always keeping the branch. No archive script
+  runs: a repository's is written for this Mac, and × runs none either.
+- **Which worktree it is comes from this Mac**: the folder of the terminal's tab, or
+  without one its label's, and only if it is kept on the machine in the terminal's
+  address. A plain folder, a main checkout and one that holds others are refused,
+  also where another folder in the sidebar is in it only by a link.
+  What a program on a host can bring about here by asking is that the tabs of a
+  folder there close and the ticket linked to it moves to Done.
+- **A request is timed by the host's clock**, which can be minutes off from the one
+  here. So whether it has lapsed is known only once the host was asked what time it
+  is (`host_worktrees::clock_ahead`), and never decided before. It stands for 40
+  seconds and the tool waits 50 (`HOST_REQUEST_LIFETIME`, `HOST_ANSWER_WAIT`), as
+  git is asked over the line; some agents give up on a tool after a minute.
+- **What would be lost is asked with one `BoundHcRunner`** (`work_to_lose`) that the
+  deletion then uses too, so both are about the same machine. `HostRemoval` says what
+  was confirmed (`Clean` for one with nothing to lose, which Git would keep if it has
+  submodules), and `remove_worktree` looks for the rest once more after the
+  terminals have ended. A worktree that is kept then gets its tabs back
+  (`set_worktree_aside`, `put_worktree_back`) and stays in the sidebar meanwhile,
+  unlike with ×, whose tabs are closed for good.
+- `remove_worktree` refuses one that holds other worktrees of its repository
+  (`held_in`), for × as well: Git deletes those in an ignored folder without a word.
 
 ## Port forwarding into browser panes
 

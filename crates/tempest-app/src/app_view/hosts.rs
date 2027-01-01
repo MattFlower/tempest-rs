@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -32,7 +32,7 @@ use tempest_core::host_helpers::{
     resolve_helper_binaries, validate_remote_session_id,
 };
 use tempest_core::host_os::HostOs;
-use tempest_core::host_worktrees;
+use tempest_core::host_worktrees::{self, HostRemoval, HostRunner};
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
 use tempest_core::placement::{
@@ -40,7 +40,7 @@ use tempest_core::placement::{
 };
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
-use tempest_hc::Machine;
+use tempest_hc::{HcTerminal, Machine};
 use tempest_history::HostSession;
 use tempest_term::hosted::{OpenSpec, SessionHost};
 use tempest_term::{TermSize, TerminalEvent};
@@ -50,6 +50,7 @@ use super::chrome::tab_icon;
 use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::host_repos::{BoundHcRunner, HcRunner};
+use super::ticket_hosts::HostDeletion;
 use super::{AppView, TerminalView, TerminalViewEvent};
 use crate::session_panel::{HostWork, PanelHost};
 use crate::{host_fs, theme};
@@ -316,6 +317,87 @@ impl AppCore {
         )
     }
 
+    /// What there is to know here of a worktree on a host that is to be deleted.
+    pub(super) fn host_deletion(
+        &self,
+        folder: HostFolder,
+        repo: String,
+        by_git: String,
+    ) -> HostDeletion {
+        let path = folder.worktree_path();
+        let local_repo = self
+            .host_folders
+            .repo_at(&folder.machine, &repo)
+            .and_then(|repo| repo.local_repo.clone());
+        let settings = local_repo.as_ref().and_then(|local| self.repo_settings.get(local)).cloned();
+        HostDeletion {
+            linked: self.issue_links.get(&path).cloned(),
+            local_repo,
+            settings: settings.unwrap_or_default(),
+            trackers: self.trackers.clone(),
+            paths: self.paths.clone(),
+            asked_at: Instant::now(),
+            folder,
+            repo,
+            path,
+            by_git,
+        }
+    }
+
+    /// Delete a worktree on a host for an agent in it that asked for that
+    /// ([`AppCore::archive_asked`]), with `there`, its terminals. Its branch is
+    /// kept. As one here it gets its tabs back if it is kept after all, as when
+    /// something would be lost that `removal` does not allow for.
+    pub(super) fn archive_host_worktree(
+        &mut self,
+        folder: HostFolder,
+        runner: Arc<dyn HostRunner + Send + Sync>,
+        by_git: String,
+        removal: HostRemoval,
+        there: Vec<HcTerminal>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(repo), Some(host)) = (folder.repo.clone(), self.host.clone()) else {
+            return;
+        };
+        // Before its tabs go, and what is known of its issue with them.
+        let deletion = self.host_deletion(folder, repo, by_git);
+        self.set_worktree_aside(&deletion.path, cx);
+        cx.spawn(async move |this, cx| {
+            let (deletion, deleted) = cx
+                .background_executor()
+                .spawn(async move {
+                    // Also those without a tab, before it is looked at once more.
+                    for terminal in &there {
+                        let _ = host.end(terminal);
+                    }
+                    let deleted = deletion.run(&*runner, removal, None);
+                    (deletion, deleted)
+                })
+                .await;
+            let Ok(windows) = this.update(cx, |this, _| {
+                let first = this.active_or_first_window().map(|window| window.id.clone());
+                let mut windows: Vec<_> = this.windows.iter().collect();
+                windows.sort_by_key(|window| Some(&window.id) != first.as_ref());
+                windows.iter().map(|it| (it.handle, it.view.clone())).collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            // Any window can show it. One can have been closed just now.
+            let mut ended = Some((deletion, deleted));
+            for (handle, view) in windows {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |app, cx| {
+                        if let Some((deletion, deleted)) = ended.take() {
+                            app.host_worktree_archived(deletion, deleted, window, cx);
+                        }
+                    })
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
     /// Apply a fresh machine list from herdr-core (used by both the periodic
     /// watcher and immediate `refresh_machines` calls): revokes Keychain
     /// forwarding if a machine name was rebound to a different SSH target,

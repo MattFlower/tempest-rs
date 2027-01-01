@@ -2106,6 +2106,19 @@ fn bookmark_home(listed: &str, bookmark: &str) -> BranchHome {
     }
 }
 
+/// Saved pull request checkout metadata for a local worktree, used to confirm
+/// which repository and pull request a review checkout belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPrCheckout {
+    /// Repository slug (`owner/repo`) the pull request belongs to.
+    pub repo_slug: String,
+    pub number: u64,
+    /// Local branch checked out for the PR (Git: `tempest/pr-…`; Jujutsu: `None`).
+    pub branch: Option<String>,
+    /// Verified commit OID of the fetched pull request head.
+    pub head_oid: String,
+}
+
 /// A local repository and its worktrees, for finding where a pull
 /// request is checked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2116,6 +2129,9 @@ pub struct LocalRepo {
     pub vcs: VcsType,
     /// Each worktree's name, path and current branch or bookmark.
     pub worktrees: Vec<(String, String, Option<String>)>,
+    /// Saved pull request checkout links keyed by worktree path
+    /// (`pr-checkouts.json`).
+    pub pr_checkouts: BTreeMap<String, LocalPrCheckout>,
 }
 
 /// Parse newline-delimited JSON strings from `jj`'s `json(b.name())` template,
@@ -2178,11 +2194,72 @@ fn worktree_branches(tools: &Tools, path: &Path, vcs: VcsType) -> Vec<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckoutLinkMatch {
+    Matches,
+    Blocked,
+    NotApplicable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchMatch {
+    ReviewCheckout,
+    OwnBranch,
+    None,
+}
+
+fn valid_checkout_link<'a>(repo: &'a LocalRepo, path: &str) -> Option<&'a LocalPrCheckout> {
+    repo.pr_checkouts
+        .get(path)
+        .filter(|link| link.number > 0 && super::is_valid_repo_slug(&link.repo_slug))
+}
+
+fn jj_checkout_link_match(
+    tools: &Tools,
+    path: &Path,
+    link: &LocalPrCheckout,
+    target: &str,
+    number: u64,
+    detail_head_oid: &str,
+) -> CheckoutLinkMatch {
+    match jj_working_copy_has_bookmarks(tools, path) {
+        Some(false) => {}
+        Some(true) => return CheckoutLinkMatch::NotApplicable,
+        // Indeterminate (transient jj error): fail closed so a linked workspace
+        // cannot fall through to cached sidebar bookmarks for another PR.
+        None => return CheckoutLinkMatch::Blocked,
+    }
+    let matches_target = link.number == number && link.repo_slug.eq_ignore_ascii_case(target);
+    match worktree_contains_commit(tools, path, VcsType::Jj, &link.head_oid) {
+        Some(true) => {
+            if matches_target {
+                CheckoutLinkMatch::Matches
+            } else {
+                CheckoutLinkMatch::Blocked
+            }
+        }
+        Some(false) => {
+            if matches_target
+                && !detail_head_oid.is_empty()
+                && !detail_head_oid.eq_ignore_ascii_case(&link.head_oid)
+                && worktree_contains_commit(tools, path, VcsType::Jj, detail_head_oid) == Some(true)
+            {
+                CheckoutLinkMatch::Matches
+            } else {
+                CheckoutLinkMatch::NotApplicable
+            }
+        }
+        // Indeterminate (transient jj error or invalid head_oid): fail closed.
+        None => CheckoutLinkMatch::Blocked,
+    }
+}
+
 /// Where a pull request's repository is on this machine, and which
-/// worktree has it checked out: one made for reviewing it
-/// (`pr-<number>-…`, or on `tempest/pr-<number>`), or one on its branch.
-/// Searches every clone whose remotes match the pull request's repository so
-/// an earlier clone without a checkout does not hide a later one that has it.
+/// worktree has it checked out: a review checkout for this pull request
+/// (confirmed by its saved checkout link or resolved `tempest/pr-…`
+/// branch), or a worktree on its branch. Searches every clone whose
+/// remotes match the pull request's repository so an earlier clone without
+/// a checkout does not hide a later one that has it.
 pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option<Local> {
     let target = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
     let matching: Vec<&LocalRepo> = repos
@@ -2192,43 +2269,150 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
     if matching.is_empty() {
         return None;
     }
-    let review_branch = format!("tempest/pr-{}", detail.number);
-    let review_branch_suffix = format!("-{}", detail.number);
     let prefix = format!("pr-{}-", detail.number);
     let own_branch = (!detail.is_cross_repository && !detail.head_ref_name.is_empty())
         .then_some(detail.head_ref_name.as_str());
-    let matches_branch = |worktree: &str, branch: &str| {
-        let local = branch.trim_end_matches(['*', '?']);
-        local == review_branch
-            || (local.starts_with("tempest/pr-") && local.ends_with(&review_branch_suffix))
-            || own_branch.is_some_and(|head| {
-                push_target(tools, Path::new(worktree), local).branch_in(&target, local)
-                    == Some(head)
-            })
-    };
 
     let mut fallback_repo: Option<&LocalRepo> = None;
     for repo in matching {
-        let found = repo
-            .worktrees
-            .iter()
-            .find(|(name, _, _)| name.starts_with(&prefix))
-            .or_else(|| {
-                repo.worktrees.iter().find(|(_, path, branch)| {
-                    branch.as_deref().is_some_and(|b| matches_branch(path, b))
-                })
-            })
-            .or_else(|| {
-                // PR Review can open before `sidebar_info` has populated each
-                // worktree's branch, or `sidebar_info` can hold a jj display
-                // string (markers / multiple bookmarks). Query exact names.
-                repo.worktrees.iter().find(|(_, path, _)| {
-                    worktree_branches(tools, Path::new(path), repo.vcs)
-                        .iter()
-                        .any(|branch| matches_branch(path, branch))
-                })
-            });
-        if let Some((_, path, _)) = found {
+        let mut cached_remotes: Option<Vec<(String, String)>> = None;
+        let mut classify_branch = |worktree: &str, branch: &str| -> BranchMatch {
+            if repo.vcs == VcsType::Git
+                && let Some(link) = valid_checkout_link(repo, worktree)
+                && link.branch.as_deref() == Some(branch)
+            {
+                return if link.number == detail.number
+                    && link.repo_slug.eq_ignore_ascii_case(&target)
+                {
+                    BranchMatch::ReviewCheckout
+                } else {
+                    BranchMatch::None
+                };
+            }
+            if parse_review_branch(branch).is_some() {
+                let remotes = cached_remotes.get_or_insert_with(|| {
+                    super::list_repo_remotes(tools, Path::new(&repo.path)).unwrap_or_default()
+                });
+                if let Some((slug, number)) = resolve_review_branch_target(remotes, branch)
+                    && number == detail.number
+                    && slug.eq_ignore_ascii_case(&target)
+                {
+                    return BranchMatch::ReviewCheckout;
+                }
+            }
+            let local = branch.trim_end_matches(['*', '?']);
+            if own_branch.is_some_and(|head| {
+                push_target(tools, Path::new(worktree), local).branch_in(&target, local)
+                    == Some(head)
+            }) {
+                return BranchMatch::OwnBranch;
+            }
+            BranchMatch::None
+        };
+
+        let rank_of = |name: &str, matched: BranchMatch| -> Option<u8> {
+            let is_pr_folder = name.starts_with(&prefix);
+            match matched {
+                BranchMatch::ReviewCheckout if is_pr_folder => Some(0),
+                BranchMatch::ReviewCheckout => Some(1),
+                BranchMatch::OwnBranch if is_pr_folder => Some(2),
+                BranchMatch::OwnBranch => Some(3),
+                BranchMatch::None => None,
+            }
+        };
+
+        let mut best: Option<(u8, usize)> = None;
+        let update_best = |best: &mut Option<(u8, usize)>, rank: u8, idx: usize| {
+            if best.is_none_or(|(prev, _)| rank < prev) {
+                *best = Some((rank, idx));
+            }
+        };
+
+        let mut blocked_jj = vec![false; repo.worktrees.len()];
+        let mut queried_vcs = vec![false; repo.worktrees.len()];
+
+        // Pass 1: check saved Jujutsu checkout links, sidebar branches, and
+        // live VCS branches for worktrees whose sidebar branch is not loaded yet.
+        for (idx, (name, path, branch)) in repo.worktrees.iter().enumerate() {
+            if repo.vcs == VcsType::Jj
+                && let Some(link) = valid_checkout_link(repo, path)
+            {
+                match jj_checkout_link_match(
+                    tools,
+                    Path::new(path),
+                    link,
+                    &target,
+                    detail.number,
+                    &detail.head_ref_oid,
+                ) {
+                    CheckoutLinkMatch::Matches => {
+                        if let Some(rank) = rank_of(name, BranchMatch::ReviewCheckout) {
+                            update_best(&mut best, rank, idx);
+                            if rank == 0 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    CheckoutLinkMatch::Blocked => {
+                        blocked_jj[idx] = true;
+                        continue;
+                    }
+                    CheckoutLinkMatch::NotApplicable => {}
+                }
+            }
+
+            if let Some(branch) = branch.as_deref() {
+                if let Some(rank) = rank_of(name, classify_branch(path, branch)) {
+                    update_best(&mut best, rank, idx);
+                    if rank == 0 {
+                        break;
+                    }
+                }
+            } else {
+                queried_vcs[idx] = true;
+                for live in worktree_branches(tools, Path::new(path), repo.vcs) {
+                    if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
+                        update_best(&mut best, rank, idx);
+                        if rank == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best.is_some_and(|(rank, _)| rank == 0) {
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: if we have not found a top-ranked match yet, query exact VCS
+        // branch/bookmark names for worktrees whose cached sidebar branch may
+        // be stale or a Jujutsu display string so a dedicated review checkout
+        // still wins over an ordinary branch worktree.
+        if best.is_none_or(|(rank, _)| rank > 0) {
+            for (idx, (name, path, _)) in repo.worktrees.iter().enumerate() {
+                if blocked_jj[idx] || queried_vcs[idx] {
+                    continue;
+                }
+                if best.is_some_and(|(rank, _)| rank == 1) && !name.starts_with(&prefix) {
+                    continue;
+                }
+                for live in worktree_branches(tools, Path::new(path), repo.vcs) {
+                    if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
+                        update_best(&mut best, rank, idx);
+                        if rank == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best.is_some_and(|(rank, _)| rank == 0) {
+                    break;
+                }
+            }
+        }
+
+        if let Some((_, idx)) = best {
+            let path = &repo.worktrees[idx].1;
             let up_to_date = (!detail.head_ref_oid.is_empty())
                 .then(|| {
                     worktree_contains_commit(tools, Path::new(path), repo.vcs, &detail.head_ref_oid)
@@ -4299,21 +4483,38 @@ mod tests {
                 .into_iter()
                 .map(|(name, branch)| (name.to_owned(), path.clone(), branch.map(str::to_owned)))
                 .collect(),
+            pr_checkouts: BTreeMap::new(),
         };
         let mut detail = parse_detail(&detail_json().to_string(), "o", "r").unwrap();
         detail.head_ref_oid = head.clone();
 
-        // A review worktree wins over one that happens to be on the branch.
+        // A confirmed review worktree wins over one that happens to be on the branch.
+        let review_wt = dir.path().join("pr-7-fix-it");
+        git(&["worktree", "add", "-q", "-b", "tempest/pr-7", &review_wt.to_string_lossy()]);
+        let review_path = review_wt.to_string_lossy().into_owned();
         let found = find_local(
             &tools,
-            &[repo(vec![("other", Some("fix-it")), ("pr-7-fix-it", None)])],
+            &[LocalRepo {
+                id: "repo-id".into(),
+                name: "r".into(),
+                path: path.clone(),
+                vcs: VcsType::Git,
+                worktrees: vec![
+                    ("other".into(), path.clone(), Some("fix-it".into())),
+                    ("pr-7-fix-it".into(), review_path.clone(), None),
+                ],
+                pr_checkouts: BTreeMap::new(),
+            }],
             &detail,
         )
         .unwrap();
         assert_eq!(
             (found.repo_id.as_str(), found.worktree_path.as_deref(), found.up_to_date),
-            ("repo-id", Some(path.as_str()), Some(true))
+            ("repo-id", Some(review_path.as_str()), Some(true))
         );
+        // A folder merely named `pr-7-…` without a matching checkout link or branch is ignored.
+        let unnamed = find_local(&tools, &[repo(vec![("pr-7-fix-it", None)])], &detail).unwrap();
+        assert_eq!((unnamed.worktree_path, unnamed.up_to_date), (None, None));
         // The review branch, or the pull request's own branch.
         assert!(
             find_local(&tools, &[repo(vec![("x", Some("tempest/pr-7"))])], &detail)
@@ -4480,6 +4681,7 @@ mod tests {
             path: path.clone(),
             vcs: VcsType::Git,
             worktrees: vec![("x".into(), path.clone(), Some("topic".into()))],
+            pr_checkouts: BTreeMap::new(),
         };
         detail.head_ref_name = "topic".into();
         let mut found = |owner: &str| {
@@ -4593,6 +4795,7 @@ mod tests {
             path: path.clone(),
             vcs: VcsType::Git,
             worktrees: vec![("x".into(), path.clone(), Some("topic".into()))],
+            pr_checkouts: BTreeMap::new(),
         };
         let mut detail = parse_detail(&detail_json().to_string(), "acme", "app").unwrap();
         detail.head_ref_name = "topic".into();
@@ -5528,6 +5731,7 @@ esac
             path: path_str.clone(),
             vcs: VcsType::Git,
             worktrees: vec![("default".into(), path_str.clone(), None)],
+            pr_checkouts: BTreeMap::new(),
         }];
         let mut detail = parse_detail(
             &serde_json::json!({
@@ -5620,6 +5824,7 @@ esac
                 path: first_path.clone(),
                 vcs: VcsType::Git,
                 worktrees: vec![("default".into(), first_path, Some("main".into()))],
+                pr_checkouts: BTreeMap::new(),
             },
             LocalRepo {
                 id: "r2".into(),
@@ -5627,6 +5832,7 @@ esac
                 path: second_path.clone(),
                 vcs: VcsType::Git,
                 worktrees: vec![("default".into(), second_path.clone(), None)],
+                pr_checkouts: BTreeMap::new(),
             },
         ];
         let detail = parse_detail(
@@ -6030,5 +6236,433 @@ esac
             None,
             "ambiguous sanitized remote names pointing to different repos must not guess"
         );
+    }
+
+    #[test]
+    fn find_local_distinguishes_same_pr_number_across_fork_and_upstream_remotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let git_in = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git_in(&repo_path, &["init", "-b", "main"]);
+        std::fs::write(repo_path.join("a.txt"), "hi\n").unwrap();
+        git_in(&repo_path, &["add", "."]);
+        git_in(&repo_path, &["commit", "-m", "init"]);
+        let head = git_in(&repo_path, &["rev-parse", "HEAD"]);
+        git_in(&repo_path, &["remote", "add", "origin", "https://github.com/Me/Fork.git"]);
+        git_in(&repo_path, &["remote", "add", "upstream", "git@github.com:Org/Repo.git"]);
+
+        let upstream_wt = dir.path().join("pr-7-upstream-fix");
+        git_in(
+            &repo_path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tempest/pr-upstream-7",
+                &upstream_wt.to_string_lossy(),
+            ],
+        );
+        let upstream_wt_str = upstream_wt.to_string_lossy().into_owned();
+        let repo_str = repo_path.to_string_lossy().into_owned();
+
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+
+        let make_detail = |owner: &str, repo: &str, number: u64, head_ref: &str| {
+            let mut detail = parse_detail(
+                &serde_json::json!({
+                    "number": number,
+                    "url": format!("https://github.com/{owner}/{repo}/pull/{number}"),
+                    "title": "Same number",
+                    "body": "",
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "author": { "login": "alice" },
+                    "headRefName": head_ref,
+                    "headRefOid": head,
+                    "baseRefName": "main",
+                    "isCrossRepository": false
+                })
+                .to_string(),
+                owner,
+                repo,
+            )
+            .unwrap();
+            detail.head_ref_oid = head.clone();
+            detail
+        };
+
+        let fork_pr7 = make_detail("me", "fork", 7, "fork-branch");
+        let upstream_pr7 = make_detail("org", "repo", 7, "upstream-branch");
+
+        // 1. Upstream's checkout (`pr-7-upstream-fix` on `tempest/pr-upstream-7`) without
+        //    a saved checkout link matches `org/repo#7` and NEVER matches `me/fork#7`,
+        //    both when sidebar_branch is loaded and when it is None.
+        for sidebar_branch in [Some("tempest/pr-upstream-7".to_owned()), None] {
+            let repos = vec![LocalRepo {
+                id: "r1".into(),
+                name: "fork".into(),
+                path: repo_str.clone(),
+                vcs: VcsType::Git,
+                worktrees: vec![
+                    ("default".into(), repo_str.clone(), Some("main".into())),
+                    ("pr-7-upstream-fix".into(), upstream_wt_str.clone(), sidebar_branch),
+                ],
+                pr_checkouts: BTreeMap::new(),
+            }];
+            let for_fork = find_local(&tools, &repos, &fork_pr7).unwrap();
+            assert_eq!(for_fork.worktree_path, None);
+            let for_upstream = find_local(&tools, &repos, &upstream_pr7).unwrap();
+            assert_eq!(for_upstream.worktree_path.as_deref(), Some(upstream_wt_str.as_str()));
+            assert_eq!(for_upstream.up_to_date, Some(true));
+        }
+
+        // 2. Fork's checkout (`pr-7-fork-fix` on `tempest/pr-7`) matches `me/fork#7`
+        //    and NEVER matches `org/repo#7`.
+        let fork_wt = dir.path().join("pr-7-fork-fix");
+        git_in(
+            &repo_path,
+            &["worktree", "add", "-q", "-b", "tempest/pr-7", &fork_wt.to_string_lossy()],
+        );
+        let fork_wt_str = fork_wt.to_string_lossy().into_owned();
+        let fork_only_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![
+                ("default".into(), repo_str.clone(), Some("main".into())),
+                ("pr-7-fork-fix".into(), fork_wt_str.clone(), None),
+            ],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &fork_only_repos, &fork_pr7).unwrap().worktree_path.as_deref(),
+            Some(fork_wt_str.as_str())
+        );
+        assert_eq!(
+            find_local(&tools, &fork_only_repos, &upstream_pr7).unwrap().worktree_path,
+            None
+        );
+
+        // 3. When both checkouts exist in the same clone, each PR picks its own worktree.
+        let both_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![
+                ("pr-7-upstream-fix".into(), upstream_wt_str.clone(), None),
+                ("pr-7-fork-fix".into(), fork_wt_str.clone(), None),
+            ],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &both_repos, &fork_pr7).unwrap().worktree_path.as_deref(),
+            Some(fork_wt_str.as_str())
+        );
+        assert_eq!(
+            find_local(&tools, &both_repos, &upstream_pr7).unwrap().worktree_path.as_deref(),
+            Some(upstream_wt_str.as_str())
+        );
+
+        // 4. Saved LocalPrCheckout is authoritative for its checked-out branch even if
+        //    the remote is later repointed or renamed.
+        git_in(&repo_path, &["remote", "set-url", "upstream", "https://github.com/me/fork.git"]);
+        let mut links = BTreeMap::new();
+        links.insert(
+            upstream_wt_str.clone(),
+            LocalPrCheckout {
+                repo_slug: "Org/Repo".into(),
+                number: 7,
+                branch: Some("tempest/pr-upstream-7".into()),
+                head_oid: head.clone(),
+            },
+        );
+        // Add another remote pointing to org/repo so the clone still matches org/repo.
+        git_in(&repo_path, &["remote", "add", "canonical", "https://github.com/Org/Repo.git"]);
+        let linked_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("pr-7-upstream-fix".into(), upstream_wt_str.clone(), None)],
+            pr_checkouts: links.clone(),
+        }];
+        assert_eq!(
+            find_local(&tools, &linked_repos, &fork_pr7).unwrap().worktree_path,
+            None,
+            "active saved link for org/repo#7 must not be hijacked by me/fork#7 even if upstream URL changed"
+        );
+        assert_eq!(
+            find_local(&tools, &linked_repos, &upstream_pr7).unwrap().worktree_path.as_deref(),
+            Some(upstream_wt_str.as_str()),
+            "active saved link for org/repo#7 still matches after remote rename"
+        );
+
+        // 4b. A dedicated PR checkout whose cached sidebar branch is stale still beats
+        //     an ordinary worktree on the PR's source branch.
+        git_in(&repo_path, &["config", "branch.upstream-branch.pushRemote", "canonical"]);
+        let stale_sidebar_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![
+                ("dev".into(), repo_str.clone(), Some("upstream-branch".into())),
+                ("pr-7-upstream-fix".into(), upstream_wt_str.clone(), Some("main".into())),
+            ],
+            pr_checkouts: links.clone(),
+        }];
+        assert_eq!(
+            find_local(&tools, &stale_sidebar_repos, &upstream_pr7)
+                .unwrap()
+                .worktree_path
+                .as_deref(),
+            Some(upstream_wt_str.as_str()),
+            "live lookup must still promote a stale-sidebar review checkout over an ordinary branch match"
+        );
+
+        // 5. Switching the linked worktree away from its checked-out branch deactivates the link.
+        git_in(&upstream_wt, &["checkout", "-q", "-b", "unrelated"]);
+        assert_eq!(find_local(&tools, &linked_repos, &upstream_pr7).unwrap().worktree_path, None);
+        assert_eq!(find_local(&tools, &linked_repos, &fork_pr7).unwrap().worktree_path, None);
+
+        // 6. Ordinary branch `tempest/pr-fix-7` (no `fix` remote) does not match PR #7,
+        //    but matches same-repo PR #91 whose headRefName is `tempest/pr-fix-7`.
+        git_in(&upstream_wt, &["checkout", "-q", "-b", "tempest/pr-fix-7"]);
+        git_in(&repo_path, &["config", "branch.tempest/pr-fix-7.pushRemote", "origin"]);
+        let pr91 = make_detail("me", "fork", 91, "tempest/pr-fix-7");
+        let unlinked_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str,
+            vcs: VcsType::Git,
+            worktrees: vec![("pr-7-upstream-fix".into(), upstream_wt_str.clone(), None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(find_local(&tools, &unlinked_repos, &fork_pr7).unwrap().worktree_path, None);
+        assert_eq!(
+            find_local(&tools, &unlinked_repos, &pr91).unwrap().worktree_path.as_deref(),
+            Some(upstream_wt_str.as_str())
+        );
+    }
+
+    #[test]
+    fn find_local_verifies_jj_checkout_links_and_rejects_unlinked_pr_folders() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let real_jj = match crate::config::PathResolver::default().resolve("jj", None) {
+            Ok(path) => path,
+            Err(_) => {
+                eprintln!("skipped: jj is not installed");
+                return;
+            }
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let sh_quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+        let jj_shim = root.join("jj-shim");
+        std::fs::write(
+            &jj_shim,
+            format!(
+                "#!/bin/sh\nexec env HOME={} XDG_CONFIG_HOME={} JJ_USER=Test JJ_EMAIL=test@example.com {} \"$@\"\n",
+                sh_quote(&root),
+                sh_quote(&xdg),
+                sh_quote(&real_jj)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&jj_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run = |cwd: &Path, bin: &str, args: &[&str]| {
+            let cmd = if bin == "jj" { jj_shim.to_string_lossy().into_owned() } else { bin.into() };
+            let out = std::process::Command::new(cmd).args(args).current_dir(cwd).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{bin} {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        let bare = root.join("origin.git");
+        let seed = root.join("seed");
+        let jj_repo = root.join("jj-repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        run(&bare, "git", &["init", "--bare", "-q", "-b", "main"]);
+        run(&seed, "git", &["init", "-q", "-b", "main"]);
+        run(&seed, "git", &["config", "user.name", "Test"]);
+        run(&seed, "git", &["config", "user.email", "test@example.com"]);
+        run(&seed, "git", &["config", "commit.gpgsign", "false"]);
+        std::fs::write(seed.join("base.txt"), "base\n").unwrap();
+        run(&seed, "git", &["add", "."]);
+        run(&seed, "git", &["commit", "-q", "-m", "base"]);
+        run(&seed, "git", &["remote", "add", "origin", &bare.to_string_lossy()]);
+        run(&seed, "git", &["push", "-q", "-u", "origin", "main"]);
+        run(&seed, "git", &["checkout", "-q", "-b", "shared-name"]);
+        std::fs::write(seed.join("pr.txt"), "pr\n").unwrap();
+        run(&seed, "git", &["add", "."]);
+        run(&seed, "git", &["commit", "-q", "-m", "pr head"]);
+        let pr_oid = run(&seed, "git", &["rev-parse", "HEAD"]);
+        run(&seed, "git", &["push", "-q", "origin", "shared-name"]);
+
+        run(
+            &root,
+            "jj",
+            &["--quiet", "git", "clone", &bare.to_string_lossy(), &jj_repo.to_string_lossy()],
+        );
+        run(
+            &jj_repo,
+            "jj",
+            &["--quiet", "git", "remote", "set-url", "origin", "https://github.com/me/fork.git"],
+        );
+        run(
+            &jj_repo,
+            "jj",
+            &["--quiet", "git", "remote", "add", "upstream", "https://github.com/org/repo.git"],
+        );
+        // Put a local bookmark `shared-name` on `pr_oid` to verify an active saved
+        // checkout link for `org/repo#7` blocks `@-` bookmark fallthrough for `me/fork#7`.
+        run(&jj_repo, "jj", &["--quiet", "bookmark", "create", "shared-name", "-r", &pr_oid]);
+
+        let upstream_ws = root.join("pr-7-upstream");
+        run(
+            &jj_repo,
+            "jj",
+            &[
+                "--quiet",
+                "workspace",
+                "add",
+                &upstream_ws.to_string_lossy(),
+                "--name",
+                "pr-7-upstream",
+            ],
+        );
+        run(&upstream_ws, "jj", &["--quiet", "new", &pr_oid]);
+
+        let unlinked_ws = root.join("pr-7-cleanup");
+        run(
+            &jj_repo,
+            "jj",
+            &[
+                "--quiet",
+                "workspace",
+                "add",
+                &unlinked_ws.to_string_lossy(),
+                "--name",
+                "pr-7-cleanup",
+            ],
+        );
+
+        let tools = Tools::new(
+            &crate::config::AppConfig {
+                jj_path: Some(jj_shim.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &crate::config::PathResolver::default(),
+        );
+        let jj_repo_str = jj_repo.to_string_lossy().into_owned();
+        let upstream_ws_str = upstream_ws.to_string_lossy().into_owned();
+        let unlinked_ws_str = unlinked_ws.to_string_lossy().into_owned();
+
+        let mut pr_checkouts = BTreeMap::new();
+        pr_checkouts.insert(
+            upstream_ws_str.clone(),
+            LocalPrCheckout {
+                repo_slug: "org/repo".into(),
+                number: 7,
+                branch: None,
+                head_oid: pr_oid.clone(),
+            },
+        );
+        let repos = vec![LocalRepo {
+            id: "jj1".into(),
+            name: "jj-repo".into(),
+            path: jj_repo_str,
+            vcs: VcsType::Jj,
+            worktrees: vec![
+                ("pr-7-cleanup".into(), unlinked_ws_str, None),
+                ("pr-7-upstream".into(), upstream_ws_str.clone(), Some("shared-name".into())),
+            ],
+            pr_checkouts,
+        }];
+
+        let make_detail = |owner: &str, repo: &str, head_ref: &str| {
+            let mut d = parse_detail(&detail_json().to_string(), owner, repo).unwrap();
+            d.number = 7;
+            d.head_ref_name = head_ref.into();
+            d.head_ref_oid = pr_oid.clone();
+            d
+        };
+        let upstream_pr7 = make_detail("org", "repo", "upstream-branch");
+        let fork_pr7 = make_detail("me", "fork", "shared-name");
+
+        let found_upstream = find_local(&tools, &repos, &upstream_pr7).unwrap();
+        assert_eq!(found_upstream.worktree_path.as_deref(), Some(upstream_ws_str.as_str()));
+        assert_eq!(found_upstream.up_to_date, Some(true));
+
+        let found_fork = find_local(&tools, &repos, &fork_pr7).unwrap();
+        assert_eq!(
+            found_fork.worktree_path, None,
+            "neither the upstream checkout nor the unlinked pr-7-cleanup workspace may match me/fork#7"
+        );
+
+        // A transient `jj log` failure on the linked workspace must fail closed and
+        // must not fall through to the cached sidebar bookmark `shared-name` for `me/fork#7`.
+        let failing_jj = root.join("jj-fail-log");
+        std::fs::write(
+            &failing_jj,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"log\" ]; then exit 1; fi\nexec {} \"$@\"\n",
+                sh_quote(&jj_shim)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failing_tools = Tools::new(
+            &crate::config::AppConfig {
+                jj_path: Some(failing_jj.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &crate::config::PathResolver::default(),
+        );
+        assert_eq!(
+            find_local(&failing_tools, &repos, &fork_pr7).unwrap().worktree_path,
+            None,
+            "transient jj log failure must keep the upstream-linked workspace blocked for me/fork#7"
+        );
+        assert_eq!(
+            find_local(&failing_tools, &repos, &upstream_pr7).unwrap().worktree_path,
+            None,
+            "transient jj log failure must fail closed rather than blindly matching"
+        );
+
+        // Moving `@` away from `pr_oid` clears the match for `org/repo#7`.
+        run(&upstream_ws, "jj", &["--quiet", "new", "main@origin"]);
+        assert_eq!(find_local(&tools, &repos, &upstream_pr7).unwrap().worktree_path, None);
     }
 }

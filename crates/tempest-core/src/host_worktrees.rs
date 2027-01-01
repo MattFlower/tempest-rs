@@ -24,6 +24,7 @@ use crate::hosts::{
     fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
+use crate::redact::names_without_secrets;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
@@ -32,9 +33,9 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
-    without_secrets_in_plain_output, without_secrets_in_plain_output_with_known_and_ranges,
-    without_secrets_in_plain_path,
+    percent_decode, percent_decode_bytes, without_secrets_in_output_with_extra,
+    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
+    without_secrets_in_plain_output_with_known_and_ranges, without_secrets_in_plain_path,
 };
 use crate::types::VcsType;
 pub use crate::vcs::BranchAt;
@@ -2930,13 +2931,44 @@ fn redact_host_path_segments(path: &str) -> String {
     out
 }
 
+/// `path` up to its first folder whose name is a sign-in with a non-address
+/// secret in it (`alice:orchid-password=west@forge`), and `…@…` from there on.
+/// Hiding that secret takes the `@` with it, and then nothing tells that the
+/// `alice:orchid-` before it is part of a sign-in, so this is looked for in the
+/// path as it was given. What follows is left out because the secret can go on in
+/// it. The `@` is kept for an address the folder is in the middle of
+/// (`https://user:pa/b:c-password=w@host`). A folder right after an address's
+/// `https:` is that address's sign-in, which is hidden as a whole already.
+fn cut_at_sign_in_with_secret(path: &str) -> Cow<'_, str> {
+    let mut before = "";
+    let mut at = 0;
+    for (whole, sep) in split_path_segments(path, uses_backslash_separators(path)) {
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        if !is_scheme(before)
+            && sign_in_of_part(before, part).is_some()
+            && without_secrets_in_plain_path(part) != part
+        {
+            // The same secret can be in a folder before this one.
+            let secrets = without_secrets_in_output_collecting(part).1;
+            let cut = format!("{}…@…", &path[..at]);
+            return Cow::Owned(without_secrets_in_output_with_extra(&cut, &secrets));
+        }
+        before = if part.is_empty() { before } else { part };
+        at += whole.len() + sep.len();
+    }
+    Cow::Borrowed(path)
+}
+
 /// A folder on a host, to be shown in a notice or timeout error: on one line,
 /// without secrets in any address (including single-slash or escaped forms, and
 /// across escape sequences), without non-address secrets (even under long
 /// parent directories or after backslashes), and without scheme-less sign-in or
 /// query path parts.
 fn shown_host_path(path: &str) -> String {
-    let hide = |text: &str| redact_host_path_segments(&without_secrets_in_plain_path(text));
+    let hide = |text: &str| {
+        let text = cut_at_sign_in_with_secret(text);
+        redact_host_path_segments(&without_secrets_in_plain_path(&text))
+    };
     let shown = hide(&one_line(&hide(path)));
     let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
     match first_address_prefix_end(&shown) {
@@ -4621,6 +4653,9 @@ fn submodule_work_for(
 pub enum HostRemoval {
     /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
     Unforced,
+    /// Nothing either, but one with submodules goes too: somebody was told that it
+    /// has nothing to lose.
+    Clean,
     /// Its uncommitted changes, but no commits or stashes that only a submodule
     /// or another repository in it has.
     WithChanges,
@@ -4636,7 +4671,7 @@ impl HostRemoval {
     /// that this could not be found out and any would be lost.
     pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
         match (changes, submodules) {
-            (Some(false), Some(false)) => HostRemoval::Unforced,
+            (Some(false), Some(false)) => HostRemoval::Clean,
             (_, Some(false)) => HostRemoval::WithChanges,
             (Some(false), _) => HostRemoval::WithCommits,
             _ => HostRemoval::Forced,
@@ -5072,6 +5107,95 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
     }
 }
 
+/// The other worktrees in a listing that are in the folder of `worktree`, by
+/// name. Git deletes them with it, without a word if they are in a folder that
+/// is ignored, such as `.claude/worktrees`.
+fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
+    let others = listed.worktrees.iter().chain(&listed.unsure).map(|other| other.path.as_str());
+    let held: Vec<&str> = others.filter(|other| crate::worktree::holds(worktree, other)).collect();
+    (!held.is_empty()).then(|| names_without_secrets(&held))
+}
+
+/// A worktree that is to be removed, and what would be lost with it
+/// ([`work_to_lose`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkToLose {
+    /// Where git has the worktree: what is to be removed, wherever a link in the
+    /// path it is kept by leads by then.
+    pub at: String,
+    /// Whether it has changes that are not committed, or why that could not be told.
+    pub changes: Result<bool, String>,
+    /// Whether a submodule or another repository in it has commits or stashes
+    /// that are on no remote branch, or may have: also when that could not be told.
+    pub commits: bool,
+}
+
+/// What would be lost with the worktree of `repo` at `path`, for an agent that
+/// asks for it to be archived. `kept` are the other folders on that machine in the
+/// sidebar: one in the worktree, also by a link, would go with it. `Err` says why it
+/// cannot be archived, whatever is agreed to.
+pub fn work_to_lose(
+    runner: &dyn HostRunner,
+    repo: &str,
+    path: &str,
+    kept: &[&str],
+) -> Result<WorkToLose, String> {
+    let shown = |said: String| without_sign_ins_of_path(repo, &said);
+    let not_asked =
+        |said: String| format!("its host could not be asked about it ({}).", shown(said));
+    let at = match worktree_at(runner, repo, path).map_err(not_asked)? {
+        FoundAt::Worktree(found) => found.path,
+        FoundAt::Nothing => return Err("the worktree is gone.".to_owned()),
+        FoundAt::Unsure => return Err(format!("{}.", shown(not_told(path)))),
+    };
+    let listed = list_worktrees(runner, repo).map_err(not_asked)?;
+    if at == listed.main_of(repo) {
+        return Err("this is the repository's own folder, not a worktree of it.".to_owned());
+    }
+    if let Some(held) = held_in(&listed, &at) {
+        return Err(format!("it holds other worktrees ({held}). Those have to be archived first."));
+    }
+    let leads = links_of(runner, kept).map_err(not_asked)?;
+    let is_in_it = |folder: &&LinkedFolder| {
+        folder.path.as_deref().is_some_and(|there| crate::worktree::holds(&at, there))
+    };
+    let held: Vec<&str> =
+        leads.iter().filter(is_in_it).map(|folder| folder.kept.as_str()).collect();
+    if !held.is_empty() {
+        return Err(holds_kept_folders(&held));
+    }
+    // Also without changes: in a folder that is ignored, git deletes a
+    // repository with the rest.
+    let work = submodule_work(runner, &at);
+    let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
+    let changes = match (uncommitted_count(runner, &at), work) {
+        (Ok(1..), _) | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
+        (Ok(0), Ok(_)) => Ok(false),
+        (Err(error), _) | (_, Err(error)) => Err(shown(error)),
+    };
+    Ok(WorkToLose { at, changes, commits })
+}
+
+/// Why a worktree is not archived that has other folders in the sidebar in it,
+/// kept at `paths`.
+pub fn holds_kept_folders(paths: &[&str]) -> String {
+    format!(
+        "it holds other folders in Tempest's sidebar ({}). Those have to be removed first.",
+        names_without_secrets(paths)
+    )
+}
+
+/// How many milliseconds the clock of a machine is ahead of the one here, which
+/// says `now_ms`. Up to a second too many, as only whole seconds are told
+/// everywhere, and as many as the answer took: what is timed by it looks too old
+/// rather than too new.
+pub fn clock_ahead(runner: &dyn HostRunner, now_ms: u64) -> Result<i64, String> {
+    let out = runner.run(&["date", "+%s"], None, QUICK)?;
+    let seconds = out.stdout.trim().parse::<i64>().ok().filter(|_| out.succeeded());
+    let seconds = seconds.ok_or_else(|| "The host did not say what time it is".to_owned())?;
+    Ok(seconds.saturating_mul(1000).saturating_add(999).saturating_sub_unsigned(now_ms))
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
 /// asked, provided the branch still points where it did when it was looked at.
 /// The main checkout is never removed. What would be lost with it and
@@ -5111,23 +5235,27 @@ fn remove_worktree_and_say(
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
+    if let Some(held) = held_in(&listed, worktree) {
+        return Err(format!("It holds other worktrees ({held}). Those have to be deleted first"));
+    }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
-    let need_changes = matches!(removal, HostRemoval::Unforced | HostRemoval::WithCommits);
-    let need_commits = matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges);
+    let need_changes = !matches!(removal, HostRemoval::WithChanges | HostRemoval::Forced);
+    let need_commits = !matches!(removal, HostRemoval::WithCommits | HostRemoval::Forced);
     let changed =
         || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
+    let stashed = || {
+        "A submodule or other repository in it has commits or stashes that are on no remote \
+         branch. Delete it again to be asked about them"
+            .to_owned()
+    };
     if need_changes || need_commits {
         let work = submodule_work_for(runner, worktree, need_changes, need_commits)?;
         if need_changes && work.uncommitted {
             return Err(changed());
         }
         if need_commits && work.commits {
-            return Err(
-                "A submodule or other repository in it has commits or stashes that are on no \
-                        remote branch. Delete it again to be asked about them"
-                    .to_owned(),
-            );
+            return Err(stashed());
         }
     }
     if need_changes && uncommitted_count(runner, worktree)? > 0 {
@@ -5142,9 +5270,13 @@ fn remove_worktree_and_say(
         HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
         // Git itself refuses if it has changes by now. It also refuses one with
         // submodules, and all that `--force` skips besides is that check.
-        HostRemoval::WithCommits => remove(&[]).or_else(|_| {
-            if submodule_work_for(runner, worktree, true, false)?.uncommitted {
+        HostRemoval::Clean | HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            let work = submodule_work_for(runner, worktree, true, need_commits)?;
+            if work.uncommitted {
                 return Err(changed());
+            }
+            if need_commits && work.commits {
+                return Err(stashed());
             }
             let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
             let argv = ["/bin/sh", "-c", &script, "sh", worktree];
@@ -6284,12 +6416,32 @@ mod tests {
         let err = is_free(&bare_signin_pw_err, pw_query_and_signin).unwrap_err();
         assert!(!err.contains("orchid-7429"), "{err}");
 
-        // A sign-in whose password contains `password=...` under a long parent hides all of it.
-        let long_pw_signin = format!("/{}/alice:orchid-password=west@forge/app", "a".repeat(121));
-        let err = is_free(&timed_out, &long_pw_signin).unwrap_err();
-        for secret in ["alice", "orchid", "west"] {
-            assert!(!err.contains(secret), "{err}");
+        // A sign-in whose password contains `password=...` hides all of it, however long
+        // the parent is, with the rest of the secret and any other copy of it.
+        let long_parent = format!("/{}", "a".repeat(121));
+        for parent in ["/srv", "/srv/west@forge", &long_parent] {
+            for rest in ["app", "west@forge", "o:rchid/app"] {
+                let path = format!("{parent}/alice:orchid-password=west@forge/{rest}");
+                let err = is_free(&timed_out, &path).unwrap_err();
+                for secret in ["alice", "orchid", "west", "rchid"] {
+                    assert!(!err.contains(secret), "{path:?} -> {err:?}");
+                }
+            }
+            // One that goes on in the next folder, and one in the middle of an address.
+            for name in
+                ["X-Api-Key: alice@orchid/west", "https://alice:orchid/b:c-password=west@forge"]
+            {
+                let path = format!("{parent}/{name}/app");
+                let err = is_free(&timed_out, &path).unwrap_err();
+                for secret in ["alice", "orchid", "west"] {
+                    assert!(!err.contains(secret), "{path:?} -> {err:?}");
+                }
+            }
         }
+        assert_eq!(
+            is_free(&timed_out, "/srv/alice:orchid-password=west@forge/app").unwrap_err(),
+            "The host could not say whether there is something at /srv/…"
+        );
 
         // Mixed-separator UNC share collects the bare password without the following folder,
         // without splitting Unix backslash passwords or evicting later secrets.
@@ -8880,6 +9032,104 @@ mod tests {
     }
 
     #[test]
+    fn what_archiving_a_worktree_would_lose_is_told() {
+        let (_dir, runner, repo, at) = submodule_worktree_fixture();
+        let look = |path: &str| work_to_lose(&runner, &repo, path, &[]);
+        let clean = WorkToLose { at: at.clone(), changes: Ok(false), commits: false };
+        assert_eq!(look(&at), Ok(clean.clone()));
+        // By a link it is the one that the link leads to.
+        let link = format!("{}/link", runner.home);
+        std::os::unix::fs::symlink(&at, &link).unwrap();
+        assert_eq!(look(&link), Ok(clean.clone()));
+
+        std::fs::write(format!("{at}/new.txt"), "new\n").unwrap();
+        assert_eq!(look(&at), Ok(WorkToLose { changes: Ok(true), ..clean.clone() }));
+        std::fs::remove_file(format!("{at}/new.txt")).unwrap();
+        sh(&runner, &format!("{at}/own"), "git commit -q --allow-empty -m only-here");
+        assert_eq!(look(&at).map(|work| work.commits), Ok(true), "a commit that is nowhere else");
+
+        // A folder in the sidebar that is in it, if only by a link.
+        let cache = format!("{at}/cache");
+        sh(&runner, &at, "mkdir cache");
+        let kept = [format!("{link}/cache"), format!("{}/none", runner.home), repo.clone()];
+        let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+        let refused = work_to_lose(&runner, &repo, &at, &kept).unwrap_err();
+        assert!(refused.contains("in Tempest's sidebar (cache)"), "{refused}");
+        assert!(work_to_lose(&runner, &repo, &at, &kept[1..]).is_ok());
+        // Only the folder above says that its name is a key.
+        let key = format!("{}/X-Api-Key: orchid-pass", runner.home);
+        sh(&runner, &runner.home, &format!("mkdir '{key}' && ln -s {cache} '{key}/orchid-pass'"));
+        let by_key = format!("{key}/orchid-pass");
+        let refused = work_to_lose(&runner, &repo, &at, &[&by_key]).unwrap_err();
+        assert!(refused.contains("in Tempest's sidebar"), "{refused}");
+        assert!(!refused.contains("orchid"), "{refused}");
+        assert!(Path::new(&cache).exists());
+
+        let refused = look(&repo).unwrap_err();
+        assert!(refused.contains("the repository's own folder"), "{refused}");
+        assert_eq!(look(&format!("{}/none", runner.home)).unwrap_err(), "the worktree is gone.");
+    }
+
+    #[test]
+    fn a_worktree_that_holds_another_is_kept() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        let (repo, at) = (format!("{home}/app"), format!("{home}/wt"));
+        // Where git deletes it without a word.
+        let inner = format!("{at}/.claude/worktrees/inner");
+        let script = format!(
+            "echo .claude/ >> .git/info/exclude && git worktree add -q {at} \
+             && git worktree add -q {inner}"
+        );
+        sh(&runner, &repo, &script);
+        sh(&runner, &inner, "echo work > work.txt");
+
+        let refused = work_to_lose(&runner, &repo, &at, &[]).unwrap_err();
+        assert!(refused.contains("holds other worktrees (inner)"), "{refused}");
+        for removal in [HostRemoval::Unforced, HostRemoval::Forced] {
+            let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("holds other worktrees (inner)"), "{kept}");
+        }
+        assert!(Path::new(&inner).join("work.txt").exists());
+        // A password in one name is not given away by another.
+        for name in ["PASSWORD=orchid-4827", "orchid-4827"] {
+            let script = format!("git worktree add -q --detach {at}/.claude/worktrees/{name}");
+            sh(&runner, &repo, &script);
+        }
+        let refused = work_to_lose(&runner, &repo, &at, &[]).unwrap_err();
+        assert!(refused.contains("inner") && !refused.contains("4827"), "{refused}");
+        for name in ["PASSWORD=orchid-4827", "orchid-4827", "inner"] {
+            let held = format!("{at}/.claude/worktrees/{name}");
+            let removed = remove_worktree(&runner, &repo, &held, HostRemoval::Forced, None);
+            assert_eq!(removed, Ok(None));
+        }
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Unforced, None), Ok(None));
+    }
+
+    #[test]
+    fn a_hosts_clock_is_compared_with_the_one_here() {
+        struct Says(&'static str, i32);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                let stdout = self.0.to_owned();
+                Ok(RunOutput { code: Some(self.1), stdout, ..Default::default() })
+            }
+        }
+        let now = 1_800_000_000_500;
+        assert_eq!(clock_ahead(&Says("1800000000\n", 0), now), Ok(499));
+        assert_eq!(clock_ahead(&Says("1800000600\n", 0), now), Ok(600_499));
+        assert_eq!(clock_ahead(&Says("1799999400\n", 0), now), Ok(-599_501));
+        for says in [Says("", 0), Says("soon\n", 0), Says("1800000000\n", 1)] {
+            assert!(clock_ahead(&says, now).is_err());
+        }
+        let (_dir, runner, _) = fixture();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let ahead = clock_ahead(&runner, now.as_millis() as u64).unwrap();
+        assert!((0..20_000).contains(&ahead), "this machine's own: {ahead}");
+    }
+
+    #[test]
     fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
         let (_dir, runner, repo, at) = submodule_worktree_fixture();
         let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
@@ -8922,6 +9172,22 @@ mod tests {
             let (_dir, runner, repo, at) = submodule_worktree_fixture();
             sh(&runner, &format!("{at}/own"), stash);
             let removal = HostRemoval::agreed(Some(false), Some(true));
+            assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+            assert!(!Path::new(&at).exists());
+        }
+
+        // With nothing to lose it goes as well, unless something turns up.
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            let removal = HostRemoval::agreed(Some(false), Some(false));
+            let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+            let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{kept}");
+            sh(&runner, &at, "rm late.txt");
+            sh(&runner, &format!("{at}/own"), stash);
+            let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("commits or stashes"), "{kept}");
+            sh(&runner, &format!("{at}/own"), "git stash drop -q");
             assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
             assert!(!Path::new(&at).exists());
         }

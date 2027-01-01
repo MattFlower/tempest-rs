@@ -130,12 +130,8 @@ impl AppCore {
     pub(super) fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
         self.repos
             .iter()
-            .map(|repo| pr::review::LocalRepo {
-                id: repo.id.clone(),
-                name: repo.name.clone(),
-                path: repo.path.clone(),
-                vcs: repo.vcs_type,
-                worktrees: self
+            .map(|repo| {
+                let worktrees: Vec<(String, String, Option<String>)> = self
                     .worktrees
                     .get(&repo.id)
                     .into_iter()
@@ -147,7 +143,36 @@ impl AppCore {
                             .and_then(|info| info.bookmark_name.clone());
                         (worktree.name.clone(), worktree.path.clone(), branch)
                     })
-                    .collect(),
+                    .collect();
+                let pr_checkouts = worktrees
+                    .iter()
+                    .filter_map(|(_, path, _)| {
+                        self.pr_checkouts
+                            .get(path)
+                            .filter(|link| {
+                                link.number > 0 && pr::is_valid_repo_slug(&link.repo_slug)
+                            })
+                            .map(|link| {
+                                (
+                                    path.clone(),
+                                    pr::review::LocalPrCheckout {
+                                        repo_slug: link.repo_slug.clone(),
+                                        number: link.number,
+                                        branch: link.branch.clone(),
+                                        head_oid: link.head_oid.clone(),
+                                    },
+                                )
+                            })
+                    })
+                    .collect();
+                pr::review::LocalRepo {
+                    id: repo.id.clone(),
+                    name: repo.name.clone(),
+                    path: repo.path.clone(),
+                    vcs: repo.vcs_type,
+                    worktrees,
+                    pr_checkouts,
+                }
             })
             .collect()
     }
@@ -6534,5 +6559,49 @@ esac
             assert!(!core.pr_checkouts.contains_key(&checked_out_path));
         });
         std::fs::remove_file(paths.pr_checkouts_file()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn local_repos_includes_valid_pr_checkouts_for_pr_review(cx: &mut TestAppContext) {
+        use tempest_core::worktree::PrCheckoutLink;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        let valid_link = PrCheckoutLink {
+            repo_slug: "org/upstream".into(),
+            number: 7,
+            url: "https://github.com/org/upstream/pull/7".into(),
+            branch: Some("tempest/pr-upstream-7".into()),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        core.update(cx, |core, _| {
+            core.pr_checkouts.insert(scratch.worktree.clone(), valid_link.clone());
+            core.pr_checkouts.insert(
+                "/some/other/worktree".into(),
+                PrCheckoutLink {
+                    repo_slug: "not a slug".into(),
+                    number: 7,
+                    url: String::new(),
+                    branch: None,
+                    head_oid: String::new(),
+                },
+            );
+        });
+
+        core.read_with(cx, |core, _| {
+            let repos = core.local_repos();
+            assert_eq!(repos.len(), 1);
+            assert_eq!(repos[0].pr_checkouts.len(), 1);
+            assert_eq!(
+                repos[0].pr_checkouts.get(&scratch.worktree),
+                Some(&pr::review::LocalPrCheckout {
+                    repo_slug: valid_link.repo_slug.clone(),
+                    number: valid_link.number,
+                    branch: valid_link.branch.clone(),
+                    head_oid: valid_link.head_oid.clone(),
+                })
+            );
+        });
     }
 }

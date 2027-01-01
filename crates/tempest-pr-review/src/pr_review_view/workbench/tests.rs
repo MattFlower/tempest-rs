@@ -467,6 +467,7 @@ fn the_blast_radius_strip_lists_callers_and_tests_from_a_local_checkout(cx: &mut
             path: repo_path,
             vcs: VcsType::Git,
             worktrees: Vec::new(),
+            pr_checkouts: Default::default(),
         }];
         if let Some(Ok(detail)) = &mut view.detail {
             detail.local = Some(Local {

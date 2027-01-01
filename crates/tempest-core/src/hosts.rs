@@ -2599,7 +2599,7 @@ write_private() {
   [ ! -L "$data_dir" ] && [ ! -L "$runtime_dir" ] && [ ! -L "$target_dir" ] || return 1
   (umask 077 && mkdir -p -- "$data_dir" "$runtime_dir" "$target_dir") || return 1
   [ ! -L "$data_dir" ] && [ ! -L "$runtime_dir" ] && [ ! -L "$target_dir" ] || return 1
-  chmod 700 -- "$data_dir" "$runtime_dir" "$target_dir" || return 1
+  chmod -- 700 "$data_dir" "$runtime_dir" "$target_dir" || return 1
   [ ! -L "$target_dir/$file_name" ] || return 1
   if [ -e "$target_dir/$file_name" ] && [ ! -f "$target_dir/$file_name" ]; then
     return 1
@@ -2608,7 +2608,7 @@ write_private() {
   [ ! -L "$tmp" ] || return 1
   rm -f -- "$tmp" 2>/dev/null || true
   if (umask 077 && set -C && cat > "$tmp"); then
-    if chmod 600 -- "$tmp" && mv -f -- "$tmp" "$target_dir/$file_name" \
+    if chmod -- 600 "$tmp" && mv -f -- "$tmp" "$target_dir/$file_name" \
       && [ -f "$target_dir/$file_name" ] && [ ! -L "$target_dir/$file_name" ]; then
       return 0
     fi
@@ -2743,12 +2743,22 @@ if [[ "$$" = "$__tempest_pid" && -n "$__tempest_bin" ]]; then
     builtin emulate -L zsh
     __tempest_apply_path
     precmd_functions=(${precmd_functions:#__tempest_init_path})
-    builtin unfunction __tempest_init_path __tempest_apply_path 2>/dev/null || true
+    builtin unfunction __tempest_init_path __tempest_apply_path __tempest_sched_path 2>/dev/null || true
     builtin unset __tempest_bin
+  }
+  __tempest_sched_path() {
+    builtin emulate -L zsh
+    if (( $+functions[__tempest_init_path] )); then
+      if (( ${precmd_functions[(Ie)__tempest_init_path]} )); then
+        __tempest_apply_path
+      else
+        __tempest_init_path
+      fi
+    fi
   }
   precmd_functions+=(__tempest_init_path)
   if builtin zmodload -i zsh/sched 2>/dev/null; then
-    builtin sched +0 'if (( $+functions[__tempest_init_path] )); then if (( ${precmd_functions[(Ie)__tempest_init_path]} )); then __tempest_apply_path; else __tempest_init_path; fi; fi' 2>/dev/null
+    builtin sched +0 __tempest_sched_path 2>/dev/null
   fi
 else
   builtin unset __tempest_bin
@@ -4119,21 +4129,22 @@ mod tests {
 
             let (home, paths) = make_home(dir.path(), "it's $home [1]", Some(TEST_VER));
             let upper_bin = paths.bin_dir().to_uppercase();
+            let old_bin_str = old_bin.to_string_lossy().into_owned();
             std::fs::write(
                 home.join(".bash_profile"),
                 format!(
-                    "shopt -s nocasematch\nexport PATH=\"{}:/usr/bin:/bin\"\nexport FROM_PROF=1\n[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
-                    old_bin.display()
+                    "shopt -s nocasematch\nexport PATH={}:/usr/bin:/bin\nexport FROM_PROF=1\n[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
+                    shell_quote(&old_bin_str)
                 ),
             )
             .unwrap();
             std::fs::write(
                 home.join(".bashrc"),
                 format!(
-                    "export PATH=\"{}:{}:{}:/usr/bin:/bin\"\nexport FROM_RC=1\nmy_fn() {{ echo fn-ok; }}\n",
-                    upper_bin,
-                    old_bin.display(),
-                    paths.bin_dir()
+                    "export PATH={}:{}:{}:/usr/bin:/bin\nexport FROM_RC=1\nmy_fn() {{ echo fn-ok; }}\n",
+                    shell_quote(&upper_bin),
+                    shell_quote(&old_bin_str),
+                    shell_quote(&paths.bin_dir())
                 ),
             )
             .unwrap();

@@ -957,10 +957,8 @@ impl AppCore {
         let (machine, _) = hosts::parse_host_path(worktree)?;
         if let Some(known) = self.machines.iter().find(|m| m.name == machine) {
             if !known.is_connected() {
-                let redacted = Machine {
-                    why: known.why.as_deref().map(hosts::shown_reason),
-                    ..known.clone()
-                };
+                let redacted =
+                    Machine { why: known.why.as_deref().map(hosts::shown_reason), ..known.clone() };
                 Some(hosts::shown_reason(&tempest_term::hosted::waiting_line(&redacted)))
             } else {
                 Some(format!("Starting {}…", tab.label))
@@ -1011,8 +1009,7 @@ impl AppCore {
         let launch_key = (worktree_path.to_owned(), id.to_owned());
         let (kind, command, mut env, labels) = match tab.kind {
             PaneTabKind::Shell => {
-                let connected =
-                    self.machines.iter().any(|m| m.name == machine && m.is_connected());
+                let connected = self.machines.iter().any(|m| m.name == machine && m.is_connected());
                 if !connected {
                     // Wait until the machine connects and its helper status is
                     // known so matching helpers are placed on `PATH`.
@@ -6614,9 +6611,9 @@ mod tests {
         let project_str = project.to_string_lossy().into_owned();
 
         // Simulate shell start-up files that overwrite PATH completely.
-        for rc in [
-            ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile",
-        ] {
+        for rc in
+            [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile"]
+        {
             std::fs::write(far_home.join(rc), "export PATH=/usr/bin:/bin\n").unwrap();
         }
 
@@ -6742,10 +6739,8 @@ mod tests {
         //    shell tab, recovering Ready status and putting helpers on PATH.
         let retry_id = view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
-                core.host_helpers.insert(
-                    host.machine.clone(),
-                    HostHelperUiState::Error("timed out".to_owned()),
-                );
+                core.host_helpers
+                    .insert(host.machine.clone(), HostHelperUiState::Error("timed out".to_owned()));
             });
             app.run_command("new-shell", window, cx);
             app.current_pane(cx)

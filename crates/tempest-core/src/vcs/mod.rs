@@ -312,6 +312,19 @@ pub trait VcsProvider: Send + Sync {
 
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
+    /// Like [`Self::archive_worktree`], calling `before_remove` immediately
+    /// before each destructive removal step so callers can refuse if another
+    /// worktree was created inside `path` in the meantime.
+    fn archive_worktree_before(
+        &self,
+        name: &str,
+        path: &Path,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
+        before_remove()?;
+        self.archive_worktree(name, path)
+    }
+
     /// Whether removing the worktree would delete work in a submodule or
     /// another repository in it that the worktree's own `git status` does not
     /// report: commits or stashes on no remote branch, or uncommitted changes
@@ -354,19 +367,35 @@ pub trait VcsProvider: Send + Sync {
         path: &Path,
         allow_dirty: bool,
     ) -> Result<(), VcsError> {
+        self.archive_worktree_checked_before(name, path, allow_dirty, &mut || Ok(()))
+    }
+
+    /// Like [`Self::archive_worktree_checked`], calling `before_remove`
+    /// immediately before each destructive removal step (and before reporting
+    /// dirty/submodule errors that a nested worktree could otherwise trigger).
+    fn archive_worktree_checked_before(
+        &self,
+        name: &str,
+        path: &Path,
+        allow_dirty: bool,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
         if !allow_dirty {
             if self.has_uncommitted_changes(path)? {
+                before_remove()?;
                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
             }
             let work = self.submodule_work(path)?;
             if work.uncommitted {
+                before_remove()?;
                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
             }
             if work.commits {
+                before_remove()?;
                 return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
             }
         }
-        self.archive_worktree(name, path)
+        self.archive_worktree_before(name, path, before_remove)
     }
 
     /// [`Self::archive_worktree_checked`] for a worktree without uncommitted
@@ -377,9 +406,21 @@ pub trait VcsProvider: Send + Sync {
         &self,
         name: &str,
         path: &Path,
-        _lose_commits: bool,
+        lose_commits: bool,
     ) -> Result<(), VcsError> {
-        self.archive_worktree_checked(name, path, false)
+        self.archive_clean_worktree_before(name, path, lose_commits, &mut || Ok(()))
+    }
+
+    /// Like [`Self::archive_clean_worktree`], calling `before_remove`
+    /// immediately before each removal step (both unforced and forced).
+    fn archive_clean_worktree_before(
+        &self,
+        name: &str,
+        path: &Path,
+        _lose_commits: bool,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
+        self.archive_worktree_checked_before(name, path, false, before_remove)
     }
 
     fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)

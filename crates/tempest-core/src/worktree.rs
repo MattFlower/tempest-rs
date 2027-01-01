@@ -2458,18 +2458,23 @@ impl WorktreeManager {
         Ok(true)
     }
 
-    /// Refuse to remove a worktree that others are in the folder of: they would
-    /// go with it, and their uncommitted work. Goes by what Git and Jujutsu list
-    /// now, as the archive script or a command still running can have made one.
-    fn refuse_if_it_holds_others(
+    /// Other worktrees still on disk inside `worktree`, formatted for display.
+    /// Goes by what Git and Jujutsu list now, as the archive script or a
+    /// command still running can have made one.
+    ///
+    /// Asks the worktree's own repository last: a nested worktree made while
+    /// other open repositories are being asked most likely belongs to it.
+    fn held_worktrees(
         &self,
         worktree: &Worktree,
         script_ran: bool,
-    ) -> Result<(), NotArchived> {
+    ) -> Result<Vec<String>, NotArchived> {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let folder = real(Path::new(&worktree.path));
         let mut inside = std::collections::BTreeSet::new();
-        for entry in &self.repos {
+        let others = self.repos.iter().filter(|entry| entry.repo.path != worktree.repo_path);
+        let own = self.repos.iter().filter(|entry| entry.repo.path == worktree.repo_path);
+        for entry in others.chain(own) {
             let listed = entry.provider.all_worktree_paths(&self.worktree_root(&entry.repo.path));
             let paths = match listed {
                 Ok(paths) => paths,
@@ -2489,7 +2494,7 @@ impl WorktreeManager {
             }
         }
         if inside.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // In quotes and escaped, so that any name can be told, also one of spaces
         // or with a line break. Redact the full path before stripping the outer
@@ -2512,16 +2517,21 @@ impl WorktreeManager {
                 None => format!("{:?}", "…"),
             }
         };
-        let inside: Vec<String> = inside.iter().map(shown).collect();
-        // The outer one's name only where it would not be shown as it is.
-        let name = match &worktree.name {
-            name if crate::issue::one_line(name) == *name => name.clone(),
-            name => format!("{name:?}"),
-        };
-        Err(NotArchived::HoldsOthers {
-            why: format!("Kept {name}: it holds other worktrees ({}).", inside.join(", ")),
-            script_ran,
-        })
+        Ok(inside.iter().map(shown).collect())
+    }
+
+    /// Refuse to remove a worktree that others are in the folder of: they would
+    /// go with it, and their uncommitted work.
+    fn refuse_if_it_holds_others(
+        &self,
+        worktree: &Worktree,
+        script_ran: bool,
+    ) -> Result<(), NotArchived> {
+        let inside = self.held_worktrees(worktree, script_ran)?;
+        if inside.is_empty() {
+            return Ok(());
+        }
+        Err(NotArchived::HoldsOthers { why: holds_others_message(worktree, &inside), script_ran })
     }
 
     /// Return whether `worktree_id` currently has uncommitted changes according
@@ -2691,6 +2701,7 @@ impl WorktreeManager {
         // can be asked about it.
         let removal = if is_gone(path) { Removal::Forced } else { removal };
         if removal != Removal::Forced && provider.has_uncommitted_changes(path).map_err(kept)? {
+            self.refuse_if_it_holds_others(&worktree, script_ran)?;
             return Err(kept(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
         }
         // Re-check the branch right before removing the worktree, since its
@@ -2721,29 +2732,68 @@ impl WorktreeManager {
         };
         let was_listed = matches!(is_listed(), Ok(true));
         let mut leftover = None;
-        // The last check, as one can be made at any time until the removal.
-        self.refuse_if_it_holds_others(&worktree, script_ran)?;
+        let mut refused: Option<NotArchived> = None;
+        let mut held: Option<Vec<String>> = None;
+        // Look right before each destructive removal step, as a nested worktree
+        // can be made at any time until the removal.
+        let mut before_remove = || -> Result<(), VcsError> {
+            match self.held_worktrees(&worktree, script_ran) {
+                Ok(inside) if inside.is_empty() => Ok(()),
+                Ok(inside) => {
+                    let why = holds_others_message(&worktree, &inside);
+                    held = Some(inside);
+                    refused = Some(NotArchived::HoldsOthers { why: why.clone(), script_ran });
+                    Err(VcsError::new(why))
+                }
+                Err(reason) => {
+                    let error = VcsError::from(reason.clone());
+                    refused = Some(reason);
+                    Err(error)
+                }
+            }
+        };
         let removed = match removal {
-            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path, false),
-            Removal::CleanButCommits => provider.archive_clean_worktree(&worktree.name, path, true),
+            Removal::Clean => provider.archive_clean_worktree_before(
+                &worktree.name,
+                path,
+                false,
+                &mut before_remove,
+            ),
+            Removal::CleanButCommits => provider.archive_clean_worktree_before(
+                &worktree.name,
+                path,
+                true,
+                &mut before_remove,
+            ),
             Removal::Forced | Removal::Unforced => {
                 let forced = removal == Removal::Forced;
-                provider.archive_worktree_checked(&worktree.name, path, forced)
+                provider.archive_worktree_checked_before(
+                    &worktree.name,
+                    path,
+                    forced,
+                    &mut before_remove,
+                )
             }
         };
         if let Err(error) = removed {
             // The VCS drops a worktree also when it cannot delete all of its
             // directory. What is left is no worktree to go on working in.
             if !was_listed || !matches!(is_listed(), Ok(false)) {
-                return Err(kept(error));
+                return Err(refused.unwrap_or_else(|| kept(error)));
             }
             leftover = (!is_gone(path)).then(|| {
-                format!(
-                    "Archived {}, but part of its folder could not be deleted. It is still at {}: {}",
-                    worktree.name,
-                    worktree.path,
-                    error.0.trim()
-                )
+                let name = display_worktree_name(&worktree);
+                let path_shown = display_worktree_path(&worktree.path);
+                match &held {
+                    Some(inside) => format!(
+                        "Archived {name}, but its folder was kept at {path_shown}: it holds other worktrees ({}).",
+                        inside.join(", ")
+                    ),
+                    None => format!(
+                        "Archived {name}, but part of its folder could not be deleted. It is still at {path_shown}: {}",
+                        crate::issue::one_line_error(&without_secrets_in_output(error.0.trim()))
+                    ),
+                }
             });
         }
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
@@ -3046,6 +3096,57 @@ impl WorktreeManager {
             })
             .collect()
     }
+}
+
+/// Format a worktree's path for a single-line notice: credentials hidden,
+/// and quoted/escaped if it contains a line break, control character, or
+/// leading/trailing space.
+fn display_worktree_path(path: &str) -> String {
+    let hidden = without_secrets_in_path(path);
+    if crate::issue::one_line(&hidden) == hidden { hidden } else { format!("{hidden:?}") }
+}
+
+/// Format a worktree's name for a single-line notice, also hiding any
+/// credential that [`without_secrets_in_path`] hid in `worktree.path` (for
+/// instance when an address scheme starts in the parent directory).
+fn display_worktree_name(worktree: &Worktree) -> String {
+    let path = Path::new(&worktree.path);
+    let path_hidden = without_secrets_in_path(&worktree.path);
+    let hidden = if path_hidden != worktree.path {
+        let same_leaf =
+            path.file_name().and_then(|leaf| leaf.to_str()) == Some(worktree.name.as_str());
+        if same_leaf {
+            let parent_hidden = path
+                .parent()
+                .map(|parent| without_secrets_in_path(&parent.display().to_string()))
+                .unwrap_or_default();
+            Path::new(&path_hidden)
+                .strip_prefix(&parent_hidden)
+                .ok()
+                .and_then(|rel| rel.to_str())
+                .filter(|rel| !rel.is_empty())
+                .map(without_secrets_in_path)
+                .unwrap_or_else(|| "…".to_owned())
+        } else if !worktree.name.is_empty()
+            && worktree.path.contains(&worktree.name)
+            && !path_hidden.contains(&worktree.name)
+        {
+            "…".to_owned()
+        } else {
+            without_secrets_in_path(&worktree.name)
+        }
+    } else {
+        without_secrets_in_path(&worktree.name)
+    };
+    if crate::issue::one_line(&hidden) == hidden { hidden } else { format!("{hidden:?}") }
+}
+
+fn holds_others_message(worktree: &Worktree, inside: &[String]) -> String {
+    format!(
+        "Kept {}: it holds other worktrees ({}).",
+        display_worktree_name(worktree),
+        inside.join(", ")
+    )
 }
 
 /// Percent-encode as JavaScript's `encodeURIComponent` does.
@@ -4092,6 +4193,521 @@ mod tests {
         sh(&repo_path, "jj --quiet workspace forget child");
         archive(ArchiveScript::Skip).unwrap();
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_if_it_holds_others_asks_own_repo_last() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let app = git_repo(&fixture.root, "app");
+        std::fs::write(app.join(".gitignore"), ".claude/\n").unwrap();
+        sh(&app, "git add .gitignore && git commit -q -m ignore");
+        let other = git_repo(&fixture.root, "other");
+
+        let shim = fixture.root.join("git-order-shim");
+        let order_log = fixture.root.join("order.log");
+        let log_enabled = fixture.root.join("log-enabled");
+        let armed = fixture.root.join("armed");
+        let worktree_file = fixture.root.join("target-wt");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$3 $4\" = 'worktree list' ] && [ -e '{log_enabled}' ]; then\n\
+               printf '%s\\n' \"$PWD\" >> '{order_log}'\n\
+               if [ \"$PWD\" = '{other}' ] && [ -e '{armed}' ]; then\n\
+                 rm -f '{armed}'\n\
+                 wt=$(cat '{worktree_file}')\n\
+                 git -C '{app}' worktree add -q --detach \"$wt/.claude/worktrees/child\"\n\
+                 echo work > \"$wt/.claude/worktrees/child/work.txt\"\n\
+               fi\n\
+             fi\n\
+             exec git \"$@\"\n",
+            log_enabled = log_enabled.display(),
+            armed = armed.display(),
+            order_log = order_log.display(),
+            other = other.display(),
+            worktree_file = worktree_file.display(),
+            app = app.display(),
+        );
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = json!({
+            "worktreeRoot": fixture.root.join("worktrees"),
+            "gitPath": shim.display().to_string(),
+        });
+        std::fs::write(fixture.paths.config_file(), config.to_string()).unwrap();
+
+        let mut manager = fixture.manager();
+        // Add `app` first so naive iteration order asks `app` before `other`.
+        let app_repo = manager.add_repo(app.to_str().unwrap()).unwrap();
+        manager.add_repo(other.to_str().unwrap()).unwrap();
+        let worktree = manager.create_worktree(&app_repo.id, "done", None, false).unwrap().worktree;
+        let wt_path = Path::new(&worktree.path);
+        std::fs::write(&worktree_file, &worktree.path).unwrap();
+        std::fs::write(&log_enabled, "").unwrap();
+        std::fs::write(&armed, "").unwrap();
+
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert_eq!(
+            kept,
+            Err(NotArchived::HoldsOthers {
+                why: r#"Kept done: it holds other worktrees (".claude/worktrees/child")."#
+                    .to_owned(),
+                script_ran: false,
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join(".claude/worktrees/child/work.txt")).unwrap(),
+            "work\n"
+        );
+        let asked: Vec<String> =
+            std::fs::read_to_string(&order_log).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(asked, vec![other.display().to_string(), app.display().to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_made_inside_while_archiving_a_git_worktree_is_not_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        git_repo(&fixture.root, "library");
+        let app = git_repo(&fixture.root, "app");
+        std::fs::write(app.join(".gitignore"), ".claude/\n").unwrap();
+        sh(&app, "git add .gitignore && git commit -q -m ignore");
+
+        let shim = fixture.root.join("git-race-shim");
+        let mode_file = fixture.root.join("mode");
+        let seen_unforced = fixture.root.join("seen-unforced");
+        let worktree_file = fixture.root.join("target-wt");
+        let script = format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{mode_file}' 2>/dev/null || true)\n\
+             wt=$(cat '{worktree_file}' 2>/dev/null || true)\n\
+             make_child() {{\n\
+               git -C '{app}' worktree add -q --detach \"$wt/.claude/worktrees/child\"\n\
+               if [ \"$1\" = dirty ]; then\n\
+                 echo work > \"$wt/.claude/worktrees/child/work.txt\"\n\
+               fi\n\
+             }}\n\
+             case \"$mode\" in\n\
+               on_unforced_clean)\n\
+                 if [ \"$3 $4 $5\" = 'worktree remove --' ]; then\n\
+                   rm -f '{mode_file}'\n\
+                   make_child clean\n\
+                 fi\n\
+                 ;;\n\
+               on_unforced_dirty)\n\
+                 if [ \"$3 $4 $5\" = 'worktree remove --' ]; then\n\
+                   rm -f '{mode_file}'\n\
+                   make_child dirty\n\
+                 fi\n\
+                 ;;\n\
+               on_second_submodule_scan)\n\
+                 if [ \"$3 $4 $5\" = 'worktree remove --' ]; then\n\
+                   : > '{seen_unforced}'\n\
+                 elif [ -e '{seen_unforced}' ] && [ \"$7 $8\" = 'ls-files --stage' ]; then\n\
+                   rm -f '{seen_unforced}' '{mode_file}'\n\
+                   make_child dirty\n\
+                 fi\n\
+                 ;;\n\
+               on_pre_unforced_scan)\n\
+                 if [ \"$7 $8\" = 'ls-files --others' ]; then\n\
+                   rm -f '{mode_file}'\n\
+                   make_child clean\n\
+                 fi\n\
+                 ;;\n\
+             esac\n\
+             exec git \"$@\"\n",
+            mode_file = mode_file.display(),
+            worktree_file = worktree_file.display(),
+            app = app.display(),
+            seen_unforced = seen_unforced.display(),
+        );
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = json!({
+            "worktreeRoot": fixture.root.join("worktrees"),
+            "gitPath": shim.display().to_string(),
+        });
+        std::fs::write(fixture.paths.config_file(), config.to_string()).unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(app.to_str().unwrap()).unwrap();
+        let worktree = manager.create_worktree(&repo.id, "done", None, false).unwrap().worktree;
+        let wt_path = Path::new(&worktree.path);
+        std::fs::write(&worktree_file, &worktree.path).unwrap();
+
+        // 1. Plain worktree (no submodules): nested worktree created during
+        // `refuse_if_it_would_lose` before `git worktree remove --`.
+        let expected = Err(NotArchived::HoldsOthers {
+            why: r#"Kept done: it holds other worktrees (".claude/worktrees/child")."#.to_owned(),
+            script_ran: false,
+        });
+        std::fs::write(&mode_file, "on_pre_unforced_scan").unwrap();
+        assert_eq!(
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            ),
+            expected
+        );
+        assert!(wt_path.join(".claude/worktrees/child/.git").exists());
+        sh(
+            &app,
+            &format!(
+                "git worktree remove -f '{}'",
+                wt_path.join(".claude/worktrees/child").display()
+            ),
+        );
+
+        // Same gap on `commit_archive_worktree_checked` (`Removal::Unforced`).
+        let identity = crate::fan_out::WorktreeIdentity::capture(wt_path).unwrap();
+        std::fs::write(&mode_file, "on_pre_unforced_scan").unwrap();
+        assert_eq!(
+            manager.commit_archive_worktree_checked(
+                &worktree.id,
+                None,
+                false,
+                false,
+                &identity,
+                false,
+            ),
+            expected
+        );
+        assert!(wt_path.join(".claude/worktrees/child/.git").exists());
+        sh(
+            &app,
+            &format!(
+                "git worktree remove -f '{}'",
+                wt_path.join(".claude/worktrees/child").display()
+            ),
+        );
+
+        // 2. Worktree with a submodule: Git refuses unforced removal, so
+        // `archive_clean_worktree` falls back to re-scanning and `--force`.
+        sh(
+            wt_path,
+            &format!(
+                "git clone -q '{}' lib && git add lib 2>/dev/null && git commit -q -m lib",
+                fixture.root.join("library").display()
+            ),
+        );
+
+        for mode in ["on_unforced_clean", "on_unforced_dirty", "on_second_submodule_scan"] {
+            let _ = std::fs::remove_file(&seen_unforced);
+            std::fs::write(&mode_file, mode).unwrap();
+            let kept = manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            );
+            assert_eq!(kept, expected, "mode {mode}");
+            assert!(wt_path.join(".claude/worktrees/child/.git").exists(), "mode {mode}");
+            if mode != "on_unforced_clean" {
+                assert_eq!(
+                    std::fs::read_to_string(wt_path.join(".claude/worktrees/child/work.txt"))
+                        .unwrap(),
+                    "work\n",
+                    "mode {mode}"
+                );
+            }
+            sh(
+                &app,
+                &format!(
+                    "git worktree remove -f '{}'",
+                    wt_path.join(".claude/worktrees/child").display()
+                ),
+            );
+        }
+
+        // With nothing nested, archiving still removes the worktree with its submodule.
+        let _ = std::fs::remove_file(&mode_file);
+        manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(!wt_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_jj_workspace_made_inside_just_before_removal_is_not_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo .claude/ > .gitignore && jj --quiet describe -m first && jj --quiet new",
+        );
+        if !jj_records_roots(&repo_path) {
+            eprintln!("skipped: jj is too old to say where workspaces are");
+            return;
+        }
+
+        let shim = fixture.root.join("jj-race-shim");
+        let mode_file = fixture.root.join("mode");
+        let seen_first_list = fixture.root.join("seen-first-list");
+        let worktree_file = fixture.root.join("target-wt");
+        let script = format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{mode_file}' 2>/dev/null || true)\n\
+             wt=$(cat '{worktree_file}' 2>/dev/null || true)\n\
+             make_child() {{\n\
+               mkdir -p \"$wt/.claude/worktrees\"\n\
+               jj --quiet -R '{repo}' workspace add \"$wt/.claude/worktrees/child\" --name child\n\
+               echo work > \"$wt/.claude/worktrees/child/work.txt\"\n\
+             }}\n\
+             if [ \"$mode\" = on_dirty_check ] && [ \"$1 $2\" = 'file list' ]; then\n\
+               if [ -e '{seen_first_list}' ]; then\n\
+                 rm -f '{seen_first_list}' '{mode_file}'\n\
+                 make_child\n\
+               else\n\
+                 : > '{seen_first_list}'\n\
+               fi\n\
+             fi\n\
+             if [ \"$mode\" = on_forget ] && [ \"$1 $2\" = 'workspace forget' ]; then\n\
+               rm -f '{mode_file}'\n\
+               jj \"$@\" || exit $?\n\
+               make_child\n\
+               exit 0\n\
+             fi\n\
+             exec jj \"$@\"\n",
+            mode_file = mode_file.display(),
+            worktree_file = worktree_file.display(),
+            repo = repo_path.display(),
+            seen_first_list = seen_first_list.display(),
+        );
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = json!({
+            "worktreeRoot": fixture.root.join("worktrees"),
+            "jjPath": shim.display().to_string(),
+        });
+        std::fs::write(fixture.paths.config_file(), config.to_string()).unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let worktree = manager.create_worktree(&repo.id, "done", None, false).unwrap().worktree;
+        let wt_path = Path::new(&worktree.path);
+        std::fs::write(&worktree_file, &worktree.path).unwrap();
+
+        // 1. Nested workspace created during `has_uncommitted_changes` before
+        // `jj workspace forget`: outer workspace is kept and still registered.
+        std::fs::write(&mode_file, "on_dirty_check").unwrap();
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert_eq!(
+            kept,
+            Err(NotArchived::HoldsOthers {
+                why: r#"Kept done: it holds other worktrees (".claude/worktrees/child")."#
+                    .to_owned(),
+                script_ran: false,
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join(".claude/worktrees/child/work.txt")).unwrap(),
+            "work\n"
+        );
+        assert!(manager.current_worktrees(&repo.id).iter().any(|it| it.name == "done"));
+
+        // Clean up the child before testing the post-forget window.
+        sh(&repo_path, "jj --quiet workspace forget child");
+        std::fs::remove_dir_all(wt_path.join(".claude")).unwrap();
+
+        // 2. Nested workspace created during `jj workspace forget`, right
+        // before `remove_dir_all`: the outer workspace is forgotten, but its
+        // folder is NOT deleted and `leftover` explains why.
+        std::fs::write(&mode_file, "on_forget").unwrap();
+        let archived = manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join(".claude/worktrees/child/work.txt")).unwrap(),
+            "work\n"
+        );
+        let leftover = archived.leftover.expect("the user is told the folder was kept");
+        assert!(leftover.contains(&worktree.path), "{leftover}");
+        assert!(
+            leftover.contains(r#"it holds other worktrees (".claude/worktrees/child")"#),
+            "{leftover}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_notice_redacts_outer_name_and_path_and_stays_one_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Scheme in the parent directory hides credentials in both name and path.
+        let cred_wt = Worktree {
+            id: "id".into(),
+            name: "build:demo-pass@forge.test".into(),
+            path: "/tmp/https:/build:demo-pass@forge.test".into(),
+            repo_path: "/tmp/repo".into(),
+            title: None,
+        };
+        let shown_name = display_worktree_name(&cred_wt);
+        let shown_path = display_worktree_path(&cred_wt.path);
+        assert!(!shown_name.contains("demo-pass"), "{shown_name}");
+        assert!(!shown_path.contains("demo-pass"), "{shown_path}");
+        let msg = holds_others_message(&cred_wt, &[r#""child""#.to_owned()]);
+        assert!(!msg.contains("demo-pass"), "{msg}");
+
+        // Redacting a query string in a parent directory must not substitute
+        // the parent directory's name for the worktree's own name.
+        let query_parent_wt = Worktree {
+            id: "id2".into(),
+            name: "feature".into(),
+            path: "/tmp/https:/forge.test/repo?token=x/feature".into(),
+            repo_path: "/tmp/repo".into(),
+            title: None,
+        };
+        assert_eq!(display_worktree_name(&query_parent_wt), "…");
+
+        // Redacting credentials in an earlier parent component keeps the leaf name.
+        let cred_parent_wt = Worktree {
+            id: "id3".into(),
+            name: "feature".into(),
+            path: "/tmp/https:/build:demo-pass@forge.test/feature".into(),
+            repo_path: "/tmp/repo".into(),
+            title: None,
+        };
+        assert_eq!(display_worktree_name(&cred_parent_wt), "feature");
+
+        // A newline in the outer path is quoted and escaped so it cannot split UI warnings.
+        let nl_path = display_worktree_path("/tmp/review\ncopies/done");
+        assert!(!nl_path.contains('\n'), "{nl_path}");
+        assert_eq!(nl_path, r#""/tmp/review\ncopies/done""#);
+
+        // End-to-end Jujutsu post-forget leftover notices (both `Some(inside)` and
+        // `None` on a transient listing error) keep credentials hidden and stay on one line.
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo .claude/ > .gitignore && jj --quiet describe -m first && jj --quiet new",
+        );
+        if !jj_records_roots(&repo_path) {
+            eprintln!("skipped: jj is too old to say where workspaces are");
+            return;
+        }
+
+        let shim = fixture.root.join("jj-leftover-shim");
+        let mode_file = fixture.root.join("mode");
+        let fail_next_list = fixture.root.join("fail-next-list");
+        let worktree_file = fixture.root.join("target-wt");
+        let script = format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{mode_file}' 2>/dev/null || true)\n\
+             wt=$(cat '{worktree_file}' 2>/dev/null || true)\n\
+             if [ \"$mode\" = fail_after_forget ]; then\n\
+               if [ \"$1 $2\" = 'workspace forget' ]; then\n\
+                 : > '{fail_next_list}'\n\
+               elif [ -e '{fail_next_list}' ] && [ \"$3 $4\" = 'workspace list' ]; then\n\
+                 rm -f '{fail_next_list}' '{mode_file}'\n\
+                 echo 'transient listing error' >&2\n\
+                 exit 1\n\
+               fi\n\
+             elif [ \"$mode\" = child_after_forget ] && [ \"$1 $2\" = 'workspace forget' ]; then\n\
+               rm -f '{mode_file}'\n\
+               jj \"$@\" || exit $?\n\
+               mkdir -p \"$wt/.claude/worktrees\"\n\
+               jj --quiet -R '{repo}' workspace add \"$wt/.claude/worktrees/child\" --name child\n\
+               exit 0\n\
+             fi\n\
+             exec jj \"$@\"\n",
+            mode_file = mode_file.display(),
+            fail_next_list = fail_next_list.display(),
+            worktree_file = worktree_file.display(),
+            repo = repo_path.display(),
+        );
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Worktree root with both a credential-bearing URL prefix and a newline.
+        let wt_root =
+            fixture.root.join("https:").join("build:demo-pass@forge.test").join("review\ncopies");
+        let config = json!({
+            "worktreeRoot": wt_root,
+            "jjPath": shim.display().to_string(),
+        });
+        std::fs::write(fixture.paths.config_file(), config.to_string()).unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        // Case 1: nested workspace appears during `jj workspace forget` on a
+        // workspace whose name carries credentials (created outside Tempest)
+        // under a root with a credential-bearing URL prefix and a newline.
+        let wt1_name = "user:secret-pass@forge.test";
+        let wt1_path = manager.planned_worktree_path(&repo.id, wt1_name).unwrap();
+        std::fs::create_dir_all(Path::new(&wt1_path).parent().unwrap()).unwrap();
+        sh(&repo_path, &format!("jj --quiet workspace add '{wt1_path}' --name '{wt1_name}'"));
+        let wt1 =
+            manager.refresh_worktrees(&repo.id).into_iter().find(|wt| wt.name == wt1_name).unwrap();
+        std::fs::write(&worktree_file, &wt1.path).unwrap();
+        std::fs::write(&mode_file, "child_after_forget").unwrap();
+        let archived1 = manager
+            .archive_worktree_deleting_branch(&wt1.id, None, &UnsavedWork::Keep, ArchiveScript::Run)
+            .unwrap();
+        let leftover1 = archived1.leftover.expect("leftover notice for kept folder");
+        assert!(!leftover1.contains("demo-pass"), "{leftover1}");
+        assert!(!leftover1.contains("secret-pass"), "{leftover1}");
+        assert!(!leftover1.contains('\n'), "{leftover1}");
+        assert!(
+            leftover1.contains(r#"it holds other worktrees (".claude/worktrees/child")"#),
+            "{leftover1}"
+        );
+        sh(&repo_path, "jj --quiet workspace forget child");
+
+        // Case 2: transient listing error after `jj workspace forget`.
+        let wt2 = manager.create_worktree(&repo.id, "done2", None, false).unwrap().worktree;
+        std::fs::write(&worktree_file, &wt2.path).unwrap();
+        std::fs::write(&mode_file, "fail_after_forget").unwrap();
+        let archived2 = manager
+            .archive_worktree_deleting_branch(&wt2.id, None, &UnsavedWork::Keep, ArchiveScript::Run)
+            .unwrap();
+        let leftover2 = archived2.leftover.expect("leftover notice on listing failure");
+        assert!(!leftover2.contains("demo-pass"), "{leftover2}");
+        assert!(!leftover2.contains('\n'), "{leftover2}");
+        assert!(Path::new(&wt2.path).exists());
     }
 
     #[test]

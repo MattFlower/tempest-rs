@@ -2190,6 +2190,23 @@ impl HostFolders {
         self.use_listed(machine, repo_path, listing, None)
     }
 
+    /// The half of [`Self::sync_worktrees`] that forgets nothing and does not
+    /// take over worktrees kept for other repositories, for callers that have
+    /// already handed over the worktree they made ([`Self::hand_over`]).
+    /// Another repository's worktree that also appears in `listing` — such as
+    /// a locked worktree whose folder is gone, or one another concurrent move
+    /// or pickup is handling — stays with its owner for that caller or the
+    /// next regular sync to settle. Returns whether anything changed.
+    pub fn add_listed_uncontested(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        listing: &HostListing,
+    ) -> bool {
+        let mut contested = Vec::new();
+        self.use_listed(machine, repo_path, listing, Some(&mut contested))
+    }
+
     /// [`Self::add_listed`], which with `contested` puts the worktrees that are
     /// kept for other repositories there rather than take them over.
     fn use_listed(

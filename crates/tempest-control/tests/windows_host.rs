@@ -15,7 +15,7 @@ use tempest_control::host_launch::{
     HostAgentLaunchRequest, HostAgentOptions, prepare_host_agent_launch_with, probe_host_helpers,
 };
 use tempest_control::placement::host_worktrees::{
-    self, Cloned, HostRemoval, HostRunner, StartHostWorktree,
+    self, BranchAt, Cloned, HostRemoval, HostRunner, StartHostWorktree,
 };
 use tempest_control::placement::{HcRunner, host_load, hosts};
 use tempest_control::service::{Caller, Control};
@@ -453,7 +453,11 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let mut changed: Vec<&str> = changed.lines().collect();
     changed.sort();
     assert_eq!(changed, ["?? .said.json", "?? prepared"]);
-    host_worktrees::remove_worktree(runner, &main, folder, HostRemoval::Forced, Some("me/tem-1"))
+    let branch = BranchAt {
+        name: "me/tem-1".into(),
+        at: host_worktrees::branch_target(runner, &main, "me/tem-1").unwrap().unwrap(),
+    };
+    host_worktrees::remove_worktree(runner, &main, folder, HostRemoval::Forced, Some(&branch))
         .unwrap();
     assert_eq!(windows.sh("[ -e \"$1\" ] || echo gone", &[folder]).trim(), "gone");
 }

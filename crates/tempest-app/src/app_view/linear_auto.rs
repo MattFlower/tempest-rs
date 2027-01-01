@@ -1379,6 +1379,7 @@ impl PendingLinearClaim {
             serde_json::json!({
                 "path": wt.path,
                 "branch": wt.branch,
+                "branchAt": wt.branch_at,
                 "hostRepo": wt.host_repo,
                 "machineTarget": wt.machine_target,
                 "machineId": wt.machine_id,
@@ -1431,6 +1432,7 @@ impl PendingLinearClaim {
             Some(wt) => Some(PendingWorktree {
                 path: wt["path"].as_str()?.to_owned(),
                 branch: wt["branch"].as_str()?.to_owned(),
+                branch_at: wt["branchAt"].as_str().map(str::to_owned),
                 host_repo: wt["hostRepo"].as_str().map(str::to_owned),
                 machine_target: wt["machineTarget"].as_str().map(str::to_owned),
                 machine_id: wt["machineId"].as_str().map(str::to_owned),
@@ -4030,6 +4032,7 @@ impl AppCore {
                                         pending_claim.worktree = Some(PendingWorktree {
                                             path: planned,
                                             branch: branch_name.clone(),
+                                            branch_at: None,
                                             host_repo: None,
                                             machine_target: None,
                                             machine_id: None,
@@ -4590,13 +4593,16 @@ impl AppCore {
                             .insert(Ticket::new(tracker, id, &item.detail.url));
                     }
                     let mut whereabouts = repo_name.clone();
+                    let mut replaced_on_host = false;
                     if let Some(kept) = &item.on_host {
-                        this.keep_on_host(&item.worktree_path, kept, cx);
+                        replaced_on_host = this.keep_on_host(&item.worktree_path, kept, cx);
                         whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
                     if let Some(at) = item.linked_at {
                         let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
                         this.issue_links.insert_as_of(path, issue, at);
+                    } else if replaced_on_host {
+                        this.forget_host_issues(std::slice::from_ref(&item.worktree_path), cx);
                     }
                     if let Some(tab) = item.tab {
                         this.reconcile_linear_tab(item.worktree_path, tab, item.first_prompt, cx);
@@ -9214,6 +9220,38 @@ mod tests {
         hosts.discard(&first, &control).unwrap();
         assert!(!Path::new(&folder_of(&first.path)).exists() && !hosts.keeps(&first.path));
         assert_eq!(IssueLinkStore::load(&paths).get(&first.path), None);
+        // Taking back a worktree whose branch got a new commit removes the
+        // worktree but preserves the branch at the new commit.
+        let moved_wt = make("TEM-1");
+        let moved_folder = folder_of(&moved_wt.path);
+        git(Path::new(&moved_folder), &["commit", "-q", "--allow-empty", "-m", "late work"]);
+        let late_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&moved_folder)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        hosts.discard(&moved_wt, &control).unwrap();
+        assert!(!Path::new(&moved_folder).exists() && !hosts.keeps(&moved_wt.path));
+        let clone_dir = &moved_wt.kept.repo.path;
+        let kept_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/task"])
+                .current_dir(clone_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(kept_oid, late_oid, "discard must preserve a branch with a new commit");
+        git(Path::new(clone_dir), &["branch", "-q", "-D", "me/task"]);
         // The host has room for one, which the first no longer takes.
         let again = make("TEM-1");
         assert_eq!(again.path, first.path, "its names are free again");
@@ -12331,6 +12369,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: "ssh://box/home/me/tempest/worktrees/app/tem-142".into(),
                 branch: "me/tem-142".into(),
+                branch_at: Some("0123456789abcdef0123456789abcdef01234567".into()),
                 host_repo: Some("/home/me/tempest/repos/app".into()),
                 machine_target: Some("box.test".into()),
                 machine_id: Some("m1".into()),
@@ -12397,6 +12436,12 @@ mod tests {
             std::fs::read_to_string(super::pending_claims_path(&paths)).unwrap(),
             secret_key_file
         );
+
+        // Backward-compatible: an older claim without `branchAt` deserializes with `None`.
+        let mut legacy = claim.to_json();
+        legacy["worktree"].as_object_mut().unwrap().remove("branchAt");
+        let parsed = super::PendingLinearClaim::from_json(&legacy).expect("legacy claim parses");
+        assert_eq!(parsed.worktree.as_ref().unwrap().branch_at, None);
 
         // Removing the file lets new records succeed again, and dropping removes the file.
         std::fs::remove_file(super::pending_claims_path(&paths)).unwrap();
@@ -12639,6 +12684,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt_ssh.clone(),
                 branch: "me/tem-1".into(),
+                branch_at: None,
                 host_repo: Some(clone_path.clone()),
                 machine_target: Some(box_machine.target.clone()),
                 machine_id: Some(box_machine.id.clone()),
@@ -12709,6 +12755,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt2_ssh,
                 branch: "me/tem-1-b".into(),
+                branch_at: None,
                 host_repo: Some(clone_path.clone()),
                 machine_target: Some(box_machine.target.clone()),
                 machine_id: Some(box_machine.id.clone()),
@@ -12775,6 +12822,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt_rep_ssh,
                 branch: "me/tem-99".into(),
+                branch_at: None,
                 host_repo: Some(clone_path.clone()),
                 machine_target: Some(box_machine.target.clone()),
                 machine_id: Some(box_machine.id.clone()),
@@ -12799,6 +12847,114 @@ mod tests {
             Path::new(&wt_rep_folder).join("edits.txt").exists(),
             "replacement host worktree on another branch must be preserved"
         );
+
+        // 3c. Pending-claim recovery deletes the branch when it still points to
+        //     `branch_at`, and preserves the branch when a new commit arrived.
+        let wt_same_folder = format!("{home}/tempest/worktrees/app/tem-1-same");
+        git(
+            Path::new(&clone_path),
+            &["worktree", "add", "-q", "-b", "me/tem-1-same", &wt_same_folder],
+        );
+        let same_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-same"])
+                .current_dir(&clone_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let wt_moved_folder = format!("{home}/tempest/worktrees/app/tem-1-moved");
+        git(
+            Path::new(&clone_path),
+            &["worktree", "add", "-q", "-b", "me/tem-1-moved", &wt_moved_folder],
+        );
+        let before_move = same_oid.clone();
+        git(Path::new(&wt_moved_folder), &["commit", "-q", "--allow-empty", "-m", "late commit"]);
+        let after_move = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-moved"])
+                .current_dir(&clone_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let make_recovery_claim =
+            |id: &str, folder: &str, branch: &str, branch_at: &str| super::PendingLinearClaim {
+                claim_id: id.into(),
+                tracker: IssueTracker::Linear,
+                repo_id: repo.id.clone(),
+                repo_path: repo.path.clone(),
+                issue_id: id.into(),
+                issue_label: "TEM-98".into(),
+                issue_url: "https://linear.app/acme/issue/TEM-98".into(),
+                confirmed: true,
+                moved: false,
+                available_status: "Todo".into(),
+                in_progress_status: "In Progress".into(),
+                previous_state_id: None,
+                claim_attachment_id: None,
+                ticket_settled: true,
+                clones: Vec::new(),
+                worktree: Some(PendingWorktree {
+                    path: format!("ssh://box{folder}"),
+                    branch: branch.into(),
+                    branch_at: Some(branch_at.into()),
+                    host_repo: Some(clone_path.clone()),
+                    machine_target: Some(box_machine.target.clone()),
+                    machine_id: Some(box_machine.id.clone()),
+                    made_from: MadeFrom {
+                        remote: Some(host_worktrees::remote_fingerprint(&origin_url)),
+                        commit: None,
+                        new_clone: None,
+                    },
+                }),
+            };
+        super::record_pending_claim(
+            &paths,
+            &make_recovery_claim("claim-same", &wt_same_folder, "me/tem-1-same", &same_oid),
+        )
+        .unwrap();
+        super::record_pending_claim(
+            &paths,
+            &make_recovery_claim("claim-moved", &wt_moved_folder, "me/tem-1-moved", &before_move),
+        )
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.settled_claims = None;
+                core.poll_linear_auto(cx);
+            });
+        });
+        eventually(cx, "both pending claims settled", |_| {
+            !super::pending_claims_path(&paths).exists()
+                && !Path::new(&wt_same_folder).exists()
+                && !Path::new(&wt_moved_folder).exists()
+        });
+        let same_exists = std::process::Command::new("git")
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/me/tem-1-same"])
+            .current_dir(&clone_path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(!same_exists, "unchanged pending branch should be deleted");
+        let kept_moved = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-moved"])
+                .current_dir(&clone_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(kept_moved, after_move, "pending branch with new commit must be preserved");
 
         // 4. With pickup ENABLED, an interrupted claim is returned AND picked
         //    back up in the very same poll.
@@ -12936,6 +13092,7 @@ mod tests {
             worktree: Some(PendingWorktree {
                 path: wt_path.clone(),
                 branch: "me/tem-1-interrupted".into(),
+                branch_at: None,
                 host_repo: None,
                 machine_target: None,
                 machine_id: None,
@@ -13035,6 +13192,7 @@ mod tests {
                 worktree: Some(PendingWorktree {
                     path: wt2_path.clone(),
                     branch: "me/tem-2-owned".into(),
+                    branch_at: None,
                     host_repo: None,
                     machine_target: None,
                     machine_id: None,
@@ -13996,5 +14154,209 @@ mod tests {
             "Could not list the worktree of [REDACTED]: [REDACTED] on box is no longer \
              a worktree of this repository."
         );
+    }
+
+    /// Ticket pickup making a worktree on a host at a path another repository
+    /// had forgets the old repository's pull request state and watch, keeps
+    /// pickup's own ticket in memory and in `issue-links.json`, and does not
+    /// forget another path that only happens to be in the listing (such as a
+    /// locked worktree whose folder is gone).
+    #[gpui_kit::test]
+    fn keep_on_host_forgets_old_pr_state_only_for_made_worktree_and_keeps_pickup_ticket(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::{Duration, Instant};
+
+        use tempest_core::hosts::{HostListing, ListedHostWorktree};
+
+        use crate::app_view::ticket_hosts::KeptOnHost;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+        eventually(cx, "pr_watch loaded", |cx| core.read_with(cx, |core, _| core.pr_work.loaded));
+
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let listing = |secs, paths: &[(&str, Option<&str>)]| HostListing {
+            asked: at(secs),
+            answered: at(secs + 1),
+            worktrees: paths
+                .iter()
+                .map(|(p, b)| ListedHostWorktree {
+                    path: (*p).to_owned(),
+                    branch: b.map(str::to_owned),
+                })
+                .collect(),
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+        };
+
+        let task = "ssh://box/w/task";
+        let locked = "ssh://box/w/locked";
+        let pull_task = "https://github.com/o/a/pull/11";
+        let pull_locked = "https://github.com/o/a/pull/12";
+
+        let pickup_ticket = ticket("TEM-200", "b/tem-200").to_linked();
+        let locked_ticket = ticket("TEM-101", "a/tem-101").to_linked();
+
+        // Seed `issue-links.json` as if pickup has already linked its own
+        // ticket `TEM-200` to `task` (and a periodic refresh already read it
+        // into `core.issue_links`), while `/a` still owns both `task` and
+        // `locked` in `host_folders` with PR state and watches.
+        IssueLinkStore::update(&paths, |links| {
+            links.set(task, pickup_ticket.clone());
+            links.set(locked, locked_ticket.clone());
+        })
+        .unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders = Default::default();
+                core.host_folders.bind_machine("box", "ssh-box", "core-box");
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: "/a".into(),
+                    name: "a".into(),
+                    local_repo: None,
+                    origin: None,
+                    managed: false,
+                });
+                let listed_a = listing(
+                    0,
+                    &[
+                        ("/a", Some("main")),
+                        ("/w/task", Some("a-task")),
+                        ("/w/locked", Some("a-locked")),
+                    ],
+                );
+                core.host_folders.add_listed("box", "/a", &listed_a);
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.discovered_branch_heads.insert(task.into(), Some("a-task".into()));
+                core.discovered_branch_heads.insert(locked.into(), Some("a-locked".into()));
+                for (wt, pull) in [(task, pull_task), (locked, pull_locked)] {
+                    let watch = core.pr_watch.entry(pull);
+                    watch.auto_archive = true;
+                    watch.worktree_path = Some(wt.into());
+                }
+            });
+            app.select_worktree(task, window, cx);
+            app.select_worktree(locked, window, cx);
+        });
+        eventually(cx, "old PR states saved in session", |cx| {
+            core.update(cx, |core, cx| {
+                for (wt, pull) in [(task, pull_task), (locked, pull_locked)] {
+                    let open = json!({ "prURL": pull });
+                    core.remember_pr(wt, serde_json::from_value(open).unwrap(), cx);
+                }
+                core.session
+                    .as_ref()
+                    .is_some_and(|s| s.pr_state(task).is_some() && s.pr_state(locked).is_some())
+            })
+        });
+
+        let repo_b = HostRepo {
+            machine: "box".into(),
+            path: "/b".into(),
+            name: "b".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
+        let kept_b = KeptOnHost {
+            repo: repo_b.clone(),
+            on: ("ssh-box".into(), "core-box".into()),
+            remote: None,
+            clone_remote: None,
+            // `/b`'s listing includes both the newly made `/w/task` and a
+            // locked `/w/locked` whose folder is gone.
+            listed: listing(
+                2,
+                &[
+                    ("/b", Some("main")),
+                    ("/w/task", Some("b-task")),
+                    ("/w/locked", Some("b-locked")),
+                ],
+            ),
+        };
+        let replaced = core.update(cx, |core, cx| core.keep_on_host(task, &kept_b, cx));
+        assert!(replaced, "task replaced /a's worktree");
+        cx.run_until_parked();
+
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(task).and_then(|f| f.repo.as_deref()), Some("/b"));
+            // Old PR state and watch for `task` are gone.
+            assert!(!core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_none());
+            assert!(core.session.as_ref().and_then(|s| s.pr_state(task)).is_none());
+            let task_watch = core.pr_watch.get(pull_task);
+            assert!(!task_watch.auto_archive);
+            assert_eq!(task_watch.worktree_path, None);
+            // Pickup's own ticket for `task` is preserved in memory.
+            assert_eq!(core.issue_links.get(task), Some(&pickup_ticket));
+
+            // `/w/locked` was NOT the made worktree: it stays under `/a` with
+            // its PR state, watch, and ticket intact.
+            assert_eq!(core.host_folders.find(locked).and_then(|f| f.repo.as_deref()), Some("/a"));
+            assert!(core.discovered_branch_heads.contains_key(locked));
+            assert!(core.worktree_pr_state(locked).is_some());
+            assert!(core.session.as_ref().and_then(|s| s.pr_state(locked)).is_some());
+            let locked_watch = core.pr_watch.get(pull_locked);
+            assert!(locked_watch.auto_archive);
+            assert_eq!(locked_watch.worktree_path.as_deref(), Some(locked));
+            assert_eq!(core.issue_links.get(locked), Some(&locked_ticket));
+        });
+        // And both tickets stay in `issue-links.json` on disk.
+        let on_disk = IssueLinkStore::load(&paths);
+        assert_eq!(on_disk.get(task), Some(&pickup_ticket));
+        assert_eq!(on_disk.get(locked), Some(&locked_ticket));
+
+        // Re-running `keep_on_host` for the same repo `/b` does NOT forget `/b`'s own PR state.
+        let pull_b = "https://github.com/o/b/pull/99";
+        core.update(cx, |core, cx| {
+            core.discovered_branch_heads.insert(task.into(), Some("b-task".into()));
+            let watch = core.pr_watch.entry(pull_b);
+            watch.auto_archive = true;
+            watch.worktree_path = Some(task.into());
+            core.remember_pr(task, serde_json::from_value(json!({ "prURL": pull_b })).unwrap(), cx);
+            let same_repo = KeptOnHost {
+                listed: listing(4, &[("/b", Some("main")), ("/w/task", Some("b-task"))]),
+                ..kept_b.clone()
+            };
+            assert!(!core.keep_on_host(task, &same_repo, cx));
+        });
+        core.read_with(cx, |core, _| {
+            assert!(core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_some());
+            let watch = core.pr_watch.get(pull_b);
+            assert!(watch.auto_archive && watch.worktree_path.as_deref() == Some(task));
+        });
+
+        // A stale listing from another repo `/c` (asked before `/b`'s `as_of`)
+        // does NOT take `task` over and does NOT forget `/b`'s PR watch or state.
+        let stale_c = KeptOnHost {
+            repo: HostRepo {
+                machine: "box".into(),
+                path: "/c".into(),
+                name: "c".into(),
+                local_repo: None,
+                origin: None,
+                managed: false,
+            },
+            on: ("ssh-box".into(), "core-box".into()),
+            remote: None,
+            clone_remote: None,
+            listed: listing(1, &[("/c", Some("main")), ("/w/task", Some("c-task"))]),
+        };
+        let stale_replaced = core.update(cx, |core, cx| core.keep_on_host(task, &stale_c, cx));
+        assert!(!stale_replaced);
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(task).and_then(|f| f.repo.as_deref()), Some("/b"));
+            assert!(core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_some());
+            let watch = core.pr_watch.get(pull_b);
+            assert!(watch.auto_archive && watch.worktree_path.as_deref() == Some(task));
+        });
     }
 }

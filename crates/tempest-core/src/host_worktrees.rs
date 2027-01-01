@@ -34,7 +34,8 @@ use crate::redact::{
     percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
 };
 use crate::types::VcsType;
-use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
+pub use crate::vcs::BranchAt;
+use crate::vcs::{BRANCH_MOVED_ERROR, GITLINK_HISTORY, Head, LogText, SubmoduleWork};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -2335,6 +2336,8 @@ pub struct CreatedHostWorktree {
     pub branch: String,
     /// What a new branch was started from.
     pub base: Option<String>,
+    /// The commit a new branch was started at, by its full name.
+    pub commit: Option<String>,
     /// What did not go as hoped, the worktree existing all the same.
     pub warnings: Vec<String>,
 }
@@ -2347,18 +2350,19 @@ pub fn create_worktree(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
 ) -> Result<CreatedHostWorktree, String> {
-    create_worktree_in(runner, new, None, |_| Ok(()))
+    create_worktree_in(runner, new, None, |_, _| Ok(()))
 }
 
 /// [`create_worktree`], in the repository that `new.repo` was `found` to be.
 /// Another can be put at its path meanwhile, as fetching takes a while, so it is
 /// looked at again right before the worktree is made. `before_add` runs right
-/// before `git worktree add` with the resolved path of the worktree to be made.
+/// before `git worktree add` with the resolved path of the worktree to be made
+/// and the commit a new branch starts at (if any).
 fn create_worktree_in(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
     found: Option<&RepoProbe>,
-    mut before_add: impl FnMut(&str) -> Result<(), String>,
+    mut before_add: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<CreatedHostWorktree, String> {
     if !is_valid_worktree_name(new.name) {
         return Err("Name contains invalid characters".to_owned());
@@ -2412,15 +2416,32 @@ fn create_worktree_in(
             one_line(new.repo)
         ));
     }
-    before_add(&dest)?;
-    let add = match &base {
+    let commit = match &base {
+        Some(base) => {
+            let object = if base == "HEAD" {
+                "HEAD^{commit}".to_owned()
+            } else {
+                format!("refs/remotes/{base}^{{commit}}")
+            };
+            let out = git_ok(
+                runner,
+                new.repo,
+                &["rev-parse", "--verify", "--end-of-options", &object],
+                QUICK,
+            )?;
+            Some(printed_commit(&out)?.to_owned())
+        }
+        None => None,
+    };
+    before_add(&dest, commit.as_deref())?;
+    let add = match &commit {
         // git makes a local branch that follows the remote's when only
         // the remote has it.
         None => vec!["worktree", "add", "--", &dest, branch],
-        Some(base) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, base],
+        Some(commit) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, commit],
     };
     git_ok(runner, new.repo, &add, SLOW)?;
-    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
+    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, commit, warnings })
 }
 
 /// What to start a new branch from for one that starts from the remote's
@@ -2511,6 +2532,32 @@ fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<boo
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
     Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The commit `branch` points to in `repo`, by its full name, or `None` when
+/// no such local branch exists. `Err` when git could not tell.
+pub fn branch_target(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    if !is_branch_name(branch) {
+        return Ok(None);
+    }
+    let reference = format!("refs/heads/{branch}");
+    let out = git_ok(
+        runner,
+        repo,
+        &["for-each-ref", "--format=%(refname)%00%(objectname)", &reference],
+        QUICK,
+    )
+    .map_err(|error| without_sign_ins_of_path(repo, &error))?;
+    let prefix = format!("{reference}\0");
+    let Some(rest) = out.strip_prefix(&prefix) else {
+        return Ok(None);
+    };
+    let line = rest.split('\n').next().unwrap_or_default();
+    Ok(Some(printed_commit(line)?.to_owned()))
 }
 
 /// The short name of the branch checked out in `folder`, or `None` if HEAD is
@@ -2643,6 +2690,7 @@ pub fn create_worktree_at_commit(
         path,
         branch: branch.to_owned(),
         base: Some(commit.to_owned()),
+        commit: printed_commit(commit).ok().map(str::to_owned),
         warnings: Vec::new(),
     })
 }
@@ -2925,7 +2973,7 @@ pub fn changes_since(
         stats.additions =
             stats.additions.saturating_add(counted.stdout.trim().parse().unwrap_or(0));
     }
-    let uncommitted = !git_ok_allow_lossy(
+    let mut uncommitted = !git_ok_allow_lossy(
         runner,
         worktree,
         &["status", "--porcelain", "--untracked-files=all"],
@@ -2934,72 +2982,22 @@ pub fn changes_since(
     .stdout
     .trim()
     .is_empty();
+    if !uncommitted {
+        uncommitted = uncommitted_count(runner, worktree)? > 0;
+    }
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
-/// Run in the repository with the path of a worktree: removes it by force, but prints
-/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
-/// file can be saved between two commands for a host.
-const REMOVE_UNCHANGED_SCRIPT: &str = r#"
-changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
-if [ -n "$changes" ]; then echo changed; exit; fi
-exec git worktree remove --force -- "$1""#;
-
-/// How many files in a working copy have changes that are not committed, also
-/// those that the settings there leave out of `git status`.
-pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
-    // Not each file in a folder that is new: there can be more than a host may say.
-    let status = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
-    git_ok(runner, worktree, &status, SLOW)
-        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
-}
-
-/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
-/// prints `G` and the folder of each repository its submodules have, also of those
-/// not checked out just now, and after it `A` and the folder of the one it is or
-/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
-/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
-/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
-/// git makes of one that is in no file. `X`, also for the commit, says that this
-/// could not be read, or not all of it. `U` says that an ignored repository in the
-/// worktree has uncommitted changes. Each ends in a NUL, as does the `.` that comes
-/// last. `!` stands for what could not be looked at, and `S` comes before the
-/// commits of submodules that a repository around them points to, a line for each,
-/// in its index and in its last commit.
+/// Shared POSIX shell helpers for decoding Git C-quoted paths (`unquote`) and
+/// finding tracked files marked `--assume-unchanged` or `--skip-worktree` that
+/// exist on disk and differ from the index (`marked_edits`).
 ///
-/// A submodule that was taken out of the index can still have its repository in its
-/// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked or ignored: of directories, `ls-files --others` lists no
-/// others, and bare repositories are found by their `HEAD` file (whether tracked,
-/// untracked, or ignored). One of those with its repository outside the worktree
-/// can be a worktree of another, which stays; one whose repository is inside the
-/// worktree goes with it.
-///
-/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
-/// but one can have its repository in its own directory. The folders are written
-/// as git does, for git to find them on Windows too.
-const SUBMODULES_SCRIPT: &str = r#"
-mode=${1:-all}
-need_commits=0
-need_uncommitted=0
-case $mode in
-  all) need_commits=1; need_uncommitted=1 ;;
-  commits) need_commits=1 ;;
-  uncommitted) need_uncommitted=1 ;;
-  *) exit 2 ;;
-esac
+/// Files left out by a sparse checkout are also marked `S` (`skip-worktree`),
+/// do not exist on disk, and are skipped.
+const MARKED_EDITS_SH: &str = r#"
 nl='
 '
-is_inside() {
-  case $1 in
-    "$2" | "$2"/*) return 0 ;;
-  esac
-  [ "$2" = / ]
-}
-set_real() {
-  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
-  real=${real%"$nl."}
-}
+tab=$(printf '\t')
 unquote() {
   unquoted=$(printf '%s\n' "$1" | LC_ALL=C awk '
     {
@@ -3012,7 +3010,7 @@ unquote() {
       while (i <= n) {
         c = substr(s, i, 1)
         if (c != "\\") { out = out c; i++; continue }
-        if (i == n) exit 1
+        if (i == n) { bad = 1; exit 1 }
         e = substr(s, i + 1, 1)
         if (e == "\\") { out = out "\\"; i += 2 }
         else if (e == "\"") { out = out "\""; i += 2 }
@@ -3025,15 +3023,249 @@ unquote() {
         else if (e == "v") { out = out "\v"; i += 2 }
         else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
           v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
-          if (v == 0 || v > 255) exit 1
+          if (v == 0 || v > 255) { bad = 1; exit 1 }
           out = out sprintf("%c", v)
           i += 4
-        } else { exit 1 }
+        } else { bad = 1; exit 1 }
       }
       printf "%s\n.", out
     }
   ') || return 1
   unquoted=${unquoted%"$nl."}
+}
+exists_in_wt() {
+  base=$1; rel=$2
+  case $rel in '' | /* | */ | *//* | .. | ../* | */.. | */../* | . | ./* | */. | */./*) return 2 ;; esac
+  cur=$base
+  rest=$rel
+  while :; do
+    case $rest in
+      */*)
+        part=${rest%%/*}
+        rest=${rest#*/}
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then
+          return 1
+        fi
+        if [ ! -x "$cur" ]; then
+          return 2
+        fi
+        ;;
+      *)
+        cur=$cur/$rest
+        [ -e "$cur" ] || [ -L "$cur" ]
+        return $?
+        ;;
+    esac
+  done
+}
+marked_edits() (
+  wt=$1; shift
+  raw=$(git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name --sparse 2>/dev/null)
+  rc=$?
+  if [ "$rc" -eq 129 ]; then
+    raw=$(git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name) || return 1
+  elif [ "$rc" -ne 0 ]; then
+    git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name --sparse >/dev/null
+    return "$rc"
+  fi
+  [ -n "$raw" ] || return 0
+  marked=$(printf '%s\n' "$raw" | LC_ALL=C sed -n -e '/^[Sa-z] 040000 /d' -e 's/^[Sa-z] //p')
+  [ -n "$marked" ] || return 0
+  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/tempest-idx.XXXXXX") || return 1
+  trap 'rm -rf -- "$tmpd"' EXIT
+  printf '%s\n' "$marked" > "$tmpd/marked" || return 1
+  : > "$tmpd/entries" || return 1
+  have_any=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case $line in
+      *"$tab"*) ;;
+      *) return 1 ;;
+    esac
+    meta=${line%%"$tab"*}
+    raw_path=${line#*"$tab"}
+    [ -n "$raw_path" ] || return 1
+    case $meta in
+      [0-7][0-7][0-7][0-7][0-7][0-7]' '[0-9a-f]*' '[0-3]) ;;
+      *) return 1 ;;
+    esac
+    stage=${meta##* }
+    if [ "$stage" != 0 ]; then
+      printf '%s\n' "$raw_path"
+      continue
+    fi
+    case $raw_path in
+      \"*) unquote "$raw_path" || return 1; path=$unquoted ;;
+      *) path=$raw_path ;;
+    esac
+    exists_in_wt "$wt" "$path"
+    ex=$?
+    if [ "$ex" -eq 0 ]; then
+      printf '%s\n' "$line" >> "$tmpd/entries" || return 1
+      have_any=1
+    elif [ "$ex" -ne 1 ]; then
+      return 1
+    fi
+  done < "$tmpd/marked"
+  [ "$have_any" = 1 ] || return 0
+  GIT_INDEX_FILE="$tmpd/index" git -C "$wt" "$@" update-index --index-info < "$tmpd/entries" || return 1
+  GIT_INDEX_FILE="$tmpd/index" git -C "$wt" "$@" -c core.fsmonitor=false -c core.quotePath=true diff --no-ext-diff --no-textconv --ignore-submodules=none --name-only
+)
+"#;
+
+/// Run in a worktree: prints the number of uncommitted entries, including edits
+/// to tracked files marked `--assume-unchanged` or `--skip-worktree`.
+const UNCOMMITTED_COUNT_BODY: &str = r#"
+status=$(git -C . -c core.quotePath=true status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+edits=$(marked_edits .) || exit
+if [ -z "$edits" ]; then
+  if [ -z "$status" ]; then
+    echo 0
+  else
+    printf '%s\n' "$status" | LC_ALL=C awk 'length($0) > 0 { n++ } END { print n + 0 }'
+  fi
+  exit 0
+fi
+if [ -z "$status" ]; then
+  printf '%s\n' "$edits" | LC_ALL=C awk 'length($0) > 0 { n++ } END { print n + 0 }'
+  exit 0
+fi
+{
+  printf '%s\n' "$status" | LC_ALL=C sed 's/^/S/'
+  printf '%s\n' "$edits" | LC_ALL=C sed 's/^/E/'
+} | LC_ALL=C awk '
+  function unq(s,   out, i, n, c, e, v) {
+    if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+      s = substr(s, 2, length(s) - 2)
+      out = ""
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") { out = out c; i++; continue }
+        if (i == n) { bad = 1; exit 1 }
+        e = substr(s, i + 1, 1)
+        if (e == "\\") { out = out "\\"; i += 2 }
+        else if (e == "\"") { out = out "\""; i += 2 }
+        else if (e == "a") { out = out "\a"; i += 2 }
+        else if (e == "b") { out = out "\b"; i += 2 }
+        else if (e == "f") { out = out "\f"; i += 2 }
+        else if (e == "n") { out = out "\n"; i += 2 }
+        else if (e == "r") { out = out "\r"; i += 2 }
+        else if (e == "t") { out = out "\t"; i += 2 }
+        else if (e == "v") { out = out "\v"; i += 2 }
+        else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+          v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
+          if (v == 0 || v > 255) { bad = 1; exit 1 }
+          out = out sprintf("%c", v)
+          i += 4
+        } else { bad = 1; exit 1 }
+      }
+      return out
+    }
+    return s
+  }
+  length($0) > 1 {
+    kind = substr($0, 1, 1)
+    body = substr($0, 2)
+    if (kind == "S") {
+      xy = substr(body, 1, 2)
+      rest = substr(body, 4)
+      if (substr(xy, 1, 1) == "R" || substr(xy, 1, 1) == "C") {
+        if (substr(rest, 1, 1) == "\"") {
+          i = 2
+          n = length(rest)
+          while (i <= n) {
+            c = substr(rest, i, 1)
+            if (c == "\\") { i += 2; continue }
+            if (c == "\"") { break }
+            i++
+          }
+          if (substr(rest, i + 1, 4) == " -> ") rest = substr(rest, i + 5)
+        } else {
+          p = index(rest, " -> ")
+          if (p > 0) rest = substr(rest, p + 4)
+        }
+      }
+      key = unq(rest)
+    } else {
+      key = unq(body)
+    }
+    if (length(key) > 0 && !(key in seen)) {
+      seen[key] = 1
+      count++
+    }
+  }
+  END { if (!bad) print count + 0 }
+'
+"#;
+
+/// Run in the repository with the path of a worktree: removes it by force, but prints
+/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
+/// file can be saved between two commands for a host.
+const REMOVE_UNCHANGED_BODY: &str = r#"
+changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+if [ -n "$changes" ]; then echo changed; exit; fi
+edits=$(marked_edits "$1") || exit
+if [ -n "$edits" ]; then echo changed; exit; fi
+exec git worktree remove --force -- "$1"
+"#;
+
+/// How many files in a working copy have changes that are not committed, also
+/// those that the settings there leave out of `git status` (including tracked
+/// files marked `--assume-unchanged` or `--skip-worktree`).
+pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
+    // Not each file in a folder that is new: there can be more than a host may say.
+    let script = format!("{MARKED_EDITS_SH}{UNCOMMITTED_COUNT_BODY}");
+    let out = runner.run(&["/bin/sh", "-c", &script], Some(worktree), SLOW)?;
+    let text = printed_by("status", out)?;
+    text.trim().parse::<usize>().map_err(|_| "Unexpected output from git status".to_owned())
+}
+
+/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
+/// prints `G` and the folder of each repository its submodules have, also of those
+/// not checked out just now, and after it `A` and the folder of the one it is or
+/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
+/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
+/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
+/// git makes of one that is in no file. `X`, also for the commit, says that this
+/// could not be read, or not all of it. `U` says that a submodule or other
+/// repository in the worktree has uncommitted changes. Each ends in a NUL, as does
+/// the `.` that comes last. `!` stands for what could not be looked at, and `S`
+/// comes before the commits of submodules that a repository around them points to,
+/// a line for each, in its index and in its last commit.
+///
+/// A submodule that was taken out of the index can still have its repository in its
+/// own directory, so those of the last commit are looked at too, and any repository
+/// that is untracked or ignored: of directories, `ls-files --others` lists no
+/// others, and bare repositories are found by their `HEAD` file (whether tracked,
+/// untracked, or ignored). One of those with its repository outside the worktree
+/// can be a worktree of another, which stays; one whose repository is inside the
+/// worktree goes with it.
+///
+/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
+/// but one can have its repository in its own directory. The folders are written
+/// as git does, for git to find them on Windows too.
+const SUBMODULES_SCRIPT_BODY: &str = r#"
+mode=${1:-all}
+need_commits=0
+need_uncommitted=0
+case $mode in
+  all) need_commits=1; need_uncommitted=1 ;;
+  commits) need_commits=1 ;;
+  uncommitted) need_uncommitted=1 ;;
+  *) exit 2 ;;
+esac
+is_inside() {
+  case $1 in
+    "$2" | "$2"/*) return 0 ;;
+  esac
+  [ "$2" = / ]
+}
+set_real() {
+  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
+  real=${real%"$nl."}
 }
 # Scrub free-form text (subjects, clone/pull URLs, author names/emails, branch
 # names) from reflog entries on the host so credentials never leave the host.
@@ -3318,7 +3550,6 @@ stored_if_new() {
   if is_inside "$1" "$own_real/modules"; then return 0; fi
   stored "$2/modules" "$2"
 }
-tab=$(printf '\t')
 cr=$(printf '\r')
 # Said outright, as one whose directory was renamed names the old one.
 in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
@@ -3339,6 +3570,9 @@ checked_out() (
       printf '%s\n' "$tracked" | LC_ALL=C sed -n 's/^H/B/p'
       { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
         LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/O\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+    elif [ "$need_uncommitted" = 1 ]; then
+      { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+        LC_ALL=C sed -n 's/^\(.*\/"\{0,1\}\)$/O\1/p'
     fi
     { in_it "$1" -c core.quotePath=false ls-files --others --ignored --exclude-standard || echo '"/'; } |
       if [ "$need_commits" = 1 ]; then
@@ -3372,9 +3606,19 @@ checked_out() (
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       at=${at%/}
       [ -e "$1/$at/.git" ] || continue
-      if [ "$kind" = I ] && [ "$need_uncommitted" = 1 ]; then
-        changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
-        [ -z "$changes" ] || printf 'U\0'
+      if [ "$need_uncommitted" = 1 ]; then
+        if [ "$kind" = I ]; then
+          changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
+          if [ -n "$changes" ]; then
+            printf 'U\0'
+          else
+            edits=$(marked_edits "$1/$at" --git-dir .git --work-tree .) || { printf '!\0'; continue; }
+            [ -z "$edits" ] || printf 'U\0'
+          fi
+        else
+          edits=$(marked_edits "$1/$at" --git-dir .git --work-tree .) || { printf '!\0'; continue; }
+          [ -z "$edits" ] || printf 'U\0'
+        fi
       fi
       dir=$2
       if [ "$need_commits" = 1 ]; then
@@ -3479,8 +3723,8 @@ fn submodule_work_for(
         (false, false) => unreachable!(),
     };
     let unsure = || "The host could not say what the submodules in it have".to_owned();
-    let out =
-        runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT, "sh", mode], Some(worktree), SLOW)?;
+    let script = format!("{MARKED_EDITS_SH}{SUBMODULES_SCRIPT_BODY}");
+    let out = runner.run(&["/bin/sh", "-c", &script, "sh", mode], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
@@ -3595,8 +3839,120 @@ impl HostRemoval {
     }
 }
 
+/// Whether a rebase or bisect under way in any worktree of the repository at
+/// `$1` (its `--git-common-dir`) is of the branch `$2`. Exits 0 if so, 1 if
+/// not, and 2 if state files or directories could not be inspected.
+const REBASE_OR_BISECT_SCRIPT: &str = "\
+common=$1
+branch=$2
+ref=\"refs/heads/$branch\"
+check() {
+  [ -e \"$1\" ] || return 1
+  [ -f \"$1\" ] || return 1
+  [ -r \"$1\" ] || exit 2
+  while IFS= read -r line || [ -n \"$line\" ]; do
+    [ \"$line\" = \"$2\" ] && return 0
+    :
+  done < \"$1\" || exit 2
+  return 1
+}
+check_sub() {
+  [ -d \"$1\" ] || return 0
+  [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
+}
+check_dir() {
+  [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
+  check_sub \"$1/rebase-merge\"
+  check_sub \"$1/rebase-apply\"
+  check \"$1/rebase-merge/head-name\" \"$ref\" ||
+  check \"$1/rebase-apply/head-name\" \"$ref\" ||
+  check \"$1/rebase-merge/update-refs\" \"$ref\" ||
+  check \"$1/BISECT_START\" \"$branch\"
+}
+check_dir \"$common\" && exit 0
+if [ -d \"$common/worktrees\" ]; then
+  [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+  for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+    case $dir in */. | */..) continue ;; esac
+    [ -d \"$dir\" ] || continue
+    check_dir \"$dir\" && exit 0
+  done
+fi
+exit 1";
+
+fn is_rebased_or_bisected(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+) -> Result<bool, String> {
+    let Some(common) = ask_for_path(runner, repo, "--git-common-dir")? else {
+        return Err(format!("{repo} is not a git repository"));
+    };
+    let argv = ["/bin/sh", "-c", REBASE_OR_BISECT_SCRIPT, "_", &common, branch];
+    let out = runner.run(&argv, Some(repo), QUICK)?;
+    match out.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        None => Err("Checking rebase or bisect state took too long".to_owned()),
+        Some(_) => {
+            let reason = out.reason();
+            Err(if reason.is_empty() {
+                "Could not check whether a rebase or bisect is under way".to_owned()
+            } else {
+                reason
+            })
+        }
+    }
+}
+
+/// Delete a local branch in `repo` only if it still points to `branch.at`,
+/// is not checked out in any worktree, and is not being rebased or bisected.
+fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Result<(), String> {
+    let BranchAt { name, at } = branch;
+    if !is_branch_name(name) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    let at = printed_commit(at).map_err(|_| "The branch's commit was not valid".to_owned())?;
+    if at.bytes().all(|b| b == b'0') {
+        return Err("The branch's commit was not valid".to_owned());
+    }
+    // `git branch -D` cannot be told which commit is expected. What it does
+    // besides is done here: it keeps a branch another worktree is on or
+    // will go back to, and removes the branch's settings.
+    let reference = format!("refs/heads/{name}");
+    let used_at = git_ok(
+        runner,
+        repo,
+        &["for-each-ref", "--format=%(refname)%00%(worktreepath)", &reference],
+        QUICK,
+    )?;
+    let prefix = format!("{reference}\0");
+    if let Some(rest) = used_at.strip_prefix(&prefix) {
+        let path = printed_path(rest);
+        if !path.is_empty() {
+            return Err(format!("it is checked out at {}", shown_host_path(path)));
+        }
+    }
+    if is_rebased_or_bisected(runner, repo, name)? {
+        return Err("a worktree is in the middle of a rebase or bisect of it".to_owned());
+    }
+    let args = ["update-ref", "--no-deref", "-d", &reference, at];
+    if let Err(error) = git_ok(runner, repo, &args, QUICK) {
+        let moved = matches!(
+            branch_target(runner, repo, name),
+            Ok(Some(now)) if !now.eq_ignore_ascii_case(at)
+        );
+        return Err(if moved { BRANCH_MOVED_ERROR.to_owned() } else { error });
+    }
+    // Fails when the branch had no settings.
+    let section = format!("branch.{name}");
+    let _ = git(runner, repo, &["config", "--local", "--remove-section", &section], QUICK);
+    Ok(())
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
-/// asked. The main checkout is never removed. What would be lost with it and
+/// asked, provided the branch still points where it did when it was looked at.
+/// The main checkout is never removed. What would be lost with it and
 /// `removal` does not allow for keeps it. A branch that could not be deleted is
 /// reported, the worktree being gone all the same.
 pub fn remove_worktree(
@@ -3604,7 +3960,7 @@ pub fn remove_worktree(
     repo: &str,
     worktree: &str,
     removal: HostRemoval,
-    delete_branch: Option<&str>,
+    delete_branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
     // Git can name the clone in what it says, also of a branch.
     let shown = |said: String| without_sign_ins_of_path(repo, &said);
@@ -3618,7 +3974,7 @@ fn remove_worktree_and_say(
     repo: &str,
     worktree: &str,
     removal: HostRemoval,
-    delete_branch: Option<&str>,
+    branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
     if worktree == repo {
         return Err("The repository's main checkout is not removed".to_owned());
@@ -3652,7 +4008,7 @@ fn remove_worktree_and_say(
             );
         }
     }
-    if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
+    if need_changes && uncommitted_count(runner, worktree)? > 0 {
         return Err(changed());
     }
     let remove = |force: &[&str]| {
@@ -3668,7 +4024,8 @@ fn remove_worktree_and_say(
             if submodule_work_for(runner, worktree, true, false)?.uncommitted {
                 return Err(changed());
             }
-            let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
+            let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
+            let argv = ["/bin/sh", "-c", &script, "sh", worktree];
             let out = runner.run(&argv, Some(repo), SLOW)?;
             match printed_by("worktree", out)? {
                 said if said.trim() == "changed" => Err(changed()),
@@ -3676,10 +4033,10 @@ fn remove_worktree_and_say(
             }
         })?,
     };
-    let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
+    let Some(branch) = branch else {
         return Ok(None);
     };
-    Ok(git_ok(runner, repo, &["branch", "-D", "--", branch], QUICK).err())
+    Ok(delete_branch(runner, repo, branch).err())
 }
 
 /// Run a repository's prepare script in a new worktree, through the
@@ -3883,16 +4240,17 @@ pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
 ) -> Result<StartedHostWorktree, String> {
-    start_worktree_with(runner, start, |_| Ok(()))
+    start_worktree_with(runner, start, |_, _| Ok(()))
 }
 
 /// Like [`start_worktree`], calling `before_add` right before `git worktree add`
-/// with the resolved path of the worktree to be made. If `before_add` returns an
-/// error, `git worktree add` is not run.
+/// with the resolved path of the worktree to be made and the commit a new branch
+/// starts at (if any). If `before_add` returns an error, `git worktree add` is
+/// not run.
 pub fn start_worktree_with(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
-    before_add: impl FnMut(&str) -> Result<(), String>,
+    before_add: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<StartedHostWorktree, String> {
     let (repo, cloned) = match &start.repo {
         Some(repo) => (repo.clone(), None),
@@ -4985,7 +5343,14 @@ mod tests {
                 assert_eq!(shown.branch.as_deref(), Some("new"));
             }
             // It is not this repository's to delete.
-            assert!(remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some("old")).is_err());
+            let old_branch = BranchAt {
+                name: "old".into(),
+                at: branch_target(&runner, &b, "old").unwrap().unwrap(),
+            };
+            assert!(
+                remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some(&old_branch))
+                    .is_err()
+            );
             // Not being told in time is not the same as it being this one's.
             let all = [kept.as_str(), &side];
             for (script, untold) in [(OF_OTHERS_SCRIPT, &all[..]), (IS_OWN_SCRIPT, &all[1..])] {
@@ -5118,8 +5483,12 @@ mod tests {
         assert_eq!(at(&task), Some(by_git.clone()));
         assert_eq!((at(&by_git), at(&home)), (Some(by_git.clone()), None));
         assert!(remove_worktree(&runner, &repo, &task, HostRemoval::Forced, None).is_err());
+        let task_branch = BranchAt {
+            name: "task".into(),
+            at: branch_target(&runner, &repo, "task").unwrap().unwrap(),
+        };
         assert_eq!(
-            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some("task")),
+            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some(&task_branch)),
             Ok(None)
         );
         assert!(!std::path::Path::new(&by_git).exists());
@@ -6725,13 +7094,23 @@ mod tests {
         // Uncommitted work stops a removal unless it is forced.
         sh(&runner, &made.path, "echo draft > c.txt");
         assert_eq!(uncommitted_count(&runner, &made.path), Ok(1));
+        let feature_branch = BranchAt {
+            name: "feature".into(),
+            at: branch_target(&runner, &repo, "feature").unwrap().unwrap(),
+        };
         assert!(
-            remove_worktree(&runner, &repo, &made.path, HostRemoval::Unforced, Some("feature"))
-                .is_err()
+            remove_worktree(
+                &runner,
+                &repo,
+                &made.path,
+                HostRemoval::Unforced,
+                Some(&feature_branch)
+            )
+            .is_err()
         );
         assert!(Path::new(&made.path).exists());
         assert_eq!(
-            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some("feature")),
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some(&feature_branch)),
             Ok(None)
         );
         assert!(!Path::new(&made.path).exists());
@@ -8057,7 +8436,7 @@ mod tests {
 
         // Returning an error from `before_add` prevents `git worktree add` from running.
         let mut seen_dest = None;
-        let err = start_worktree_with(&runner, &start, |dest| {
+        let err = start_worktree_with(&runner, &start, |dest, _| {
             seen_dest = Some(dest.to_owned());
             Err("disk full".to_owned())
         })
@@ -8068,13 +8447,20 @@ mod tests {
 
         // With `skip_list: true`, `before_add` runs right before adding and listing is skipped.
         let mut saw = None;
-        let started = start_worktree_with(&runner, &start, |path| {
+        let mut saw_commit = None;
+        let started = start_worktree_with(&runner, &start, |path, commit| {
             assert!(!Path::new(path).exists(), "before_add runs before worktree exists");
             saw = Some(path.to_owned());
+            saw_commit = commit.map(str::to_owned);
             Ok(())
         })
         .unwrap();
         assert_eq!(saw.as_deref(), Some(started.created.path.as_str()));
+        assert_eq!(saw_commit, started.created.commit);
+        assert_eq!(
+            started.created.commit.as_deref(),
+            branch_target(&runner, &repo, "me/task-1").unwrap().as_deref()
+        );
         assert!(Path::new(&started.created.path).is_dir());
         assert_eq!(started.list_error, None);
         assert_eq!(started.listed.worktrees.len(), 1);
@@ -8111,5 +8497,287 @@ mod tests {
                 .succeeded()
         );
         assert_eq!(current_branch(&runner, &wt).unwrap(), None);
+    }
+
+    #[test]
+    fn marked_file_edits_on_host_are_counted_and_keep_worktree() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let repo = format!("{home}/app");
+        let wt = format!("{home}/wt-marked");
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        sh(
+            &runner,
+            &repo,
+            "mkdir -p keep drop \
+             && printf 'orig\\n' > keep/settings.ini \
+             && printf 'crlf\\n' > keep/crlf.txt \
+             && printf 'keep/crlf.txt text eol=crlf\\n' > .gitattributes \
+             && printf 'dollar\\n' > 'keep/$(echo nope).txt' \
+             && printf 'omitted\\n' > drop/omitted.txt \
+             && git add . && git commit -q -m files \
+             && git worktree add -q ../wt-marked",
+        );
+
+        // Sparse-checkout omitted files (`S`, absent on disk) do not count.
+        sh(
+            &runner,
+            &wt,
+            "git sparse-checkout init --cone && git sparse-checkout set keep \
+             && rm keep/crlf.txt && git checkout -q -- keep/crlf.txt \
+             && git update-index --assume-unchanged keep/settings.ini keep/crlf.txt 'keep/$(echo nope).txt'",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(0));
+
+        // Editing an `--assume-unchanged` file with shell metacharacters is counted
+        // and blocks both Unforced and WithCommits removal.
+        sh(&runner, &wt, "printf 'edited\\n' > 'keep/$(echo nope).txt'");
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(1));
+        for removal in [HostRemoval::Unforced, HostRemoval::WithCommits] {
+            let err = remove_worktree(&runner, &repo, &wt, removal, None).unwrap_err();
+            assert!(err.contains("uncommitted changes"), "{removal:?}: {err}");
+        }
+        assert!(Path::new(&wt).join("keep/$(echo nope).txt").exists());
+
+        // Switching to `--skip-worktree` and editing counts too; restoring returns to 0.
+        sh(
+            &runner,
+            &wt,
+            "printf 'dollar\\n' > 'keep/$(echo nope).txt' \
+             && git update-index --no-assume-unchanged keep/settings.ini \
+             && git update-index --skip-worktree keep/settings.ini",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(0));
+        sh(&runner, &wt, "printf 'skip edit\\n' > keep/settings.ini");
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(1));
+        let err = remove_worktree(&runner, &repo, &wt, HostRemoval::Unforced, None).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+
+        // Agreeing to discard changes removes the worktree.
+        assert_eq!(remove_worktree(&runner, &repo, &wt, HostRemoval::WithChanges, None), Ok(None));
+        assert!(!Path::new(&wt).exists());
+
+        // Staged + marked + locally edited files with spaces or ` -> ` in rename sources
+        // must each be counted once rather than double-counted.
+        let wt_dedup = format!("{home}/wt-dedup");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "printf 's1\\n' > 'local settings.ini' \
+                 && printf 'r1\\n' > 'old -> name' \
+                 && git add . && git commit -q -m dedup \
+                 && git worktree add -q {wt_dedup}"
+            ),
+        );
+        sh(
+            &runner,
+            &wt_dedup,
+            "printf 's2\\n' > 'local settings.ini' \
+             && git add 'local settings.ini' \
+             && git update-index --assume-unchanged 'local settings.ini' \
+             && printf 's3\\n' > 'local settings.ini' \
+             && git mv 'old -> name' 'new -> dest' \
+             && git update-index --assume-unchanged 'new -> dest' \
+             && printf 'r2\\n' > 'new -> dest'",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt_dedup), Ok(2));
+
+        // A marked-file edit inside a tracked submodule is reported by `submodule_work`.
+        let wt_sub = format!("{home}/wt-sub-marked");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git -c protocol.file.allow=always submodule -q add {remote} lib \
+                 && git commit -q -m sub \
+                 && git worktree add -q {wt_sub}"
+            ),
+        );
+        sh(
+            &runner,
+            &wt_sub,
+            "git -c protocol.file.allow=always submodule -q update --init \
+             && git -C lib update-index --assume-unchanged a.txt",
+        );
+        assert_eq!(submodule_work(&runner, &wt_sub), Ok(SubmoduleWork::default()));
+        sh(&runner, &format!("{wt_sub}/lib"), "printf 'sub edit\\n' > a.txt");
+        assert_eq!(
+            submodule_work(&runner, &wt_sub),
+            Ok(SubmoduleWork { commits: false, uncommitted: true })
+        );
+        let err =
+            remove_worktree(&runner, &repo, &wt_sub, HostRemoval::WithCommits, None).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert!(Path::new(&wt_sub).join("lib/a.txt").exists());
+    }
+
+    #[test]
+    fn a_branch_is_deleted_only_where_it_was_seen() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let old = OldGit::new(&runner, &home);
+
+        // `branch_target` ignores a tag with the same name and preserves trailing U+00A0.
+        sh(
+            &runner,
+            &repo,
+            "git branch topic && git tag topic && git config branch.topic.remote origin",
+        );
+        let topic_at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_eq!(branch_target(&old, &repo, "topic").unwrap().as_deref(), Some(&*topic_at));
+        assert_eq!(branch_target(&runner, &repo, "missing").unwrap(), None);
+        assert_eq!(branch_target(&runner, &repo, "-bad").unwrap(), None);
+        let seen = BranchAt { name: "topic".into(), at: topic_at.clone() };
+
+        // Checked out in another worktree: worktree removed, branch kept, and
+        // query tokens in the other worktree's directory name are hidden.
+        let elsewhere = format!("{home}/elsewhere?access_token=s3cret-value");
+        let scratch_wt = format!("{home}/scratch-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q '{elsewhere}' topic && git worktree add -q -b scratch {scratch_wt}"
+            ),
+        );
+        let error =
+            remove_worktree(&runner, &repo, &scratch_wt, HostRemoval::Unforced, Some(&seen))
+                .unwrap()
+                .expect("branch checked out elsewhere is kept");
+        assert!(error.contains("checked out at"), "{error}");
+        assert!(!error.contains("s3cret-value"), "query secret leaked: {error}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*topic_at));
+
+        // Rebase or bisect in progress on that branch in another worktree: branch kept;
+        // a rebase or bisect of a different branch does not block deleting an unrelated branch.
+        for (start, stop) in [
+            ("git bisect start -q && git checkout -q --detach", "git bisect reset 2>&1"),
+            ("! git rebase -q --force-rebase --exec false HEAD~1 2>&1", "git rebase --abort"),
+        ] {
+            sh(&runner, &elsewhere, "git commit -q --allow-empty -m more");
+            let at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+            sh(&runner, &elsewhere, start);
+            let wt = format!("{home}/tmp-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -d {wt}"));
+            let error = remove_worktree(
+                &old,
+                &repo,
+                &wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "topic".into(), at }),
+            )
+            .unwrap()
+            .expect("branch being rebased or bisected is kept");
+            assert!(error.contains("rebase or bisect"), "{error}");
+
+            // Unrelated branch can still be deleted while `elsewhere` is rebasing/bisecting `topic`.
+            let unrelated_wt = format!("{home}/unrelated-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -b unrelated {unrelated_wt}"));
+            let unrelated_at = branch_target(&runner, &repo, "unrelated").unwrap().unwrap();
+            assert_eq!(
+                remove_worktree(
+                    &old,
+                    &repo,
+                    &unrelated_wt,
+                    HostRemoval::Unforced,
+                    Some(&BranchAt { name: "unrelated".into(), at: unrelated_at }),
+                ),
+                Ok(None)
+            );
+            assert_eq!(branch_target(&runner, &repo, "unrelated").unwrap(), None);
+            sh(&runner, &elsewhere, stop);
+        }
+
+        // A new commit made after `seen` keeps the branch and its config.
+        sh(&runner, &elsewhere, "git commit -q --allow-empty -m late");
+        let late = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_ne!(late, topic_at);
+        let error = remove_worktree(&old, &repo, &elsewhere, HostRemoval::Unforced, Some(&seen))
+            .unwrap()
+            .expect("moved branch is kept");
+        assert_eq!(error, BRANCH_MOVED_ERROR);
+        assert!(!Path::new(&elsewhere).exists());
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*late));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // Invalid commit values never delete the branch.
+        for bad_at in ["", "not-hex", "0000000000000000000000000000000000000000", &late[..12]] {
+            let wt = format!("{home}/bad-at-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -d {wt}"));
+            let err = remove_worktree(
+                &runner,
+                &repo,
+                &wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "topic".into(), at: bad_at.into() }),
+            )
+            .unwrap()
+            .expect("invalid commit refuses branch deletion");
+            assert!(err.contains("not valid"), "{bad_at}: {err}");
+            assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*late));
+        }
+
+        // Matching commit deletes the branch and its config, leaving the tag intact.
+        let on_topic = format!("{home}/on-topic");
+        sh(&runner, &repo, &format!("git worktree add -q {on_topic} topic"));
+        let current = BranchAt { name: "topic".into(), at: late };
+        assert_eq!(
+            remove_worktree(&old, &repo, &on_topic, HostRemoval::Unforced, Some(&current)),
+            Ok(None)
+        );
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap(), None);
+        assert!(
+            git(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK).unwrap().code
+                != Some(0)
+        );
+        assert!(ref_exists(&runner, &repo, "refs/tags/topic").unwrap());
+
+        // Missing branch (even when `topic/sub` IS checked out) reports git's error,
+        // not `BRANCH_MOVED_ERROR` and not `"checked out at"`.
+        let sub_wt = format!("{home}/sub-wt");
+        let missing_wt = format!("{home}/missing-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b topic/sub {sub_wt} && git worktree add -q -d {missing_wt}"
+            ),
+        );
+        let error =
+            remove_worktree(&runner, &repo, &missing_wt, HostRemoval::Unforced, Some(&seen))
+                .unwrap()
+                .expect("missing branch reports error");
+        assert_ne!(error, BRANCH_MOVED_ERROR);
+        assert!(!error.contains("checked out at"), "{error}");
+
+        // Trailing Unicode whitespace (U+00A0) is preserved without affecting `plain`.
+        let nbsp_branch = "plain\u{00A0}";
+        let nbsp_wt = format!("{home}/nbsp-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!("git branch plain && git worktree add -q -b '{nbsp_branch}' {nbsp_wt}"),
+        );
+        let nbsp_at = branch_target(&runner, &repo, nbsp_branch).unwrap().unwrap();
+        assert_eq!(
+            remove_worktree(
+                &runner,
+                &repo,
+                &nbsp_wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: nbsp_branch.into(), at: nbsp_at }),
+            ),
+            Ok(None)
+        );
+        assert!(branch_target(&runner, &repo, "plain").unwrap().is_some());
+        assert_eq!(branch_target(&runner, &repo, nbsp_branch).unwrap(), None);
     }
 }

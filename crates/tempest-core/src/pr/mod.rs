@@ -59,6 +59,10 @@ impl Tools {
             gh: Tool::new("gh", config.gh_path.clone(), resolver.clone()),
         }
     }
+
+    pub(crate) fn has_git_uncommitted_changes(&self, worktree: &Path) -> Result<bool, VcsError> {
+        crate::vcs::has_git_uncommitted_changes(&self.git, worktree)
+    }
 }
 
 /// Run a tool and return what it printed, trimmed. A failure carries

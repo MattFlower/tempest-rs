@@ -179,8 +179,17 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   the same ones. A worktree that New Worktree just made is
   handed over at once, as Tempest knows whose it is.
 - **Where nothing can be closed.** Code that cannot close what is open in a
-  worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
-  forgets nothing, and takes over what another repository had there. So does the New Worktree dialog when `start_worktree` has a
+  worktree (`keep_on_host`, Move Worktree to Host) hands over the worktree it
+  just made first (`AppCore::hand_over_made_worktree`) and forgets what was
+  known of another repository's worktree at that path alone — pull request state
+  and watches for `keep_on_host` (leaving `issue_links` intact so pickup's own
+  ticket is never removed, unless linking it failed), and issues too for Move
+  Worktree to Host — before calling `add_listed_uncontested`, which forgets
+  nothing and leaves any other repository's paths in the listing with their
+  current owner (so a locked worktree whose folder is gone, or a path another
+  concurrent move or pickup is completing, is settled by that caller or the next
+  regular sync). The New Worktree dialog does the same handover before
+  `apply_listed_worktrees`, or before `add_listed` when `start_worktree` has a
   `list_error`, as it then lists the new worktree alone (see "Making one").
 - **Listings can be used in another order than they were asked for in.** The
   sync asks every repository of a host and uses the answers together at the
@@ -391,6 +400,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
+  A branch is deleted only if it still points to the commit it was seen at
+  (`BranchAt`, `branch_target` read before checking changes and before asking,
+  or the commit a new ticket worktree started at): `remove_worktree` checks
+  that no worktree has it checked out or is rebasing/bisecting it, then
+  deletes it atomically with `git update-ref --no-deref -d` and removes its
+  local config section, keeping the branch and reporting `BRANCH_MOVED_ERROR`
+  if a commit was made in the meantime.
   It also deletes commits and stashes that only a submodule or another repository
   in it has, unforced too if that is in a folder that is ignored, so the question
   always tells of those as well (`has_commits_only_in_submodules`).

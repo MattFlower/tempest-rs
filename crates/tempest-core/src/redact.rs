@@ -75,6 +75,7 @@ pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) 
     let tracked = Tracked::new(said, 0);
     let (tracked, extra) = redact_non_address_secrets_tracked(tracked, true, &[]);
     let tracked = without_address_secrets_tracked(tracked);
+    let tracked = redact_json_escaped_addresses_tracked(tracked, false);
     let (tracked, _) = redact_non_address_secrets_tracked(tracked, false, &extra);
     let mut surviving = vec![false; said.len()];
     for orig in tracked.origin.into_iter().flatten() {
@@ -168,12 +169,14 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
         }
         line_start = line_end;
     }
+    let raw_stage = redact_json_escaped_addresses_tracked(raw_stage, false);
     let (final_raw, _) = redact_non_address_secrets_tracked(raw_stage, false, &extra);
     let mut raw_surviving = vec![false; said.len()];
     for orig in final_raw.origin.into_iter().flatten() {
         raw_surviving[orig] = true;
     }
     let unescaped = any_unescaped.then(|| {
+        let unescaped_stage = redact_json_escaped_addresses_tracked(unescaped_stage, false);
         let (final_unesc, _) = redact_non_address_secrets_tracked(unescaped_stage, false, &extra);
         let mut surv = vec![false; unescaped_buf.len()];
         for orig in final_unesc.origin.into_iter().flatten() {
@@ -184,13 +187,49 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
     RedactedOutput { clean: final_raw.text, raw_surviving, unescaped }
 }
 
+/// [`without_secrets_in_output`], keeping original-byte provenance for every
+/// byte in the returned text (`None` for inserted `…` placeholders).
+fn without_secrets_in_output_tracked(said: &str) -> Tracked {
+    let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+    let mut raw_stage = Tracked::with_capacity(outside.text.len());
+    let mut line_start = 0;
+    let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
+    for line in outside.text.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let line_tracked = outside.slice(line_start..line_end);
+        let written = without_secrets_line_tracked(line_tracked.slice(0..line.len()));
+        let plain = unescape_addresses_tracked(&written, true);
+        let plain_text = plain.text.clone();
+        let hidden = without_secrets_line_tracked(plain);
+        let unescaped_raw = unescape_addresses_tracked(&line_tracked, true);
+        let read_first_raw = without_secrets_line_tracked(unescaped_raw);
+
+        let use_read_first = left(&read_first_raw.text) < left(&hidden.text);
+        let best_text = if use_read_first { &read_first_raw.text } else { &hidden.text };
+        if best_text == &plain_text {
+            raw_stage.text.push_str(&written.text);
+            raw_stage.origin.extend(written.origin);
+        } else {
+            let chosen = if use_read_first { &read_first_raw } else { &hidden };
+            raw_stage.text.push_str(&chosen.text);
+            raw_stage.origin.extend(chosen.origin.iter().copied());
+        }
+        line_start = line_end;
+    }
+    let raw_stage = redact_json_escaped_addresses_tracked(raw_stage, false);
+    redact_non_address_secrets_tracked(raw_stage, false, &extra).0
+}
+
 /// [`without_secrets`], treating all of `path` as one path or name rather than
 /// prose: addresses do not end at spaces, quotes, angle brackets, backticks or
 /// line breaks.
 fn without_secrets_whole(path: &str) -> String {
-    let tracked = Tracked::new(path, 0);
+    without_secrets_whole_tracked(Tracked::new(path, 0)).text
+}
+
+fn without_secrets_whole_tracked(tracked: Tracked) -> Tracked {
     let tracked = without_sign_in_and_at_secrets_tracked(tracked, true);
-    hide_queries_and_tokens_tracked(tracked, true).text
+    hide_queries_and_tokens_tracked(tracked, true)
 }
 
 fn hide_queries_and_tokens_tracked(src: Tracked, whole: bool) -> Tracked {
@@ -655,189 +694,20 @@ pub fn first_address_prefix_end(text: &str) -> Option<usize> {
     find_next_escaped_address(text, 0).map(|(_, after)| after)
 }
 
-/// Next `(at, len)` of a literal `@` or JSON-escaped `@` (`\u0040`, with one
-/// or more leading backslashes) starting at or after `scan`.
-fn find_next_escaped_at(text: &str, mut scan: usize) -> Option<(usize, usize)> {
-    let bytes = text.as_bytes();
-    while scan < bytes.len() {
-        let rel = text[scan..].find(['@', '\\'])?;
-        let pos = scan + rel;
-        if bytes[pos] == b'@' {
-            return Some((pos, 1));
-        }
-        if let Some(('@', len)) = escaped_address_char(&text[pos..]) {
-            return Some((pos, len));
-        }
-        let mut next = pos + 1;
-        while next < bytes.len() && bytes[next] == b'\\' {
-            next += 1;
-        }
-        scan = next;
+/// Where the `://` (or known `scheme:/`) at literal `colon` ends, its slashes
+/// escaped with `\` or not.
+fn slash_escaped_address_after(text: &str, colon: usize) -> Option<usize> {
+    let after_one = text[colon + 1..].trim_start_matches('\\').strip_prefix('/')?;
+    if let Some(after_two) = after_one.trim_start_matches('\\').strip_prefix('/') {
+        return Some(text.len() - after_two.len());
     }
-    None
+    is_single_slash_scheme(scheme_at_end(&text[..colon])).then_some(text.len() - after_one.len())
 }
 
-fn strip_word_prefixes_escaped(mut text: &str) -> &str {
-    loop {
-        let next = strip_word_prefixes(text);
-        if let Some((ch, len)) = escaped_delimiter_char(next)
-            && matches!(ch, '\'' | '"' | '<' | '`')
-        {
-            text = &next[len..];
-        } else {
-            return next;
-        }
-    }
-}
-
-fn has_non_delimiter_text_escaped(mut text: &str) -> bool {
-    loop {
-        text = text.trim_start_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c));
-        if let Some(after_sgr) = strip_leading_sgr(text) {
-            text = after_sgr;
-            continue;
-        }
-        if let Some((ch, len)) = escaped_delimiter_char(text)
-            && matches!(ch, '\'' | '"' | '<' | '`')
-        {
-            text = &text[len..];
-            continue;
-        }
-        return !text.is_empty();
-    }
-}
-
-/// The last `@` or JSON-escaped `@` (`\u0040`) in `text` that does not belong
-/// to a word starting with `@` (unless an address starts inside that word).
-fn find_last_non_word_at(text: &str) -> Option<(usize, usize)> {
-    if !text.contains(['@', '\\']) {
-        return None;
-    }
-    let mut last = None;
-    let mut pos = 0;
-    while pos < text.len() {
-        let ws = text[pos..].find(|c: char| !c.is_whitespace()).unwrap_or(text.len() - pos);
-        pos += ws;
-        if pos >= text.len() {
-            break;
-        }
-        let word_end = text[pos..].find(char::is_whitespace).map_or(text.len(), |i| pos + i);
-        let word = &text[pos..word_end];
-        let stripped = strip_word_prefixes_escaped(word);
-        let stripped_offset = word_end - stripped.len();
-        let starts_at =
-            stripped.starts_with('@') || matches!(escaped_address_char(stripped), Some(('@', _)));
-        let scan_from = if starts_at {
-            match find_next_escaped_address(&text[..word_end], stripped_offset) {
-                Some((_, after)) => after,
-                None => word_end,
-            }
-        } else {
-            stripped_offset
-        };
-        let mut scan = scan_from;
-        while let Some((at, len)) = find_next_escaped_at(&text[..word_end], scan) {
-            last = Some((at, len));
-            scan = at + len;
-        }
-        pos = word_end;
-    }
-    last
-}
-
-fn token_has_valid_host(scheme: &str, tail: &str) -> bool {
-    fn first_word(s: &str) -> &str {
-        s.split(char::is_whitespace).next().unwrap_or_default()
-    }
-    starts_with_valid_host(scheme, first_word(tail))
-        || tail
-            .match_indices('@')
-            .any(|(i, _)| starts_with_valid_host(scheme, first_word(&tail[i + 1..])))
-}
-
-/// Whether every address starting in `span` (including `leading_scheme` at
-/// offset 0 when `Some`) has a recognizable host right after its prefix or
-/// after an `@` in `span`.
-fn all_addresses_have_valid_host(leading_scheme: Option<&str>, span: &str) -> bool {
-    if let Some(scheme) = leading_scheme {
-        let after_prefix = if span.starts_with("://") { 3 } else { 2 };
-        if !token_has_valid_host(scheme, &span[after_prefix..]) {
-            return false;
-        }
-    }
-    address_starts(span).all(|start| {
-        if leading_scheme.is_some() && start.colon == 0 {
-            return true;
-        }
-        token_has_valid_host(start.scheme, &span[start.after..])
-    })
-}
-
-fn push_unescaped_range(src: &Tracked, start: usize, end: usize, dst: &mut Tracked) {
-    let text = &src.text;
-    let mut cur = start;
-    while cur < end {
-        if text.as_bytes()[cur] == b'\\' {
-            if let Some((ch, len)) = escaped_address_char(&text[cur..end]) {
-                dst.text.push(ch);
-                dst.origin.push(src.origin[cur + len - 1]);
-                cur += len;
-                continue;
-            }
-            let mut next = cur + 1;
-            while next < end && text.as_bytes()[next] == b'\\' {
-                next += 1;
-            }
-            dst.push_slice(src, cur..next);
-            cur = next;
-        } else {
-            let next = text[cur..end].find('\\').map_or(end, |i| cur + i);
-            dst.push_slice(src, cur..next);
-            cur = next;
-        }
-    }
-}
-
-fn push_unescaped_address_token(src: &Tracked, start: usize, dst: &mut Tracked) -> usize {
-    let text = &src.text;
-    let mut cur = start;
-    while cur < text.len() {
-        if text.as_bytes()[cur] == b'\\' {
-            if let Some((ch, len)) = escaped_address_char(&text[cur..]) {
-                dst.text.push(ch);
-                dst.origin.push(src.origin[cur + len - 1]);
-                cur += len;
-                continue;
-            }
-            if escaped_closes_address(&text[cur..]) {
-                return cur;
-            }
-            let mut next = cur + 1;
-            while next < text.len() && text.as_bytes()[next] == b'\\' {
-                next += 1;
-            }
-            dst.push_slice(src, cur..next);
-            cur = next;
-        } else {
-            let ch = text[cur..].chars().next().expect("valid utf-8 boundary");
-            if ends_address(ch) {
-                return cur;
-            }
-            let next = text[cur..]
-                .find(|c: char| c == '\\' || ends_address(c))
-                .map_or(text.len(), |i| cur + i);
-            dst.push_slice(src, cur..next);
-            cur = next;
-        }
-    }
-    cur
-}
-
-/// `text` with JSON address escapes (`\/`, `\u002f`, `\u003a`, `\u0040`,
-/// `\u003f`, `\u0023`, ...) unescaped inside each address (`://` or known
-/// `scheme:/`, escaped or not). When `stop_at_text_end` is true, each address
-/// ends where one in prose does (or after a closing `@` / `\u0040`); otherwise
-/// it runs to the end of `text`, for a standalone path.
+/// `text` with `\\+/` unescaped to `/` inside each address (`://` or known
+/// `scheme:/`, slashes escaped or not). When `stop_at_text_end` is true, each
+/// address ends where one in prose does; otherwise it runs to the end of
+/// `text`, for a standalone path.
 fn unescape_addresses(text: &str, stop_at_text_end: bool) -> String {
     unescape_addresses_tracked(&Tracked::new(text, 0), stop_at_text_end).text
 }
@@ -847,74 +717,48 @@ fn unescape_addresses_tracked(src: &Tracked, stop_at_text_end: bool) -> Tracked 
     let mut dst = Tracked::with_capacity(text.len());
     let mut pushed = 0;
     let mut scan = 0;
-    let mut last_non_word_at: Option<Option<(usize, usize)>> = None;
-    let mut next_at: Option<(usize, usize)> = None;
-    let mut next_at_scanned = 0usize;
-    let mut find_at = |from: usize| -> Option<(usize, usize)> {
-        if let Some((pos, len)) = next_at
-            && pos >= from
-        {
-            return Some((pos, len));
+    while let Some(rel) = text[scan..].find(':') {
+        let colon = scan + rel;
+        if slash_escaped_address_after(text, colon).is_none() {
+            scan = colon + 1;
+            continue;
         }
-        if next_at_scanned <= from {
-            next_at = find_next_escaped_at(text, from);
-            next_at_scanned = next_at.map_or(text.len(), |(pos, _)| pos);
-        }
-        next_at.filter(|&(pos, _)| pos >= from)
-    };
-    while let Some((colon, _)) = find_next_escaped_address(text, scan) {
+        let end = if stop_at_text_end {
+            colon + text[colon..].find(ends_address).unwrap_or(text.len() - colon)
+        } else {
+            text.len()
+        };
         dst.push_slice(src, pushed..colon);
-        if !stop_at_text_end {
-            push_unescaped_range(src, colon, text.len(), &mut dst);
-            pushed = text.len();
-            break;
-        }
-        let scheme = scheme_at_end(&text[..colon]);
-        let dst_token_start = dst.text.len();
-        let mut cur = push_unescaped_address_token(src, colon, &mut dst);
-        let mut valid_host_end =
-            all_addresses_have_valid_host(Some(scheme), &dst.text[dst_token_start..])
-                .then_some(cur);
-        let last_at = *last_non_word_at.get_or_insert_with(|| find_last_non_word_at(text));
-        loop {
-            let next_target = if let Some((at, at_len)) = find_at(cur)
-                && !valid_host_end.is_some_and(|end| has_non_delimiter_text_escaped(&text[end..at]))
-            {
-                Some((at, at_len))
-            } else if let Some((at, at_len)) = last_at
-                && at >= cur
-            {
-                Some((at, at_len))
-            } else {
-                None
-            };
-            let Some((at, at_len)) = next_target else {
-                break;
-            };
-            let before_range_dst = dst.text.len();
-            push_unescaped_range(src, cur, at + at_len, &mut dst);
-            let after_at_dst = dst.text.len();
-            cur = push_unescaped_address_token(src, at + at_len, &mut dst);
-            if !all_addresses_have_valid_host(None, &dst.text[before_range_dst..]) {
-                valid_host_end = None;
-            } else if valid_host_end.is_none() {
-                if token_has_valid_host(scheme, &dst.text[after_at_dst..]) {
-                    valid_host_end = Some(cur);
+        let mut cur = colon;
+        while cur < end {
+            if text.as_bytes()[cur] == b'\\' {
+                let mut slash = cur;
+                while slash < end && text.as_bytes()[slash] == b'\\' {
+                    slash += 1;
                 }
-            } else if address_starts(&dst.text[before_range_dst..]).next().is_some() {
-                valid_host_end = Some(cur);
+                if slash < end && text.as_bytes()[slash] == b'/' {
+                    dst.push_slice(src, slash..slash + 1);
+                    cur = slash + 1;
+                    continue;
+                }
+                dst.push_slice(src, cur..slash);
+                cur = slash;
+            } else {
+                let next = text[cur..end].find('\\').map_or(end, |i| cur + i);
+                dst.push_slice(src, cur..next);
+                cur = next;
             }
         }
-        pushed = cur;
-        scan = cur;
+        pushed = end;
+        scan = end;
     }
     dst.push_slice(src, pushed..text.len());
     dst
 }
 
-/// Apply `hide` to `text` as written and after unescaping JSON address escapes
-/// inside addresses, picking whichever hides more while leaving text with
-/// nothing to hide as it was written.
+/// Apply `hide` to `text` as written and after unescaping `\\+/` inside
+/// addresses, picking whichever hides more while leaving text with nothing to
+/// hide as it was written.
 fn hide_with_unescaped(
     text: &str,
     stop_at_text_end: bool,
@@ -963,9 +807,9 @@ pub fn page_without_secrets(url: &str) -> String {
 }
 
 /// [`without_secrets`], for what a script printed, or a name that can be
-/// anything: also of an address written with JSON escapes (`https:\/\/`,
-/// `https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`, `\u0023`, ...), which
-/// that would not know for one.
+/// anything: also of an address written with `https:\/\/` (or `https:\/`) or
+/// JSON Unicode escapes (`https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`,
+/// `\u0023`, ...), as JSON may have it, which that would not know for one.
 /// One with nothing to hide stays as it was written.
 pub fn without_secrets_in_output(said: &str) -> String {
     let (outside, extra) = redact_non_address_secrets(said, true, &[]);
@@ -973,7 +817,407 @@ pub fn without_secrets_in_output(said: &str) -> String {
         .split_inclusive('\n')
         .map(|line| hide_with_unescaped(line, true, without_address_secrets))
         .collect();
-    redact_non_address_secrets(&addresses, false, &extra).0
+    let json_addresses =
+        redact_json_escaped_addresses_tracked(Tracked::new(&addresses, 0), false).text;
+    redact_non_address_secrets(&json_addresses, false, &extra).0
+}
+
+/// Like [`without_secrets_in_output`], for plain text carried in labels or
+/// shown to agents: strips terminal escape sequences and control characters
+/// (keeping bare `\r` intact while normalizing `\r\n`), intersects the
+/// surviving bytes of both the escape-stripped and raw redaction passes (so
+/// neither escapes inside URLs/repeated secrets nor malformed CSI sequences
+/// before a scheme or header can weaken redaction), checks `\r`-collapsed
+/// projections for carriage returns inside sign-ins or schemes, and finally
+/// turns any remaining bare `\r` into `\n`.
+pub fn without_secrets_in_plain_output(said: &str) -> String {
+    let hidden = match TextView::Raw(said).map_with(strip_preserving_cr_next) {
+        None => without_secrets_in_output(said),
+        Some(TextView::Mapped { text: plain, starts, ends }) => {
+            let raw_tracked = without_secrets_in_output_tracked(said);
+            let mut raw_surviving = vec![false; said.len()];
+            for orig in raw_tracked.origin.into_iter().flatten() {
+                raw_surviving[orig] = true;
+            }
+            let plain_tracked = without_secrets_in_output_tracked(&plain);
+            let mut out = String::with_capacity(plain_tracked.text.len());
+            let mut in_redacted = false;
+            for (idx, ch) in plain_tracked.text.char_indices() {
+                let redacted = match plain_tracked.origin[idx] {
+                    None => true,
+                    Some(j) => !raw_surviving[starts[j]..ends[j]].iter().all(|&s| s),
+                };
+                if redacted {
+                    if !in_redacted {
+                        out.push('…');
+                        in_redacted = true;
+                    }
+                } else {
+                    in_redacted = false;
+                    out.push(ch);
+                }
+            }
+            out
+        }
+        Some(TextView::Raw(_)) => unreachable!(),
+    };
+    if !hidden.contains('\r') {
+        return hidden;
+    }
+    let mut out = String::with_capacity(hidden.len());
+    for line in hidden.split_inclusive('\n') {
+        if !line.contains('\r') {
+            out.push_str(line);
+            continue;
+        }
+        // A bare `\r` can split a scheme (`https:\r//user:pass@host`) or keyword
+        // (`Bea\rrer tok`). Scan a `\r`-free projection and map only the
+        // redacted byte spans back onto `line`, keeping unrelated `\r` breaks
+        // intact before converting them into `\n`.
+        let mut collapsed_bytes = Vec::with_capacity(line.len());
+        let mut orig_pos = Vec::with_capacity(line.len());
+        for (idx, byte) in line.bytes().enumerate() {
+            if byte != b'\r' {
+                collapsed_bytes.push(byte);
+                orig_pos.push(idx);
+            }
+        }
+        // `line` is valid UTF-8 and we only removed ASCII `0x0D`, so
+        // `collapsed_bytes` is valid UTF-8 with byte-for-byte provenance in
+        // `orig_pos`.
+        let collapsed = String::from_utf8(collapsed_bytes).unwrap();
+        let redacted_collapsed = without_secrets_in_output_with_surviving(&collapsed);
+        let mut ranges: Vec<(Range<usize>, bool)> = Vec::new();
+        let mut at = 0;
+        let surv = &redacted_collapsed.raw_surviving;
+        while at < surv.len() {
+            if surv[at] {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < surv.len() && !surv[at] {
+                at += 1;
+            }
+            let orig_start = orig_pos[start];
+            let orig_end = orig_pos[at - 1] + 1;
+            let span = &line[orig_start..orig_end];
+            if span == "…" {
+                continue;
+            }
+            // Backslashes immediately before `/` are dropped by address slash
+            // unescaping (`\/` -> `/`), not replaced by a redaction ellipsis.
+            let is_slash_escape =
+                span.bytes().all(|b| b == b'\\') && line[orig_end..].starts_with('/');
+            ranges.push((orig_start..orig_end, !is_slash_escape));
+        }
+        let line_redacted = if ranges.is_empty() {
+            line.to_owned()
+        } else {
+            let mut buf = String::with_capacity(line.len());
+            let mut pos = 0;
+            for (range, emit_ellipsis) in ranges {
+                buf.push_str(&line[pos..range.start]);
+                if emit_ellipsis {
+                    buf.push('…');
+                }
+                pos = range.end;
+            }
+            buf.push_str(&line[pos..]);
+            buf
+        };
+        out.push_str(&without_secrets_in_output(&line_redacted.replace('\r', "\n")));
+    }
+    out
+}
+
+/// Like [`without_secrets_in_plain_output`] for a standalone path or name
+/// (such as a worktree name): runs both prose/output redaction and whole-path
+/// address redaction against the original text, hides any byte redacted by
+/// either pass (so neither pass can strip a delimiter or marker needed by the
+/// other), and strips terminal escape sequences and control characters.
+pub fn without_secrets_in_plain_path(path: &str) -> String {
+    let prose = without_secrets_in_output_with_surviving(path);
+    let path_surv = without_secrets_in_path_surviving(path);
+    let mut combined = String::with_capacity(path.len());
+    let mut at = 0;
+    while at < path.len() {
+        let kept = prose.raw_surviving[at] && path_surv[at];
+        if kept {
+            let ch = path[at..].chars().next().unwrap();
+            combined.push(ch);
+            at += ch.len_utf8();
+        } else {
+            let start = at;
+            while at < path.len() && !(prose.raw_surviving[at] && path_surv[at]) {
+                let ch = path[at..].chars().next().unwrap();
+                at += ch.len_utf8();
+            }
+            let span = &path[start..at];
+            let is_slash_escape = span.bytes().all(|b| b == b'\\') && path[at..].starts_with('/');
+            if !is_slash_escape {
+                combined.push('…');
+            }
+        }
+    }
+    without_secrets_in_plain_output(&combined)
+}
+
+fn without_secrets_in_path_surviving(path: &str) -> Vec<bool> {
+    let written = without_secrets_whole_tracked(Tracked::new(path, 0));
+    let plain = unescape_addresses_tracked(&written, false);
+    let plain_text = plain.text.clone();
+    let hidden = without_secrets_whole_tracked(plain);
+    let read_first =
+        without_secrets_whole_tracked(unescape_addresses_tracked(&Tracked::new(path, 0), false));
+    let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
+    let best = if left(&read_first.text) < left(&hidden.text) { read_first } else { hidden };
+    let chosen = if best.text == plain_text { written } else { best };
+    let chosen = redact_json_escaped_addresses_tracked(chosen, true);
+    let mut surviving = vec![false; path.len()];
+    for orig in chosen.origin.into_iter().flatten() {
+        surviving[orig] = true;
+    }
+    surviving
+}
+
+/// Clean a command line (`binary` and `args`) for an error message:
+/// 1. Pair split credential flags (`--token` `value`, `curl -u` `user:pass`,
+///    `docker login -p` `pw`, `:_authToken` `value`, `Bearer` `value`) and scan
+///    each argument independently for non-address secrets, then redact bare
+///    copies of any discovered secret across all arguments. Running per
+///    argument keeps headers, multiline quotes, and wrapped `Bearer` scans
+///    from bleeding across argument boundaries.
+/// 2. Redact addresses inside each argument independently as a standalone
+///    path (so an address in one argument never swallows `@` in a later
+///    argument such as `jj -r @-`), then finish per-argument non-address
+///    redaction.
+pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(binary);
+    parts.extend_from_slice(args);
+
+    let bin_name = binary.rsplit(['/', '\\']).next().unwrap_or(binary);
+    let is_curl = bin_name.eq_ignore_ascii_case("curl");
+    let is_login_cli = matches!(
+        bin_name.to_ascii_lowercase().as_str(),
+        "docker" | "podman" | "helm" | "oras" | "skopeo" | "gh"
+    );
+    let mut saw_login = false;
+    let mut per_part_ranges: Vec<Vec<Range<usize>>> = vec![Vec::new(); parts.len()];
+    let mut all_extracted: Vec<String> = Vec::new();
+    let mut exact_arg_secrets: Vec<String> = Vec::new();
+    let mut push_extracted = |val: &str| {
+        if exact_arg_secrets.len() < 64
+            && !val.is_empty()
+            && !val.starts_with('-')
+            && !is_benign_value(val)
+            && !exact_arg_secrets.iter().any(|existing| existing == val)
+        {
+            exact_arg_secrets.push(val.to_owned());
+        }
+        if all_extracted.len() < 64
+            && is_trackable_secret_value(val)
+            && !all_extracted.iter().any(|existing| existing == val)
+        {
+            all_extracted.push(val.to_owned());
+        }
+    };
+
+    for i in 1..parts.len() {
+        let arg = parts[i];
+        if arg == "login" {
+            saw_login = true;
+        }
+        let Some(&next) = parts.get(i + 1) else { continue };
+        let expects_secret = if arg.eq_ignore_ascii_case("bearer") {
+            !is_bearer_prose_word(next)
+        } else if !arg.contains('=') {
+            if let Some(flag) = arg.strip_prefix("--") {
+                is_secret_key_name(flag) || (is_curl && flag.eq_ignore_ascii_case("user"))
+            } else {
+                (is_curl && arg == "-u")
+                    || (is_login_cli && saw_login && arg == "-p")
+                    || arg.ends_with(":_authToken")
+                    || arg.ends_with(":_auth")
+                    || arg.ends_with(":_password")
+            }
+        } else {
+            false
+        };
+        if expects_secret
+            && !next.is_empty()
+            && !next.starts_with(['-', '<', '['])
+            && !is_benign_value(next)
+            && !is_shell_var_reference(arg, next)
+            && !is_cli_flag_prose_word(next)
+        {
+            per_part_ranges[i + 1].push(0..next.len());
+            push_extracted(next);
+        }
+    }
+
+    for (idx, part) in parts.iter().enumerate() {
+        let (ranges, extracted, exact) =
+            find_non_address_secret_ranges_with_values(part, true, &[]);
+        per_part_ranges[idx].extend(ranges);
+        for val in extracted.into_iter().chain(exact) {
+            push_extracted(&val);
+        }
+    }
+
+    let mut cleaned = String::with_capacity(parts.iter().map(|p| p.len() + 1).sum::<usize>());
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            cleaned.push(' ');
+        }
+        let ranges = &mut per_part_ranges[idx];
+        if idx > 0 && exact_arg_secrets.iter().any(|secret| secret == part) {
+            ranges.push(0..part.len());
+        }
+        for secret in &all_extracted {
+            let short = secret.chars().count() < 8;
+            for (hit_start, _) in part.match_indices(secret.as_str()) {
+                let hit_end = hit_start + secret.len();
+                if short {
+                    let prev_word = hit_start
+                        .checked_sub(1)
+                        .is_some_and(|i| part.as_bytes()[i].is_ascii_alphanumeric());
+                    let next_word =
+                        part.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
+                    if prev_word || next_word {
+                        continue;
+                    }
+                }
+                if !in_unclosed_address(part, hit_start) {
+                    ranges.push(hit_start..hit_end);
+                }
+            }
+        }
+        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().cloned() {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        let redacted = if merged.is_empty() {
+            (*part).to_owned()
+        } else {
+            let mut out = String::with_capacity(part.len());
+            let mut at = 0;
+            for range in merged {
+                out.push_str(&part[at..range.start]);
+                out.push('…');
+                at = range.end;
+            }
+            out.push_str(&part[at..]);
+            out
+        };
+        let path_clean = without_secrets_in_path(&redacted);
+        let part_clean = redact_non_address_secrets(&path_clean, false, &[]).0;
+        cleaned.push_str(&part_clean);
+    }
+    cleaned
+}
+
+/// Redact address secrets (sign-ins, queries, fragments, token-like path
+/// segments) concealed by JSON Unicode escapes such as `\u003a`, `\u002f`,
+/// `\u0040`, `\u003f`, or `\u0023`, mapping only the replaced spans back onto
+/// the original text so unrelated escapes and JSON syntax stay intact.
+fn redact_json_escaped_addresses_tracked(src: Tracked, whole: bool) -> Tracked {
+    if !src.text.contains("\\u") {
+        return src;
+    }
+    let mut views: Vec<TextView<'_>> = Vec::new();
+    // Address-syntax-only JSON views keep `\u0022`, `\u003c`, and `\u003e`
+    // encoded so prose delimiters inside queries (`?q=x\u003ey&sig=...`,
+    // `?q={\u0022id\u0022:1}`) cannot truncate query redaction early.
+    let mut prev_idx: Option<usize> = None;
+    for _ in 0..JSON_DECODE_LEVELS {
+        let decoded = match prev_idx {
+            None => TextView::Raw(&src.text).json_address_decoded(),
+            Some(i) => views[i].json_address_decoded(),
+        };
+        let Some(decoded) = decoded else { break };
+        views.push(decoded);
+        prev_idx = Some(views.len() - 1);
+    }
+    // Full JSON views catch arbitrary `\uXXXX` escapes (e.g. inside schemes or
+    // embedded control characters).
+    let full_start = views.len();
+    prev_idx = None;
+    for _ in 0..JSON_DECODE_LEVELS {
+        let decoded = match prev_idx {
+            None => TextView::Raw(&src.text).json_decoded(),
+            Some(i) => views[i].json_decoded(),
+        };
+        let Some(decoded) = decoded else { break };
+        if !views.iter().any(|existing| existing.text() == decoded.text()) {
+            views.push(decoded);
+            prev_idx = Some(views.len() - 1);
+        } else {
+            break;
+        }
+    }
+    let json_count = views.len();
+    for i in full_start..json_count {
+        if has_escapes_or_controls(views[i].text())
+            && let Some(stripped) = views[i].map_with(sanitize_next)
+            && !views.iter().any(|existing| existing.text() == stripped.text())
+        {
+            views.push(stripped);
+        }
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for view in &views {
+        let decoded = view.text();
+        let redacted = if whole {
+            without_secrets_whole_tracked(Tracked::new(decoded, 0))
+        } else {
+            without_address_secrets_tracked(Tracked::new(decoded, 0))
+        };
+        let mut surviving = vec![false; decoded.len()];
+        for orig in redacted.origin.into_iter().flatten() {
+            surviving[orig] = true;
+        }
+        let mut at = 0;
+        while at < surviving.len() {
+            if surviving[at] {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < surviving.len() && !surviving[at] {
+                at += 1;
+            }
+            let orig = view.origin_for_secret(start..at, &src.text);
+            if !orig.is_empty() && &src.text[orig.clone()] != "…" {
+                ranges.push(orig);
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return src;
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut at = 0;
+    for range in merged {
+        dst.push_slice(&src, at..range.start);
+        dst.push_ellipsis();
+        at = range.end;
+    }
+    dst.push_slice(&src, at..src.text.len());
+    dst
 }
 
 /// [`without_secrets`], for a standalone path or name that can be anything:
@@ -982,7 +1226,8 @@ pub fn without_secrets_in_output(said: &str) -> String {
 /// `\u003f`, `\u0023`, ...) are read where that hides more. One with nothing to
 /// hide stays as it was written.
 pub fn without_secrets_in_path(path: &str) -> String {
-    hide_with_unescaped(path, false, without_secrets_whole)
+    let hidden = hide_with_unescaped(path, false, without_secrets_whole);
+    redact_json_escaped_addresses_tracked(Tracked::new(&hidden, 0), true).text
 }
 
 /// What git said, with `…` for all between the start of an address and the
@@ -1320,6 +1565,17 @@ impl<'a> TextView<'a> {
     }
 
     fn json_decoded(&self) -> Option<TextView<'static>> {
+        self.json_decoded_with(json_escape)
+    }
+
+    fn json_address_decoded(&self) -> Option<TextView<'static>> {
+        self.json_decoded_with(json_address_escape)
+    }
+
+    fn json_decoded_with(
+        &self,
+        decode: fn(&str) -> Option<(char, usize)>,
+    ) -> Option<TextView<'static>> {
         let src = self.text();
         if !src.contains('\\') {
             return None;
@@ -1330,7 +1586,7 @@ impl<'a> TextView<'a> {
         let mut at = 0;
         let mut changed = false;
         while let Some(first) = src[at..].chars().next() {
-            let (c, len) = match json_escape(&src[at..]) {
+            let (c, len) = match decode(&src[at..]) {
                 Some((decoded, len)) => {
                     changed = true;
                     (decoded, len)
@@ -1345,6 +1601,35 @@ impl<'a> TextView<'a> {
             at += len;
         }
         changed.then_some(TextView::Mapped { text, starts, ends })
+    }
+}
+
+/// Like [`json_escape`], but decodes only `\\`, `\/`, and the JSON Unicode
+/// escapes for address punctuation (`\u0023` `#`, `\u0026` `&`, `\u002f` `/`,
+/// `\u003a` `:`, `\u003f` `?`, `\u0040` `@`), leaving `\u0022`, `\u003c`, and
+/// `\u003e` encoded so prose terminators inside queries cannot truncate query
+/// redaction early.
+fn json_address_escape(text: &str) -> Option<(char, usize)> {
+    let rest = text.strip_prefix('\\')?;
+    match rest.chars().next()? {
+        c @ ('\\' | '/') => Some((c, 2)),
+        'u' => {
+            let hex = rest.get(1..5)?;
+            if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let ch = match u16::from_str_radix(hex, 16).ok()? {
+                    0x0023 => '#',
+                    0x0026 => '&',
+                    0x002f => '/',
+                    0x003a => ':',
+                    0x003f => '?',
+                    0x0040 => '@',
+                    _ => return None,
+                };
+                return Some((ch, 6));
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1490,6 +1775,14 @@ fn strip_terminal_escapes(input: &str) -> String {
     out
 }
 
+fn strip_preserving_cr_next(rest: &str) -> (usize, Option<char>) {
+    if rest.starts_with('\r') {
+        if rest.starts_with("\r\n") { (2, Some('\n')) } else { (1, Some('\r')) }
+    } else {
+        sanitize_next(rest)
+    }
+}
+
 fn has_escapes_or_controls(text: &str) -> bool {
     text.chars().any(|c| {
         !matches!(c, '\n' | '\t') && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -1536,14 +1829,25 @@ fn find_non_address_secret_ranges(
     skip_unclosed_address: bool,
     extra_values: &[String],
 ) -> (Vec<Range<usize>>, Vec<String>) {
+    let (ranges, extracted, _) =
+        find_non_address_secret_ranges_with_values(text, skip_unclosed_address, extra_values);
+    (ranges, extracted)
+}
+
+fn find_non_address_secret_ranges_with_values(
+    text: &str,
+    skip_unclosed_address: bool,
+    extra_values: &[String],
+) -> (Vec<Range<usize>>, Vec<String>, Vec<String>) {
     if text.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let views = build_views(text);
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut local: Vec<Range<usize>> = Vec::new();
     let mut extracted_values: Vec<String> = Vec::new();
     let mut deferred_values: Vec<String> = Vec::new();
+    let mut exact_values: Vec<String> = Vec::new();
     for view in &views {
         local.clear();
         let s = view.text();
@@ -1579,6 +1883,17 @@ fn find_non_address_secret_ranges(
             // parameters cannot displace an ordinary password assignment.
             if idx >= pem_end {
                 let candidate = &s[range];
+                if !deferred
+                    && exact_values.len() < 64
+                    && !candidate.is_empty()
+                    && candidate.len() <= 4096
+                    && !candidate.contains(['\n', '\r', '…'])
+                    && !is_benign_value(candidate)
+                    && !looks_like_plain_english_prose(candidate.trim())
+                    && !exact_values.iter().any(|existing| existing == candidate)
+                {
+                    exact_values.push(candidate.to_owned());
+                }
                 let has_room =
                     if deferred { deferred_values.len() < 64 } else { extracted_values.len() < 64 };
                 if has_room
@@ -1627,7 +1942,7 @@ fn find_non_address_secret_ranges(
         }
     }
     if found.is_empty() {
-        return (found, extracted_values);
+        return (found, extracted_values, exact_values);
     }
     found.sort_by_key(|r| (r.start, r.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
@@ -1637,7 +1952,7 @@ fn find_non_address_secret_ranges(
             _ => merged.push(range),
         }
     }
-    (merged, extracted_values)
+    (merged, extracted_values, exact_values)
 }
 
 /// Whether an extracted secret value is specific enough to safely redact bare
@@ -1738,15 +2053,31 @@ fn in_unclosed_address(text: &str, offset: usize) -> bool {
     if !prefix.contains([':', '\\']) {
         return false;
     }
+    let has_unclosed = |candidate: &str| {
+        address_starts(candidate).any(|start| {
+            let tail = &candidate[start.after..];
+            let closed = is_closed_before_secret(start.scheme, tail)
+                || tail
+                    .match_indices('@')
+                    .any(|(i, _)| is_closed_before_secret(start.scheme, &tail[i + 1..]));
+            !closed
+        })
+    };
     let plain = unescape_addresses(prefix, true);
-    address_starts(&plain).any(|start| {
-        let tail = &plain[start.after..];
-        let closed = is_closed_before_secret(start.scheme, tail)
-            || tail
-                .match_indices('@')
-                .any(|(i, _)| is_closed_before_secret(start.scheme, &tail[i + 1..]));
-        !closed
-    })
+    if has_unclosed(&plain) {
+        return true;
+    }
+    if prefix.contains("\\u") {
+        let mut view = TextView::Raw(prefix);
+        for _ in 0..JSON_DECODE_LEVELS {
+            let Some(decoded) = view.json_address_decoded() else { break };
+            if has_unclosed(decoded.text()) {
+                return true;
+            }
+            view = decoded;
+        }
+    }
+    false
 }
 
 fn find_ends_address_or_escaped(text: &str) -> Option<usize> {
@@ -1873,9 +2204,50 @@ fn is_secret_key_name(raw_name: &str) -> bool {
         return true;
     }
     let mut segs = split_key_segments(tail);
-    // Drop trailing pure-digit segments (`NPM_TOKEN_2`) and strip trailing
-    // digits from the final word (`TOKEN2`).
-    while segs.last().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+    // Drop trailing pure-digit segments (`NPM_TOKEN_2`), encoding/value
+    // wrappers (`PASSWORD_B64`, `API_KEY_BASE64`, `API_KEY_VALUE2`,
+    // `TOKEN_VALUE`), and environment/scope qualifiers (`DATABASE_PASSWORD_PROD`,
+    // `API_KEY_STAGING`), then strip trailing digits from the final word (`TOKEN2`).
+    while segs.len() >= 2
+        && segs.last().is_some_and(|s| {
+            let stripped = s.trim_end_matches(|c: char| c.is_ascii_digit());
+            matches!(s.as_str(), "b64" | "base64")
+                || matches!(
+                    stripped,
+                    "" | "value"
+                        | "hex"
+                        | "raw"
+                        | "plain"
+                        | "plaintext"
+                        | "encoded"
+                        | "prod"
+                        | "production"
+                        | "staging"
+                        | "stage"
+                        | "stg"
+                        | "dev"
+                        | "development"
+                        | "local"
+                        | "preview"
+                        | "qa"
+                        | "uat"
+                        | "sandbox"
+                        | "live"
+                        | "test"
+                        | "ci"
+                        | "primary"
+                        | "secondary"
+                        | "default"
+                        | "ro"
+                        | "rw"
+                        | "read"
+                        | "write"
+                        | "admin"
+                        | "internal"
+                        | "external"
+                )
+        })
+    {
         segs.pop();
     }
     if let Some(last) = segs.last_mut() {
@@ -1883,10 +2255,6 @@ fn is_secret_key_name(raw_name: &str) -> bool {
         if !trimmed.is_empty() {
             *last = trimmed.to_owned();
         }
-    }
-    // `API_KEY_VALUE` / `TOKEN_VALUE` still hold the value itself.
-    if segs.len() >= 2 && segs.last().map(String::as_str) == Some("value") {
-        segs.pop();
     }
     let Some(last) = segs.last().map(String::as_str) else {
         return false;
@@ -2354,27 +2722,65 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
             continue;
         }
         let mut val_start = full_m.end();
+        // Support HTTP folded Authorization headers (`Authorization:\n  Basic ...`
+        // or `Authorization:\n  Custom ...`).
+        let folded_continuation = |from: usize| -> Option<(usize, usize)> {
+            let rest = &text[from..];
+            let after_break = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+                .or_else(|| rest.strip_prefix('\r'))?;
+            let indent = after_break.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            if indent == 0 {
+                return None;
+            }
+            let start = text.len() - after_break.len() + indent;
+            let mut end = scan_unquoted_header_end(text, start);
+            while end > start && matches!(text.as_bytes()[end - 1], b' ' | b'\t') {
+                end -= 1;
+            }
+            (start < end).then_some((start, end))
+        };
+        if is_auth_header(name)
+            && outer_quote.is_none()
+            && let Some((cont_start, _)) = folded_continuation(val_start)
+        {
+            val_start = cont_start;
+        }
         // YAML/config fields with quoted values (`api_key: "demo-123"`) keep their
         // surrounding quotes cleanly.
         if is_yaml_secret && let Some(&q @ (b'"' | b'\'')) = text.as_bytes().get(val_start) {
             push_quoted_json_value(text, val_start, q, false, false, out);
             continue;
         }
-        let val_end = match outer_quote {
+        let mut val_end = match outer_quote {
             Some(q) => scan_outer_quoted_end(text, val_start, q),
             None => scan_unquoted_header_end(text, val_start),
         };
-        let mut val_end = val_end;
+        let raw_line_end = val_end;
         while val_end > val_start && matches!(text.as_bytes()[val_end - 1], b' ' | b'\t') {
             val_end -= 1;
         }
         let mut had_auth_scheme = false;
         if is_auth_header(name) {
-            let Some(skip) = strip_auth_scheme_prefix(&text[val_start..val_end]) else {
-                continue;
-            };
-            had_auth_scheme = skip > 0;
-            val_start += skip;
+            match strip_auth_scheme_prefix(&text[val_start..val_end]) {
+                Some(skip) => {
+                    had_auth_scheme = skip > 0;
+                    val_start += skip;
+                }
+                None if outer_quote.is_none() => {
+                    // Folded credential on the indented line after a bare auth
+                    // scheme (`Authorization: Basic\r\n  YWxpY2U6c2VjcmV0`).
+                    if let Some((cont_start, cont_end)) = folded_continuation(raw_line_end) {
+                        had_auth_scheme = true;
+                        val_start = cont_start;
+                        val_end = cont_end;
+                    } else {
+                        continue;
+                    }
+                }
+                None => continue,
+            }
         }
         let val = &text[val_start..val_end];
         if val.trim().is_empty() || val.trim() == "…" {
@@ -3778,63 +4184,63 @@ mod tests {
             // TEM-180: `\u002f` / `\u002F` slashes in JSON output
             (
                 r#"{"url":"https:\u002f\u002fexample.com/build?access_token=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https:\u002f\u002fexample.com/build?…"}"#,
             ),
             (
                 r#"{"url":"https:\u002f\u002fexample.com/build?sig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https:\u002f\u002fexample.com/build?…"}"#,
             ),
             (
                 r#"{"url":"https:\u002F\u002Fexample.com\u002Fbuild?sig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https:\u002F\u002Fexample.com\u002Fbuild?…"}"#,
             ),
             (
                 r#"{"url":"https:\/\u002fexample.com/build?sig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https:/\u002fexample.com/build?…"}"#,
             ),
             (
                 r#"{"url":"https:\u002f\/example.com/build?sig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https:\u002f\/example.com/build?…"}"#,
             ),
             (
                 r#"{"url":"https:\\u002f\\u002fexample.com\\u002fbuild\\u003fsig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https:\\u002f\\u002fexample.com\\u002fbuild\\u003f…"}"#,
             ),
             // Escaped `:` (`\u003a` / `\u003A`)
             (
                 r#"{"url":"https\u003a//example.com/build?sig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https\u003a//example.com/build?…"}"#,
             ),
             (
                 r#"{"url":"https\u003A\u002F\u002Fexample.com\u002Fbuild\u003Fsig=demo123"}"#,
-                r#"{"url":"https://example.com/build?…"}"#,
+                r#"{"url":"https\u003A\u002F\u002Fexample.com\u002Fbuild\u003F…"}"#,
             ),
             (
                 r#"{"url":"https\\u003a\\u002f\\u002falice\\u003as3cret\\u0040example.test\\u002fapp"}"#,
-                r#"{"url":"https://…@example.test/app"}"#,
+                r#"{"url":"https\\u003a\\u002f\\u002f…\\u0040example.test\\u002fapp"}"#,
             ),
             // TEM-180 comment: escaped `@` (`\u0040`)
-            (r"https:\/\/alice:s3cret\u0040example.test/app", "https://…@example.test/app"),
-            (r"https://alice:s3cret\u0040example.test/app", "https://…@example.test/app"),
+            (r"https:\/\/alice:s3cret\u0040example.test/app", r"https:\/\/…\u0040example.test/app"),
+            (r"https://alice:s3cret\u0040example.test/app", r"https://…\u0040example.test/app"),
             (
                 r#"{"url":"https:\u002f\u002falice:s3cret\u0040example.test\u002fapp"}"#,
-                r#"{"url":"https://…@example.test/app"}"#,
+                r#"{"url":"https:\u002f\u002f…\u0040example.test\u002fapp"}"#,
             ),
             (
                 r#"{"url":"https:\u002f\u002falice:my pass\u0040example.test\u002fsecret1234567890ab"}"#,
-                r#"{"url":"https://…@example.test/…"}"#,
+                r#"{"url":"https:\u002f\u002f…\u0040example.test\u002f…"}"#,
             ),
             (
                 r#"{"url":"https://alice:my\"pass\u0040example.test/app"}"#,
-                r#"{"url":"https://…@example.test/app"}"#,
+                r#"{"url":"https://…\u0040example.test/app"}"#,
             ),
             (
                 r#"{"url":"https://alice:my\u0022pass\u0040example.test/app"}"#,
-                r#"{"url":"https://…@example.test/app"}"#,
+                r#"{"url":"https://…\u0040example.test/app"}"#,
             ),
             (
                 r"GET https:\/\/me:s3cret \u0040example.test\/app returned 403 while installing \u0040team\/tool",
-                r"GET https://…@example.test/app returned 403 while installing \u0040team\/tool",
+                r"GET https:\/\/…\u0040example.test\/app returned 403 while installing \u0040team\/tool",
             ),
             (
                 r"GET https:\/\/registry.example\/pkg?sig=t0k3n returned 403 while installing \u0040team\/tool",
@@ -3842,54 +4248,60 @@ mod tests {
             ),
             (
                 r"GET https:\/\/a.test\/pkg @foo/https:\/\/me:s3cret\u0040b.test\/x",
-                "GET https://…@b.test/x",
+                r"GET https://…\u0040b.test/x",
             ),
             // Escaped `?`, `#`, and `/` before token segments
             (
                 r#"{"url":"https://example.com\u003fsig=demo123"}"#,
-                r#"{"url":"https://example.com?…"}"#,
+                r#"{"url":"https://example.com\u003f…"}"#,
             ),
-            (r#"{"url":"https://example.com/a\u003fp=1"}"#, r#"{"url":"https://example.com/a?…"}"#),
+            (
+                r#"{"url":"https://example.com/a\u003fp=1"}"#,
+                r#"{"url":"https://example.com/a\u003f…"}"#,
+            ),
             (
                 r#"{"url":"https://example.com\u0023sig=demo123"}"#,
-                r#"{"url":"https://example.com#…"}"#,
+                r#"{"url":"https://example.com\u0023…"}"#,
             ),
-            (r#"{"url":"https://example.com/a\u0023p=1"}"#, r#"{"url":"https://example.com/a#…"}"#),
+            (
+                r#"{"url":"https://example.com/a\u0023p=1"}"#,
+                r#"{"url":"https://example.com/a\u0023…"}"#,
+            ),
             (
                 r#"{"url":"https://example.com\u002fsecret1234567890ab"}"#,
-                r#"{"url":"https://example.com/…"}"#,
+                r#"{"url":"https://example.com\u002f…"}"#,
             ),
             // Single-slash known schemes
             (
                 r"/srv/https:\u002falice:s3cret\u0040example.test\u002fapp",
-                "/srv/https:/…@example.test/app",
+                r"/srv/https:\u002f…\u0040example.test\u002fapp",
             ),
             (
                 r"/srv/https\u003a\u002fexample.test\u002fapp\u003ftoken=t0k3n",
-                "/srv/https:/example.test/app?…",
+                r"/srv/https\u003a\u002fexample.test\u002fapp\u003f…",
             ),
             // HTML-safe JSON escapes (`&`, `<`, `>`, `"`, `'`) — never emit
             // literal `"`, `<`, or `>` that could break JSON or truncate a query,
             // while recognizing closing escapes as address boundaries.
             (
                 r#"{"html":"\u003ca href=\u0022https:\u002f\u002fexample.com/build?a=1\u0026sig=demo123\u0022\u003eclick\u003c/a\u003e"}"#,
-                r#"{"html":"\u003ca href=\u0022https://example.com/build?…\u0022\u003eclick\u003c/a\u003e"}"#,
+                r#"{"html":"\u003ca href=\u0022https:\u002f\u002fexample.com/build?…\u0022\u003eclick\u003c/a\u003e"}"#,
             ),
             (
                 r#"{"url":"https:\u002f\u002fexample.test/search?q=x\u003ey&sig=demo123"}"#,
-                r#"{"url":"https://example.test/search?…"}"#,
+                r#"{"url":"https:\u002f\u002fexample.test/search?…"}"#,
             ),
             (
                 r#"{"url":"https:\u002f\u002fexample.test/search?q=1\u003e-2&sig=demo123"}"#,
-                r#"{"url":"https://example.test/search?…"}"#,
+                r#"{"url":"https:\u002f\u002fexample.test/search?…"}"#,
             ),
             (
                 r#"{"url":"https:\u002f\u002fexample.test/search?q=\u0022foo\u0022&sig=demo123"}"#,
-                r#"{"url":"https://example.test/search?…"}"#,
+                r#"{"url":"https:\u002f\u002fexample.test/search?…"}"#,
             ),
             (
                 r#"{"html":"\u003ca\u003ehttps:\u002f\u002fexample.com\u002fbuild\u002fa1b2c3d4e5f6a7b8c9d0\u003c/a\u003e"}"#,
-                r#"{"html":"\u003ca\u003ehttps://example.com/build/…\u003c/a\u003e"}"#,
+                r#"{"html":"\u003ca\u003ehttps:\u002f\u002fexample.com\u002fbuild\u002f…\u003c/a\u003e"}"#,
             ),
             (
                 r#"{"msg":"\u003chttps://a.test\u003eNPM_TOKEN=part1@part2"}"#,
@@ -3905,15 +4317,15 @@ mod tests {
                 r"GET \u0022https:\u002f\u002fa.test\u0022 returned 404 while installing \u0040team/tool",
             ),
             // Nested unclosed address inside a valid outer host
-            (r"https://a.test/https://alice:s3cret more \u0040b.test", "https://…@b.test"),
+            (r"https://a.test/https://alice:s3cret more \u0040b.test", r"https://…\u0040b.test"),
             (
                 r"https://a.test/https://alice:s3cret more \u0040b.test/https://bob:pw2 more \u0040c.test",
-                "https://…@c.test",
+                r"https://…\u0040c.test",
             ),
             // Escaped opening delimiter before single-slash or SSH scheme
             (
                 r"href=\u0022https\u003a\u002falice:s3cret\u0040example.test/app\u0022",
-                r"href=\u0022https:/…@example.test/app\u0022",
+                r"href=\u0022https\u003a\u002f…\u0040example.test/app\u0022",
             ),
             (
                 r"\u003essh:\u002f\u002fbox/srv/a1b2c3d4e5f6a7b8c9d0/app",
@@ -3978,7 +4390,7 @@ mod tests {
             // URL/scheme-shaped passwords are still redacted after address pass
             (
                 "https\\u003a\\u002f\\u002fexample.test/?access_token=demo-pass\nretrying with demo-pass",
-                "https://example.test/?…\nretrying with …",
+                "https\\u003a\\u002f\\u002fexample.test/?…\nretrying with …",
             ),
             ("https://alice:s3cret@a.test/?token=https://", "https://…@a.test/?…"),
             (
@@ -3991,20 +4403,20 @@ mod tests {
             ),
             (
                 r"https\u003a\u002f\u002fuser\u003atoken=foo@forge.test/app",
-                "https://…@forge.test/app",
+                r"https\u003a\u002f\u002f…@forge.test/app",
             ),
             (
                 r"ssh:\u002f\u002fa.test https:\u002f\u002fb.test\u002f\u003fpin=\u0040123",
-                "ssh://…@…",
+                r"ssh:\u002f\u002f…\u0040…",
             ),
             // Surrounding non-address escapes stay intact
             (
                 r"'s/a\/b/c/' for https:\u002f\u002fme:x\u0040a.test\u002fb",
-                r"'s/a\/b/c/' for https://…@a.test/b",
+                r"'s/a\/b/c/' for https:\u002f\u002f…\u0040a.test\u002fb",
             ),
             (
                 r"https:\u002f\u002fme:x\u0040a.test\u002fb for 's/a\/b/c/'",
-                r"https://…@a.test/b for 's/a\/b/c/'",
+                r"https:\u002f\u002f…\u0040a.test\u002fb for 's/a\/b/c/'",
             ),
             // Benign escaped addresses with nothing to hide stay as written
             (
@@ -4064,18 +4476,18 @@ mod tests {
 
         // Standalone paths (`without_secrets_in_path`)
         for (path, shown) in [
-            (r"https:\/\/alice:s3cret\u0040example.test/app", "https://…@example.test/app"),
+            (r"https:\/\/alice:s3cret\u0040example.test/app", r"https:\/\/…\u0040example.test/app"),
             (
                 r"/srv/https:\u002f\u002falice:s3cret\u0040example.test\u002fapp",
-                "/srv/https://…@example.test/app",
+                r"/srv/https:\u002f\u002f…\u0040example.test\u002fapp",
             ),
             (
                 r"/srv/https\u003a\u002f\u002falice:s3cret\u0040example.test\u002fmy team\u002fapp\u003ftoken=t0k3n",
-                "/srv/https://…@example.test/my team/app?…",
+                r"/srv/https\u003a\u002f\u002f…\u0040example.test\u002fmy team\u002fapp\u003f…",
             ),
             (
                 r"/srv/https:\u002fexample.test\u002fmy team\u002fapp\u0023secret=1",
-                "/srv/https:/example.test/my team/app#…",
+                r"/srv/https:\u002fexample.test\u002fmy team\u002fapp\u0023…",
             ),
             (
                 r"C:\u002fUsers\u002fa1b2c3d4e5f6a7b8c9d0\u002fapp",
@@ -4084,7 +4496,23 @@ mod tests {
         ] {
             assert_eq!(without_secrets_in_path(path), shown, "in_path: {path}");
             assert_eq!(without_secrets_in_path(shown), shown, "idempotent: {shown}");
+            assert_eq!(without_secrets_in_plain_path(path), shown, "in_plain_path: {path}");
         }
+
+        // Plain output and command redaction with JSON Unicode escapes
+        assert_eq!(
+            without_secrets_in_plain_output(
+                "fatal: https:\x1b[31m\\u002f\\u002fbuild:s3cret\\u0040forge.test/config"
+            ),
+            r"fatal: https:\u002f\u002f…\u0040forge.test/config"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &[r"https:\u002f\u002falice:s3cret\u0040example.test/app\u003ftoken=t0k3n"],
+            ),
+            r"curl https:\u002f\u002f…\u0040example.test/app\u003f…"
+        );
 
         // `first_address_prefix_end`
         assert_eq!(
@@ -4105,6 +4533,112 @@ mod tests {
         );
         assert_eq!(first_address_prefix_end(r"C:\u002fUsers\u002fme"), None);
         assert_eq!(first_address_prefix_end(r"C\u003a\u002fUsers\u002fme"), None);
+    }
+
+    #[test]
+    fn plain_output_redaction_catches_escape_and_cr_split_secrets() {
+        for (said, shown) in [
+            (
+                "fatal: https:\x1b[31m//build:s3cret@forge.test/config",
+                "fatal: https://…@forge.test/config",
+            ),
+            (
+                "fatal: https:\x1b[31m//build:s3\rcret@forge.test/config",
+                "fatal: https://…@forge.test/config",
+            ),
+            (
+                "fatal: https:\r//build:s3cret@forge.test/config",
+                "fatal: https:\n//…@forge.test/config",
+            ),
+            (
+                "fetching\rretrying https:\r//build:s3cret@forge.test/config",
+                "fetching\nretrying https:\n//…@forge.test/config",
+            ),
+            ("https:\r\\/\\/u:p@forge.test/r", "https:\n//…@forge.test/r"),
+            (
+                "fatal: https:\x1b[31m\r//build:s3cret@forge.test/config",
+                "fatal: https:\n//…@forge.test/config",
+            ),
+            (
+                "fatal: https:\u{009b}31m//build:s3cret@forge.test/config",
+                "fatal: https://…@forge.test/config",
+            ),
+            (
+                "fatal: authentication failed: Bea\x1b[31mrer sample-value\r\n",
+                "fatal: authentication failed: Bearer …\n",
+            ),
+            (
+                "fatal: \x1b[31mhttps://build:s3cret@forge.test/repo\x1b[0m\rnext",
+                "fatal: https://…@forge.test/repo\nnext",
+            ),
+            (
+                r#"{"remote":"https\u003a//build:s3cret@forge.test/repo"}"#,
+                r#"{"remote":"https\u003a//…@forge.test/repo"}"#,
+            ),
+            (
+                r#"{"remote":"https:\u002f\u002fbuild:s3cret@forge.test/repo"}"#,
+                r#"{"remote":"https:\u002f\u002f…@forge.test/repo"}"#,
+            ),
+            (
+                r#"{"remote":"https://build:s3cret\u0040forge.test/repo"}"#,
+                r#"{"remote":"https://…\u0040forge.test/repo"}"#,
+            ),
+            (
+                r#""{\"remote\":\"https\\u003a//build:s3cret@forge.test/repo\"}""#,
+                r#""{\"remote\":\"https\\u003a//…@forge.test/repo\"}""#,
+            ),
+            (
+                r#"{"remote":"https\u003a//forge.test/repo","msg":"ok\n"}"#,
+                r#"{"remote":"https\u003a//forge.test/repo","msg":"ok\n"}"#,
+            ),
+        ] {
+            assert_eq!(without_secrets_in_plain_output(said), shown, "{said:?}");
+            assert_eq!(without_secrets_in_plain_output(shown), shown, "idempotent: {shown:?}");
+        }
+        assert_eq!(
+            without_secrets_in_command("git", &["custom-helper", "--token", "demo-token-12345"]),
+            "git custom-helper --token …"
+        );
+        assert_eq!(
+            without_secrets_in_command("git", &["--token", "p4ss", "p4ss", "bypass"]),
+            "git --token … … bypass"
+        );
+        assert_eq!(
+            without_secrets_in_command("git", &["PASSWORD=p4ss", "p4ss", "bypass"]),
+            "git PASSWORD=… … bypass"
+        );
+        for (name, forbidden) in [
+            ("https://build:privatepass\nPASSWORD=abc@forge.test", &["privatepass", "abc"][..]),
+            (
+                "Deploy https://forge.test/repo PASSWORD=ops@private-suffix",
+                &["ops", "private-suffix"][..],
+            ),
+            ("draft plum-4827 https://forge.test/repo?x=1\nPASSWORD=plum-4827", &["plum-4827"][..]),
+        ] {
+            let cleaned = without_secrets_in_plain_path(name);
+            for secret in forbidden {
+                assert!(!cleaned.contains(secret), "leaked {secret:?} in {cleaned:?}");
+            }
+        }
+        assert_eq!(without_secrets_in_plain_path("first\x1b]0;"), "first");
+        assert_eq!(
+            without_secrets_in_command(
+                "git",
+                &["custom-helper", "--token=demo-token-12345", "demo-token-12345"],
+            ),
+            "git custom-helper --token=… …"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "git",
+                &["commit", "-m", "Deploy https://forge.test/repo PASSWORD=ops@private-suffix"],
+            ),
+            "git commit -m Deploy https://forge.test/repo PASSWORD=…"
+        );
+        assert_eq!(
+            without_secrets_in_command("jj", &["/tmp/https://forge.test/ws", "-r", "@-"],),
+            "jj /tmp/https://forge.test/ws -r @-"
+        );
     }
 
     #[test]

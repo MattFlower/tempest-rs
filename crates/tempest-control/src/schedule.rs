@@ -475,15 +475,23 @@ pub fn list_schedules(
         None => None,
     };
 
-    let summaries = file
+    let matching: Vec<_> = file
         .schedules
         .into_iter()
         .filter(|s| resolved_repo_path.as_deref().is_none_or(|p| s.repo_path == p))
         .filter(|s| enabled_filter.is_none_or(|wanted| s.enabled == wanted))
+        .collect();
+    let latest_runs = if matching.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        history.latest_by_schedule()
+    };
+    let summaries = matching
+        .into_iter()
         .map(|schedule| {
             let cadence_label = schedule.cadence.describe();
             let next_run_at = schedule.next_run_ms(now).map(iso8601);
-            let last_run = history.latest_for(&schedule.id);
+            let last_run = latest_runs.get(&schedule.id).cloned();
             let launchd_label = env.backend.label_for(&schedule.id);
             let installed = env.backend.status(&schedule.id).is_some_and(|st| st.loaded);
             let permission_warning = schedule.permission_mode.warning().map(str::to_owned);
@@ -840,19 +848,23 @@ pub fn run_schedule_with_hooks(
                        worktree_path: Option<String>,
                        agent_id: Option<String>,
                        error: Option<String>,
-                       warning: Option<String>| RunRecord {
-        id: run_id.clone(),
-        schedule_id: schedule.id.clone(),
-        schedule_name: schedule.name.clone(),
-        started_at: started_at.clone(),
-        scheduled_for,
-        trigger,
-        outcome,
-        worktree_path,
-        agent_id,
-        error,
-        warning,
-        unknown: Map::new(),
+                       warning: Option<String>| {
+        let mut record = RunRecord {
+            id: run_id.clone(),
+            schedule_id: schedule.id.clone(),
+            schedule_name: schedule.name.clone(),
+            started_at: started_at.clone(),
+            scheduled_for,
+            trigger,
+            outcome,
+            worktree_path,
+            agent_id,
+            error,
+            warning,
+            unknown: Map::new(),
+        };
+        record.redact_secrets();
+        record
     };
 
     let append_history = |record: &RunRecord| -> Option<String> {
@@ -933,8 +945,10 @@ pub fn run_schedule_with_hooks(
                     None,
                 );
                 let _ = history.append(&record);
-                env.notifier
-                    .notify(&format!("Tempest schedule failed: {}", schedule.name), &error.message);
+                env.notifier.notify(
+                    &format!("Tempest schedule failed: {}", schedule.name),
+                    record.error.as_deref().unwrap_or(&error.message),
+                );
                 return Err(error);
             }
         };
@@ -1030,7 +1044,10 @@ pub fn run_schedule_with_hooks(
             None,
         );
         let _ = history.append(&record);
-        env.notifier.notify(&format!("Tempest schedule failed: {}", schedule.name), &error.message);
+        env.notifier.notify(
+            &format!("Tempest schedule failed: {}", schedule.name),
+            record.error.as_deref().unwrap_or(&error.message),
+        );
         Err(error)
     };
 
@@ -1489,6 +1506,7 @@ pub fn run_schedule_with_hooks(
             Some(prev) => format!("{prev}; {msg}"),
             None => msg,
         });
+        record.redact_secrets();
     }
     Ok(RunScheduleResult { record, agent: Some(launched), prepare_script_error })
 }

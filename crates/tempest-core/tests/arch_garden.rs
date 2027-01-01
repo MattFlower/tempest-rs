@@ -36,8 +36,11 @@ impl CommandRunner for Runner {
             if self.mode == "credentials" {
                 assert!(
                     prompt.contains("Gate 4:")
-                        && prompt.contains("[REDACTED]")
+                        && prompt.contains("Bearer …")
+                        && prompt.contains("https://example.com/file?…")
                         && !prompt.contains("sample-secret-value")
+                        && !prompt.contains("abcdef123456"),
+                    "{prompt}"
                 );
                 return Ok(String::new());
             }
@@ -196,11 +199,12 @@ fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, c
     let repo = tmp.path().join("repo");
     fixture(&repo);
     if mode == "credentials" {
-        // The verify command prints the token constructed at runtime.
+        // The verify command prints both a Bearer token and a signed URL constructed at runtime.
         let policy = repo.join(".tempest/architecture.toml");
-        let text = fs::read_to_string(&policy)
-            .unwrap()
-            .replace("test ! -e FAIL", "echo Bearer sample-secret-$(echo value); exit 1");
+        let text = fs::read_to_string(&policy).unwrap().replace(
+            "test ! -e FAIL",
+            "echo Bearer sample-secret-$(echo value); echo https://example.com/file?X-Amz-Signature=abcdef$(echo 123456); exit 1",
+        );
         fs::write(policy, text).unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "verification fixture"]);
@@ -273,7 +277,13 @@ fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, c
     }
     if mode == "credentials" {
         let saved = fs::read_to_string(options.runs_dir.join(&r.run_id).join("run.json")).unwrap();
-        assert!(saved.contains("[REDACTED]") && !saved.contains("sample-secret-value"));
+        assert!(
+            saved.contains("Bearer …")
+                && saved.contains("https://example.com/file?…")
+                && !saved.contains("sample-secret-value")
+                && !saved.contains("abcdef123456"),
+            "{saved}"
+        );
     }
     if status == "discarded" {
         assert_eq!(
@@ -975,10 +985,10 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
     }
 
     for (mode, expected_status, expected_detail) in [
-        ("intentional_null", "SkipIntentional", "Keep [REDACTED] for compatibility."),
-        ("contract_null", "DeferredContractOrSize", "Preserve [REDACTED] in public contract"),
+        ("intentional_null", "SkipIntentional", "Keep api_token=… for compatibility."),
+        ("contract_null", "DeferredContractOrSize", "Preserve api_token=… in public contract"),
         ("no_move", "Drop", "No behavior-preserving move proposed"),
-        ("redacted_drop", "Drop", "Cannot safely move [REDACTED]"),
+        ("redacted_drop", "Drop", "Cannot safely move api_token=…"),
         ("coincidental", "Drop", "Coincidental co-change"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -1019,7 +1029,7 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
             let cli_json = serde_json::to_string(r).unwrap();
             for serialized in [&saved, &cli_json] {
                 assert!(!serialized.contains("private-one"), "{mode}: leaked in {serialized}");
-                assert!(serialized.contains("[REDACTED]"), "{mode}: missing redaction");
+                assert!(serialized.contains("api_token=…"), "{mode}: missing redaction");
             }
         }
         let cooldown = CooldownFile::load(&repo).unwrap();
@@ -1030,7 +1040,7 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
                     entry.status,
                     tempest_core::arch::config::CooldownStatus::Intentional
                 ));
-                assert_eq!(entry.quote_text, "Keep [REDACTED] for compatibility.");
+                assert_eq!(entry.quote_text, "Keep api_token=… for compatibility.");
             }
             "contract_null" => {
                 assert!(matches!(
@@ -1047,5 +1057,44 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
                 ));
             }
         }
+    }
+}
+
+#[test]
+fn failed_prepare_script_redacts_signed_and_password_urls_in_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fixture(&repo);
+    let options = GardenOptions {
+        runs_dir: tmp.path().join("runs"),
+        worktrees_dir: tmp.path().join("worktrees"),
+        max_candidates: 1,
+        dry_run: false,
+        html_out: None,
+        prepare_cmd: Some(
+            "echo 'download failed: https://example.com/file?X-Amz-Signature=abcdef123456' >&2; \
+             echo 'clone failed: https://user:secret-pass@host/repo.git'; exit 1"
+                .into(),
+        ),
+    };
+    let paths = Paths::new(tmp.path().join("state"));
+    let config = AppConfig {
+        claude_path: Some("/usr/bin/true".into()),
+        codex_path: Some("/usr/bin/false".into()),
+        ..Default::default()
+    };
+    let runner = Runner { mode: "", calls: Default::default() };
+    let resolver = PathResolver::default();
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let reports = garden(&repo, &options, &paths, &ctx).unwrap();
+    assert_eq!(reports.len(), 1);
+    let r = &reports[0];
+    assert_eq!(r.status, "discarded");
+    let saved = fs::read_to_string(options.runs_dir.join(&r.run_id).join("run.json")).unwrap();
+    for text in [&r.detail, &saved] {
+        assert!(!text.contains("abcdef123456"), "leaked signature in: {text}");
+        assert!(!text.contains("secret-pass"), "leaked password in: {text}");
+        assert!(text.contains("https://example.com/file?…"), "missing redacted query in: {text}");
+        assert!(text.contains("https://…@host/repo.git"), "missing redacted userinfo in: {text}");
     }
 }

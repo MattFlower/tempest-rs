@@ -547,7 +547,8 @@ pub fn add_schedule(
         refuse_bypass: env.caller_refuses_bypass()?,
         unknown: Map::new(),
     };
-    validate_schedule(&schedule).map_err(ControlError::bad_request)?;
+    validate_schedule(&schedule)
+        .map_err(|msg| ControlError::bad_request(without_secrets_in_plain_output(&msg)))?;
     if schedule.refuse_bypass
         && let Some(why) = without_checks(&schedule, &AppConfig::load(env.paths))
     {
@@ -600,11 +601,11 @@ fn edit_schedule_as(
 
     let (saved, _previous) = store.transact(
         |file| {
-            let current = file
-                .find(id_or_name)
-                .cloned()
-                .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
-            validate_schedule_id(&current.id).map_err(ControlError::bad_request)?;
+            let current = file.find(id_or_name).cloned().map_err(|msg| {
+                ControlError::not_found("schedule_not_found", without_secrets_in_plain_output(&msg))
+            })?;
+            validate_schedule_id(&current.id)
+                .map_err(|msg| ControlError::bad_request(without_secrets_in_plain_output(&msg)))?;
 
             let (new_repo_path, mut new_target) = match (&patch.repo, &patch.target) {
                 (None, None) => (current.repo_path.clone(), current.target.clone()),
@@ -681,7 +682,8 @@ fn edit_schedule_as(
                 updated.enabled = enabled;
             }
             updated.updated_at = now;
-            validate_schedule(&updated).map_err(ControlError::bad_request)?;
+            validate_schedule(&updated)
+                .map_err(|msg| ControlError::bad_request(without_secrets_in_plain_output(&msg)))?;
             if let Some(config) = &config {
                 // Not one that ran without checks before, either: that is
                 // the user's choice for it, not the agent's to touch.
@@ -697,9 +699,9 @@ fn edit_schedule_as(
             }
 
             env.sync_backend(&updated)?;
-            let slot = file
-                .find_mut(&current.id)
-                .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+            let slot = file.find_mut(&current.id).map_err(|msg| {
+                ControlError::not_found("schedule_not_found", without_secrets_in_plain_output(&msg))
+            })?;
             *slot = updated.clone();
             Ok((updated, current))
         },
@@ -739,11 +741,11 @@ pub fn remove_schedule(
     let store = ScheduleStore::of(env.paths);
     let removed = store.transact(
         |file| {
-            let target = file
-                .find(id_or_name)
-                .cloned()
-                .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
-            validate_schedule_id(&target.id).map_err(ControlError::bad_request)?;
+            let target = file.find(id_or_name).cloned().map_err(|msg| {
+                ControlError::not_found("schedule_not_found", without_secrets_in_plain_output(&msg))
+            })?;
+            validate_schedule_id(&target.id)
+                .map_err(|msg| ControlError::bad_request(without_secrets_in_plain_output(&msg)))?;
             env.backend
                 .uninstall(&target.id)
                 .map_err(|err| ControlError::new(500, "scheduler_error", err))?;
@@ -982,7 +984,11 @@ pub fn run_schedule_with_hooks(
                 let _ = history.append(&record);
                 env.notifier.notify(
                     &format!("Tempest schedule failed: {safe_schedule_name}"),
-                    record.error.as_deref().unwrap_or(&error.message),
+                    &record
+                        .error
+                        .as_deref()
+                        .unwrap_or(&error.message)
+                        .replace(['\r', '\n', '\t'], " "),
                 );
                 return Err(error);
             }
@@ -1078,7 +1084,7 @@ pub fn run_schedule_with_hooks(
         let _ = history.append(&record);
         env.notifier.notify(
             &format!("Tempest schedule failed: {safe_schedule_name}"),
-            record.error.as_deref().unwrap_or(&error.message),
+            &record.error.as_deref().unwrap_or(&error.message).replace(['\r', '\n', '\t'], " "),
         );
         Err(error)
     };
@@ -1563,6 +1569,10 @@ pub fn run_schedule_with_hooks(
     record.redact_secrets_with_extra(&prepare_secrets);
     let mut launched = launched;
     launched.worktree_path = without_secrets_in_plain_path(&launched.worktree_path);
+    launched.label = without_secrets_in_plain_path(&launched.label);
+    if let Some(wt_name) = launched.worktree_name.as_mut() {
+        *wt_name = without_secrets_in_plain_path(wt_name);
+    }
     Ok(RunScheduleResult { record, agent: Some(launched), prepare_script_error })
 }
 

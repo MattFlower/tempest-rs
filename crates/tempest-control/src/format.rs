@@ -702,7 +702,7 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
             r.redact_secrets();
             let detail = r.error.as_deref().or(r.warning.as_deref()).unwrap_or("-");
             vec![
-                r.started_at,
+                sanitize_terminal_text(&r.started_at),
                 sanitize_terminal_text(&r.schedule_name),
                 r.trigger.label().to_owned(),
                 r.outcome.label().to_owned(),
@@ -1271,12 +1271,12 @@ mod tests {
         assert!(shown.contains("https://…@forge.test/app.git"), "{shown}");
         assert!(shown.contains("https://example.com/file?…"), "{shown}");
 
-        // F22: Schedule name credentials and embedded newlines in metadata are redacted and escaped.
+        // F22/F33: Schedule name credentials and embedded newlines in timestamps/paths are redacted and escaped.
         let forged: RunRecord = serde_json::from_value(serde_json::json!({
             "id": "r2",
             "scheduleId": "s2",
             "scheduleName": "Nightly PASSWORD=demo-pass-42",
-            "startedAt": "2026-12-03T09:00:00.000Z",
+            "startedAt": "09:00\nFORGED",
             "trigger": "manual",
             "outcome": "launched",
             "worktreePath": "/tmp/repo\n  agent: forged",
@@ -1286,6 +1286,7 @@ mod tests {
         let forged_history = schedule_history(std::slice::from_ref(&forged));
         assert!(!forged_history.contains("demo-pass-42"), "{forged_history}");
         assert!(forged_history.contains("Nightly PASSWORD=…"), "{forged_history}");
+        assert!(!forged_history.lines().any(|l| l.trim_start().starts_with("FORGED")));
         assert!(!forged_history.lines().any(|l| l.trim_start().starts_with("agent: forged")));
         let forged_run = schedule_run(&RunScheduleResult {
             record: forged,

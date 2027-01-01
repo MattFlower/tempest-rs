@@ -571,10 +571,17 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
   qualifies only if the repository's settings allow it and it keeps a clone
-  (`repo_for`) that has, or can fetch, the run's base commit
-  (`ensure_commit`, memoized per host); the
-  contestant is then made by `create_worktree_at_commit` (a new branch at
-  that exact commit, `--no-track`), and its prepare script runs there.
+  (`clone_to_use`) that is still the same repository (`probe_same_clone` when
+  placed automatically; `probe_main_checkout_if_present` when the host was named,
+  as in `create_host_worktree`, so a missing or non-main checkout is refused as
+  `host_repo_missing` rather than `host_unreachable`) and has, or can fetch, the
+  run's base commit
+  (`ensure_commit`, memoized per host along with the accepted `RepoProbe`); each
+  contestant is then made by `create_worktree_at_commit_checked` (re-checking
+  `probe_main_checkout` right before `git worktree add` and running git in the
+  verified physical checkout so a clone replaced during a fetch or between
+  contestants is never used, on a new branch at that exact commit, `--no-track`),
+  and its prepare script runs there.
   Otherwise it stays here. Both the dialog and `fan_out_agents` use it.
   `fan_out_agents`' `place` (`tempest run fan-out --place`) sets its `Want`
   (`ContestantPlacer::wanting`): `here` keeps every contestant here, a

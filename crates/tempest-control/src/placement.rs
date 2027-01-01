@@ -289,6 +289,25 @@ pub struct PlaceRefusal {
     pub message: String,
 }
 
+/// A clone on a host that was verified before use, along with the probe it was
+/// accepted for so it can be re-checked right before each contestant worktree is
+/// made.
+#[derive(Clone, Debug)]
+struct CheckedClone {
+    repo: hosts::HostRepo,
+    probe: host_worktrees::RepoProbe,
+}
+
+fn sanitize_host_error(repo_path: &str, error: &str) -> String {
+    let error = host_worktrees::without_secrets(error);
+    let error = host_worktrees::without_sign_ins_of_path(repo_path, &error);
+    let error = host_worktrees::without_sign_ins_of_path(
+        &host_worktrees::without_secrets(repo_path),
+        &error,
+    );
+    host_worktrees::without_secrets(&error)
+}
+
 /// Places the contestants of one fan-out run one by one, each counting
 /// the ones before it: on this Mac until it is busy, then on the host
 /// with the most room that the repository's settings allow, keeps a clone of
@@ -305,8 +324,8 @@ pub struct ContestantPlacer<'a> {
     repo_path: String,
     origin: Option<String>,
     base_commit: String,
-    /// Each host asked, and its clone if it has the base commit.
-    asked: std::cell::RefCell<BTreeMap<String, Option<hosts::HostRepo>>>,
+    /// Each host asked, and its verified clone if it has the base commit.
+    asked: std::cell::RefCell<BTreeMap<String, Option<CheckedClone>>>,
 }
 
 impl<'a> ContestantPlacer<'a> {
@@ -341,7 +360,7 @@ impl<'a> ContestantPlacer<'a> {
 
     /// The clone on `machine` that can take a contestant, if any. A host
     /// that cannot be asked is taken as having none.
-    fn clone_on(&self, machine: &str) -> Option<hosts::HostRepo> {
+    fn clone_on(&self, machine: &str) -> Option<CheckedClone> {
         self.clone_on_checked(machine).unwrap_or_else(|_| {
             self.asked.borrow_mut().insert(machine.to_owned(), None);
             None
@@ -350,7 +369,7 @@ impl<'a> ContestantPlacer<'a> {
 
     /// The clone on `machine` that can take a contestant, if any, or why
     /// the host could not be asked (which is not remembered).
-    fn clone_on_checked(&self, machine: &str) -> Result<Option<hosts::HostRepo>, String> {
+    fn clone_on_checked(&self, machine: &str) -> Result<Option<CheckedClone>, String> {
         if let Some(known) = self.asked.borrow().get(machine) {
             return Ok(known.clone());
         }
@@ -375,8 +394,32 @@ impl<'a> ContestantPlacer<'a> {
         )?;
         let found = match known.cloned() {
             Some(repo) => {
-                tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)?
-                    .then_some(repo)
+                // Only someone who named the host says that a clone which has
+                // another remote now is still the right one.
+                let probe = match self.want {
+                    Want::Auto => Some(
+                        tempest_core::host_worktrees::probe_same_clone(
+                            &runner,
+                            &repo,
+                            self.origin.as_deref(),
+                        )
+                        .map_err(|error| sanitize_host_error(&repo.path, &error))?,
+                    ),
+                    _ => tempest_core::host_worktrees::probe_main_checkout_if_present(
+                        &runner, &repo.path,
+                    )
+                    .map_err(|error| sanitize_host_error(&repo.path, &error))?,
+                };
+                match probe {
+                    Some(probe) => tempest_core::host_worktrees::ensure_commit(
+                        &runner,
+                        &repo.path,
+                        &self.base_commit,
+                    )
+                    .map_err(|error| sanitize_host_error(&repo.path, &error))?
+                    .then_some(CheckedClone { repo, probe }),
+                    None => None,
+                }
             }
             None => None,
         };
@@ -419,15 +462,18 @@ impl<'a> ContestantPlacer<'a> {
             return Ok(None);
         };
         self.check()?;
-        let repo = self.clone_on(machine).expect("checked above");
+        let checked = self.clone_on(machine).expect("checked above");
         let runner = HcRunner { client: self.client.clone(), machine: machine.clone() };
-        tempest_core::host_worktrees::taken_names(&runner, &repo.path).map(Some).map_err(|error| {
-            PlaceRefusal {
+        tempest_core::host_worktrees::taken_names(&runner, &checked.repo.path).map(Some).map_err(
+            |error| PlaceRefusal {
                 status: 503,
                 code: "host_unreachable",
-                message: format!("{machine} could not list its worktrees: {error}"),
-            }
-        })
+                message: format!(
+                    "{machine} could not list its worktrees: {}",
+                    sanitize_host_error(&checked.repo.path, &error)
+                ),
+            },
+        )
     }
 
     /// Make one contestant's worktree: `make_here` makes it on this Mac,
@@ -450,7 +496,7 @@ impl<'a> ContestantPlacer<'a> {
             &|machine| self.clone_on(machine).is_some(),
         );
         let reservation = ReservationGuard::new(self.paths, placed.reservation);
-        let Some((machine, repo)) = placed
+        let Some((machine, checked)) = placed
             .placement
             .machine()
             .and_then(|machine| Some((machine.to_owned(), self.clone_on(machine)?)))
@@ -459,16 +505,18 @@ impl<'a> ContestantPlacer<'a> {
             reservation.attach(&created.worktree.path);
             return Ok(ContestantWorktree::here(created));
         };
+        let repo = &checked.repo;
         let runner = HcRunner { client: self.client.clone(), machine: machine.clone() };
-        let made = tempest_core::host_worktrees::create_worktree_at_commit(
+        let made = tempest_core::host_worktrees::create_worktree_at_commit_checked(
             &runner,
             &repo.path,
+            &checked.probe,
             worktree_name,
             branch_name,
             &self.base_commit,
         )
         .map_err(|error| {
-            let error = tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &error);
+            let error = sanitize_host_error(&repo.path, &error);
             format!("{machine}: {error}")
         })?;
         let path = hosts::host_path(&machine, &made.path).ok_or_else(|| {
@@ -633,5 +681,22 @@ mod tests {
         assert_eq!(counts[&Some("box".to_owned())], AgentCounts { working: 1, live: 2 });
         assert!(occupied.contains("ssh://box/home/me/wt"));
         assert!(!occupied.contains("ssh://box/home/me/old"));
+    }
+
+    #[test]
+    fn sanitize_host_error_hides_password_after_token_redaction() {
+        let repo = "/srv/ptk_abcdefgh:orchid@forge.test/app";
+        let error = format!("{repo} is not a Git repository's main checkout");
+        let clean = sanitize_host_error(repo, &error);
+        assert!(!clean.contains("ptk_abcdefgh"), "{clean}");
+        assert!(!clean.contains("orchid"), "{clean}");
+        assert!(clean.contains("forge.test/app"), "{clean}");
+
+        // A query in the clone path does not keep a query in another URL from being redacted.
+        let query_repo = "/srv/app?a=1";
+        let query_error = "/srv/app?a=1 failed at https://host.test/app?a=1&secret=topsecret";
+        let clean_query = sanitize_host_error(query_repo, query_error);
+        assert!(!clean_query.contains("topsecret"), "{clean_query}");
+        assert!(!clean_query.contains("?a=1"), "{clean_query}");
     }
 }

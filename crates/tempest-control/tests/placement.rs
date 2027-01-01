@@ -1191,3 +1191,136 @@ fn a_clone_of_a_repository_with_other_capitals_is_passed_over() {
     let why = unsure.placement.unwrap();
     assert!(why.contains("could not be told of box, which may have room"), "{why}");
 }
+
+/// Automatic fan-out placement passes over a host whose remembered clone has
+/// another remote now (such as a fork that still has the run's base commit),
+/// whether the clone was matched by its link or by its saved remote id. Naming
+/// the host explicitly still uses it, matching `create_worktree --place`.
+#[test]
+fn a_fan_out_run_on_a_busy_mac_passes_over_a_clone_that_has_another_remote_now() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let upstream = "git@forge.test:team/App.git";
+    let fork = "git@forge.test:someone/App.git";
+    let clone = scratch.far_home.join("repos/app");
+    git(Path::new(&scratch.repo()), &["remote", "set-url", "origin", upstream]);
+    // The host clone still has the run's base commit, but its remote is now a fork.
+    git(&clone, &["remote", "set-url", "origin", fork]);
+
+    let hosts = scratch.dir.path().join("data/hosts.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts).unwrap()).unwrap();
+    saved["repos"][0]["remoteId"] =
+        serde_json::json!(tempest_core::host_worktrees::RemoteId::of(upstream));
+    saved["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 9.into();
+    std::fs::write(&hosts, saved.to_string()).unwrap();
+
+    let fan_out = |name: &str, place: Option<&str>| {
+        scratch.busy_here();
+        scratch.control().fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![
+                tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+                tempest_core::fan_out::ContestantSpec::new(
+                    AgentKind::Claude,
+                    Some("opus".into()),
+                    None,
+                ),
+            ],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some(name.into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+            place: place.map(str::to_owned),
+        })
+    };
+
+    // 1. Linked clone with saved remoteId: automatic placement skips the host.
+    let stayed_linked = fan_out("linked-auto", None).unwrap();
+    assert_eq!(stayed_linked.contestants.len(), 2);
+    for contestant in &stayed_linked.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+    }
+    assert!(!scratch.far_home.join("tempest/worktrees").exists());
+
+    // 2. Unlinked clone matched by saved remoteId alone: automatic placement skips it too.
+    saved["repos"][0].as_object_mut().unwrap().remove("localRepo");
+    std::fs::write(&hosts, saved.to_string()).unwrap();
+    let stayed_by_id = fan_out("id-auto", None).unwrap();
+    assert_eq!(stayed_by_id.contestants.len(), 2);
+    for contestant in &stayed_by_id.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+    }
+    assert!(!scratch.far_home.join("tempest/worktrees").exists());
+
+    // 3. Naming the host explicitly still uses its clone.
+    let named = fan_out("named-box", Some("box")).unwrap();
+    assert_eq!(named.contestants.len(), 2);
+    for contestant in &named.contestants {
+        assert!(contestant.worktree_path.starts_with("ssh://box/"), "{}", contestant.worktree_path);
+    }
+
+    // 4. Naming a reachable host whose saved clone path is no longer a main
+    //    checkout (either a plain directory or deleted outright) returns
+    //    `host_repo_missing` (400), not `host_unreachable` (503).
+    std::fs::remove_dir_all(&clone).unwrap();
+    let deleted = fan_out("deleted-clone", Some("box")).unwrap_err();
+    assert_eq!(deleted.status, 400);
+    assert_eq!(deleted.code, "host_repo_missing");
+
+    std::fs::create_dir_all(&clone).unwrap();
+    let plain = fan_out("plain-clone", Some("box")).unwrap_err();
+    assert_eq!(plain.status, 400);
+    assert_eq!(plain.code, "host_repo_missing");
+}
+
+/// If a host's clone is replaced or gets another remote between contestants of
+/// one fan-out run, the next contestant stops before making a worktree there.
+#[test]
+fn a_fan_out_run_stops_if_a_host_clone_is_replaced_between_contestants() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let clone = scratch.far_home.join("repos/app");
+    let quoted = tempest_core::agents::shell_quote(&clone.to_string_lossy());
+    let settings = tempest_core::config::RepoSettings {
+        prepare_script: format!("git -C {quoted} remote set-url origin git@forge.test:someone/App"),
+        ..Default::default()
+    };
+    scratch.control().manager().save_repo_settings(&scratch.repo(), &settings).unwrap();
+
+    let err = scratch
+        .control()
+        .fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![
+                tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+                tempest_core::fan_out::ContestantSpec::new(
+                    AgentKind::Claude,
+                    Some("opus".into()),
+                    None,
+                ),
+            ],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some("swap".into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+            place: Some("box".into()),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "workspace_create_failed");
+    assert!(err.message.contains("was replaced or got another remote just now"), "{}", err.message);
+
+    // Contestant 1 was checkpointed; contestant 2 was never created in the changed clone.
+    let runs = scratch.control().fan_out_runs(None).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].contestants.len(), 1);
+    let wt_dir = scratch.far_home.join("tempest/worktrees/repos-app");
+    let entries: Vec<_> = std::fs::read_dir(&wt_dir).unwrap().collect();
+    assert_eq!(entries.len(), 1, "only the first contestant worktree should exist");
+}

@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::Paths;
-use crate::redact::without_secrets_in_output;
+use crate::redact::{
+    CollectedSecrets, without_secrets_in_output_fields,
+    without_secrets_in_output_fields_with_extra, without_secrets_in_path,
+};
 use crate::schedule::{validate_schedule_id, write_private_atomic};
 
 /// Maximum number of run records retained in `schedules/history.jsonl`.
@@ -110,21 +113,29 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
-    /// Scrub sign-ins, tokens, and other secrets from `error` and `warning` in
-    /// place. Returns `true` if either field changed.
+    /// Scrub sign-ins, tokens, and other secrets from `error`, `warning`, and
+    /// `worktree_path` in place (sharing discovered secret values across
+    /// `error` and `warning` so bare repetitions in the sibling field are
+    /// masked too). Returns `true` if any field changed.
     pub fn redact_secrets(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(error) = &mut self.error {
-            let clean = without_secrets_in_output(error);
-            if clean != *error {
-                *error = clean;
-                changed = true;
-            }
+        self.redact_secrets_with_extra(&CollectedSecrets::default())
+    }
+
+    /// Like [`Self::redact_secrets`], also masking bare copies of secrets
+    /// extracted from an earlier step (such as a failed prepare script).
+    pub fn redact_secrets_with_extra(&mut self, extra_secrets: &CollectedSecrets) -> bool {
+        let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+        if let Some(error) = self.error.as_mut() {
+            fields.push(error);
         }
-        if let Some(warning) = &mut self.warning {
-            let clean = without_secrets_in_output(warning);
-            if clean != *warning {
-                *warning = clean;
+        if let Some(warning) = self.warning.as_mut() {
+            fields.push(warning);
+        }
+        let mut changed = without_secrets_in_output_fields_with_extra(&mut fields, extra_secrets);
+        if let Some(path) = self.worktree_path.as_mut() {
+            let clean = without_secrets_in_path(path);
+            if clean != *path {
+                *path = clean;
                 changed = true;
             }
         }
@@ -132,22 +143,43 @@ impl RunRecord {
     }
 }
 
-/// Redact secrets in `"error"` and `"warning"` string fields of one JSONL
-/// history line. Returns `Some(cleaned_bytes)` only when the line is a JSON
-/// object and at least one field changed; otherwise `None` so callers keep the
-/// original bytes verbatim.
+/// Redact secrets in `"error"`, `"warning"`, and `"worktreePath"` string
+/// fields of one JSONL history line. Returns `Some(cleaned_bytes)` only when
+/// the line is a JSON object and at least one field changed; otherwise `None`
+/// so callers keep the original bytes verbatim.
 fn scrub_history_line(raw: &[u8]) -> Option<Vec<u8>> {
     let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(raw) else {
         return None;
     };
-    let mut changed = false;
-    for key in ["error", "warning"] {
-        if let Some(Value::String(text)) = obj.get_mut(key) {
-            let clean = without_secrets_in_output(text);
-            if clean != *text {
-                *text = clean;
-                changed = true;
-            }
+    let mut error = match obj.get("error") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let mut warning = match obj.get("warning") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+    if let Some(s) = error.as_mut() {
+        fields.push(s);
+    }
+    if let Some(s) = warning.as_mut() {
+        fields.push(s);
+    }
+    let mut changed = without_secrets_in_output_fields(&mut fields);
+    if changed {
+        if let Some(s) = error {
+            obj.insert("error".to_owned(), Value::String(s));
+        }
+        if let Some(s) = warning {
+            obj.insert("warning".to_owned(), Value::String(s));
+        }
+    }
+    if let Some(Value::String(path)) = obj.get_mut("worktreePath") {
+        let clean = without_secrets_in_path(path);
+        if clean != *path {
+            *path = clean;
+            changed = true;
         }
     }
     changed.then(|| serde_json::to_vec(&Value::Object(obj)).ok()).flatten()
@@ -521,8 +553,14 @@ impl HistoryStore {
             if raw.is_empty() {
                 continue;
             }
-            let Ok(mut record) = serde_json::from_slice::<RunRecord>(raw) else {
-                continue;
+            let mut record = match serde_json::from_slice::<RunRecord>(raw) {
+                Ok(record) => record,
+                Err(_) => {
+                    if !any_dirty && scrub_history_line(raw).is_some() {
+                        any_dirty = true;
+                    }
+                    continue;
+                }
             };
             if !schedule_id.is_none_or(|id| record.schedule_id == id) {
                 continue;
@@ -554,8 +592,14 @@ impl HistoryStore {
             if raw.is_empty() {
                 continue;
             }
-            let Ok(mut record) = serde_json::from_slice::<RunRecord>(raw) else {
-                continue;
+            let mut record = match serde_json::from_slice::<RunRecord>(raw) {
+                Ok(record) => record,
+                Err(_) => {
+                    if !any_dirty && scrub_history_line(raw).is_some() {
+                        any_dirty = true;
+                    }
+                    continue;
+                }
             };
             if latest.contains_key(&record.schedule_id) {
                 continue;
@@ -861,5 +905,59 @@ mod tests {
                 "scrub must not overwrite symlink target"
             );
         }
+    }
+
+    #[test]
+    fn history_redacts_cross_field_repeats_and_scrubs_unrecognized_outcomes() {
+        // Cross-field bare repetition: secret labeled in `warning` and repeated bare in `error`
+        // (and vice versa) is redacted in memory and on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let store = HistoryStore::of(&paths);
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let cross_line = r#"{"id":"run-x","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","warning":"PASSWORD=demo-pass-42","error":"authentication rejected for demo-pass-42"}"#;
+        std::fs::write(store.path(), format!("{cross_line}\n")).unwrap();
+
+        let listed = store.list(None, None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].warning.as_deref(), Some("PASSWORD=…"));
+        assert_eq!(listed[0].error.as_deref(), Some("authentication rejected for …"));
+        let disk = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!disk.contains("demo-pass-42"), "cross-field secret stayed on disk: {disk}");
+
+        // Unrecognized `outcome` line (e.g. written by a newer build) still triggers
+        // disk cleanup on both `list` and `latest_by_schedule` even when it is the
+        // only line in the file.
+        let future_line = r#"{"id":"r","scheduleId":"s","scheduleName":"Nightly","startedAt":"2026-01-01T00:00:00Z","trigger":"manual","outcome":"cancelled","warning":"PASSWORD=demo-pass-99","error":"rejected demo-pass-99"}"#;
+        for via_latest in [false, true] {
+            let fdir = tempfile::tempdir().unwrap();
+            let fpaths = Paths::new(fdir.path());
+            let fstore = HistoryStore::of(&fpaths);
+            std::fs::create_dir_all(fstore.path().parent().unwrap()).unwrap();
+            std::fs::write(fstore.path(), format!("{future_line}\n")).unwrap();
+            if via_latest {
+                assert!(fstore.latest_by_schedule().is_empty());
+            } else {
+                assert!(fstore.list(None, None).is_empty());
+            }
+            let fdisk = std::fs::read_to_string(fstore.path()).unwrap();
+            assert!(!fdisk.contains("demo-pass-99"), "via_latest={via_latest}: {fdisk}");
+            assert!(fdisk.contains(r#""outcome":"cancelled""#), "{fdisk}");
+            assert!(fdisk.contains("PASSWORD=…"), "{fdisk}");
+            assert!(fdisk.contains("rejected …"), "{fdisk}");
+        }
+
+        // Credentials embedded in `worktreePath` are redacted on load and scrubbed on disk.
+        let pdir = tempfile::tempdir().unwrap();
+        let ppaths = Paths::new(pdir.path());
+        let pstore = HistoryStore::of(&ppaths);
+        std::fs::create_dir_all(pstore.path().parent().unwrap()).unwrap();
+        let path_line = r#"{"id":"run-p","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","worktreePath":"/tmp/https:/alice:demo-pass@forge.test/repo","error":"Worktree directory no longer exists: /tmp/https:/alice:demo-pass@forge.test/repo"}"#;
+        std::fs::write(pstore.path(), format!("{path_line}\n")).unwrap();
+        let plisted = pstore.list(None, None);
+        assert_eq!(plisted.len(), 1);
+        assert_eq!(plisted[0].worktree_path.as_deref(), Some("/tmp/https:/…@forge.test/repo"));
+        let pdisk = std::fs::read_to_string(pstore.path()).unwrap();
+        assert!(!pdisk.contains("demo-pass"), "{pdisk}");
     }
 }

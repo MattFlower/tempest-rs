@@ -26,7 +26,10 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::redact::{without_secrets_in_output, without_secrets_in_path};
+use crate::redact::{
+    CollectedSecrets, without_secrets_in_output, without_secrets_in_output_collecting,
+    without_secrets_in_path,
+};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, SubmoduleWork, Tool, VcsError,
@@ -575,6 +578,10 @@ pub struct CreatedWorktree {
     pub include_report: Option<WorktreeIncludeReport>,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
+    /// Secret values extracted while redacting `prepare_error` (in-memory only,
+    /// never persisted) so a subsequent launch error can mask bare copies of
+    /// credentials labeled by the prepare script.
+    pub prepare_secrets: CollectedSecrets,
     /// A repository prepare script was configured but intentionally skipped
     /// (for example on a noninteractive pull request checkout).
     pub prepare_skipped: bool,
@@ -942,8 +949,12 @@ fn is_gone(path: &Path) -> bool {
 
 /// That a script failed and what it said, to be shown ([`without_secrets_in_output`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    let said = without_secrets_in_output(&result.output);
-    format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
+    script_failure_collecting(kind, result).0
+}
+
+fn script_failure_collecting(kind: &str, result: &ScriptResult) -> (String, CollectedSecrets) {
+    let (said, secrets) = without_secrets_in_output_collecting(&result.output);
+    (format!("{kind} script failed (exit {}):\n{said}", result.exit_code), secrets)
 }
 
 /// Run a repository's prepare script in `cwd`, unless `script` is blank.
@@ -2059,17 +2070,20 @@ impl WorktreeManager {
         let prepare = settings.prepare_script;
         let has_prepare = !prepare.trim().is_empty();
         let mut warnings = Vec::new();
-        let (prepare_error, prepare_skipped) = match &options.prepare {
-            PreparePolicy::Skip => (None, has_prepare),
-            PreparePolicy::Defer => (None, false),
+        let (prepare_error, prepare_secrets, prepare_skipped) = match &options.prepare {
+            PreparePolicy::Skip => (None, CollectedSecrets::default(), has_prepare),
+            PreparePolicy::Defer => (None, CollectedSecrets::default(), false),
             PreparePolicy::RunConfigured => {
                 if !has_prepare {
-                    (None, false)
+                    (None, CollectedSecrets::default(), false)
                 } else {
-                    let err = Some(run_script(&prepare, root))
+                    match Some(run_script(&prepare, root))
                         .filter(|result| result.exit_code != 0)
-                        .map(|result| script_failure("Prepare", &result));
-                    (err, false)
+                        .map(|result| script_failure_collecting("Prepare", &result))
+                    {
+                        Some((err, secrets)) => (Some(err), secrets, false),
+                        None => (None, CollectedSecrets::default(), false),
+                    }
                 }
             }
             PreparePolicy::RunIfExact(expected) => {
@@ -2079,17 +2093,20 @@ impl WorktreeManager {
                             "Skipped repository prepare script because it changed while checking out the pull request."
                                 .to_owned(),
                         );
-                        (None, true)
+                        (None, CollectedSecrets::default(), true)
                     } else {
-                        (None, false)
+                        (None, CollectedSecrets::default(), false)
                     }
                 } else if !has_prepare {
-                    (None, false)
+                    (None, CollectedSecrets::default(), false)
                 } else {
-                    let err = Some(run_script(expected, root))
+                    match Some(run_script(expected, root))
                         .filter(|result| result.exit_code != 0)
-                        .map(|result| script_failure("Prepare", &result));
-                    (err, false)
+                        .map(|result| script_failure_collecting("Prepare", &result))
+                    {
+                        Some((err, secrets)) => (Some(err), secrets, false),
+                        None => (None, CollectedSecrets::default(), false),
+                    }
                 }
             }
         };
@@ -2097,6 +2114,7 @@ impl WorktreeManager {
             worktree,
             include_report,
             prepare_error,
+            prepare_secrets,
             prepare_skipped,
             warnings,
             linked_at: None,

@@ -2,7 +2,6 @@
 
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::issue::one_line;
-use tempest_core::redact::without_secrets_in_output;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
 
 use crate::schedule::{
@@ -345,24 +344,20 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
         .contestants
         .iter()
         .map(|c| {
-            let status = if let Some(err) = &c.launch_error {
-                format!(
-                    "launch error: {}",
-                    sanitize_terminal_lines(&without_secrets_in_output(err))
-                )
-            } else if let Some(err) = &c.prepare_error {
-                format!(
-                    "running (prepare warning: {})",
-                    sanitize_terminal_lines(&without_secrets_in_output(err))
-                )
+            let mut clean = c.clone();
+            clean.redact_secrets();
+            let status = if let Some(err) = &clean.launch_error {
+                format!("launch error: {}", sanitize_terminal_lines(err))
+            } else if let Some(err) = &clean.prepare_error {
+                format!("running (prepare warning: {})", sanitize_terminal_lines(err))
             } else {
                 "launched".to_owned()
             };
             vec![
-                c.display_label(),
-                c.worktree_name.clone(),
-                c.branch_name.clone(),
-                c.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
+                clean.display_label(),
+                clean.worktree_name,
+                clean.branch_name,
+                clean.agent_id.unwrap_or_else(|| "-".to_owned()),
                 status,
             ]
         })
@@ -672,7 +667,8 @@ pub fn schedule_removed(result: &RemoveScheduleResult) -> String {
 }
 
 pub fn schedule_run(result: &RunScheduleResult) -> String {
-    let r = &result.record;
+    let mut r = result.record.clone();
+    r.redact_secrets();
     let mut lines = vec![format!(
         "Schedule '{}' ({}) — {} [{}]",
         r.schedule_name,
@@ -687,16 +683,10 @@ pub fn schedule_run(result: &RunScheduleResult) -> String {
         lines.push(format!("  agent:    {agent_id}"));
     }
     if let Some(warning) = &r.warning {
-        lines.push(format!(
-            "  warning:  {}",
-            sanitize_terminal_lines(&without_secrets_in_output(warning))
-        ));
+        lines.push(format!("  warning:  {}", sanitize_terminal_lines(warning)));
     }
     if let Some(error) = &r.error {
-        lines.push(format!(
-            "  detail:   {}",
-            sanitize_terminal_lines(&without_secrets_in_output(error))
-        ));
+        lines.push(format!("  detail:   {}", sanitize_terminal_lines(error)));
     }
     lines.join("\n")
 }
@@ -707,16 +697,18 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
     }
     let rows: Vec<Vec<String>> = records
         .iter()
-        .map(|r| {
+        .map(|record| {
+            let mut r = record.clone();
+            r.redact_secrets();
             let detail = r.error.as_deref().or(r.warning.as_deref()).unwrap_or("-");
             vec![
-                r.started_at.clone(),
-                r.schedule_name.clone(),
+                r.started_at,
+                r.schedule_name,
                 r.trigger.label().to_owned(),
                 r.outcome.label().to_owned(),
-                r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
-                r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
-                sanitize_terminal_lines(&without_secrets_in_output(detail)),
+                r.agent_id.unwrap_or_else(|| "-".to_owned()),
+                r.worktree_path.unwrap_or_else(|| "-".to_owned()),
+                sanitize_terminal_lines(detail),
             ]
         })
         .collect();
@@ -1229,6 +1221,15 @@ mod tests {
             leaky_json["run"]["contestants"][1]["launchError"],
             "https://example.com/file?…"
         );
+
+        // Cross-field bare repetition: secret labeled in prepareError is masked in launchError.
+        leaky.contestants[0].prepare_error = Some("PASSWORD=demo-pass-42".into());
+        leaky.contestants[0].launch_error = Some("authentication rejected for demo-pass-42".into());
+        let cross_text = fan_out_run(&leaky);
+        assert!(!cross_text.contains("demo-pass-42"), "{cross_text}");
+        assert!(cross_text.contains("launch error: authentication rejected for …"), "{cross_text}");
+        let cross_json = fan_out_run_json(&leaky).to_string();
+        assert!(!cross_json.contains("demo-pass-42"), "{cross_json}");
     }
 
     #[test]
@@ -1240,17 +1241,30 @@ mod tests {
             "startedAt": "2026-12-03T09:00:00.000Z",
             "trigger": "scheduled",
             "outcome": "launched",
+            "worktreePath": "/tmp/https:/alice:path-pass@forge.test/repo",
             "warning": "Prepare failed: https://build:demo-pass@forge.test/app.git",
             "error": "Fetch failed: https://example.com/file?access_token=demo123",
             "agentId": "a1",
         }))
         .unwrap();
         let history = schedule_history(std::slice::from_ref(&record));
-        assert!(!history.contains("demo-pass") && !history.contains("demo123"), "{history}");
+        assert!(
+            !history.contains("demo-pass")
+                && !history.contains("demo123")
+                && !history.contains("path-pass"),
+            "{history}"
+        );
+        assert!(history.contains("/tmp/https:/…@forge.test/repo"), "{history}");
         assert!(history.contains("https://example.com/file?…"), "{history}");
         let run = RunScheduleResult { record, agent: None, prepare_script_error: None };
         let shown = schedule_run(&run);
-        assert!(!shown.contains("demo-pass") && !shown.contains("demo123"), "{shown}");
+        assert!(
+            !shown.contains("demo-pass")
+                && !shown.contains("demo123")
+                && !shown.contains("path-pass"),
+            "{shown}"
+        );
+        assert!(shown.contains("  worktree: /tmp/https:/…@forge.test/repo"), "{shown}");
         assert!(shown.contains("https://…@forge.test/app.git"), "{shown}");
         assert!(shown.contains("https://example.com/file?…"), "{shown}");
     }

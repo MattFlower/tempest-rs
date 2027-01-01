@@ -27,7 +27,8 @@ use crate::issue::one_line;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
-    first_address_prefix_end, without_secrets, without_secrets_in_output, without_secrets_in_path,
+    CollectedSecrets, first_address_prefix_end, without_secrets, without_secrets_in_output,
+    without_secrets_in_output_collecting, without_secrets_in_path,
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
@@ -4364,6 +4365,17 @@ pub fn run_prepare_script(
     script: &str,
     worktree: &str,
 ) -> Result<Option<String>, String> {
+    run_prepare_script_collecting(runner, script, worktree)
+        .map(|opt| opt.map(|(message, _secrets)| message))
+}
+
+/// Like [`run_prepare_script`], also returning the extracted secret values from
+/// the script output so a sibling launch error can mask bare copies too.
+pub fn run_prepare_script_collecting(
+    runner: &dyn HostRunner,
+    script: &str,
+    worktree: &str,
+) -> Result<Option<(String, CollectedSecrets)>, String> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
     // As one, in the order it was written: an address can be written partly to
     // each, and its sign-in is only found in the whole.
@@ -4380,11 +4392,14 @@ pub fn run_prepare_script(
         None => String::new(),
     };
     let said = format!("{}{}", whole(&out.stdout), whole(&out.stderr));
-    let said = without_secrets_in_output(&said);
-    Ok(Some(match out.code {
-        Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
-        None => "Prepare script did not finish in time".to_owned(),
-    }))
+    let (said, secrets) = without_secrets_in_output_collecting(&said);
+    Ok(Some((
+        match out.code {
+            Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
+            None => "Prepare script did not finish in time".to_owned(),
+        },
+        secrets,
+    )))
 }
 
 /// [`run_prepare_script`] unless `script` is blank. Returns what went wrong,

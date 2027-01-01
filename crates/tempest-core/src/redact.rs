@@ -1472,12 +1472,142 @@ fn without_secrets_in_path_surviving(path: &str) -> Vec<bool> {
 ///    path (so an address in one argument never swallows `@` in a later
 ///    argument such as `jj -r @-`), then finish per-argument non-address
 ///    redaction.
+fn is_wrapper_duration(arg: &str) -> bool {
+    let trimmed = arg.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(arg);
+    !trimmed.is_empty()
+        && !trimmed.starts_with(['+', '-'])
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0)
+}
+
+fn is_env_assignment_arg(arg: &str) -> bool {
+    arg.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty()
+            && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn wrapper_option_takes_value(wrapper: &str, arg: &str) -> bool {
+    match wrapper {
+        "env" => matches!(arg, "-u" | "-C" | "--unset" | "--chdir"),
+        "sudo" => matches!(
+            arg,
+            "-u" | "-g"
+                | "-h"
+                | "-p"
+                | "-C"
+                | "-D"
+                | "-R"
+                | "-T"
+                | "-U"
+                | "-r"
+                | "-t"
+                | "--user"
+                | "--group"
+                | "--host"
+                | "--prompt"
+                | "--chdir"
+                | "--close-from"
+                | "--other-user"
+                | "--role"
+                | "--type"
+                | "--command-timeout"
+        ),
+        "timeout" => matches!(arg, "-k" | "-s" | "--kill-after" | "--signal"),
+        "nice" => matches!(arg, "-n" | "--adjustment"),
+        "stdbuf" => matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
+        "ionice" => matches!(arg, "-c" | "-n" | "--class" | "--classdata"),
+        "xargs" => matches!(
+            arg,
+            "-n" | "-L"
+                | "-P"
+                | "-I"
+                | "-J"
+                | "-R"
+                | "-S"
+                | "-E"
+                | "-d"
+                | "-s"
+                | "-a"
+                | "--max-args"
+                | "--max-chars"
+                | "--max-lines"
+                | "--max-procs"
+                | "--delimiter"
+                | "--arg-file"
+        ),
+        "exec" => arg == "-a",
+        _ => false,
+    }
+}
+
+/// Find the index in `parts` of the effective executable after any leading
+/// command wrappers (`env`, `sudo`, `timeout`, `command`, `exec`, `time`,
+/// `nohup`, `nice`, `stdbuf`, `ionice`, `xargs`), their options, and inline
+/// `KEY=VALUE` assignments.
+fn effective_command_index(parts: &[&str]) -> usize {
+    let mut idx = 0;
+    while idx < parts.len() {
+        let base = parts[idx].rsplit(['/', '\\']).next().unwrap_or(parts[idx]);
+        if idx > 0 && is_env_assignment_arg(parts[idx]) {
+            idx += 1;
+            continue;
+        }
+        let wrapper = base.to_ascii_lowercase();
+        let is_wrapper = matches!(
+            wrapper.as_str(),
+            "env"
+                | "command"
+                | "exec"
+                | "time"
+                | "nohup"
+                | "nice"
+                | "sudo"
+                | "timeout"
+                | "stdbuf"
+                | "ionice"
+                | "xargs"
+        );
+        if !is_wrapper {
+            break;
+        }
+        idx += 1;
+        let mut consumed_timeout_duration = false;
+        while idx < parts.len() {
+            let arg = parts[idx];
+            if arg == "--" {
+                idx += 1;
+                break;
+            }
+            if wrapper_option_takes_value(&wrapper, arg) {
+                idx = (idx + 2).min(parts.len());
+                continue;
+            }
+            if wrapper == "timeout" && !consumed_timeout_duration && is_wrapper_duration(arg) {
+                consumed_timeout_duration = true;
+                idx += 1;
+                continue;
+            }
+            if arg.starts_with('-')
+                || (matches!(wrapper.as_str(), "env" | "sudo") && is_env_assignment_arg(arg))
+            {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    idx.min(parts.len().saturating_sub(1))
+}
+
 pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(binary);
     parts.extend_from_slice(args);
 
-    let bin_name = binary.rsplit(['/', '\\']).next().unwrap_or(binary);
+    let cmd_idx = effective_command_index(&parts);
+    let bin_name = parts[cmd_idx].rsplit(['/', '\\']).next().unwrap_or(parts[cmd_idx]);
     let is_curl = bin_name.eq_ignore_ascii_case("curl");
     let is_login_cli = matches!(
         bin_name.to_ascii_lowercase().as_str(),
@@ -1515,11 +1645,50 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
 
     for i in 1..parts.len() {
         let arg = parts[i];
-        if arg == "login" {
+        let in_effective_cmd = i > cmd_idx;
+        if in_effective_cmd && arg == "login" {
             saw_login = true;
         }
         let mut curl_expects_next_user = false;
-        if is_curl && let Some((val_offset, attached)) = curl_short_user_flag(arg) {
+        if is_curl
+            && in_effective_cmd
+            && arg.len() > "--user=".len()
+            && arg
+                .as_bytes()
+                .get(.."--user=".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"--user="))
+        {
+            let attached = &arg["--user=".len()..];
+            if !is_angle_placeholder(attached)
+                && !is_benign_value(attached)
+                && !is_shell_var_reference("--user", attached)
+            {
+                per_part_ranges[i].push("--user=".len()..arg.len());
+                push_into(
+                    &mut exact_arg_secrets,
+                    &deferred_exact_secrets,
+                    &mut all_extracted,
+                    &deferred_extracted,
+                    attached,
+                );
+                if let Some((_user, pass)) = attached.split_once(':')
+                    && !pass.is_empty()
+                {
+                    push_into(
+                        &mut exact_arg_secrets,
+                        &deferred_exact_secrets,
+                        &mut all_extracted,
+                        &deferred_extracted,
+                        pass,
+                    );
+                }
+            }
+            continue;
+        }
+        if is_curl
+            && in_effective_cmd
+            && let Some((val_offset, attached)) = curl_short_user_flag(arg)
+        {
             if !attached.is_empty() {
                 if !is_angle_placeholder(attached)
                     && !is_benign_value(attached)
@@ -1550,8 +1719,8 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
             curl_expects_next_user = true;
         }
         let Some(&next) = parts.get(i + 1) else { continue };
-        let is_curl_user_flag =
-            curl_expects_next_user || (is_curl && arg.eq_ignore_ascii_case("--user"));
+        let is_curl_user_flag = curl_expects_next_user
+            || (is_curl && in_effective_cmd && arg.eq_ignore_ascii_case("--user"));
         let expects_secret = if arg.eq_ignore_ascii_case("bearer") {
             !is_bearer_prose_word(next)
         } else if is_curl_user_flag {
@@ -1560,7 +1729,7 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
             if let Some(flag) = arg.strip_prefix("--") {
                 is_secret_key_name(flag)
             } else {
-                (is_login_cli && saw_login && arg == "-p")
+                (is_login_cli && in_effective_cmd && saw_login && arg == "-p")
                     || arg.ends_with(":_authToken")
                     || arg.ends_with(":_auth")
                     || arg.ends_with(":_password")
@@ -1620,6 +1789,17 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
                 &exact_arg_secrets,
                 &mut deferred_extracted,
                 &all_extracted,
+                &val,
+            );
+        }
+        let mut url_secrets = CollectedSecrets::default();
+        collect_url_signin_passwords(part, &mut url_secrets);
+        for val in url_secrets.as_extra_list() {
+            push_into(
+                &mut exact_arg_secrets,
+                &deferred_exact_secrets,
+                &mut all_extracted,
+                &deferred_extracted,
                 &val,
             );
         }
@@ -2509,13 +2689,20 @@ fn find_non_address_secret_ranges_with_values(
                 let candidate = &s[range];
                 register_candidate(candidate, deferred);
                 // For `curl -u user:pass`, also track the password portion by
-                // itself so a bare repeat of the password on another line or
-                // sibling field is redacted too.
+                // itself (plus its shell-unescaped spelling when quoted or
+                // backslash-escaped) so a bare repeat of the password on
+                // another line or sibling field is redacted too.
                 if (curl_start..curl_end).contains(&idx)
                     && let Some((_user, pass)) = candidate.split_once(':')
                     && !pass.is_empty()
                 {
                     register_candidate(pass, deferred);
+                    if pass.contains(['\\', '\'', '"']) {
+                        let decoded = unescape_shell_word(pass);
+                        if !decoded.is_empty() && decoded != pass {
+                            register_candidate(&decoded, deferred);
+                        }
+                    }
                 }
             }
             if deferred {
@@ -4312,10 +4499,83 @@ fn is_curl_user_value_candidate(arg: &str) -> bool {
     !arg.starts_with('-') || (arg != "-:" && arg.contains(':'))
 }
 
+/// Decode simple POSIX shell quoting (`'...'`, `"..."`, `$'...'`) and
+/// unquoted backslash escapes (`\ `, `\'`) in a captured argument fragment so
+/// bare repeats of the runtime secret value (such as `orchid private` from
+/// `orchid\ private` or `'orchid 7391'`) are matched too.
+fn unescape_shell_word(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && chars.peek() == Some(&'\'') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    break;
+                }
+                if c == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => out.push(other),
+                        None => break,
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+        } else if ch == '\'' {
+            for c in chars.by_ref() {
+                if c == '\'' {
+                    break;
+                }
+                out.push(c);
+            }
+        } else if ch == '"' {
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                }
+                if c == '\\' {
+                    match chars.next() {
+                        Some(escaped @ ('"' | '\\' | '$' | '`')) => out.push(escaped),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => break,
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+        } else if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                if escaped == '\n' {
+                    continue;
+                }
+                if escaped == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    continue;
+                }
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Scan the end of an unquoted `curl -u` / `--user` credential value starting
 /// at `start`. Unlike [`scan_unquoted_assignment_end`], commas, angle
-/// brackets, and brackets are valid characters inside a shell credential
-/// argument and do not end the value prematurely.
+/// brackets, brackets, POSIX line continuations (`\\\n`), and embedded quoted
+/// segments (`alice:'orchid 7391'`, `ci:"orchid private"`) stay part of the
+/// value while closing tags (`</...`) and shell redirects (`>/tmp/out`) end
+/// the value cleanly.
 fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
@@ -4323,10 +4583,53 @@ fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
-            if matches!(next, b'n' | b'r' | b'"' | b'\n' | b'\r') {
+            if next == b'\n' {
+                i += 2;
+                continue;
+            }
+            if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            if matches!(next, b'n' | b'r' | b'"' | b'\r') {
                 break;
             }
             i = advance_escaped_char(text, i);
+            continue;
+        }
+        if text[i..].starts_with("</") {
+            break;
+        }
+        if b == b'>' && i > start {
+            let after = &text[i + 1..];
+            // Stop before a shell redirect like `>/tmp/out` or `>out.txt`,
+            // while keeping `<build>:demo-pass` (`:` after `>`) and
+            // `<build>:orchid-7391>` (whitespace/delimiter/EOF after `>`).
+            let continues_redirect = !after.is_empty()
+                && !after.starts_with(':')
+                && !after.starts_with(|c: char| {
+                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')' | '`' | '\'' | '"')
+                });
+            if continues_redirect {
+                break;
+            }
+        }
+        if text[i..].starts_with("$'") {
+            i += 2;
+            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                if bytes[i] == b'\\'
+                    && i + 1 < bytes.len()
+                    && !matches!(bytes[i + 1], b'\r' | b'\n')
+                {
+                    i = advance_escaped_char(text, i);
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += text[i..].chars().next().unwrap().len_utf8();
+            }
             continue;
         }
         let ch = text[i..].chars().next().unwrap();
@@ -4342,6 +4645,27 @@ fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
             if closes_outer {
                 break;
             }
+            // Mixed quoting inside a single shell argument (e.g.
+            // `alice:'orchid 7391'` or `ci:"orchid private"`): consume through
+            // the matching closing quote on the same line.
+            let q = b;
+            i += 1;
+            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                if q == b'"'
+                    && bytes[i] == b'\\'
+                    && i + 1 < bytes.len()
+                    && !matches!(bytes[i + 1], b'\r' | b'\n')
+                {
+                    i = advance_escaped_char(text, i);
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += text[i..].chars().next().unwrap().len_utf8();
+            }
+            continue;
         }
         i += ch.len_utf8();
     }
@@ -4371,7 +4695,15 @@ fn scan_curl_word_end(text: &str, start: usize) -> usize {
             break;
         }
         if b == b'\\' && pos + 1 < bytes.len() {
-            if matches!(bytes[pos + 1], b'\r' | b'\n') {
+            if bytes[pos + 1] == b'\n' {
+                pos += 2;
+                continue;
+            }
+            if bytes[pos + 1] == b'\r' && bytes.get(pos + 2) == Some(&b'\n') {
+                pos += 3;
+                continue;
+            }
+            if bytes[pos + 1] == b'\r' {
                 break;
             }
             pos = advance_escaped_char(text, pos);
@@ -4624,8 +4956,23 @@ fn find_curl_user_secrets(text: &str, out: &mut Vec<Range<usize>>) {
         let mut expect_user_value = false;
         let mut skip_next_arg = false;
         while pos < bytes.len() {
-            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-                pos += 1;
+            loop {
+                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                // Consume POSIX shell line continuations (`\\\n` / `\\\r\n`) so
+                // multiline `curl -u \\\n alice:pass` keeps its pending option.
+                if bytes.get(pos) == Some(&b'\\') {
+                    if bytes.get(pos + 1) == Some(&b'\n') {
+                        pos += 2;
+                        continue;
+                    }
+                    if bytes.get(pos + 1) == Some(&b'\r') && bytes.get(pos + 2) == Some(&b'\n') {
+                        pos += 3;
+                        continue;
+                    }
+                }
+                break;
             }
             if pos >= bytes.len()
                 || matches!(bytes[pos], b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`')
@@ -7189,6 +7536,145 @@ mod tests {
         assert!(without_secrets_in_output_fields(&mut fields));
         assert_eq!(curl_prep, "+ curl '-u…' https://example.test");
         assert_eq!(curl_launch, "authentication rejected for …");
+
+        // F28/F29/F32: argv command formatter shares URL passwords, handles `--user=...`,
+        // and recognizes wrapped `curl` invocations without misreading wrapper flags.
+        assert_eq!(
+            without_secrets_in_command(
+                "git",
+                &["clone", "https://ci:orchid-7391@forge.test", "orchid-7391"],
+            ),
+            "git clone https://…@forge.test …"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["--user=alice:orchid-7391", "https://forge.test", "orchid-7391"],
+            ),
+            "curl --user=… https://forge.test …"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "env",
+                &["FOO=1", "curl", "-uci:orchid-7391", "https://forge.test"],
+            ),
+            "env FOO=1 curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "sudo",
+                &["-u", "build", "curl", "-uci:orchid-7391", "https://forge.test"],
+            ),
+            "sudo -u build curl -u… https://forge.test"
+        );
+        // F1/F3(r1): Per-wrapper option tables do not let `sudo -n`/`-s`/`-k` or `time -p` swallow `curl`.
+        assert_eq!(
+            without_secrets_in_command(
+                "sudo",
+                &["-n", "curl", "-uci:orchid-7391", "https://forge.test"],
+            ),
+            "sudo -n curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "time",
+                &["-p", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "time -p curl -u … https://forge.test"
+        );
+        // F1/F2/F3/F4(r2): `env -S`, `xargs --max-chars`/`-J`, and `timeout -p 1e1` reach curl.
+        assert_eq!(
+            without_secrets_in_command(
+                "env",
+                &["-S", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "env -S curl -u … https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "xargs",
+                &["--max-chars", "4096", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "xargs --max-chars 4096 curl -u … https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "xargs",
+                &["-J", "{}", "curl", "-u", "ci:orchid-7391", "{}"],
+            ),
+            "xargs -J {} curl -u … {}"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "timeout",
+                &["-p", "1e1", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "timeout -p 1e1 curl -u … https://forge.test"
+        );
+        // F2/F4(r1): Multi-byte UTF-8 curl arguments never panic the `--user=` prefix check.
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["--data", "café☕", "résumé.txt", "--user=alice:orchid-7391"],
+            ),
+            "curl --data café☕ résumé.txt --user=…"
+        );
+
+        // F30/Ask F9/F31/Ask F5/Ask F8: mixed quoting, shell line continuations,
+        // closing tags/redirects, and shell-escaped password repeat tracking.
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl -u alice:'orchid 7391' https://forge.test\nrejected orchid 7391"
+            ),
+            "+ curl -u … https://forge.test\nrejected …"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl -uci:\"orchid private\" https://forge.test\nrejected orchid private"
+            ),
+            "+ curl -u… https://forge.test\nrejected …"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl -uci:orchid\\ private https://forge.test\nrejected orchid private"
+            ),
+            "+ curl -u… https://forge.test\nrejected …"
+        );
+        assert_eq!(
+            without_secrets_in_output("curl -u \\\n alice:orchid-7391 https://forge.test"),
+            "curl -u \\\n … https://forge.test"
+        );
+        // F17: Mid-word POSIX line continuation inside a curl credential word.
+        assert_eq!(
+            without_secrets_in_output(
+                "curl -u ci:\\\norchid-7391 https://forge.test\nrejected orchid-7391"
+            ),
+            "curl -u … https://forge.test\nrejected …"
+        );
+        // Ask F9: Attached `-u[build:pass]` and `--user=[build:pass]` stay redacted.
+        assert_eq!(
+            without_secrets_in_command("curl", &["-u[build:orchid-7391]", "https://forge.test"]),
+            "curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["--user=[build:orchid-7391]", "https://forge.test"],
+            ),
+            "curl --user=… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "<bash-input>curl -u ci:orchid-7391</bash-input>\nauth failed for orchid-7391"
+            ),
+            "<bash-input>curl -u …</bash-input>\nauth failed for …"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl -u ci:orchid-7391>/tmp/out\nauth failed for orchid-7391"
+            ),
+            "+ curl -u …>/tmp/out\nauth failed for …"
+        );
 
         // F3/F6: Secrets collected during prepare-script redaction clean a later bare launch error,
         // and Debug formatting CollectedSecrets never prints the plaintext values.

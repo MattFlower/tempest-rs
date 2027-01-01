@@ -2542,25 +2542,67 @@ fn schedule_run_redacts_lookup_ansi_split_and_notification_secrets() {
         cwd: &cwd,
     };
 
-    // F28: Nonexistent schedule lookup error redacts credentials in the requested name.
+    // F28 + Ask F23/F24: Nonexistent schedule lookup and validation errors redact credentials
+    // across run, edit, remove, and add.
     let mut ansi_connect = || -> Result<Control, ControlError> {
         Err(ControlError::new(
             503,
             "connect_failed",
-            "dial https:\x1b[0m//alice:ansi-pass-9@forge.test/repo failed",
+            "dial https:\x1b[0m//alice:ansi-pass-9@forge.test/repo\n\tfailed",
         ))
     };
-    let (lcode, lout, lerr) =
-        run_cli(&["schedule", "run", "PASSWORD=lookup-secret-9"], &env, &mut ansi_connect);
-    assert_ne!(lcode, 0);
-    assert!(
-        !lout.contains("lookup-secret-9") && !lerr.contains("lookup-secret-9"),
-        "out={lout}\nerr={lerr}"
-    );
-    assert!(lerr.contains("PASSWORD=…"), "{lerr}");
+    for args in [
+        &["schedule", "run", "PASSWORD=lookup-secret-9"][..],
+        &["schedule", "remove", "PASSWORD=lookup-secret-9"][..],
+        &["schedule", "disable", "PASSWORD=lookup-secret-9"][..],
+        &["schedule", "edit", "Nightly", "--permission-mode", "PASSWORD=lookup-secret-9"][..],
+        &[
+            "schedule",
+            "add",
+            "--name",
+            "BadRepo",
+            "--repo",
+            "https://ci:lookup-secret-9@forge.test/app",
+            "--agent",
+            "claude",
+            "--prompt",
+            "check",
+            "--daily",
+            "09:00",
+        ][..],
+        &["schedule", "edit", "Nightly", "--repo", "ssh://alice:lookup-secret-9@box/repo"][..],
+    ] {
+        let (lcode, lout, lerr) = run_cli(args, &env, &mut ansi_connect);
+        assert_ne!(lcode, 0);
+        assert!(
+            !lout.contains("lookup-secret-9") && !lerr.contains("lookup-secret-9"),
+            "args={args:?} out={lout}\nerr={lerr}"
+        );
+    }
+    let bad_add = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Bad pattern".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::NewWorktree {
+                name_pattern: "PASSWORD=pat-secret-9/branch".into(),
+                base_branch: None,
+            },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap_err();
+    assert!(!bad_add.message.contains("pat-secret-9"), "{}", bad_add.message);
+    assert!(bad_add.message.contains("PASSWORD=…"), "{}", bad_add.message);
 
-    // F9 + F22: ANSI-split URL in connection error and credential in schedule name are both
-    // redacted in stderr, failure notification title, and history.jsonl.
+    // F9 + F22 + Ask F28: ANSI-split URL in connection error, credential in schedule name,
+    // and embedded newlines/tabs in notification bodies are redacted and flattened.
     let created = add_schedule(
         &env,
         AddScheduleParams {
@@ -2590,6 +2632,7 @@ fn schedule_run_redacts_lookup_ansi_split_and_notification_secrets() {
             !title.contains("name-secret-7")
                 && title.contains("PASSWORD=…")
                 && !body.contains("ansi-pass-9")
+                && !body.contains(['\n', '\r', '\t'])
         }),
         "{told:?}"
     );
@@ -2657,7 +2700,7 @@ fn schedule_run_redacts_agent_worktree_path_and_reconciled_prepare_script_error(
     let existing_sched = add_schedule(
         &env,
         AddScheduleParams {
-            name: "Existing Secret Path".into(),
+            name: "Existing Secret Path PASSWORD=label-secret-5".into(),
             repo: Some(cwd.clone()),
             target: TargetSpec::ExistingWorktree { worktree: None },
             agent: ScheduledAgent::Claude,
@@ -2675,12 +2718,16 @@ fn schedule_run_redacts_agent_worktree_path_and_reconciled_prepare_script_error(
             Ok(scratch.control())
         });
     assert_eq!(code, 0, "{err_out}");
-    assert!(!json_out.contains("agent-pass"), "leaked in schedule run JSON: {json_out}");
+    assert!(
+        !json_out.contains("agent-pass") && !json_out.contains("label-secret-5"),
+        "leaked in schedule run JSON: {json_out}"
+    );
     let parsed: Value = serde_json::from_str(&json_out).unwrap();
     assert!(
         parsed["agent"]["worktreePath"].as_str().unwrap().ends_with("/https:/…@forge.test/repo"),
         "{parsed}"
     );
+    assert_eq!(parsed["agent"]["label"].as_str().unwrap(), "Existing Secret Path PASSWORD=…");
 
     // F23: When prepare output repeats a secret bare and launch fails with the labeled
     // secret before reconciling, `prepareScriptError` is scrubbed alongside `record.warning`.

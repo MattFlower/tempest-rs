@@ -1148,6 +1148,11 @@ impl FanOutContestant {
             self.worktree_path = clean_path;
             changed = true;
         }
+        let clean_id = without_secrets_in_plain_path(&self.worktree_id);
+        if clean_id != self.worktree_id {
+            self.worktree_id = clean_id;
+            changed = true;
+        }
         changed
     }
 
@@ -1372,11 +1377,13 @@ fn scrub_store_json(value: &mut serde_json::Value) -> bool {
                 }
                 changed = true;
             }
-            if let Some(serde_json::Value::String(path)) = obj.get_mut("worktreePath") {
-                let clean = without_secrets_in_plain_path(path);
-                if clean != *path {
-                    *path = clean;
-                    changed = true;
+            for path_key in ["worktreePath", "worktreeId"] {
+                if let Some(serde_json::Value::String(path)) = obj.get_mut(path_key) {
+                    let clean = without_secrets_in_plain_path(path);
+                    if clean != *path {
+                        *path = clean;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3244,7 +3251,7 @@ mod tests {
                         {
                             "id": "c1",
                             "agent": "claude",
-                            "worktreeId": "w1",
+                            "worktreeId": "ssh://box/tmp/https:/alice:wt-pass@forge.test/repo",
                             "worktreeName": "demo-claude",
                             "worktreePath": "/tmp/https:/alice:wt-pass@forge.test/repo",
                             "branchName": "demo-claude",
@@ -3260,6 +3267,7 @@ mod tests {
         let loaded = FanOutStore::load(&paths);
         assert_eq!(loaded.runs[0].repo_path, "/tmp/https:/…@forge.test/repo");
         assert_eq!(loaded.runs[0].contestants[0].worktree_path, "/tmp/https:/…@forge.test/repo");
+        assert_eq!(loaded.runs[0].contestants[0].worktree_id, "ssh://…@forge.test/repo");
         let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
         assert!(!disk.contains("repo-pass") && !disk.contains("wt-pass"), "{disk}");
     }

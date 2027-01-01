@@ -1474,21 +1474,10 @@ fn without_secrets_in_path_surviving(path: &str) -> Vec<bool> {
 ///    redaction.
 fn is_wrapper_duration(arg: &str) -> bool {
     let trimmed = arg.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(arg);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    for b in trimmed.bytes() {
-        if b.is_ascii_digit() {
-            saw_digit = true;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-        } else {
-            return false;
-        }
-    }
-    saw_digit
+    !trimmed.is_empty()
+        && !trimmed.starts_with(['+', '-'])
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0)
 }
 
 fn is_env_assignment_arg(arg: &str) -> bool {
@@ -1501,7 +1490,7 @@ fn is_env_assignment_arg(arg: &str) -> bool {
 
 fn wrapper_option_takes_value(wrapper: &str, arg: &str) -> bool {
     match wrapper {
-        "env" => matches!(arg, "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"),
+        "env" => matches!(arg, "-u" | "-C" | "--unset" | "--chdir"),
         "sudo" => matches!(
             arg,
             "-u" | "-g"
@@ -1534,11 +1523,15 @@ fn wrapper_option_takes_value(wrapper: &str, arg: &str) -> bool {
             "-n" | "-L"
                 | "-P"
                 | "-I"
+                | "-J"
+                | "-R"
+                | "-S"
                 | "-E"
                 | "-d"
                 | "-s"
                 | "-a"
                 | "--max-args"
+                | "--max-chars"
                 | "--max-lines"
                 | "--max-procs"
                 | "--delimiter"
@@ -7564,6 +7557,35 @@ mod tests {
                 &["-p", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
             ),
             "time -p curl -u … https://forge.test"
+        );
+        // F1/F2/F3/F4(r2): `env -S`, `xargs --max-chars`/`-J`, and `timeout -p 1e1` reach curl.
+        assert_eq!(
+            without_secrets_in_command(
+                "env",
+                &["-S", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "env -S curl -u … https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "xargs",
+                &["--max-chars", "4096", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "xargs --max-chars 4096 curl -u … https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "xargs",
+                &["-J", "{}", "curl", "-u", "ci:orchid-7391", "{}"],
+            ),
+            "xargs -J {} curl -u … {}"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "timeout",
+                &["-p", "1e1", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "timeout -p 1e1 curl -u … https://forge.test"
         );
         // F2/F4(r1): Multi-byte UTF-8 curl arguments never panic the `--user=` prefix check.
         assert_eq!(

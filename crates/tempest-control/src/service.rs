@@ -919,7 +919,10 @@ fn run_error(
             " It can be missing there, as the list leaves out what this version cannot read."
                 .to_owned()
         }
-        (_, Some(machine)) => format!(" It is listed only while {machine} is connected."),
+        (_, Some(machine)) => {
+            let shown = clean_message_with_secrets(machine, known_secrets);
+            format!(" It is listed only while {shown} is connected.")
+        }
         _ => String::new(),
     };
     let message = format!(
@@ -5491,6 +5494,21 @@ os.fsync = slow
             assert!(!error.message.contains("orchid-417"), "{}", error.message);
             assert!(error.message.contains("invalid credential"), "{}", error.message);
         }
+
+        // Token-shaped SSH host names are also cleaned in uncertain-launch guidance.
+        let token_host = run_error(
+            refused("unavailable", "lost the line to ptk_example12345 during the call"),
+            "a1",
+            Some("ptk_example12345"),
+            &[],
+        );
+        assert!(token_host.agent_may_be_running);
+        assert!(!token_host.message.contains("ptk_example12345"), "{}", token_host.message);
+        assert!(
+            token_host.message.ends_with("It is listed only while … is connected."),
+            "{}",
+            token_host.message
+        );
 
         // `hc_error` (also returned during host launch setup) redacts too.
         for error in [

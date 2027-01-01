@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
-use tempest_core::attention::{Activity, reports_needing_input};
+use tempest_core::attention::{Activity, Subject, reports_needing_input};
 use tempest_core::hosts::{HostFolder, HostFolders};
 use tempest_core::session_state::SessionState;
 use tempest_hc::{HcEvent, HcTerminal, labels};
@@ -161,14 +161,73 @@ struct Tracked {
     /// Whether it has reported a status since it started, which stays true
     /// once its current report is gone (it exited, or the core lost it).
     reported: bool,
+    /// When `tempest.seen` last changed, or was first read.
+    seen_at: u64,
+    /// Whether the core counted a turn for the prompt it is at, so that
+    /// `tempest.seen` can say it was looked at. It counts one when an agent
+    /// stops working, and none for a prompt that comes while it is idle.
+    /// Taken as counted where nobody watched it come.
+    prompt_counted: bool,
 }
 
 impl Tracked {
-    fn new(terminal: HcTerminal) -> Tracked {
+    fn new(terminal: HcTerminal, now: u64) -> Tracked {
         let labelled_at = terminal.labelled_state().map_or(0, |(at, _)| at);
         let reported = terminal.reported_state().is_some() || terminal.turn > 0;
-        Tracked { terminal, extra_turns: 0, labelled_at, reported }
+        Tracked {
+            terminal,
+            extra_turns: 0,
+            labelled_at,
+            reported,
+            seen_at: now,
+            prompt_counted: true,
+        }
     }
+
+    /// The turn last looked at.
+    fn seen(&self) -> u64 {
+        self.terminal.labels.get(labels::SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0)
+    }
+
+    /// Whether the status it has now came through the labels.
+    fn is_labelled(&self) -> bool {
+        self.terminal.labelled_state().is_some_and(|(at, _)| {
+            self.terminal.status.is_none() || at > self.terminal.status_ms.unwrap_or(0)
+        })
+    }
+}
+
+/// What an agent is doing, for whoever decides about notifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Doing {
+    /// Nothing, and nothing it finished.
+    Nothing,
+    Working,
+    NeedsInput,
+    /// It finished its last turn.
+    Finished,
+    Ended {
+        /// Not by a person or by herdr-core stopping.
+        by_itself: bool,
+        /// How, if it was with an error.
+        error: Option<String>,
+        /// Whether it had finished a turn nobody had looked at.
+        unseen: bool,
+    },
+}
+
+/// An agent as the notifier watches it. Never sent to a phone as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watched {
+    pub id: String,
+    pub subject: Subject,
+    pub worktree_id: Option<String>,
+    pub doing: Doing,
+    /// Names what it is waiting for now, the same after a restart.
+    pub key: String,
+    pub since: u64,
+    /// When Tempest said that this was on screen, if it did.
+    pub seen_at: Option<u64>,
 }
 
 /// What agents and plain terminals have alike.
@@ -206,16 +265,19 @@ pub struct Model {
 
 impl Model {
     /// Start again from a fresh listing.
-    pub fn replace(&mut self, terminals: Vec<HcTerminal>) {
+    pub fn replace(&mut self, terminals: Vec<HcTerminal>, now: u64) {
         let was = std::mem::take(&mut self.terminals);
         self.terminals = terminals
             .into_iter()
             .map(|terminal| {
-                let mut tracked = Tracked::new(terminal);
+                let mut tracked = Tracked::new(terminal, now);
                 if let Some(old) = was.get(&tracked.terminal.address)
                     && old.terminal.created_ms == tracked.terminal.created_ms
                 {
                     tracked.reported |= old.reported;
+                    if old.seen() == tracked.seen() {
+                        tracked.seen_at = old.seen_at;
+                    }
                 }
                 (tracked.terminal.address.clone(), tracked)
             })
@@ -268,7 +330,7 @@ impl Model {
         };
         if event.kind == "created" {
             if let Ok(terminal) = serde_json::from_value::<HcTerminal>(event.data.clone()) {
-                self.terminals.insert(address.to_owned(), Tracked::new(terminal));
+                self.terminals.insert(address.to_owned(), Tracked::new(terminal, now));
             }
             return;
         }
@@ -279,15 +341,25 @@ impl Model {
         let Some(tracked) = self.terminals.get_mut(address) else {
             return;
         };
+        let was_seen = tracked.seen();
         let terminal = &mut tracked.terminal;
         match event.kind.as_str() {
             "status" => {
+                let blocked = |terminal: &HcTerminal| {
+                    terminal.status.as_ref().is_some_and(|status| status.state == "blocked")
+                };
+                let was_blocked = blocked(terminal);
                 terminal.status = serde_json::from_value(event.data["status"].clone()).ok();
                 terminal.status_ms = Some(now);
+                // The turn it counts, if any, is the next event.
+                if blocked(terminal) && !was_blocked {
+                    tracked.prompt_counted = false;
+                }
             }
             "turn" => {
                 if let Some(turn) = event.data["turn"].as_u64() {
                     terminal.turn = turn;
+                    tracked.prompt_counted = true;
                 }
             }
             "labels" => {
@@ -309,11 +381,17 @@ impl Model {
                         tracked.extra_turns += 1;
                     }
                 }
+                if tracked.seen() != was_seen {
+                    tracked.seen_at = now;
+                }
             }
             "finished" => {
                 terminal.state = "finished".into();
                 terminal.status = None;
                 terminal.exit_code = event.data["exit_code"].as_i64().map(|code| code as i32);
+                terminal.signal = event.data["signal"].as_i64().map(|signal| signal as i32);
+                terminal.reason = event.data["reason"].as_str().map(str::to_owned);
+                terminal.finished_ms = event.data["finished_ms"].as_u64();
                 terminal.status_ms =
                     event.data["finished_ms"].as_u64().or(Some(now)).filter(|ms| *ms > 0);
             }
@@ -391,6 +469,70 @@ impl Model {
         View { agents, terminals, worktrees }
     }
 
+    /// Every agent as the notifier watches it, by id.
+    pub fn watched(&self) -> BTreeMap<String, Watched> {
+        self.choose(|tracked| {
+            let common = self.common(tracked)?;
+            tempest_control::types::AgentKind::parse(&common.kind)?;
+            Some((common.id.clone(), self.watch(tracked, common)))
+        })
+    }
+
+    fn watch(&self, tracked: &Tracked, common: Common) -> Watched {
+        let terminal = &tracked.terminal;
+        let (turn, seen) = (terminal.turn + tracked.extra_turns, tracked.seen());
+        let labelled = tracked.is_labelled();
+        let doing = if terminal.is_live() {
+            match Activity::from_report(terminal.reported_state(), turn, 0) {
+                Some(Activity::NeedsInput) => Doing::NeedsInput,
+                Some(Activity::Working) => Doing::Working,
+                Some(Activity::DoneUnseen) => Doing::Finished,
+                Some(Activity::Idle) | None => Doing::Nothing,
+            }
+        } else {
+            let error = match (terminal.exit_code, terminal.signal) {
+                (_, Some(signal)) => Some(format!("signal {signal}")),
+                (Some(code), None) if code != 0 => Some(format!("exit code {code}")),
+                _ => None,
+            };
+            let by_itself = terminal.reason.as_deref() == Some("exited");
+            Doing::Ended { by_itself, error, unseen: turn > seen }
+        };
+        let since = common.status_since.unwrap_or(terminal.created_ms);
+        let counted = doing != Doing::NeedsInput || tracked.prompt_counted;
+        let what = match &doing {
+            Doing::Ended { .. } => format!("ended.{}", terminal.finished_ms.unwrap_or(0)),
+            _ if labelled => format!("at.{}", tracked.labelled_at),
+            _ if counted => format!("turn.{turn}"),
+            _ => format!("at.{since}"),
+        };
+        let seen_at = match doing {
+            Doing::NeedsInput if labelled || !counted => None,
+            _ => (seen >= turn).then_some(tracked.seen_at),
+        };
+        let worktree = self.known().find(|worktree| worktree.path == common.worktree_path);
+        Watched {
+            subject: Subject {
+                worktree_name: worktree
+                    .and_then(|worktree| worktree.title.clone())
+                    .or(common.worktree_name),
+                worktree_path: common.worktree_path,
+                kind: common.kind,
+                label: common.label,
+                notify_on_complete: terminal
+                    .labels
+                    .get(labels::NOTIFY_ON_COMPLETE)
+                    .is_none_or(|value| value != "0"),
+            },
+            id: common.id,
+            worktree_id: common.worktree_id,
+            key: format!("{}.{what}", terminal.created_ms),
+            doing,
+            since,
+            seen_at,
+        }
+    }
+
     fn common(&self, tracked: &Tracked) -> Option<Common> {
         let terminal = &tracked.terminal;
         let label = |key: &str| terminal.labels.get(key).filter(|value| !value.is_empty());
@@ -411,21 +553,17 @@ impl Model {
             }
             None => None,
         };
-        let seen = label(labels::SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0);
         let activity = Activity::from_report(
             terminal.reported_state(),
             terminal.turn + tracked.extra_turns,
-            seen,
+            tracked.seen(),
         );
         let status = if !terminal.is_live() {
             AgentStatus::Exited
         } else {
             activity.map_or(AgentStatus::Idle, AgentStatus::of)
         };
-        let labelled_is_later = terminal.labelled_state().is_some_and(|(at, _)| {
-            terminal.status.is_none() || at > terminal.status_ms.unwrap_or(0)
-        });
-        let status_since = if labelled_is_later && terminal.is_live() {
+        let status_since = if tracked.is_labelled() && terminal.is_live() {
             Some(tracked.labelled_at).filter(|at| *at > 0)
         } else {
             terminal.status_ms
@@ -521,10 +659,7 @@ impl Model {
             .get(labels::STATUS)
             .and_then(|status| status.split_once(':').map(|(_, kind)| kind.to_owned()));
         let own = terminal.status.as_ref().and_then(|status| status.kind.clone());
-        let labelled_is_later = terminal.labelled_state().is_some_and(|(at, _)| {
-            terminal.status.is_none() || at > terminal.status_ms.unwrap_or(0)
-        });
-        if labelled_is_later { labelled } else { own }.filter(|kind| !kind.is_empty())
+        if tracked.is_labelled() { labelled } else { own }.filter(|kind| !kind.is_empty())
     }
 
     /// The worktrees and host folders, each with its agents' summary
@@ -606,7 +741,7 @@ mod tests {
     #[test]
     fn statuses_follow_the_core_and_the_turn_last_seen() {
         let mut model = Model::default();
-        model.replace(vec![terminal("t1", json!({}))]);
+        model.replace(vec![terminal("t1", json!({}))], 0);
         assert_eq!(status_of(&model), AgentStatus::Idle, "reports nothing yet");
         model.apply(&event("status", "t1", json!({"status": {"state": "working"}})), 100);
         assert_eq!(status_of(&model), AgentStatus::Working);
@@ -633,10 +768,68 @@ mod tests {
         assert!(model.agents().is_empty());
     }
 
+    fn watched(model: &Model) -> Watched {
+        model.watched()["a1"].clone()
+    }
+
+    #[test]
+    fn each_wait_is_told_from_the_next_and_from_one_that_was_seen() {
+        let mut model = Model::default();
+        model.replace(vec![terminal("t1", json!({"created_ms": 7}))], 50);
+        assert_eq!(watched(&model).doing, Doing::Nothing);
+        let status = |state: &str| event("status", "t1", json!({"status": {"state": state}}));
+        let turn = |turn: u64| event("turn", "t1", json!({ "turn": turn }));
+        let seen = |turn: u64| {
+            let labels = json!({"labels": {
+                "tempest": "1", "tempest.terminal": "a1", "tempest.kind": "claude",
+                "tempest.workspace": "/w/one", "tempest.seen": turn.to_string(),
+            }});
+            event("labels", "t1", labels)
+        };
+        // herdr-core says that it stopped, and then counts the turn.
+        model.apply(&status("blocked"), 100);
+        let before = watched(&model);
+        assert_eq!((before.doing, before.seen_at), (Doing::NeedsInput, None));
+        model.apply(&turn(1), 101);
+        let first = watched(&model);
+        assert_eq!((first.key.as_str(), first.seen_at), ("7.turn.1", None));
+        model.apply(&seen(1), 300);
+        assert_eq!(watched(&model).seen_at, Some(300));
+        // The same after a new listing, with the time it was heard.
+        let listed = terminal(
+            "t1",
+            json!({"created_ms": 7, "turn": 1, "status": {"state": "blocked"}, "labels": {
+                "tempest": "1", "tempest.terminal": "a1", "tempest.kind": "claude",
+                "tempest.workspace": "/w/one", "tempest.seen": "1",
+            }}),
+        );
+        model.replace(vec![listed], 900);
+        assert_eq!((watched(&model).key, watched(&model).seen_at), (first.key, Some(300)));
+        // A prompt while it is idle: no turn is counted, so an old label
+        // does not say that it was seen.
+        model.apply(&status("idle"), 1000);
+        model.apply(&status("blocked"), 2000);
+        let uncounted = watched(&model);
+        assert_eq!((uncounted.key.as_str(), uncounted.seen_at), ("7.at.2000", None));
+        // A finished turn, and the end of it all.
+        model.apply(&status("working"), 3000);
+        assert_eq!(watched(&model).doing, Doing::Working);
+        model.apply(&status("idle"), 4000);
+        model.apply(&turn(2), 4001);
+        let finished = watched(&model);
+        assert_eq!((finished.doing, finished.key.as_str()), (Doing::Finished, "7.turn.2"));
+        let end = json!({"exit_code": 3, "finished_ms": 5000, "reason": "exited"});
+        model.apply(&event("finished", "t1", end), 5001);
+        let ended = watched(&model);
+        let error = Some("exit code 3".to_owned());
+        assert_eq!(ended.doing, Doing::Ended { by_itself: true, error, unseen: true });
+        assert_eq!(ended.key, "7.ended.5000");
+    }
+
     #[test]
     fn a_status_left_in_the_labels_counts_a_turn_as_the_app_does() {
         let mut model = Model::default();
-        model.replace(vec![terminal("t1", json!({}))]);
+        model.replace(vec![terminal("t1", json!({}))], 0);
         let labels = |status: &str, at: u64| {
             json!({"labels": {
                 "tempest": "1", "tempest.terminal": "a1", "tempest.kind": "claude",
@@ -663,7 +856,7 @@ mod tests {
         shell.labels.insert("tempest.terminal".into(), "s1".into());
         let mut stranger = terminal("t2", json!({}));
         stranger.labels.remove("tempest");
-        model.replace(vec![shell, stranger]);
+        model.replace(vec![shell, stranger], 0);
         assert!(model.agents().is_empty());
         let terminals = model.plain_terminals();
         assert_eq!(terminals.keys().collect::<Vec<_>>(), ["s1"]);
@@ -721,7 +914,7 @@ mod tests {
         let mut elsewhere = terminal("t4", json!({}));
         elsewhere.labels.insert("tempest.terminal".into(), "a4".into());
         elsewhere.labels.insert("tempest.workspace".into(), "/not/known".into());
-        model.replace(vec![shown, background, ended, elsewhere]);
+        model.replace(vec![shown, background, ended, elsewhere], 0);
         model.set_worktrees(vec![worktree_one()]);
         // a3 has a saved tab, but has ended: Tempest would give that tab a
         // new terminal, so none shows a3.
@@ -782,7 +975,7 @@ mod tests {
         let quiet = terminal("t1", json!({}));
         let mut ended = terminal("t2", json!({"state": "finished", "turn": 3}));
         ended.labels.insert("tempest.terminal".into(), "a2".into());
-        model.replace(vec![quiet, ended]);
+        model.replace(vec![quiet, ended], 0);
         model.set_worktrees(vec![worktree_one()]);
         let agents = model.agents();
         assert_eq!(agents["a1"].reports_status, Some(false));
@@ -795,7 +988,7 @@ mod tests {
         let mut shell = terminal("t3", json!({"status": {"state": "working"}}));
         shell.labels.insert("tempest.terminal".into(), "s1".into());
         shell.labels.insert("tempest.kind".into(), "shell".into());
-        model.replace(vec![terminal("t1", json!({"status": {"state": "idle"}})), shell]);
+        model.replace(vec![terminal("t1", json!({"status": {"state": "idle"}})), shell], 0);
         let View { terminals, worktrees, .. } = model.view();
         assert!(terminals["s1"].reports_status);
         let worktree = &worktrees[0];
@@ -812,7 +1005,7 @@ mod tests {
         shell.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
         shell.labels.insert("tempest.terminal".into(), "s1".into());
         shell.labels.insert("tempest.kind".into(), "shell".into());
-        model.replace(vec![remote, shell]);
+        model.replace(vec![remote, shell], 0);
         model.set_worktrees(vec![worktree_one()]);
         model.set_host_folders(box_app());
         model.set_tabs(Some(SavedTabs {
@@ -850,7 +1043,7 @@ mod tests {
         let mut its_host = terminal("box/t3", json!({}));
         its_host.labels.insert("tempest.terminal".into(), "a3".into());
         its_host.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
-        model.replace(vec![here_folder, other_host, its_host]);
+        model.replace(vec![here_folder, other_host, its_host], 0);
         let agents = model.agents();
         assert_eq!(agents.keys().collect::<Vec<_>>(), ["a3"]);
         assert_eq!(agents["a3"].host.as_deref(), Some("box"));
@@ -863,7 +1056,7 @@ mod tests {
         let live = terminal("t2", json!({"created_ms": 20, "status": {"state": "blocked"}}));
         let mut other = terminal("t3", json!({"status": {"state": "working"}}));
         other.labels.insert("tempest.terminal".into(), "a2".into());
-        model.replace(vec![old, live, other]);
+        model.replace(vec![old, live, other], 0);
         model.set_worktrees(vec![KnownWorktree {
             title: None,
             id: "w1".into(),
@@ -886,7 +1079,7 @@ mod tests {
         let done = terminal("t1", json!({"turn": 2, "status": {"state": "done"}}));
         let mut busy = terminal("t2", json!({"status": {"state": "working"}}));
         busy.labels.insert("tempest.terminal".into(), "a2".into());
-        model.replace(vec![done, busy]);
+        model.replace(vec![done, busy], 0);
         model.set_worktrees(vec![KnownWorktree {
             title: None,
             id: "w1".into(),
@@ -908,7 +1101,7 @@ mod tests {
         let mut busy = terminal("t2", json!({"status": {"state": "working"}}));
         busy.labels.insert("tempest.terminal".into(), "a2".into());
         busy.labels.insert("tempest.kind".into(), "antigravity".into());
-        model.replace(vec![done, busy]);
+        model.replace(vec![done, busy], 0);
         let agents = model.agents();
         assert_eq!(agents["a2"].status, AgentStatus::Working);
         assert_eq!(model.view().worktrees[0].status, Some(AgentStatus::FinishedUnseen));
@@ -920,7 +1113,7 @@ mod tests {
         let ended = terminal("t1", json!({"state": "finished", "created_ms": 50}));
         let mut shell = terminal("t2", json!({"created_ms": 20}));
         shell.labels.insert("tempest.kind".into(), "shell".into());
-        model.replace(vec![ended, shell]);
+        model.replace(vec![ended, shell], 0);
         let View { agents, terminals, .. } = model.view();
         assert!(agents.is_empty(), "the live shell wins the id");
         assert_eq!(terminals.keys().collect::<Vec<_>>(), ["a1"]);
@@ -931,7 +1124,7 @@ mod tests {
         let mut model = Model::default();
         let mut remote = terminal("box/t1", json!({}));
         remote.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
-        model.replace(vec![remote]);
+        model.replace(vec![remote], 0);
         model.set_host_folders(box_app());
         model.set_tabs(Some(tabs(&[("a1", "Local tab")])));
         let agent = &model.agents()["a1"];
@@ -977,7 +1170,7 @@ mod tests {
     #[test]
     fn having_reported_outlives_the_report() {
         let mut model = Model::default();
-        model.replace(vec![terminal("t1", json!({}))]);
+        model.replace(vec![terminal("t1", json!({}))], 0);
         assert_eq!(model.agents()["a1"].reports_status, Some(false));
         model.apply(&event("status", "t1", json!({"status": {"state": "working"}})), 100);
         model.apply(&event("lost", "t1", json!({})), 150);
@@ -987,7 +1180,7 @@ mod tests {
         // A fresh listing of the same terminal keeps it.
         let mut ended = terminal("t1", json!({"state": "finished"}));
         ended.status = None;
-        model.replace(vec![ended]);
+        model.replace(vec![ended], 0);
         assert_eq!(model.agents()["a1"].reports_status, Some(true));
         assert_eq!(model.view().worktrees.len(), 0);
     }

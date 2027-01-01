@@ -7,13 +7,13 @@
 //! history for resuming, and broadcast. Async code only reads the hub; it
 //! never calls herdr-core.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::hosts::HostFolders;
 use tempest_core::worktree::WorktreeManager;
@@ -21,7 +21,7 @@ use tempest_hc::{HcClient, HcNotice, labels};
 use tokio::sync::broadcast;
 
 use crate::api::{Agent, Event, Terminal, Worktree};
-use crate::model::{KnownWorktree, Model, SavedTabs, View};
+use crate::model::{KnownWorktree, Model, SavedTabs, View, Watched};
 
 /// How many past events are kept for a phone resuming with `since`.
 const HISTORY: usize = 1024;
@@ -56,6 +56,10 @@ pub struct Hub {
     sender: broadcast::Sender<Event>,
     /// Held while worktrees are looked for.
     looking: Mutex<()>,
+    /// Counts what may matter to the notifier, which waits for it.
+    stirred: (Mutex<u64>, Condvar),
+    /// The agents phones have open, and until when that is taken to be so.
+    open: Mutex<HashMap<String, Instant>>,
 }
 
 impl Hub {
@@ -74,6 +78,8 @@ impl Hub {
             }),
             sender,
             looking: Mutex::default(),
+            stirred: Default::default(),
+            open: Mutex::default(),
         })
     }
 
@@ -104,6 +110,49 @@ impl Hub {
 
     pub fn worktrees(&self) -> Vec<Worktree> {
         self.state.lock().worktrees.clone()
+    }
+
+    /// Every agent as the notifier watches it; `None` while herdr-core
+    /// cannot be reached, when nothing is known of them.
+    pub fn watched(&self) -> Option<BTreeMap<String, Watched>> {
+        let state = self.state.lock();
+        state.connected.then(|| state.model.watched())
+    }
+
+    /// Something changed that the notifier should look at.
+    pub fn stir(&self) {
+        *self.stirred.0.lock() += 1;
+        self.stirred.1.notify_all();
+    }
+
+    /// Wait until something has changed since `last`, or `within` is over.
+    pub fn wait_until_stirred(&self, last: u64, within: Duration) -> u64 {
+        let mut count = self.stirred.0.lock();
+        let until = Instant::now() + within;
+        while *count == last && !self.stirred.1.wait_until(&mut count, until).timed_out() {}
+        *count
+    }
+
+    /// A phone has this agent in front of it, and will for `lasting` unless
+    /// it says so again.
+    pub fn looked_at(&self, id: &str, lasting: Duration) {
+        let now = Instant::now();
+        let mut open = self.open.lock();
+        open.retain(|_, until| *until > now);
+        let until = open.entry(id.to_owned()).or_insert(now);
+        let is_new = *until == now;
+        *until = (*until).max(now + lasting);
+        drop(open);
+        if is_new {
+            self.stir();
+        }
+    }
+
+    /// The agents some phone has in front of it.
+    pub fn open_on_a_phone(&self) -> HashSet<String> {
+        let now = Instant::now();
+        let open = self.open.lock();
+        open.iter().filter(|(_, until)| **until > now).map(|(id, _)| id.clone()).collect()
     }
 
     /// Events after `since` in this epoch if they are all still kept;
@@ -152,6 +201,7 @@ impl Hub {
     /// Work the phone's view out again and announce what changed. With
     /// `fresh`, announce it as one snapshot instead (after a resync).
     fn publish(&self, state: &mut State, fresh: bool) {
+        self.stir();
         let View { agents, terminals, worktrees } = state.model.view();
         if fresh {
             state.agents = agents;
@@ -191,7 +241,7 @@ impl Hub {
 
     fn replace_terminals(&self, terminals: Vec<tempest_hc::HcTerminal>) {
         let mut state = self.state.lock();
-        state.model.replace(terminals);
+        state.model.replace(terminals, now_ms());
         state.connected = true;
         self.publish(&mut state, true);
     }

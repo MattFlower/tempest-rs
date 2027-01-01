@@ -883,13 +883,24 @@ fn safe_hc_error_code<'a>(kind: &'a str, raw_message: &str, cleaned_message: &st
     if !valid_shape || tempest_core::redact::without_secrets_in_output(kind) != kind {
         return "herdr_core_error";
     }
+    // Also reject tokens embedded after an underscore (for example
+    // `failed_ptk_example12345`), where the leading `_` would otherwise mask
+    // the provider-token word boundary.
+    for (idx, _) in kind.match_indices('_') {
+        let suffix = &kind[idx + 1..];
+        if !suffix.is_empty() && tempest_core::redact::without_secrets_in_output(suffix) != suffix {
+            return "herdr_core_error";
+        }
+    }
     // Reject a refusal code whose value was redacted out of its own message
     // (for example `kind = "orchid-417"` alongside `PASSWORD=orchid-417` or a
     // credential-bearing URL).
     if raw_message.contains(kind) && !cleaned_message.contains(kind) {
         return "herdr_core_error";
     }
-    let paired = format!("{raw_message}\n\n{kind}");
+    // Use a non-base64 separator line so an unterminated PEM block in
+    // `raw_message` cannot swallow an unrelated error code on the final line.
+    let paired = format!("{raw_message}\n-- code --\n{kind}");
     if tempest_core::redact::without_secrets_in_output(&paired).rsplit('\n').next() != Some(kind) {
         return "herdr_core_error";
     }
@@ -5570,6 +5581,11 @@ os.fsync = slow
             assert!(!json.contains("ptk_example12345"), "{json}");
             assert!(!json.contains("demo-pass"), "{json}");
         }
+        // Underscore-embedded provider tokens in a refusal code are rejected too.
+        let embedded = hc_error(refused("failed_ptk_example12345", "launch refused"));
+        assert_eq!(embedded.code, "herdr_core_error");
+        let embedded_json = serde_json::Value::Object(embedded.to_json()).to_string();
+        assert!(!embedded_json.contains("ptk_example12345"), "{embedded_json}");
         // A refusal code matching a secret removed from its own message is replaced too.
         for message in [
             "PASSWORD=orchid-417",
@@ -5581,8 +5597,17 @@ os.fsync = slow
             let json = serde_json::Value::Object(err.to_json()).to_string();
             assert!(!json.contains("orchid-417"), "{json}");
         }
-        // A normal error code stays intact even if the message ends with a header prefix.
+        // A normal error code stays intact even if the message ends with a header prefix
+        // or an unterminated PEM private-key block.
         assert_eq!(hc_error(refused("unavailable", "Authorization: Bearer")).code, "unavailable");
+        assert_eq!(
+            hc_error(refused(
+                "unavailable",
+                "Could not load key:\n-----BEGIN PRIVATE KEY-----\nQUJD",
+            ))
+            .code,
+            "unavailable"
+        );
     }
 
     #[test]

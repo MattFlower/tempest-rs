@@ -120,12 +120,45 @@ enum ConnectError {
 /// Cap on keystrokes buffered while an initial hosted attachment is still opening.
 const MAX_QUEUED_INPUT: usize = 64 * 1024;
 
-fn sanitize_hosted_error(error: &HcError) -> String {
-    tempest_core::redact::without_secrets_in_plain_output(&error.to_string())
+/// Environment variable carrying the comma-separated names of Keychain
+/// variables forwarded into a hosted agent launch (matches
+/// `tempest_core::agents::GIVEN_ENV_NAMES`).
+const AGENT_ENV_NAMES: &str = "TEMPEST_AGENT_ENV_NAMES";
+
+fn env_secret_values(env: &BTreeMap<String, String>) -> Vec<String> {
+    let Some(names) = env.get(AGENT_ENV_NAMES) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some(value) = env.get(name)
+            && !value.is_empty()
+            && !values.iter().any(|existing| existing == value)
+        {
+            values.push(value.clone());
+        }
+    }
+    values
+}
+
+fn sanitize_hosted_error(error: &HcError, known_secrets: &[String]) -> String {
+    tempest_core::redact::without_secrets_in_plain_output_with_known(
+        &error.to_string(),
+        known_secrets,
+    )
 }
 
 fn apply_connect_result(
     result: Result<ConnectOutcome, ConnectError>,
+    backend: &HcBackend,
+    feeder: &Feeder,
+) {
+    apply_connect_result_with_secrets(result, &[], backend, feeder);
+}
+
+fn apply_connect_result_with_secrets(
+    result: Result<ConnectOutcome, ConnectError>,
+    known_secrets: &[String],
     backend: &HcBackend,
     feeder: &Feeder,
 ) {
@@ -135,7 +168,7 @@ fn apply_connect_result(
             let mut link = backend.0.lock();
             link.queued.clear();
             drop(link);
-            let message = sanitize_hosted_error(&error);
+            let message = sanitize_hosted_error(&error, known_secrets);
             let rendered = message.replace('\n', "\r\n");
             feeder.feed(format!("\x1b[31m{rendered}\x1b[0m\r\n").as_bytes());
             feeder.spawn_failed(message);
@@ -151,7 +184,7 @@ fn apply_connect_result(
                 link.attach_failed = true;
                 link.queued.clear();
             }
-            let message = sanitize_hosted_error(&error);
+            let message = sanitize_hosted_error(&error, known_secrets);
             let rendered = message.replace('\n', "\r\n");
             feeder.feed(
                 format!(
@@ -219,8 +252,9 @@ fn spawn_connect_worker(
         let feeder = feeder.clone();
         let backend = backend.clone();
         move || {
+            let known_secrets = env_secret_values(&spec.env);
             let result = host.connect_terminal(&spec, size, &backend, &feeder);
-            apply_connect_result(result, &backend, &feeder);
+            apply_connect_result_with_secrets(result, &known_secrets, &backend, &feeder);
         }
     });
     if spawned.is_err() {
@@ -2728,5 +2762,40 @@ mod tests {
             .join(" ");
         assert!(!attach_text.contains("attach-pass"), "{attach_text}");
         assert!(attach_text.contains("https://…@forge.test/app.git"), "{attach_text}");
+
+        // Forwarded Keychain secret values in `spec.env` are redacted even when quoted alone.
+        let env = BTreeMap::from([
+            (AGENT_ENV_NAMES.to_owned(), "BUILD_TOKEN".to_owned()),
+            ("BUILD_TOKEN".to_owned(), "orchid-417".to_owned()),
+        ]);
+        let known = env_secret_values(&env);
+        let secret_backend = HcBackend::default();
+        let (secret_term, secret_feeder, mut secret_events) =
+            Terminal::with_backend(TermSize::new(120, 24), 0, Box::new(secret_backend.clone()));
+        apply_connect_result_with_secrets(
+            Err(ConnectError::Launch(HcError::Refused {
+                kind: "spawn_failed".into(),
+                message: "invalid credential 'orchid-417'".into(),
+            })),
+            &known,
+            &secret_backend,
+            &secret_feeder,
+        );
+        let mut secret_spawn_errors = Vec::new();
+        while let Ok(ev) = secret_events.try_recv() {
+            if let TerminalEvent::SpawnFailed(msg) = ev {
+                secret_spawn_errors.push(msg);
+            }
+        }
+        assert_eq!(secret_spawn_errors, vec!["invalid credential '…'"]);
+        let secret_text = secret_term
+            .snapshot()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!secret_text.contains("orchid-417"), "{secret_text}");
+        assert!(secret_text.contains("invalid credential '…'"), "{secret_text}");
     }
 }

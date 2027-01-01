@@ -151,8 +151,11 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                     && !tail.contains('@')
                     && !tail.contains(char::is_whitespace);
 
-                let max_j = lines.len().min(i + 5);
-                for (j, &(next_start, next_end)) in lines[i + 1..max_j].iter().enumerate() {
+                // Look ahead across bare continuation lines until `@host` or
+                // a line that breaks out of a wrapped password. Because
+                // `can_continue` stops at any line containing `address_starts`,
+                // every bare line between two URLs is visited at most once (O(N)).
+                for (j, &(next_start, next_end)) in lines[i + 1..].iter().enumerate() {
                     let j = i + 1 + j;
                     let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
                     let leading_ws =
@@ -5129,6 +5132,10 @@ mod tests {
             ),
             (
                 "clone failed: https://build:line1\nline2\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:alpha\nbravo\ncharlie\ndelta\necho\n@forge.test/app.git",
                 "clone failed: https://…@forge.test/app.git",
             ),
             (

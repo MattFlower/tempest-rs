@@ -3452,7 +3452,7 @@ scrub_reflog() {
           tok = substr(rest, 13)
           sub(/ .*/, "", tok)
           if (length(tok) == to_len && is_id(tok)) {
-            if (tok == prev_to || (tok in seen_to)) return "checkout: moving from " tok
+            if (tok == prev_to) return "checkout: moving from " prev_to
             return "checkout: moving from " repeat_f(to_len)
           }
         }
@@ -3479,7 +3479,6 @@ scrub_reflog() {
       tos[count] = to
       ats[count] = at
       msgs[count] = substr(rest, t2 + 1)
-      seen_to[to] = 1
     }
     END {
       for (i = 1; i <= count; i++) {
@@ -7841,8 +7840,10 @@ mod tests {
             }
         }
 
-        // 4. `scrub_reflog` rejects non-OID field 1 without leaking it and keeps
-        //    detached-commit IDs seen earlier in the same reflog.
+        // 4. `scrub_reflog` rejects non-OID field 1 without leaking it and only
+        //    preserves `moving from <oid>` when it matches the immediately
+        //    preceding entry (so a hex branch named after an earlier discarded
+        //    commit is masked instead of echoed).
         let scrub_reflog_only = SUBMODULES_SCRIPT_BODY
             .split_once("scrub_reflog() {")
             .and_then(|(_, rest)| rest.split_once("\nhead_log() {"))
@@ -7851,10 +7852,11 @@ mod tests {
         let a = "a1".repeat(20);
         let b = "b2".repeat(20);
         let c = "c3".repeat(20);
+        let masked = "f".repeat(40);
         let input = format!(
             "https://alice:{secret}@git.example/repo\tHEAD@{{1700000003}}\tcommit: bad\n\
              {a}\tHEAD@{{1700000002}}\tcheckout: moving from {b} to main\n\
-             {c}\tHEAD@{{1700000001}}\tcheckout: moving from main to {c}\n\
+             {c}\tHEAD@{{1700000001}}\tcheckout: moving from {b} to {c}\n\
              {b}\tHEAD@{{1700000000}}\tcommit: https://alice:{secret}@git.example/repo\n"
         );
         let out = std::process::Command::new("/bin/sh")
@@ -7875,8 +7877,8 @@ mod tests {
         assert!(!scrubbed.contains("alice:"), "user leaked from scrub_reflog: {scrubbed}");
         let lines: Vec<&str> = scrubbed.lines().collect();
         assert_eq!(lines[0], "damaged");
-        assert_eq!(lines[1], format!("{a}\tHEAD@{{1700000002}}\tcheckout: moving from {b}"));
-        assert_eq!(lines[2], format!("{c}\tHEAD@{{1700000001}}\tcheckout: "));
+        assert_eq!(lines[1], format!("{a}\tHEAD@{{1700000002}}\tcheckout: moving from {masked}"));
+        assert_eq!(lines[2], format!("{c}\tHEAD@{{1700000001}}\tcheckout: moving from {b}"));
         assert_eq!(lines[3], format!("{b}\tHEAD@{{1700000000}}\tcommit: "));
     }
 

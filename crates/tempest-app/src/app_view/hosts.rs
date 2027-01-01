@@ -2887,7 +2887,7 @@ impl AppView {
                     let client = host.client();
                     let ran = client
                         .exec(Some(&asked), &line, None, ASK_WITHIN)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| host_fs::hc_error(&asked, error))?;
                     // Asked of the shell of Git for Windows, if it has no other.
                     if client.known_windows(&asked).is_some() && hosts::is_git_shell_path(&looked) {
                         return Err(format!(
@@ -2901,7 +2901,8 @@ impl AppView {
                         );
                     }
                     if !ran.succeeded() {
-                        return Err(format!("{asked} has no folder {looked}"));
+                        let shown = tempest_core::redact::without_secrets_in_plain_path(&looked);
+                        return Err(format!("{asked} has no folder {shown}"));
                     }
                     let found = hosts::found_folder(&looked, &ran.text());
                     if known.contains(&found) || copies.is_empty() {
@@ -3212,7 +3213,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = dialled {
-                    this.notice.set(error.to_string());
+                    this.notice.set(tempest_core::hosts::shown_reason(&error.to_string()));
                 }
                 this.core.update(cx, |core, cx| core.refresh_machines(cx));
             });
@@ -3307,7 +3308,7 @@ impl AppView {
                 if let Err(error) = removed
                     && error.kind() != Some("machine_unknown")
                 {
-                    this.notice.set(error.to_string());
+                    this.notice.set(tempest_core::hosts::shown_reason(&error.to_string()));
                     cx.notify();
                     return;
                 }

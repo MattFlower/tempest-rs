@@ -769,10 +769,16 @@ pub fn run_with_host(
         return FormatResult::Error(format!("{name} output exceeded the remote size limit"));
     }
     if result.code != Some(0) {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        let detail = stderr.trim().lines().next().map(str::to_owned).unwrap_or_else(|| {
-            format!("exit {}", result.code.map_or("signal".to_owned(), |code| code.to_string()))
-        });
+        let stderr =
+            crate::redact::without_secrets_in_output(&String::from_utf8_lossy(&result.stderr));
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(crate::redact::without_secrets_in_output)
+            .unwrap_or_else(|| {
+                format!("exit {}", result.code.map_or("signal".to_owned(), |code| code.to_string()))
+            });
         return FormatResult::Error(format!("{name} failed: {detail}"));
     }
     let Ok(stdout) = String::from_utf8(result.stdout) else {
@@ -1427,5 +1433,77 @@ mod tests {
         let cleaned = config.on_disk();
         assert!(cleaned.get("formatting").is_none());
         assert!(cleaned.get("editorSaveActions").is_none());
+    }
+
+    #[test]
+    fn remote_formatter_stderr_redacts_secrets() {
+        struct FailingHost(&'static [u8]);
+        impl FormatterHost for FailingHost {
+            fn find_binary(
+                &self,
+                _binary: &str,
+                _worktree: Option<&str>,
+                _prefer_project: bool,
+            ) -> Option<String> {
+                Some("/usr/bin/rustfmt".to_owned())
+            }
+            fn is_file(&self, _path: &Path) -> bool {
+                false
+            }
+            fn read_head(&self, _path: &Path, _max_bytes: usize) -> Option<Vec<u8>> {
+                None
+            }
+            fn run_formatter(
+                &self,
+                _binary: &str,
+                _args: &[String],
+                _cwd: Option<&str>,
+                _input: &[u8],
+                _timeout: Duration,
+            ) -> Result<FormatterExecResult, String> {
+                Ok(FormatterExecResult {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: self.0.to_vec(),
+                    timed_out: false,
+                    truncated: false,
+                })
+            }
+        }
+        let ctx = FormatContext {
+            file_path: "/srv/app/src/lib.rs",
+            worktree_path: Some("/srv/app"),
+            language_id: "rust",
+            content: "fn main() {}\n",
+            tab_size: 4,
+            insert_spaces: true,
+        };
+        let outcome = format_with_host(
+            &FailingHost(b"Authorization: Bearer demo-token-12345\nsecond line\n"),
+            &ctx,
+            Some("rustfmt"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            outcome.result,
+            FormatResult::Error("rustfmt failed: Authorization: Bearer …".to_owned())
+        );
+        let cross_line = format_with_host(
+            &FailingHost(b"rejected orchid-pass\nPASSWORD=orchid-pass\n"),
+            &ctx,
+            Some("rustfmt"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(cross_line.result, FormatResult::Error("rustfmt failed: rejected …".to_owned()));
+        let indented_env = format_with_host(
+            &FailingHost(b"  PASSWORD=orchid-91 cobalt-42\n"),
+            &ctx,
+            Some("rustfmt"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            indented_env.result,
+            FormatResult::Error("rustfmt failed: PASSWORD=…".to_owned())
+        );
     }
 }

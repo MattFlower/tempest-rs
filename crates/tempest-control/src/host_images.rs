@@ -32,12 +32,27 @@ impl HostImageFolder<'_> {
         let out = self
             .client
             .exec_argv(Some(self.machine), &argv, None, &BTreeMap::new(), input, TIMEOUT)
-            .map_err(|error| format!("{}: {error}", self.machine))?;
+            .map_err(|error| {
+                format!(
+                    "{}: {}",
+                    self.machine,
+                    tempest_core::redact::without_secrets_in_output(&error.to_string())
+                )
+            })?;
         if out.timed_out {
             return Err(format!("{} did not answer in time", self.machine));
         }
         if !out.succeeded() {
-            let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let raw = String::from_utf8_lossy(&out.stderr);
+            let kept = if out.truncated {
+                match raw.rsplit_once('\n') {
+                    Some((whole, _)) => whole,
+                    None => "",
+                }
+            } else {
+                raw.as_ref()
+            };
+            let said = tempest_core::redact::without_secrets_in_output(kept).trim().to_owned();
             return Err(if said.is_empty() { format!("{} refused", self.machine) } else { said });
         }
         String::from_utf8(out.stdout).map_err(|_| "its folder's name is not text".to_owned())

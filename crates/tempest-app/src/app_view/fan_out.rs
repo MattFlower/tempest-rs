@@ -778,9 +778,15 @@ impl AppCore {
             let answered = cx
                 .background_executor()
                 .spawn(async move {
+                    // Once more: it can have asked again, and been answered, since
+                    // this was decided.
+                    let now = host.client().get(&address).ok();
+                    let now = now.as_ref().and_then(|now| now.labels.get(labels::ARCHIVE));
+                    let now = now.and_then(|label| from_label::<ArchiveRequest>(label));
+                    let asked_again = now.is_some_and(|now| now.id != request.id);
                     let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
                     let answer = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), answer)]);
-                    let answered = host.client().label(&address, &answer).is_ok();
+                    let answered = !asked_again && host.client().label(&address, &answer).is_ok();
                     // Archiving ends the terminals of open tabs. One whose
                     // worktree has not been shown since the app started has no
                     // tab yet, and one from before a rename is not found by the
@@ -789,9 +795,14 @@ impl AppCore {
                         let _ = host.end(&terminal);
                     }
                     // Later than this the agent may have stopped waiting.
-                    answered && !has_lapsed()
+                    (!asked_again).then(|| answered && !has_lapsed())
                 })
                 .await;
+            // Not answered, so what it was told last is what it was told before, or
+            // by now in the answer to the newer request.
+            let Some(answered) = answered else {
+                return;
+            };
             // Only the report of the last answer counts. This answer took the
             // place of the one before, read or not, and a refusal has no
             // report. An agent that has ended asks nothing more.
@@ -928,7 +939,7 @@ impl AppCore {
         cx: &App,
     ) -> Vec<(String, BusyTab)> {
         let scripts = self.running_scripts(path, cx);
-        let mut busy: Vec<(String, BusyTab)> = self
+        let mut busy: Vec<(String, String, Option<String>, String)> = self
             .terminals_in(path, terminals)
             .into_iter()
             .filter(|(id, _, _)| *id != asking)
@@ -937,16 +948,20 @@ impl AppCore {
             .filter_map(|(id, name, terminal)| {
                 let kind = terminal.labels.get(labels::KIND).map(String::as_str);
                 let agent = kind.and_then(AgentKind::parse).map(|_| id.to_owned());
-                Some((id.to_owned(), BusyTab::new(&name, agent, busy_doing(terminal)?)))
+                Some((id.to_owned(), name, agent, busy_doing(terminal)?))
             })
             .collect();
         let named = |doing: &'static str| {
-            move |(id, name): (String, String)| (id, BusyTab::new(&name, None, doing))
+            move |(id, name): (String, String)| (id, name, None, doing.to_owned())
         };
         busy.extend(scripts.into_iter().map(named("running a script")));
         let unsaved = self.unsaved_editors_in_worktree(path, cx);
         busy.extend(unsaved.into_iter().map(named("holding unsaved changes")));
-        busy
+        // Together: a password in the name of one can be repeated in another's.
+        let names: Vec<&str> = busy.iter().map(|(_, name, _, _)| name.as_str()).collect();
+        let names = tempest_core::redact::each_without_secrets(&names);
+        let busy = busy.into_iter().zip(names);
+        busy.map(|((id, _, agent, doing), name)| (id, BusyTab::new(&name, agent, doing))).collect()
     }
 }
 
@@ -6377,6 +6392,51 @@ mod archive_tests {
         assert!(notice.contains("holds other worktrees (inner)"), "{notice}");
         assert!(live(&host, &agent) && Path::new(&inner).exists());
         assert!(kept_on_host(&view, &path, cx));
+
+        // Nor is it asked about when its repository cannot be looked at just now.
+        let clear = |cx: &mut VisualTestContext| {
+            view.update(cx, |app, _| app.notice.set(String::new()));
+        };
+        clear(cx);
+        let (git_dir, away) = (format!("{home}/app/.git"), format!("{home}/app/away"));
+        std::fs::rename(&git_dir, &away).unwrap();
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        eventually(cx, "it is refused or asked about", |cx| {
+            notice = view.read_with(cx, |app, _| app.notice.clone_text()).unwrap_or_default();
+            !notice.is_empty() || cx.has_pending_prompt()
+        });
+        std::fs::rename(&away, &git_dir).unwrap();
+        assert!(!cx.has_pending_prompt(), "it cannot be told what it holds");
+        assert!(notice.contains("could not be deleted on box"), "{notice}");
+        assert!(live(&host, &agent));
+    }
+
+    #[gpui_kit::test]
+    fn the_name_of_one_busy_tab_does_not_give_away_the_password_in_another(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start("archive-names") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "named", &view, cx);
+        connect(&host, &view, cx);
+        for id in ["PASSWORD=orchid-4827", "retry orchid-4827"] {
+            let address = terminal(&host.client, id, "claude", &worktree, agent_that_is("working"));
+            eventually(cx, "the agent has said what it is doing", |_| {
+                host.client.get(&address).unwrap().status.is_some()
+            });
+        }
+        list(&host, &view, cx);
+        let terminals = SessionHost::from_client(host.client.clone()).hosted_on(None).unwrap();
+        let busy = view.read_with(cx, |app, cx| {
+            app.core.read(cx).busy_tabs(&worktree, "asking", &terminals, cx)
+        });
+        let names: Vec<&str> = busy.iter().map(|(_, tab)| tab.label.as_str()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().all(|name| name.starts_with("The ")), "{names:?}");
+        assert!(names.iter().all(|name| !name.contains("4827")), "{names:?}");
     }
 
     #[gpui_kit::test]
@@ -6392,7 +6452,8 @@ mod archive_tests {
             terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
         list(&host, &view, cx);
 
-        // The second request has its answer when the first one fails.
+        // The second request has its answer when the first one fails, which the app
+        // may not have heard of when it makes up its mind.
         let first = ArchiveRequest::new(false, false, now_ms());
         let second = ArchiveRequest::new(false, false, now_ms());
         let answered = ArchiveAnswer { id: second.id, verdict: ArchiveVerdict::refused("busy") };
@@ -6401,22 +6462,32 @@ mod archive_tests {
             (labels::ARCHIVE_ANSWER.to_owned(), to_label(&answered)),
         ];
         host.client.label(&asking, &now.into()).unwrap();
-        view.update(cx, |app, cx| {
-            app.core.update(cx, |core, cx| {
-                let hosted = core.hosted.get_mut("asking").unwrap();
-                let kept = std::mem::replace(&mut hosted.worktree, "/none".to_owned());
-                core.archive_asked("asking", &to_label(&first), cx);
-                core.hosted.get_mut("asking").unwrap().worktree = kept;
-                core.archive_asked("asking", &to_label(&second), cx);
+        for has_heard in [true, false] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.archives_asked.clear();
+                    core.archives_told.insert("asking".to_owned(), ArchiveReport::default());
+                    let hosted = core.hosted.get_mut("asking").unwrap();
+                    let kept = std::mem::replace(&mut hosted.worktree, "/none".to_owned());
+                    core.archive_asked("asking", &to_label(&first), cx);
+                    core.hosted.get_mut("asking").unwrap().worktree = kept;
+                    if has_heard {
+                        core.archive_asked("asking", &to_label(&second), cx);
+                    }
+                });
             });
-        });
-        for _ in 0..5 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..5 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let labels = host.client.get(&asking).unwrap().labels;
+            let answer = from_label::<ArchiveAnswer>(&labels[labels::ARCHIVE_ANSWER]).unwrap();
+            assert_eq!(answer.id, second.id, "{has_heard}: {:?}", answer.verdict);
+            view.read_with(cx, |app, cx| {
+                let told = &app.core.read(cx).archives_told;
+                assert!(told.contains_key("asking"), "{has_heard}: what it was told counts");
+            });
         }
-        let labels = host.client.get(&asking).unwrap().labels;
-        let answer = from_label::<ArchiveAnswer>(&labels[labels::ARCHIVE_ANSWER]).unwrap();
-        assert_eq!(answer.id, second.id, "{:?}", answer.verdict);
     }
 
     #[gpui_kit::test]

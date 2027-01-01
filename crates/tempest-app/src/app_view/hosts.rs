@@ -802,6 +802,7 @@ impl AppCore {
         self.pending_editor_retries.insert(machine.to_owned());
         // If it has repositories, their worktrees are asked for by a window.
         self.pending_host_syncs.insert(machine.to_owned(), true);
+        self.refresh_host_sidebar_info(machine, cx);
     }
 
     /// Retry failed remote editors for any host whose reconnect was observed
@@ -3033,6 +3034,7 @@ impl AppView {
                     this.select_worktree(&worktree, window, cx);
                     // If it is a repository, its worktrees are listed too.
                     this.sync_host_repos(&machine, true, window, cx);
+                    this.core.update(cx, |core, cx| core.refresh_host_sidebar_info(&machine, cx));
                 }
                 Err(error) => this.fail_dialog(error, cx),
             });

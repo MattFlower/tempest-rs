@@ -1222,6 +1222,16 @@ impl PushTarget {
         }
     }
 
+    /// The GitHub repositories this branch is pushed to, in lower case.
+    /// Empty when that is not known; `None` when it could not be read.
+    pub fn slugs(self) -> Option<Vec<String>> {
+        match self {
+            Self::Known { slugs, .. } => Some(slugs),
+            Self::Unknown => Some(Vec::new()),
+            Self::Unread => None,
+        }
+    }
+
     /// Whether the branch is known to go to `owner_repo`, in lower case.
     pub fn includes(&self, owner_repo: &str) -> bool {
         matches!(self, Self::Known { slugs, .. } if slugs.iter().any(|slug| slug == owner_repo))
@@ -1274,19 +1284,57 @@ impl PushTarget {
     }
 }
 
+/// Escape POSIX Extended Regular Expression metacharacters in `literal` so
+/// `git config -z --get-regexp` matches only that exact branch name.
+fn escape_posix_ere(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '[' | ']' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '(' | ')' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The `git config -z --get-regexp` pattern for `branch`'s push settings plus
+/// remote push/fetch specs and `push.default`, scoped to `branch` so unrelated
+/// branches cannot pollute or truncate the response.
+pub(super) fn push_config_keys_for(branch: &str) -> String {
+    format!(
+        r"^(branch\.{}\.(pushremote|remote|merge)|remote\.(pushdefault|.*\.(push|fetch))|push\.default)$",
+        escape_posix_ere(branch)
+    )
+}
+
 /// The GitHub repositories the branch checked out in `worktree` is pushed to, in
 /// lower case. Empty when that is not known; `None` when it could not be read.
 pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<String>> {
-    match push_target(tools, worktree, branch) {
-        PushTarget::Known { slugs, .. } => Some(slugs),
-        PushTarget::Unknown => Some(Vec::new()),
-        PushTarget::Unread => None,
-    }
+    push_target(tools, worktree, branch).slugs()
 }
 
 /// Where the branch checked out in `worktree` is pushed to.
 pub fn push_target(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
     read_push_target(tools, worktree, branch).unwrap_or(PushTarget::Unread)
+}
+
+/// Where a Git branch is pushed to, given callbacks that run `git`, `git config`
+/// (returning empty output on exit status 1), and `ssh -G` on the target machine.
+pub(super) fn push_target_from_git(
+    branch: &str,
+    git: &impl Fn(&[&str]) -> Option<String>,
+    git_config: &impl Fn(&[&str]) -> Option<String>,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Option<PushTarget> {
+    // A bookmark is shown with a mark when it has moved or is in conflict.
+    let branch = branch.trim_end_matches(['*', '?']);
+    let listed = git(&["remote", "-v"])?;
+    let keys = push_config_keys_for(branch);
+    let config = git_config(&["config", "-z", "--get-regexp", &keys])?;
+    resolve_push_target_from_config(branch, &listed, &config, true, None, git, ssh_host)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1318,12 +1366,8 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     } else {
         jj(&["--no-pager", "--color=never", "git", "remote", "list"])?
     };
-    let remotes = parse_pushed_to(&listed);
-    if remotes.is_empty() {
-        return None;
-    }
-    let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.(pushdefault|.*\.(push|fetch))|push\.default)$";
-    let mut args = vec!["config", "-z", "--get-regexp", keys];
+    let keys = push_config_keys_for(branch);
+    let mut args = vec!["config", "-z", "--get-regexp", &keys];
     // A Jujutsu workspace can have its Git repository elsewhere.
     let git_dir = super::repo_git_dir(tools, worktree).ok()?;
     let git_dir = git_dir.map(|dir| format!("--git-dir={}", dir.display()));
@@ -1334,6 +1378,36 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         output if output.code == 1 => String::new(),
         _ => return None,
     };
+    let jj_lookup = worktree.join(".jj").is_dir().then_some(&jj);
+    resolve_push_target_from_config(
+        branch,
+        &listed,
+        &config,
+        is_git,
+        jj_lookup.map(|jj| {
+            let jj_fn: &dyn Fn(&[&str]) -> Option<String> = jj;
+            jj_fn
+        }),
+        &git,
+        &ssh_host_name,
+    )
+}
+
+type CommandRunnerFn<'a> = &'a dyn Fn(&[&str]) -> Option<String>;
+
+fn resolve_push_target_from_config(
+    branch: &str,
+    listed: &str,
+    config: &str,
+    is_git: bool,
+    jj: Option<CommandRunnerFn<'_>>,
+    git: &impl Fn(&[&str]) -> Option<String>,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Option<PushTarget> {
+    let remotes = parse_pushed_to_with(listed, ssh_host);
+    if remotes.is_empty() {
+        return None;
+    }
     let head_is_branch = std::cell::OnceCell::new();
     let is_head_branch = || {
         *head_is_branch.get_or_init(|| {
@@ -1345,10 +1419,10 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             })
         })
     };
-    let push_default = config_value(&config, "push.default").map(str::to_ascii_lowercase);
+    let push_default = config_value(config, "push.default").map(str::to_ascii_lowercase);
     let upstream_remote =
-        config_value(&config, &format!("branch.{branch}.remote")).filter(|remote| *remote != ".");
-    let upstream_merge = config_value(&config, &format!("branch.{branch}.merge"));
+        config_value(config, &format!("branch.{branch}.remote")).filter(|remote| *remote != ".");
+    let upstream_merge = config_value(config, &format!("branch.{branch}.merge"));
     let upstream_branch = upstream_merge.and_then(|merge| merge.strip_prefix("refs/heads/"));
 
     // Lazily determine whether a tracked branch on `upstream_remote` with a
@@ -1359,7 +1433,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         if let Some(cached) = upstream_is_trunk.get() {
             return Some(*cached);
         }
-        let trunk = is_remote_trunk(&git, remote, other)?;
+        let trunk = is_remote_trunk(git, remote, other)?;
         let _ = upstream_is_trunk.set(trunk);
         Some(trunk)
     };
@@ -1372,15 +1446,18 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             if let Some(cached) = upstream_push_times.get() {
                 return Some(*cached);
             }
-            let times = branch_push_times(&git, &config, branch, remote, other)?;
+            let times = branch_push_times(git, config, branch, remote, other)?;
             let _ = upstream_push_times.set(times);
             Some(times)
         };
 
     // Said of this very branch, it goes ahead of what Jujutsu tracks.
-    let chosen = config_value(&config, &format!("branch.{branch}.pushremote"));
+    let chosen = config_value(config, &format!("branch.{branch}.pushremote"));
     let mut home = chosen.map_or(BranchHome::Unknown, |it| BranchHome::Remote(it.to_owned()));
-    if home == BranchHome::Unknown && remotes.len() > 1 && worktree.join(".jj").is_dir() {
+    if home == BranchHome::Unknown
+        && remotes.len() > 1
+        && let Some(jj) = jj
+    {
         let name = format!("exact:{branch}");
         let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
         args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
@@ -1388,7 +1465,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         home = bookmark_home(&jj(&args)?, branch);
     }
     if is_git && home == BranchHome::Unknown {
-        home = branch_home_in_config(&config, branch);
+        home = branch_home_in_config(config, branch);
         if home == BranchHome::Unknown
             && let (Some(remote), Some(other)) = (upstream_remote, upstream_branch)
             && other != branch
@@ -1408,7 +1485,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             let candidates: Vec<(&str, Option<String>)> = remotes
                 .iter()
                 .map(|(remote, _)| {
-                    let specs = config_values(&config, &format!("remote.{remote}.push"));
+                    let specs = config_values(config, &format!("remote.{remote}.push"));
                     let target_name = match match_push_refspecs(&specs, branch, &is_head_branch) {
                         PushRefspecMatch::Branch { name, .. } => Some(name),
                         PushRefspecMatch::NonBranch { .. } | PushRefspecMatch::Ambiguous => None,
@@ -1417,13 +1494,13 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
                     (remote.as_str(), target_name)
                 })
                 .collect();
-            home = pushed_home(&git, &config, &candidates, branch)?;
+            home = pushed_home(git, config, &candidates, branch)?;
         }
         if home == BranchHome::Unknown {
             let explicit_remotes: Vec<String> = remotes
                 .iter()
                 .filter(|(remote, _)| {
-                    let specs = config_values(&config, &format!("remote.{remote}.push"));
+                    let specs = config_values(config, &format!("remote.{remote}.push"));
                     matches!(
                         match_push_refspecs(&specs, branch, &is_head_branch),
                         PushRefspecMatch::Branch { explicit: true, .. }
@@ -1443,7 +1520,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         if !is_git {
             return Some(RemoteBranch::Name(branch.to_owned()));
         }
-        let specs = config_values(&config, &format!("remote.{remote}.push"));
+        let specs = config_values(config, &format!("remote.{remote}.push"));
         match match_push_refspecs(&specs, branch, &is_head_branch) {
             PushRefspecMatch::Branch { name, .. } => return Some(RemoteBranch::Name(name)),
             PushRefspecMatch::NonBranch { .. } => return Some(RemoteBranch::NonBranch),
@@ -1489,7 +1566,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             }
         };
         if slugs.is_empty() {
-            return Some(if is_on_another_server(&listed, remote, &ssh_host_name) {
+            return Some(if is_on_another_server(listed, remote, ssh_host) {
                 PushTarget::Known { slugs, branch: None }
             } else {
                 PushTarget::Unknown
@@ -1519,36 +1596,57 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     }
 }
 
-/// Whether `remote`, by its name in `listed` or its address, is plainly on another
-/// server than GitHub. A name from the SSH settings may stand for GitHub, so
-/// `ssh_host` is asked which server one is.
+/// Whether `address` is plainly on another server than GitHub. A name from the
+/// SSH settings may stand for GitHub, so `ssh_host` is asked which server one is.
+fn is_other_server_address(address: &str, ssh_host: &impl Fn(&str) -> Option<String>) -> bool {
+    let (scheme, rest) = address.split_once("://").unwrap_or(("ssh", address));
+    let authority = rest.split('/').next().unwrap_or_default();
+    if !address.contains("://") && !authority.contains(':') {
+        return false;
+    }
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let host = if scheme.contains("ssh") { ssh_host(host) } else { Some(host.to_owned()) };
+    host.map(|host| host.to_lowercase()).is_some_and(|host| {
+        host.contains('.') && host != "github.com" && !host.ends_with(".github.com")
+    })
+}
+
+/// Whether `remote`, by its push address(es) in `listed` or its direct address,
+/// is plainly on another server than GitHub.
 fn is_on_another_server(
     listed: &str,
     remote: &str,
     ssh_host: &impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let is_other = |address: &str| {
-        let (scheme, rest) = address.split_once("://").unwrap_or(("ssh", address));
-        let authority = rest.split('/').next().unwrap_or_default();
-        if !address.contains("://") && !authority.contains(':') {
-            return false;
+    let mut push_addresses = Vec::new();
+    let mut all_addresses = Vec::new();
+    for line in listed.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(address)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name != remote {
+            continue;
         }
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        let host = host.split(':').next().unwrap_or_default();
-        let host = if scheme.contains("ssh") { ssh_host(host) } else { Some(host.to_owned()) };
-        host.map(|host| host.to_lowercase()).is_some_and(|host| {
-            host.contains('.') && host != "github.com" && !host.ends_with(".github.com")
-        })
-    };
-    let mut addresses = listed
-        .lines()
-        .filter_map(|line| line.strip_prefix(remote).filter(|rest| rest.starts_with([' ', '\t'])))
-        .flat_map(|rest| rest.split_whitespace().filter(|part| !part.starts_with('(')))
-        .peekable();
-    if addresses.peek().is_none() {
-        return is_other(remote);
+        match (parts.next(), parts.next()) {
+            (Some("(fetch)"), _) => all_addresses.push(address),
+            (Some("(push:"), Some(pushed)) => {
+                let pushed = pushed.trim_end_matches(')');
+                push_addresses.push(pushed);
+                all_addresses.push(pushed);
+            }
+            _ => {
+                push_addresses.push(address);
+                all_addresses.push(address);
+            }
+        }
     }
-    addresses.all(|address| is_other(address.trim_end_matches(')')))
+    let addresses = if !push_addresses.is_empty() { &push_addresses } else { &all_addresses };
+    if addresses.is_empty() {
+        return is_other_server_address(remote, ssh_host);
+    }
+    addresses.iter().all(|address| is_other_server_address(address, ssh_host))
 }
 
 /// The server that `name` stands for in the user's SSH settings, or `name` itself.
@@ -2035,8 +2133,16 @@ const BOOKMARK_REMOTES_TEMPLATE: &str = r#"if(present, name ++ "\x00" ++ if(remo
 
 /// The remotes in `git remote -v` or `jj git remote list` output, each with the
 /// GitHub repositories pushed to by it, in lower case: none of one elsewhere.
+#[cfg(test)]
 fn parse_pushed_to(output: &str) -> Vec<(String, Vec<String>)> {
-    let mut remotes: Vec<(String, Vec<String>)> = Vec::new();
+    parse_pushed_to_with(output, &ssh_host_name)
+}
+
+fn parse_pushed_to_with(
+    output: &str,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Vec<(String, Vec<String>)> {
+    let mut remotes: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     for line in output.lines() {
         let mut parts = line.split_whitespace();
         let (Some(name), Some(address)) = (parts.next(), parts.next()) else {
@@ -2048,20 +2154,31 @@ fn parse_pushed_to(output: &str) -> Vec<(String, Vec<String>)> {
             _ => address,
         };
         let slug = parse_github_remote(address).map(|slug| slug.to_lowercase());
-        match remotes.iter_mut().find(|(known, _)| known == name) {
-            Some((_, slugs)) => slugs.extend(slug),
-            None => remotes.push((name.to_owned(), slug.into_iter().collect())),
+        match remotes.iter_mut().find(|(known, _, _)| known == name) {
+            Some((_, slugs, pushed)) => {
+                slugs.extend(slug);
+                pushed.push(address.to_owned());
+            }
+            None => remotes.push((
+                name.to_owned(),
+                slug.into_iter().collect(),
+                vec![address.to_owned()],
+            )),
         }
     }
     // Pushed to by an address that is not plainly GitHub's, such as one with a
-    // name from the SSH settings: taken for the one it is read from.
-    for (name, slugs) in remotes.iter_mut().filter(|(_, slugs)| slugs.is_empty()) {
+    // name from the SSH settings (and not plainly another server): taken for the
+    // one it is read from.
+    for (name, slugs, pushed) in remotes.iter_mut().filter(|(_, slugs, _)| slugs.is_empty()) {
+        if !pushed.is_empty() && pushed.iter().all(|addr| is_other_server_address(addr, ssh_host)) {
+            continue;
+        }
         let read = output.lines().map(|line| line.split_whitespace()).find_map(|mut parts| {
             (parts.next() == Some(name.as_str())).then(|| parts.next()).flatten()
         });
         slugs.extend(read.and_then(parse_github_remote).map(|slug| slug.to_lowercase()));
     }
-    remotes
+    remotes.into_iter().map(|(name, slugs, _)| (name, slugs)).collect()
 }
 
 /// Where `branch` goes according to `git config -z --get-regexp` output, in the
@@ -5100,6 +5217,19 @@ esac
         let listed = "origin\thttps://github.com/Me/App (fetch)\n\
                       origin\tgit@github-work:Me/App.git (push)\n";
         assert_eq!(parse_pushed_to(listed), [("origin".to_owned(), vec!["me/app".to_owned()])]);
+
+        // Pushing to a plainly non-GitHub server does not inherit the GitHub fetch URL.
+        let other = "origin\thttps://github.com/acme/demo.git (fetch)\n\
+                     origin\thttps://git.example.org/team/demo.git (push)\n";
+        let remotes = parse_pushed_to(other);
+        assert_eq!(remotes, [("origin".to_owned(), Vec::new())]);
+        assert!(is_on_another_server(other, "origin", &|host| Some(host.to_owned())));
+        assert_eq!(
+            resolve_push_target_from_config("topic", other, "", true, None, &|_| None, &|host| {
+                Some(host.to_owned())
+            },),
+            Some(PushTarget::Known { slugs: Vec::new(), branch: None })
+        );
     }
 
     #[test]

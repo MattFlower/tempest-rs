@@ -115,7 +115,7 @@ fn main() {
     let hub = Hub::new();
     let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), Limits::default()));
     let agents = Agents::new(hub.clone(), core.clone(), paths.clone());
-    let programs = std::env::current_exe().map(|exe| Programs::beside(&exe)).unwrap_or_default();
+    let programs = std::env::current_exe().map(|exe| Programs::of(&exe)).unwrap_or_default();
     let starts = Starts::new(
         hub.clone(),
         agents.clone(),

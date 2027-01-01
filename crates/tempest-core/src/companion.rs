@@ -45,6 +45,38 @@ pub fn launchd_label() -> &'static str {
     if is_release() { STABLE_LABEL } else { DEV_LABEL }
 }
 
+/// Where the daemon is in Tempest's bundle, from `Contents`: in a small app
+/// of its own, which can carry the provisioning profile iCloud needs
+/// (`scripts/bundle.sh`).
+pub const IN_BUNDLE: &str = "Helpers/TempestCompanion.app/Contents/MacOS/tempest-companion";
+
+/// The daemon that goes with the Tempest at `exe`: in its bundle, or beside
+/// it in a build folder. Whether it is there is not looked at.
+pub fn daemon_of(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let contents = dir.parent().filter(|contents| is_contents_of_an_app(contents, dir));
+    Some(match contents {
+        Some(contents) => contents.join(IN_BUNDLE),
+        None => dir.join("tempest-companion"),
+    })
+}
+
+/// Where Tempest's other programs are (`tempest`, `tempest-hook`) for the
+/// daemon at `daemon`: the folder of the Tempest it is inside, or its own.
+pub fn programs_of(daemon: &Path) -> Option<PathBuf> {
+    let inside = daemon
+        .ancestors()
+        .nth(Path::new(IN_BUNDLE).components().count())
+        .filter(|contents| contents.join(IN_BUNDLE) == daemon)
+        .map(|contents| contents.join("MacOS"));
+    inside.or_else(|| daemon.parent().map(Path::to_path_buf))
+}
+
+fn is_contents_of_an_app(contents: &Path, dir: &Path) -> bool {
+    dir.ends_with("Contents/MacOS")
+        && contents.parent().is_some_and(|app| app.extension().is_some_and(|ext| ext == "app"))
+}
+
 /// The file in `Contents/Library/LaunchAgents` that `SMAppService` is
 /// given (`scripts/bundle.sh` writes it under the same name).
 pub fn plist_name() -> String {
@@ -95,6 +127,16 @@ impl Files {
 
     pub fn log(&self) -> PathBuf {
         self.dir.join("companion.log")
+    }
+
+    /// There while the app is registering a daemon again that was turned
+    /// on, and after that only if it was cut short.
+    pub fn register_again(&self) -> PathBuf {
+        self.dir.join("register-again")
+    }
+
+    pub fn forget_register_again(&self) {
+        let _ = std::fs::remove_file(self.register_again());
     }
 
     pub fn read_state(&self) -> Option<DaemonState> {
@@ -245,6 +287,96 @@ pub fn needs_restart(
         (Some(state), Some(modified)) => state.error.is_none() && modified > state.started_at,
         _ => false,
     }
+}
+
+/// What Tempest does about the registered daemon when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUp {
+    Nothing,
+    /// It runs an older build: start the one in the bundle.
+    Restart,
+    /// launchd cannot start the one in the bundle until it is registered
+    /// again. It starts only what was registered: a program at that place,
+    /// signed under that name. Both changed when the daemon got an app of
+    /// its own.
+    RegisterAgain,
+}
+
+/// Work that out for a daemon that is registered and allowed.
+/// `binary_modified_ms` is the bundled daemon's.
+pub fn catch_up(
+    job: Option<&LaunchdJob>,
+    hello: &Result<Hello, String>,
+    state: Option<&DaemonState>,
+    binary_modified_ms: Option<u64>,
+    our_version: &str,
+) -> CatchUp {
+    let here = format!("Contents/{IN_BUNDLE}");
+    let Some(job) = job.filter(|job| job.program.as_deref() == Some(&here)) else {
+        return CatchUp::RegisterAgain;
+    };
+    match hello {
+        Ok(hello) if needs_restart(hello, state, binary_modified_ms, our_version) => {
+            CatchUp::Restart
+        }
+        Ok(_) => CatchUp::Nothing,
+        Err(_) if job.pid.is_none() && job.job_state.as_deref() == Some("spawn failed") => {
+            CatchUp::RegisterAgain
+        }
+        Err(_) => CatchUp::Nothing,
+    }
+}
+
+/// How the app registers the daemon, so that [`register_again`] can be
+/// tried without launchd.
+pub trait Registrar {
+    fn unregister(&self) -> Result<(), String>;
+    fn register(&self) -> Result<Registration, String>;
+    /// Whether the daemon answers before `within` is over.
+    fn answers(&self, within: Duration) -> bool;
+    fn pause(&self, time: Duration);
+}
+
+/// How long a newly registered daemon has before it is registered once
+/// more. macOS keeps the name the last one was signed under even when it
+/// is unregistered, and lets go of it only once launchd has failed to start
+/// the new one twice, ten seconds apart (tried on macOS 27.3). Registering
+/// after that works.
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(13);
+/// How often it is registered before giving up until Tempest starts again.
+const REGISTER_TIMES: usize = 3;
+
+/// Register the daemon again, for someone who has it turned on. Should this
+/// be cut short, a file says to go on with it when Tempest next starts, so
+/// that an update never leaves the switch off.
+pub fn register_again(files: &Files, with: &dyn Registrar) -> Result<(), String> {
+    let _ = files.ensure_dir();
+    let noted = store::write_private(&files.register_again(), b"");
+    noted.map_err(|error| format!("could not note that it is being registered: {error}"))?;
+    for _ in 0..REGISTER_TIMES {
+        with.unregister()?;
+        // Until the old one has stopped, macOS may refuse.
+        let mut registered = with.register();
+        for _ in 0..20 {
+            if registered.is_ok() {
+                break;
+            }
+            with.pause(Duration::from_secs(1));
+            registered = with.register();
+        }
+        if registered? == Registration::RequiresApproval {
+            // The user's to allow, as Settings → Phone says.
+            files.forget_register_again();
+            return Ok(());
+        }
+        if with.answers(ANSWERS_WITHIN) {
+            files.forget_register_again();
+            return Ok(());
+        }
+    }
+    // It is registered, so the switch is on; launchd's word says the rest.
+    files.forget_register_again();
+    Err("it was registered again, and still does not answer".to_owned())
 }
 
 /// A file's modification time in ms since 1970.
@@ -475,6 +607,26 @@ mod tests {
         let bundle = include_str!("../../../scripts/bundle.sh");
         assert!(bundle.contains(&format!("companion_label=\"{STABLE_LABEL}\"")));
         assert!(bundle.contains(&format!("companion_label=\"{DEV_LABEL}\"")));
+        // And it puts the daemon where it is looked for.
+        assert!(bundle.contains(&format!("<string>Contents/{IN_BUNDLE}</string>")));
+    }
+
+    #[test]
+    fn the_daemon_and_tempests_programs_find_each_other() {
+        let macos = "/Applications/Tempest.app/Contents/MacOS";
+        let daemon = Path::new("/Applications/Tempest.app/Contents").join(IN_BUNDLE);
+        assert_eq!(daemon_of(&Path::new(macos).join("tempest-app")), Some(daemon.clone()));
+        assert_eq!(programs_of(&daemon), Some(PathBuf::from(macos)));
+        // A build folder has everything side by side.
+        let built = Path::new("/src/target/release");
+        assert_eq!(daemon_of(&built.join("tempest-app")), Some(built.join("tempest-companion")));
+        assert_eq!(programs_of(&built.join("tempest-companion")), Some(built.to_path_buf()));
+        // So did the bundles before the daemon had an app of its own.
+        let old = Path::new(macos).join("tempest-companion");
+        assert_eq!(programs_of(&old), Some(PathBuf::from(macos)));
+        // The daemon's app by itself is not inside a Tempest.
+        let alone = Path::new("/x/TempestCompanion.app/Contents/MacOS");
+        assert_eq!(programs_of(&alone.join("tempest-companion")), Some(alone.to_path_buf()));
     }
 
     #[test]
@@ -626,6 +778,85 @@ mod tests {
         // Same version, binary replaced after it started.
         assert!(needs_restart(&hello("1.0.0"), Some(&state), Some(2_000), "1.0.0"));
         assert!(!needs_restart(&hello("1.0.0"), None, Some(2_000), "1.0.0"));
+    }
+
+    #[test]
+    fn a_daemon_launchd_cannot_start_is_registered_again() {
+        let job = |program: &str, pid, job_state: &str| LaunchdJob {
+            program: Some(program.into()),
+            pid,
+            job_state: Some(job_state.into()),
+            ..Default::default()
+        };
+        let here = format!("Contents/{IN_BUNDLE}");
+        let (old, new) = (Ok(hello("0.63.0")), Ok(hello("0.64.0")));
+        let silent = Err("nothing is listening".to_owned());
+        let see = |job: Option<&LaunchdJob>, hello| catch_up(job, hello, None, None, "0.64.0");
+        // The old place, whether the old daemon still answers or has gone.
+        let before = job("Contents/MacOS/tempest-companion", Some(7), "running");
+        assert_eq!(see(Some(&before), &old), CatchUp::RegisterAgain);
+        let gone = job("Contents/MacOS/tempest-companion", None, "spawn failed");
+        assert_eq!(see(Some(&gone), &silent), CatchUp::RegisterAgain);
+        // The new place, under a name launchd does not expect.
+        assert_eq!(see(Some(&job(&here, None, "spawn failed")), &silent), CatchUp::RegisterAgain);
+        // Registered, and launchd has no such job.
+        assert_eq!(see(None, &silent), CatchUp::RegisterAgain);
+        // Every update after that, and none at all.
+        let running = job(&here, Some(7), "running");
+        assert_eq!(see(Some(&running), &old), CatchUp::Restart);
+        assert_eq!(see(Some(&running), &new), CatchUp::Nothing);
+        // It may only be slow to start.
+        assert_eq!(see(Some(&running), &silent), CatchUp::Nothing);
+    }
+
+    /// macOS as it was seen to behave: it starts a daemon under a new name
+    /// only when registered after two failed starts.
+    struct Mac {
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        answers_at: usize,
+        refuses: std::cell::Cell<usize>,
+    }
+
+    impl Registrar for Mac {
+        fn unregister(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("unregister");
+            Ok(())
+        }
+        fn register(&self) -> Result<Registration, String> {
+            if self.refuses.get() > 0 {
+                self.refuses.set(self.refuses.get() - 1);
+                return Err("Operation not permitted".into());
+            }
+            self.calls.borrow_mut().push("register");
+            Ok(Registration::Enabled)
+        }
+        fn answers(&self, _within: Duration) -> bool {
+            let times = self.calls.borrow().iter().filter(|call| **call == "register").count();
+            times >= self.answers_at
+        }
+        fn pause(&self, _time: Duration) {}
+    }
+
+    #[test]
+    fn registering_again_goes_on_until_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::of(&Paths::new(dir.path()));
+        let mac = |answers_at, refuses| Mac {
+            calls: Default::default(),
+            answers_at,
+            refuses: std::cell::Cell::new(refuses),
+        };
+        let twice = mac(2, 3);
+        assert_eq!(register_again(&files, &twice), Ok(()));
+        assert_eq!(*twice.calls.borrow(), ["unregister", "register", "unregister", "register"]);
+        assert!(!files.register_again().exists());
+        // Never answering is said, and leaves it registered.
+        let never = mac(usize::MAX, 0);
+        assert!(register_again(&files, &never).is_err());
+        assert_eq!(never.calls.borrow().last(), Some(&"register"));
+        // Never registered: the next start of Tempest goes on with it.
+        assert!(register_again(&files, &mac(1, usize::MAX)).is_err());
+        assert!(files.register_again().exists());
     }
 
     #[test]

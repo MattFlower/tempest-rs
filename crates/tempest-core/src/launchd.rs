@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::{home_dir, is_release};
 
@@ -37,6 +38,8 @@ pub fn user_agents_dir() -> PathBuf {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchdJob {
     pub state: Option<String>,
+    /// How its last start went: `running`, `exited`, `spawn failed`.
+    pub job_state: Option<String>,
     pub pid: Option<u32>,
     pub runs: Option<u32>,
     /// As launchd words it: a number, or "(never exited)".
@@ -90,6 +93,7 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdJob {
         let value = value.trim().to_owned();
         match key.trim() {
             "state" => job.state = Some(value),
+            "job state" => job.job_state = Some(value),
             "pid" => job.pid = value.parse().ok(),
             "runs" => job.runs = value.parse().ok(),
             "last exit code" => job.last_exit = Some(value),
@@ -103,14 +107,30 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdJob {
     job
 }
 
+/// How long `launchctl kickstart` may take. It waits for the job to start,
+/// which for one that cannot is for ever.
+const KICKSTART_WITHIN: Duration = Duration::from_secs(15);
+
 /// Stop the job and start it again at once (`launchctl kickstart -k`),
 /// which runs whatever binary is in the bundle now.
 pub fn restart_job(label: &str) -> Result<(), String> {
-    let output = Command::new("/bin/launchctl")
+    let mut child = Command::new("/bin/launchctl")
         .args(["kickstart", "-k", &format!("{}/{label}", gui_domain())])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    while child.try_wait().map_err(|error| error.to_string())?.is_none() {
+        if started.elapsed() > KICKSTART_WITHIN {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("launchd did not start it".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(())
     } else {

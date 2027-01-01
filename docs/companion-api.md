@@ -129,6 +129,7 @@ file has one writer, except `phones.json`, whose two writers take a lock.
 | `notifications.json` | daemon | What phones chose about notifications: on or off, which kinds, quiet hours |
 | `notify-key.json` | daemon | The key notifications are sealed with, and which phones were given it |
 | `notices.json` | daemon | Which waits were already announced, by agent and turn; the notifications that stand, by id; and when the last 200 were decided, written and withdrawn. No text |
+| `register-again` | app | Empty. There only while Tempest registers the daemon again after an update ("As Tempest runs it") |
 | `state.json` | daemon | pid, version, port, what it listens on and what it could not, the fingerprint, the pairing in progress (wrong codes so far, who waits for approval), when each phone was last seen |
 | `companion.log` | daemon | |
 
@@ -1381,20 +1382,19 @@ user, 2027-01-01). Two phones changing it: the later one wins.
 
 The daemon has no channel to the app and gets none. What it can tell:
 
-- **A finished turn on the desktop.** Tempest already writes
-  `tempest.seen` when a turn ends in a tab that is on screen in its front
-  window. It arrives well within the 1.5 seconds, so nothing is sent.
-- **A prompt on the desktop.** Nothing said so before. Tempest now writes
-  one more label, **`tempest.prompt-seen`**, with the time, when an agent
-  is at a prompt in a tab on screen in its front window: once for each
-  prompt, and nothing at any other time. herdr-core itself cannot tell who
-  is looking: an attached terminal may be in a window nobody sees.
+- **What is on screen on the desktop.** Tempest already writes
+  `tempest.seen`, the turn last looked at, when an agent stops in a tab
+  that is on screen in its front window. herdr-core counts a turn when an
+  agent stops at a prompt too (tried), so the label covers both a finished
+  turn and a prompt. It arrives well within the waits above, and nothing is
+  sent. Tempest writes nothing new for this. herdr-core itself cannot tell
+  who is looking: an attached terminal may be in a window nobody sees.
 - **Whether anyone is there to look.** Somebody who walks away leaves
-  Tempest in front, and every turn then counts as seen: just when the phone
-  matters most. So the daemon believes either label only if the Mac's
+  Tempest in front, and everything then counts as seen: just when the phone
+  matters most. So the daemon believes the label only if the Mac's
   keyboard, mouse or trackpad was used less than **two minutes** before it
   was written, or has been used since, with the screen unlocked. Until then
-  the turn is unseen as far as the phone is concerned. Coming back to the
+  the agent is unseen as far as the phone is concerned. Coming back to the
   Mac is what withdraws the notification. The daemon reads two things from
   macOS for this, the seconds since the last input and whether the screen
   is locked. It asks for no permission, keeps neither and tells nobody.
@@ -1404,13 +1404,17 @@ The daemon has no channel to the app and gets none. What it can tell:
   sends, presses a key or interrupts. Nothing is then sent to any phone.
   An app in the background does neither, so closing it is enough.
 
-What it cannot tell: that somebody at the Mac is reading something else
-with the agent's tab still in front (it counts as seen, as on the
-desktop); that somebody is reading the screen without touching anything
-for over two minutes (they get a notification); and what is looked at in a
-window that is not Tempest's (`tempest attach`, another terminal).
-A Tempest older than the daemon, which writes no `tempest.prompt-seen`,
-means a notification for a prompt that was on screen.
+What it cannot tell:
+
+- that somebody at the Mac is reading something else with the agent's tab
+  still in front (it counts as seen, as on the desktop);
+- that somebody is reading the screen without touching anything for over
+  two minutes (they get a notification);
+- that a prompt is on screen when the agent's hook had no terminal to
+  report it through (some sandboxes), or came while the agent was idle:
+  herdr-core counts no turn for those, so they are always sent;
+- what is looked at in a window that is not Tempest's (`tempest attach`,
+  another terminal).
 
 ### Once each, and not old news
 
@@ -1586,10 +1590,21 @@ It is null until notifications have been turned on and iCloud answered.
 
 `GET /v1/notifications/log` has, for each: `id` (the record's name, which
 the push carries too), `decidedAt`, `writtenAt`, `withdrawnAt`, how many
-`attempts` it took and, if it was not sent, why (`outcome`). No text, and
-no agent. The times are the Mac's clock. With the phone's record of when
-each arrived, a late one is the Mac's doing or Apple's. `companion.log` has
-the same as it happens, by id alone. Notification text is never logged.
+`attempts` it took, and its `outcome`:
+
+| `outcome` | Means |
+|---|---|
+| `waiting` | Not written yet |
+| `written` | In the database, as far as the daemon knows |
+| `withdrawn` | It was, and has been taken back |
+| `notNeeded` | Dealt with before it was written, or taken into a later one |
+| `tooOld` | Given up: it no longer mattered |
+| `refused` | iCloud would not have it |
+
+No text, and no agent. The times are the Mac's clock. With the phone's
+record of when each arrived, a late one is the Mac's doing or Apple's.
+`companion.log` has the same as it happens, by id alone. Notification text
+is never logged.
 
 ## The event stream
 
@@ -1711,6 +1726,26 @@ nothing of it is left in launchd.
   reports another version in `/v1/hello`, or that the bundle's binary is
   newer than the daemon's current run, it restarts it with
   `launchctl kickstart -k`. launchd then runs the new binary.
+- **After the update that gave the daemon an app of its own**, that is not
+  enough. launchd starts only what was registered: the program at that
+  place, signed under that name, and both changed. (`kickstart` then waits
+  for ever, so Tempest gives it 15 seconds.) So Tempest registers the
+  daemon again when it starts, if the switch was on and only then. What
+  was tried on macOS 27.3:
+  - **Between the update and Tempest's next start** the old daemon goes on
+    answering. Once it ends, at a logout or a restart of the Mac, launchd
+    cannot start it, and phones cannot connect until Tempest is opened.
+    Updating from within Tempest opens it at once.
+  - **Registering once is not enough either.** macOS remembers the name the
+    old one was signed under, even when it is unregistered, and forgets it
+    only after the new one has failed to start twice, ten seconds apart.
+    So Tempest registers it, waits 13 seconds for an answer, and registers
+    it once more. Phones are without it for about as long.
+  - macOS does not ask for approval again, and shows no new notice.
+  - Pairings, the certificate and the settings are files in the data folder
+    and are not touched.
+  - If Tempest is quit in the middle, `register-again` in the daemon's
+    folder says to go on when it next starts.
 - **Its files** are in `<data dir>/companion/`, listed under "What is
   kept where" above. `state.json` is where it says how it started or why
   it could not, and `companion.log` is moved to `companion.log.1` at
@@ -1729,15 +1764,29 @@ launchd job, the address, what `hello` answers, the last run and the end of
 the log. It exits 0 when the daemon answers and 1 otherwise. It is for
 debugging, and is not in the agents' manual.
 
-**Signing.** An ad hoc signed bundle (`scripts/bundle.sh`) can register and
-run the agent: this was tried on macOS 27.2, with no approval asked. A copy
-run outside a bundle (`target/release/tempest-app`) has no plist to
-register, and Settings → Phone says so. What only a Developer ID build can
-show:
+**Signing.** The daemon's app has the App ID `net.gotempest.companion` in
+both channels; its launchd label is the channel's. `scripts/bundle.sh`
+signs it in one of two ways:
 
-- how a notarised release behaves on a Mac that has never seen it;
-- the Login Items entry and its approval prompt as users will see them;
-- that an update installed over the bundle keeps the registration.
+- **For iCloud**, with a Developer ID certificate (`SIGN_IDENTITY`) and the
+  provisioning profile for that App ID (`COMPANION_PROFILE`). The script
+  checks that the profile fits the App ID, the container and the
+  certificate and has not expired, and that the signed daemon starts.
+  macOS kills one that claims iCloud without a profile that allows it. A
+  stable bundle signed with a certificate is refused without a profile, so
+  a release cannot quietly lose notifications.
+- **Without**, in any other build. Everything but notifications works.
+  Such a bundle can register and run the agent: tried ad hoc on macOS
+  27.2, with no approval asked.
+
+A copy run outside a bundle (`target/release/tempest-app`) has no plist to
+register, and Settings → Phone says so. What only a notarised release can
+show is how it behaves on a Mac that has never seen it, with the Login
+Items entry and its approval prompt as users will see them.
+
+The profile names the certificate, which expires 2027-12-29: a new
+certificate needs a new profile, and the daemon already on people's Macs
+goes on working only while its profile lasts.
 
 ### By hand
 

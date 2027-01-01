@@ -22,7 +22,7 @@ jobs:
       - name: Validate changelog fragments
         run: scripts/changelog.py check
       - name: Test the changelog, release and runner scripts
-        run: python3 -m unittest -v scripts/test_changelog.py scripts/test_release_feed.py scripts/test_tart_runner.py
+        run: python3 -m unittest -v scripts/test_changelog.py scripts/test_release_feed.py scripts/test_tart_runner.py scripts/test_check_profile.py
 
   # Release commits (`Release X.Y.Z`, pushed to main by the /release skill)
   # only bump versions and fold changelog fragments: CI already passed on the

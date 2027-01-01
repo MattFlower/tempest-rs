@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+    What the phone daemon is signed with when there is a provisioning
+    profile for it (scripts/bundle.sh, which fills in the team): iCloud, for
+    its notifications (docs/companion-api.md, "Notifications"). macOS kills
+    a program that claims these without the profile, so a build that has none
+    is signed with no entitlements at all.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.application-identifier</key><string>@TEAM@.net.gotempest.companion</string>
+    <key>com.apple.developer.team-identifier</key><string>@TEAM@</string>
+    <key>com.apple.developer.icloud-services</key><array><string>CloudKit</string></array>
+    <key>com.apple.developer.icloud-container-identifiers</key><array><string>iCloud.net.gotempest.Mobile</string></array>
+    <key>com.apple.developer.icloud-container-environment</key><string>Production</string>
+</dict>
+</plist>

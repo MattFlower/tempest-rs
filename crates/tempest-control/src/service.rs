@@ -5348,6 +5348,14 @@ os.fsync = slow
                 None,
             ),
             run_error(
+                refused(
+                    "spawn_failed",
+                    "clone failed: https://build:demo-pass\n@forge.test/app.git",
+                ),
+                "a1",
+                None,
+            ),
+            run_error(
                 HcError::Unavailable(
                     "socket error for https://build:demo-pass@forge.test/app.git".into(),
                 ),

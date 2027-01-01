@@ -84,9 +84,135 @@ pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) 
     (tracked.text, surviving)
 }
 
+/// Collapse address sign-ins split across line breaks (such as
+/// `https://build:pass\n@forge.test/app.git` or
+/// `https://build:line1\nline2@forge.test/app.git`) into a single redacted
+/// `scheme://…@host` span before per-line address redaction runs, while
+/// preserving unrelated multi-line URLs and `@scope/pkg` or email lines.
+fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
+    if !src.text.contains('\n') {
+        return src;
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    for line in src.text.split_inclusive('\n') {
+        lines.push((pos, pos + line.len()));
+        pos += line.len();
+    }
+
+    fn last_address_on(body: &str) -> Option<(&str, usize)> {
+        let mut last = address_starts(body).last().map(|s| (s.scheme, s.after));
+        if body.contains('\\') {
+            let mut scan = 0;
+            while let Some((colon, after)) = find_next_escaped_address(body, scan) {
+                let scheme = scheme_at_end(&body[..colon]);
+                if last.is_none_or(|(_, prev_after)| after > prev_after) {
+                    last = Some((scheme, after));
+                }
+                scan = after;
+            }
+        }
+        last
+    }
+
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let (line_start, line_end) = lines[i];
+        let line = &src.text[line_start..line_end];
+        let body = line.trim_end_matches(['\r', '\n']);
+
+        let mut merged: Option<(usize, usize, usize)> = None;
+        if line.ends_with('\n')
+            && let Some((scheme, after)) = last_address_on(body)
+        {
+            let tail = &body[after..];
+            let already_closed = is_closed_address(scheme, tail)
+                || tail.match_indices('@').any(|(k, _)| {
+                    let after_at = &tail[k + 1..];
+                    is_closed_address(scheme, after_at)
+                        || starts_with_valid_host(
+                            scheme,
+                            after_at.split(char::is_whitespace).next().unwrap_or_default(),
+                        )
+                });
+            if !already_closed {
+                let tail_first = tail.split(char::is_whitespace).next().unwrap_or_default();
+                let tail_is_valid_host = starts_with_valid_host(scheme, tail_first);
+                let tail_plain_userinfo = !tail.is_empty()
+                    && !tail.contains(['/', '?', '#', '@'])
+                    && !tail.contains(char::is_whitespace);
+
+                let max_j = lines.len().min(i + 5);
+                for (j, &(next_start, next_end)) in lines[i + 1..max_j].iter().enumerate() {
+                    let j = i + 1 + j;
+                    let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
+                    let mut matched_at: Option<usize> = None;
+
+                    for (at_in_next, _) in next_body.rmatch_indices('@') {
+                        let after_at = &next_body[at_in_next + 1..];
+                        let host_token =
+                            after_at.split(char::is_whitespace).next().unwrap_or_default();
+                        let host_char_ok = host_token
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[');
+                        if !host_char_ok {
+                            continue;
+                        }
+                        if at_in_next == 0 {
+                            if !tail_is_valid_host
+                                || (tail_plain_userinfo
+                                    && starts_with_valid_host(scheme, host_token))
+                            {
+                                matched_at = Some(0);
+                                break;
+                            }
+                        } else if !next_body[..at_in_next].contains(char::is_whitespace)
+                            && tail_plain_userinfo
+                            && !tail_is_valid_host
+                            && starts_with_valid_host(scheme, host_token)
+                        {
+                            matched_at = Some(at_in_next);
+                            break;
+                        }
+                    }
+
+                    if let Some(at_in_next) = matched_at {
+                        merged = Some((line_start + after, j, next_start + at_in_next));
+                        break;
+                    }
+                    // Continue lookahead across multi-line password fragments only
+                    // while lines look like bare continuation tokens.
+                    let can_continue = tail_plain_userinfo
+                        && !tail_is_valid_host
+                        && !next_body.is_empty()
+                        && !next_body.contains(char::is_whitespace)
+                        && address_starts(next_body).next().is_none();
+                    if !can_continue {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((prefix_end, end_line_idx, at_abs)) = merged {
+            dst.push_slice(&src, line_start..prefix_end);
+            dst.push_ellipsis();
+            dst.push_slice(&src, at_abs..lines[end_line_idx].1);
+            i = end_line_idx + 1;
+        } else {
+            dst.push_slice(&src, line_start..line_end);
+            i += 1;
+        }
+    }
+    dst
+}
+
 /// Address-only secret redaction (sign-ins, queries, fragments, token-like path
 /// segments), preserving original-byte provenance across lines.
 fn without_address_secrets_tracked(src: Tracked) -> Tracked {
+    let src = collapse_multiline_sign_ins_tracked(src);
     let mut dst = Tracked::with_capacity(src.text.len());
     let mut line_start = 0;
     for line in src.text.split_inclusive('\n') {
@@ -119,6 +245,7 @@ pub(crate) struct RedactedOutput {
 /// (when used) slash-unescaped lines.
 pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
     let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+    let outside = collapse_multiline_sign_ins_tracked(outside);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut unescaped_buf = String::with_capacity(outside.text.len());
     let mut unescaped_stage = Tracked::with_capacity(outside.text.len());
@@ -191,6 +318,7 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
 /// byte in the returned text (`None` for inserted `…` placeholders).
 fn without_secrets_in_output_tracked(said: &str) -> Tracked {
     let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+    let outside = collapse_multiline_sign_ins_tracked(outside);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut line_start = 0;
     let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
@@ -824,6 +952,7 @@ pub fn page_without_secrets(url: &str) -> String {
 /// One with nothing to hide stays as it was written.
 pub fn without_secrets_in_output(said: &str) -> String {
     let (outside, extra) = redact_non_address_secrets(said, true, &[]);
+    let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
     let addresses: String = outside
         .split_inclusive('\n')
         .map(|line| hide_with_unescaped(line, true, without_address_secrets))
@@ -4882,5 +5011,59 @@ mod tests {
             let _ = unescape_addresses(&text, true);
         }
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn multiline_sign_ins_broken_before_host_are_redacted() {
+        let cases = [
+            (
+                "clone failed: https://build:orchid-417\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\r\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n@forge.test/app.git?token=q-secret#frag",
+                "clone failed: https://…@forge.test/app.git?…",
+            ),
+            (
+                "clone failed: https://build:line1\nline2@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:line1\nline2\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n@box/app.git",
+                "clone failed: https://…@box/app.git",
+            ),
+            (
+                "clone failed: https://my.user\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https:\\/\\/build:orchid-417\n@forge.test/app.git",
+                "clone failed: https:\\/\\/…@forge.test/app.git",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(without_secrets_in_output(input), expected, "in_output: {input:?}");
+            assert_eq!(without_secrets_in_plain_output(input), expected, "plain: {input:?}");
+            assert!(!without_secrets_in_output(input).contains("orchid-417"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("line1"), "{input:?}");
+        }
+
+        // Unrelated multi-line URLs followed by emails or scoped packages stay untouched.
+        for safe in [
+            "see https://example.com/docs\ncontact support@example.com",
+            "see https://example.com\n@team/tool",
+            "see https://example.com/docs\nsupport@example.com",
+            "see https://example.com\nsupport@example.com",
+        ] {
+            assert_eq!(without_secrets_in_output(safe), safe, "preserved: {safe:?}");
+        }
     }
 }

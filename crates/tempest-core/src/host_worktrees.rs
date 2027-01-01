@@ -5080,10 +5080,7 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
 /// is ignored, such as `.claude/worktrees`.
 fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
     let others = listed.worktrees.iter().chain(&listed.unsure).map(|other| other.path.as_str());
-    let held: Vec<&str> = others
-        .filter(|other| crate::worktree::holds(worktree, other))
-        .map(|other| other.rsplit('/').next().unwrap_or_default())
-        .collect();
+    let held: Vec<&str> = others.filter(|other| crate::worktree::holds(worktree, other)).collect();
     (!held.is_empty()).then(|| names_without_secrets(&held))
 }
 
@@ -5130,11 +5127,8 @@ pub fn work_to_lose(
     let is_in_it = |folder: &&LinkedFolder| {
         folder.path.as_deref().is_some_and(|there| crate::worktree::holds(&at, there))
     };
-    let held: Vec<&str> = leads
-        .iter()
-        .filter(is_in_it)
-        .map(|folder| folder.kept.rsplit('/').next().unwrap_or_default())
-        .collect();
+    let held: Vec<&str> =
+        leads.iter().filter(is_in_it).map(|folder| folder.kept.as_str()).collect();
     if !held.is_empty() {
         return Err(holds_kept_folders(&held));
     }
@@ -5150,11 +5144,12 @@ pub fn work_to_lose(
     Ok(WorkToLose { at, changes, commits })
 }
 
-/// Why a worktree is not archived that has other folders in the sidebar in it.
-pub fn holds_kept_folders(names: &[&str]) -> String {
+/// Why a worktree is not archived that has other folders in the sidebar in it,
+/// kept at `paths`.
+pub fn holds_kept_folders(paths: &[&str]) -> String {
     format!(
         "it holds other folders in Tempest's sidebar ({}). Those have to be removed first.",
-        names_without_secrets(names)
+        names_without_secrets(paths)
     )
 }
 
@@ -9009,6 +9004,13 @@ mod tests {
         let refused = work_to_lose(&runner, &repo, &at, &kept).unwrap_err();
         assert!(refused.contains("in Tempest's sidebar (cache)"), "{refused}");
         assert!(work_to_lose(&runner, &repo, &at, &kept[1..]).is_ok());
+        // Only the folder above says that its name is a key.
+        let key = format!("{}/X-Api-Key: orchid-pass", runner.home);
+        sh(&runner, &runner.home, &format!("mkdir '{key}' && ln -s {cache} '{key}/orchid-pass'"));
+        let by_key = format!("{key}/orchid-pass");
+        let refused = work_to_lose(&runner, &repo, &at, &[&by_key]).unwrap_err();
+        assert!(refused.contains("in Tempest's sidebar"), "{refused}");
+        assert!(!refused.contains("orchid"), "{refused}");
         assert!(Path::new(&cache).exists());
 
         let refused = look(&repo).unwrap_err();

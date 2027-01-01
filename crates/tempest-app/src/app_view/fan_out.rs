@@ -846,7 +846,7 @@ impl AppCore {
         let inside = self.host_folders.of(machine);
         let inside: Vec<&str> = inside
             .filter(|other| holds(&folder.path, &other.path))
-            .map(|other| other.name.as_str())
+            .map(|other| other.path.as_str())
             .collect();
         if !inside.is_empty() {
             return Err(host_worktrees::holds_kept_folders(&inside));

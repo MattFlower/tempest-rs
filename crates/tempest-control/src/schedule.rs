@@ -867,8 +867,15 @@ pub fn run_schedule_with_hooks(
         record
     };
 
-    let append_history = |record: &RunRecord| -> Option<String> {
-        history.append(record).err().map(|err| format!("Failed to write run history: {err}"))
+    let append_history = |record: &mut RunRecord| {
+        if let Err(err) = history.append(record) {
+            let msg = format!("Failed to write run history: {err}");
+            record.warning = Some(match record.warning.take() {
+                Some(prev) => format!("{prev}; {msg}"),
+                None => msg,
+            });
+            record.redact_secrets();
+        }
     };
 
     // If launchd fired a stale trigger for a paused schedule, skip quietly.
@@ -882,9 +889,7 @@ pub fn run_schedule_with_hooks(
             Some("Skipped: schedule is paused.".into()),
             None,
         );
-        if let Some(warn) = append_history(&record) {
-            record.warning = Some(warn);
-        }
+        append_history(&mut record);
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     }
 
@@ -904,9 +909,7 @@ pub fn run_schedule_with_hooks(
             Some("Skipped: another run of this schedule is already starting.".into()),
             None,
         );
-        if let Some(warn) = append_history(&record) {
-            record.warning = Some(warn);
-        }
+        append_history(&mut record);
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     };
 
@@ -996,9 +999,7 @@ pub fn run_schedule_with_hooks(
                 Some(reason),
                 None,
             );
-            if let Some(warn) = append_history(&record) {
-                record.warning = Some(warn);
-            }
+            append_history(&mut record);
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         }
 
@@ -1020,9 +1021,7 @@ pub fn run_schedule_with_hooks(
                     Some(reason),
                     None,
                 );
-                if let Some(warn) = append_history(&record) {
-                    record.warning = Some(warn);
-                }
+                append_history(&mut record);
                 return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
             }
         }
@@ -1092,9 +1091,7 @@ pub fn run_schedule_with_hooks(
                 Some("Skipped: timed out waiting for concurrent schedule launches.".into()),
                 None,
             );
-            if let Some(warn) = append_history(&record) {
-                record.warning = Some(warn);
-            }
+            append_history(&mut record);
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         };
 
@@ -1137,9 +1134,7 @@ pub fn run_schedule_with_hooks(
                 Some("Skipped: a previous run of this schedule is still active.".into()),
                 None,
             );
-            if let Some(warn) = append_history(&record) {
-                record.warning = Some(warn);
-            }
+            append_history(&mut record);
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         }
 
@@ -1251,9 +1246,7 @@ pub fn run_schedule_with_hooks(
                     )),
                     None,
                 );
-                if let Some(warn) = append_history(&record) {
-                    record.warning = Some(warn);
-                }
+                append_history(&mut record);
                 return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
             }
         }

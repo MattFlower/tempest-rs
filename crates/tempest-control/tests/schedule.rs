@@ -2238,3 +2238,86 @@ fn schedule_history_and_list_cli_redact_legacy_secrets_and_scrub_disk() {
         "{disk_after_list}"
     );
 }
+
+#[test]
+fn skipped_schedule_run_redacts_late_history_write_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("https:").join("alice:demo-pass@forge.test").join("data");
+    let agents_dir = dir.path().join("LaunchAgents");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done =
+            std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let cwd = repo.to_string_lossy().into_owned();
+    let paths = Paths::new(&data);
+    let mut manager = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    manager.add_repo(&cwd).unwrap();
+
+    let backend = LaunchdScheduler::custom(&agents_dir, channel_schedule_prefix(), false);
+    let fake_bin = dir.path().join("tempest");
+    let notifier = NoopNotifier;
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let created = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Paused".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: false,
+        },
+    )
+    .unwrap();
+
+    // Make `schedules` group-writable so `write_private_atomic` rejects history write
+    // with an error naming the directory path.
+    let schedules_dir = paths.schedules_dir();
+    std::fs::create_dir_all(&schedules_dir).unwrap();
+    std::fs::set_permissions(&schedules_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+    let mut no_hc =
+        || -> Result<Control, ControlError> { Err(ControlError::new(503, "no_hc", "not needed")) };
+    let (code, json_out, err_out) = run_cli(
+        &["schedule", "run", &created.schedule.id, "--scheduled", "--json"],
+        &env,
+        &mut no_hc,
+    );
+    std::fs::set_permissions(&schedules_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(code, 0, "{err_out}");
+    assert!(!json_out.contains("demo-pass"), "password leaked in skipped run JSON: {json_out}");
+    let parsed: Value = serde_json::from_str(&json_out).unwrap();
+    let warning = parsed["record"]["warning"].as_str().unwrap();
+    assert!(warning.contains("Failed to write run history:"), "{warning}");
+    assert!(warning.contains("https:/…@forge.test"), "{warning}");
+}

@@ -1187,7 +1187,8 @@ impl AppCore {
                                     ) => return Ok(PrepOutcome::Disconnected),
                                     Err(error) => {
                                         return Err(format!(
-                                            "Could not check terminals on {prep_machine}: {error}"
+                                            "Could not check terminals on {prep_machine}: {}",
+                                            host_fs::hc_error(&prep_machine, error)
                                         ));
                                     }
                                 };
@@ -3979,6 +3980,17 @@ mod tests {
         };
         let (said, _) = add_failure(&error, "vps");
         assert!(said.contains("proxy.test") && !said.contains("demo-pass"), "{said}");
+        for (message, secret) in [
+            ("Authorization: Bearer demo-token-12345", "demo-token-12345"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ] {
+            let error = tempest_hc::HcError::Refused {
+                kind: "unreachable".into(),
+                message: message.into(),
+            };
+            let (said, _) = add_failure(&error, "vps");
+            assert!(!said.contains(secret) && said.contains('…'), "{said}");
+        }
     }
 
     #[gpui_kit::test]
@@ -4200,6 +4212,13 @@ mod tests {
         assert_eq!(state_words(&machine("unreachable", None)), "Out of reach");
         let said = state_words(&machine("unreachable", Some("https://sam:demo-pass@proxy.test/")));
         assert!(said.contains("proxy.test") && !said.contains("demo-pass"), "{said}");
+        for (why, secret) in [
+            ("Authorization: Bearer demo-token-12345", "demo-token-12345"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ] {
+            let said = state_words(&machine("unreachable", Some(why)));
+            assert!(!said.contains(secret) && said.contains('…'), "{said}");
+        }
     }
 
     #[gpui_kit::test]

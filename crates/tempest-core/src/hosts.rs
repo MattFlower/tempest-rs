@@ -234,7 +234,8 @@ pub fn found_folder(path: &str, printed: &str) -> String {
 }
 
 /// What a host, or herdr-core about one, gave as the reason something failed, to
-/// be shown: it can have an address in it, and so a password.
+/// be shown: hides credentials in addresses as well as non-address secrets such
+/// as `Authorization:` headers, tokens, and secret assignments.
 pub fn shown_reason(said: &str) -> String {
     crate::redact::without_secrets_in_output(said)
 }
@@ -5837,6 +5838,30 @@ mod tests {
         }
         for printed in ["", "/home/me", "C:/Users/Me/", "//box/s/App/"] {
             assert_eq!(found_folder("/srv/app", printed), "/srv/app");
+        }
+    }
+
+    #[test]
+    fn shown_reason_hides_address_and_header_secrets() {
+        for (said, shown) in [
+            (
+                "proxy rejected Authorization: Bearer demo-token-12345",
+                "proxy rejected Authorization: Bearer …",
+            ),
+            (
+                "proxy rejected Authorization: Basic dXNlcjpwYXNz",
+                "proxy rejected Authorization: Basic …",
+            ),
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz failed", "Proxy-Authorization: Basic …"),
+            ("Authorization=Basic dXNlcjpwYXNz failed", "Authorization=Basic … failed"),
+            ("header X-Api-Key: secret-key-12345", "header X-Api-Key: …"),
+            ("https://sam:demo-pass@proxy.test/api?token=abc", "https://…@proxy.test/api?…"),
+            (
+                "ssh: connect to host vps port 22: Connection refused",
+                "ssh: connect to host vps port 22: Connection refused",
+            ),
+        ] {
+            assert_eq!(shown_reason(said), shown, "{said}");
         }
     }
 }

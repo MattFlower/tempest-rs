@@ -56,7 +56,7 @@ pub fn probe_host_helpers(
         return Err(format!("Checking Tempest helpers on {machine} timed out."));
     }
     if !out.succeeded() {
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let reason = stderr_reason(&out.stderr);
         return Err(if reason.is_empty() {
             format!("Could not check Tempest helpers on {machine}.")
         } else {
@@ -75,8 +75,12 @@ fn hc_error(machine: &str, error: HcError) -> String {
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => tempest_core::redact::without_secrets_in_output(&error.to_string()),
+        _ => hosts::shown_reason(&error.to_string()),
     }
+}
+
+fn stderr_reason(stderr: &[u8]) -> String {
+    hosts::shown_reason(&String::from_utf8_lossy(stderr)).trim().to_owned()
 }
 
 static CODEX_HOST_TRUST_CACHE: std::sync::OnceLock<
@@ -148,7 +152,7 @@ fn write_remote_private_file(
         )
         .map_err(|error| hc_error(machine, error))?;
     if !out.succeeded() {
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let reason = stderr_reason(&out.stderr);
         return Err(if reason.is_empty() {
             format!("Could not write {name} on {machine}")
         } else {
@@ -258,7 +262,7 @@ sys.exit(0)
         } else if !out.timed_out && out.code == Some(1) {
             Ok(false)
         } else {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let detail = stderr_reason(&out.stderr);
             Err(if out.timed_out {
                 format!("Session check timed out on {machine}")
             } else if detail.is_empty() {
@@ -292,7 +296,7 @@ sys.exit(0)
     } else if !out.timed_out && out.code == Some(1) {
         Ok(false)
     } else {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let detail = stderr_reason(&out.stderr);
         Err(if out.timed_out {
             format!("Session check timed out on {machine}")
         } else if detail.is_empty() {
@@ -445,7 +449,7 @@ impl<'a> PromptToSave<'a> {
         // Until this has made the folder, there is none of its own to take away.
         let made = self.run(windows_agent::MAKE_PROMPT_FOLDER_SCRIPT)?;
         if !made.succeeded() {
-            let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
+            let said = stderr_reason(&made.stderr);
             return Err(format!("The prompt could not be saved on {machine}: {said}"));
         }
         let path = format!("{}/{}", self.folder, windows_agent::saved_prompt_path(&self.name));

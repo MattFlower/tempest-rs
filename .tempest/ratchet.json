@@ -1751,6 +1751,26 @@
       "kind": "deep_import"
     },
     {
+      "from_file": "crates/tempest-companion/src/notify/decide.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/notify/decide.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/notify/seal.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/notify/seal.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
       "from_file": "crates/tempest-companion/src/program.rs",
       "to_file": "crates/tempest-control/src/types.rs",
       "kind": "deep_import"
@@ -1833,6 +1853,16 @@
     {
       "from_file": "crates/tempest-companion/tests/daemon.rs",
       "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/notifying.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/notifying.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
       "kind": "deep_import"
     },
     {

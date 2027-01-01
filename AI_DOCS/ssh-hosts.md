@@ -85,6 +85,24 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
+- **Bound to the machine the folders were saved for.** A host's saved
+  folders and repositories remember which machine its name led to
+  (`HostSettings::machine_identity`, saved as
+  `machineIdentity: { targetDigest, id }` in `hosts.json`, storing a SHA-256
+  digest of the target so a `via` command with credentials is never written in
+  plain text). `sync_host_repos`, `ask_for_worktrees_again`,
+  `remove_host_worktree`, `submit_add_host_folder`, `open_add_host_folder`,
+  `start_host_worktree`, sidebar timestamp probes (`core.rs`), pull-request
+  Git operations (`pr.rs`), branch PR scanning (`pr_watch.rs`), and ticket
+  placement all run through `BoundHcRunner::for_host`, which refuses when the
+  saved identity differs from herdr-core's current machine and verifies
+  `(target, id)` against local herdr-core (`machine.list`, local Unix socket
+  only) before each command. When a host's name now belongs to another
+  machine, `apply_machines_update` keeps the old identity, skips syncing or
+  retrying saved paths against the new machine, and the sidebar and host
+  toolbar flag the host as another machine (hiding Add a Folder / New
+  Worktree until the old folders and repositories are removed from the
+  sidebar, which clears the old identity).
 - **A listing can be out of date when it is used.** `list_worktrees`
   returns a `HostListing`, which says when git was asked and when it had
   answered. `HostFolders::seen` keeps when each worktree was last in an
@@ -161,8 +179,17 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   the same ones. A worktree that New Worktree just made is
   handed over at once, as Tempest knows whose it is.
 - **Where nothing can be closed.** Code that cannot close what is open in a
-  worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
-  forgets nothing, and takes over what another repository had there. So does the New Worktree dialog when `start_worktree` has a
+  worktree (`keep_on_host`, Move Worktree to Host) hands over the worktree it
+  just made first (`AppCore::hand_over_made_worktree`) and forgets what was
+  known of another repository's worktree at that path alone — pull request state
+  and watches for `keep_on_host` (leaving `issue_links` intact so pickup's own
+  ticket is never removed, unless linking it failed), and issues too for Move
+  Worktree to Host — before calling `add_listed_uncontested`, which forgets
+  nothing and leaves any other repository's paths in the listing with their
+  current owner (so a locked worktree whose folder is gone, or a path another
+  concurrent move or pickup is completing, is settled by that caller or the next
+  regular sync). The New Worktree dialog does the same handover before
+  `apply_listed_worktrees`, or before `add_listed` when `start_worktree` has a
   `list_error`, as it then lists the new worktree alone (see "Making one").
 - **Listings can be used in another order than they were asked for in.** The
   sync asks every repository of a host and uses the answers together at the
@@ -310,9 +337,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   - *What a host's Git says of a failure* can name an address from its
     settings, such as one `url.*.insteadOf` sent it to. Show it with
     `RunOutput::reason()`, never from `stderr` directly: it drops text that was
-    cut off and passes the rest through `without_secrets`, which leaves out the
-    sign-in, the query and fragment, and every part of the path that looks like
-    a token (the last one too) of each `scheme://` address it finds, and of
+    cut off and passes the rest through `without_secrets_in_output`, which
+    leaves out the sign-in, the query and fragment, and every part of the path
+    that looks like a token (the last one too) of each `scheme://` address it
+    finds, of JSON-escaped `https:\/\/` (or `https:\/`) addresses, and of
     known schemes with a single slash (`https:/…`, as POSIX path normalisation
     leaves one); over ssh and in `file:` addresses all after the sign-in is
     kept, as there the path is a path, except any address nested inside it. Git
@@ -332,13 +360,28 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     name unless that is a plain word such as `git` (`secret_values`, which
     looks for the sign-in before the path and before each `?` and `#` there,
     as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
-    trimmed (`failed_with` does). One of
-    under 8 characters counts only where it stands alone. After a failed fetch
+    trimmed (`failed_with` does). Secrets of any length are hidden even inside
+    another word, multiline secrets have each non-blank line matched per line
+    so Git's per-line `remote: ` prefix cannot break the match while unrelated
+    diagnostics on other lines stay visible, non-UTF-8 percent escapes (such as
+    `%FF`) match in any hex case as well as lossy `U+FFFD`, and a secret only
+    partially redacted by `without_secrets` (such as a URL-shaped password whose
+    query became `?…`) still hides its line because its surviving raw bytes are
+    checked. After a failed fetch
     or clone, `failed_with` asks the host's Git
     for the address it went to (`git remote get-url` for a remote's name,
     `git ls-remote --get-url` for an address: both contact nothing and apply
     `insteadOf`, but the second takes the name of a remote that was removed since
-    for an address), and its last part counts too. If it cannot say, or the command was stopped, every word that looks like a token is
+    for an address), and its last part counts too. Non-truncated lossy output
+    still hides secrets from an intact authority/query (plus token-like words),
+    and fails closed if a replacement character sits inside the scheme,
+    authority, query or fragment. When `git remote get-url`
+    exits non-zero for a remote's name (no such remote, or removed since), it
+    also asks `git ls-remote --get-url` and hides both what is secret in any
+    rewritten address and every word that looks like a token; if that fallback
+    lookup cannot answer, the raw error is withheld rather than risking an
+    ordinary password. If the first lookup cannot say,
+    or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
     `create_worktree`'s fetch warning, the
@@ -357,6 +400,20 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
+  A branch is deleted only if it still points to the commit it was seen at
+  (`BranchAt`, `branch_target` read before checking changes and before asking,
+  or the commit a new ticket worktree started at): `remove_worktree` runs a
+  single host script (`DELETE_BRANCH_SCRIPT`) that waits briefly for any
+  in-flight worktree `index.lock` / `HEAD.lock` / reftable lock to clear
+  (failing closed if still locked), checks no worktree has it checked out or
+  is rebasing/bisecting it, deletes it atomically with
+  `git update-ref --no-deref -d`, re-checks locks, `HEAD`, and rebase/bisect
+  afterwards (re-checking locks/`HEAD` again after the rebase scan) and
+  restores the ref only if absent (`""` oldvalue) when a concurrent checkout
+  or rebase slipped in, and removes its local `branch.<name>` config only if
+  it had settings before deletion, was not recreated, and its settings did not
+  change, keeping the branch and reporting `BRANCH_MOVED_ERROR` if a commit
+  was made in the meantime.
   It also deletes commits and stashes that only a submodule or another repository
   in it has, unforced too if that is in a folder that is ignored, so the question
   always tells of those as well (`has_commits_only_in_submodules`).
@@ -677,9 +734,17 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   asks the host (`find_folder_line`), which prints the path in the capitals the
   folders really have. The path is the folder's identity, so one kept in other
   capitals is not renamed: `HostFolders::alike` finds those, and the host says
-  whether one of them is the same folder. The same goes for a network share
-  (`//server/share/…`), but for the names of the server and the share, which stay
-  as typed: git prints those as they were first connected to. Do not go by `-ef`
+  whether one of them is the same folder. When `alike` has paths to send, Add a
+  Folder checks the machine with `BoundHcRunner` first, as those paths are for
+  that machine alone; when `alike` is empty and no machine identity is recorded
+  yet for the host, adding a folder still works without a known machine id. The
+  same goes for a network share (`//server/share/…`, or typed with backslashes
+  `\\server\share\…`), but for the names of the server and the share, which stay
+  as typed: git prints those as they were first connected to. Backslash share
+  paths are Windows-only (on other hosts `find_folder_line` and
+  `LIST_FOLDERS_SCRIPT` exit with `NOT_WINDOWS_PATH_EXIT` so `\\usr\bin` is
+  refused even though `//usr/bin` exists there, while `/srv/a\b` keeps its
+  backslash). Do not go by `-ef`
   alone there: on WSL's share (`//wsl$/…`), and others without Windows
   permissions, Git's shell compares the paths in capitals, and says that `App`
   and `app` are one folder where there are both.
@@ -1249,7 +1314,9 @@ Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` (asked
 as `printf %s/`, since herdr-core trims the end of what a program prints
 and a home may end in a space) and lists, under the field, folders there
 (`app_view/host_folder_picker.rs`). `hosts::folder_query` splits the field
-at its last `/` into the folder and the start of a name; the host is asked
+at its last `/` into the folder and the start of a name (for network shares,
+only once `//server/share/` is reached, and `parent_of` stops at the share
+root); the host is asked
 only for folders that begin with it (`folder_glob`: ASCII letters in either
 case, pattern characters quoted) and at most `FOLDER_LIST_LIMIT` (10) of
 them, then a `/` record if there were more (`LIST_FOLDERS_SCRIPT` over

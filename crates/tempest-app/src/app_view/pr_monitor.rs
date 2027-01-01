@@ -658,6 +658,7 @@ esac
             head_ref_oid: "1111111111111111111111111111111111111111".into(),
             base_ref_name: "main".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             created_at: "2026-04-01T10:00:00Z".into(),
             updated_at: "2026-04-01T10:00:00Z".into(),
             additions: 10,

@@ -115,7 +115,11 @@ fn git_show_bounded(
     if is_git_missing_path_error(stderr) {
         return Ok(None);
     }
-    Err(if stderr.is_empty() { format!("git show {spec} failed.") } else { stderr.to_owned() })
+    Err(if stderr.is_empty() {
+        format!("git show {} failed.", tempest_core::redact::without_secrets_in_path(spec))
+    } else {
+        tempest_core::redact::without_secrets_in_output(&out.stderr).trim().to_owned()
+    })
 }
 
 fn remote_git_rev_exists(remote: &RemoteGit, spec: &str) -> Result<bool, String> {
@@ -147,7 +151,11 @@ fn remote_git_show_bounded(
     if is_git_missing_path_error(stderr) {
         return Ok(None);
     }
-    Err(if stderr.is_empty() { format!("git show {spec} failed.") } else { stderr.to_owned() })
+    Err(if stderr.is_empty() {
+        format!("git show {} failed.", tempest_core::redact::without_secrets_in_path(spec))
+    } else {
+        tempest_core::redact::without_secrets_in_output(&out.stderr).trim().to_owned()
+    })
 }
 
 pub fn jj_show_bounded(
@@ -172,7 +180,11 @@ pub fn jj_show_bounded(
         return Ok(String::new());
     }
     Err(if stderr.is_empty() {
-        format!("Could not read {file_path} at {revision}.")
+        format!(
+            "Could not read {} at {}.",
+            tempest_core::redact::without_secrets_in_path(file_path),
+            tempest_core::redact::without_secrets_in_path(revision)
+        )
     } else {
         stderr.to_owned()
     })
@@ -456,4 +468,44 @@ pub fn load_checked_git_file_diff_local(
         file_path: file_path.to_owned(),
         language: infer_language(file_path),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn silent_show_fallbacks_hide_sign_ins_in_specs_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("silent-fail");
+        std::fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolver = tempest_core::config::PathResolver::default();
+        let git = Tool::new("git", Some(shim.display().to_string()), resolver.clone());
+        let jj = Tool::new("jj", Some(shim.display().to_string()), resolver);
+
+        let git_err = git_show_bounded(
+            &git,
+            dir.path(),
+            "HEAD:docs/https:/build:s3cret@forge.test/readme",
+            1024,
+        )
+        .unwrap_err();
+        assert!(!git_err.contains("s3cret"), "{git_err}");
+        assert!(git_err.contains("https:/…@forge.test/readme"), "{git_err}");
+
+        let jj_err = jj_show_bounded(
+            &jj,
+            dir.path(),
+            "https://revuser:revpass@forge.test/r",
+            "docs/https:/build:s3cret@forge.test/readme",
+            1024,
+        )
+        .unwrap_err();
+        assert!(!jj_err.contains("s3cret"), "{jj_err}");
+        assert!(!jj_err.contains("revpass"), "{jj_err}");
+        assert!(jj_err.contains("https:/…@forge.test/readme"), "{jj_err}");
+        assert!(jj_err.contains("https://…@forge.test/r"), "{jj_err}");
+    }
 }

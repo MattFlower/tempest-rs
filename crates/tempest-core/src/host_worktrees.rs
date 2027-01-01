@@ -27,14 +27,16 @@ use crate::issue::one_line;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
-    first_address_prefix_end, without_secrets, without_secrets_in_output, without_secrets_in_path,
+    CollectedSecrets, first_address_prefix_end, without_secrets, without_secrets_in_output,
+    without_secrets_in_output_collecting, without_secrets_in_path,
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode,
+    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
 };
 use crate::types::VcsType;
-use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
+pub use crate::vcs::BranchAt;
+use crate::vcs::{BRANCH_MOVED_ERROR, GITLINK_HISTORY, Head, LogText, SubmoduleWork};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -85,12 +87,14 @@ impl RunOutput {
     /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
     /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
-        self.reason_without(str::to_owned)
+        self.reason_without(|clean, _| clean.to_owned())
     }
 
     /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
-    /// the text with the spaces around it: they can be a part of a secret.
-    fn reason_without(&self, hide: impl FnOnce(&str) -> String) -> String {
+    /// the [`without_secrets_in_output`] text and the raw (plus optional
+    /// slash-unescaped) texts with their surviving-byte masks (spaces around
+    /// the text are kept: they can be a part of a secret).
+    fn reason_without(&self, hide: impl FnOnce(&str, &[(&str, &[bool])]) -> String) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
@@ -98,7 +102,13 @@ impl RunOutput {
         if said.trim().is_empty() {
             return String::new();
         }
-        hide(&without_secrets(said.trim_matches(['\n', '\r']))).trim().to_owned()
+        let raw = said.trim_matches(['\n', '\r']);
+        let redacted = without_secrets_in_output_with_surviving(raw);
+        let mut bases: Vec<(&str, &[bool])> = vec![(raw, &redacted.raw_surviving)];
+        if let Some((ref unesc, ref surv)) = redacted.unescaped {
+            bases.push((unesc.as_str(), surv.as_slice()));
+        }
+        hide(&redacted.clean, &bases).trim().to_owned()
     }
 }
 
@@ -216,44 +226,140 @@ pub(crate) enum Source<'a> {
     Address(&'a str),
 }
 
+/// Shown instead of a fetch error when a fallback address lookup cannot tell
+/// where git went (or a secret-bearing part of the address was lossy), so an
+/// ordinary password repeated by the server cannot leak.
+const UNCHECKED_HOST_ADDRESS: &str = "the host could not say which address git went to";
+
+/// What a single git address lookup answered.
+enum AddressLookup {
+    /// Succeeded with a usable single-line UTF-8 address.
+    Found(String),
+    /// Succeeded with a single-line non-truncated address containing invalid
+    /// UTF-8 bytes replaced with U+FFFD.
+    Lossy(String),
+    /// Ran and exited non-zero (for example, no remote of that name).
+    Failed,
+    /// Could not be run, was stopped, was truncated, or returned empty/multiline output.
+    Unavailable,
+}
+
+fn address_lookup(runner: &dyn HostRunner, cwd: &str, source: Source) -> AddressLookup {
+    let ask = match source {
+        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => {
+            return AddressLookup::Unavailable;
+        }
+        Source::Remote(name) => ["git", "remote", "get-url", name],
+        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
+    };
+    let Ok(out) = runner.run(&ask, Some(cwd), QUICK) else {
+        return AddressLookup::Unavailable;
+    };
+    if !out.succeeded() {
+        return match out.code {
+            Some(_) => AddressLookup::Failed,
+            None => AddressLookup::Unavailable,
+        };
+    }
+    if out.truncated {
+        return AddressLookup::Unavailable;
+    }
+    let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+    if url.is_empty() || url.contains('\n') {
+        return AddressLookup::Unavailable;
+    }
+    match out.stdout_lossy {
+        false => AddressLookup::Found(url.to_owned()),
+        true => AddressLookup::Lossy(url.to_owned()),
+    }
+}
+
+/// Whether a lossy URL had a U+FFFD replacement inside a part that can carry
+/// non-token secrets (scheme, authority, or query/fragment), meaning those
+/// secret bytes can no longer be matched reliably.
+fn lossy_url_has_corrupted_secret(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.contains('\u{FFFD}') {
+        return true;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('\u{FFFD}') {
+        return true;
+    }
+    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme))
+        && rest[at..].contains('\u{FFFD}')
+    {
+        return true;
+    }
+    false
+}
+
 /// The address git on the machine goes to for `source`, after its own settings
 /// (`url.*.insteadOf`) have had their say: what it may name when that fails.
 /// Git contacts nothing to tell it. None when it cannot, or has no remote of
 /// that name (any more).
+#[cfg(test)]
 fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
-    let ask = match source {
-        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => return None,
-        Source::Remote(name) => ["git", "remote", "get-url", name],
-        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
-    };
-    let out = runner.run(&ask, Some(cwd), QUICK).ok()?;
-    if !out.succeeded() || !out.is_complete_utf8() {
-        return None;
+    match address_lookup(runner, cwd, source) {
+        AddressLookup::Found(url) | AddressLookup::Lossy(url) => Some(url),
+        AddressLookup::Failed | AddressLookup::Unavailable => None,
     }
-    let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
 /// What git said when talking to `source` failed, to be shown: without what
 /// may be secret in the address it went to, and in one that is given, however
-/// git or the server wrote it. [`RunOutput::reason`] hides that only where it finds an address. When the
-/// address cannot be had, without every word that looks like a token.
+/// git or the server wrote it. [`RunOutput::reason`] hides that only where it
+/// finds an address. When the address cannot be had, without every word that
+/// looks like a token. When a remote's name is unknown, git may have rewritten
+/// it as an address or the remote may have been removed since, so both what is
+/// secret in any rewritten address and words that look like tokens are hidden;
+/// if that fallback lookup itself cannot answer, the raw error is withheld.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
     source: Source,
     out: &RunOutput,
 ) -> String {
-    out.reason_without(|said| {
+    // Its last part too: the repository's name is not told from a token.
+    let without_of_url = |url: &str, clean: &str, bases: &[(&str, &[bool])]| {
+        without_these_with_raw(&path_token_parts(url, true), &secret_values(url), clean, bases)
+    };
+    out.reason_without(|clean, bases| {
         // One that was stopped is not asked about: the machine may be gone.
-        let said = match out.code.and_then(|_| address_there(runner, cwd, source)) {
-            // Its last part too: the repository's name is not told from a token.
-            Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), said),
-            None => without_token_like_words(said),
+        let said = match out.code.map(|_| address_lookup(runner, cwd, source)) {
+            Some(AddressLookup::Found(url)) => without_of_url(&url, clean, bases),
+            Some(AddressLookup::Lossy(url)) => {
+                if lossy_url_has_corrupted_secret(&url) {
+                    return UNCHECKED_HOST_ADDRESS.to_owned();
+                }
+                without_token_like_words(&without_of_url(&url, clean, bases))
+            }
+            Some(AddressLookup::Failed) => match source {
+                Source::Remote(name) => match address_lookup(runner, cwd, Source::Address(name)) {
+                    AddressLookup::Found(url) => {
+                        without_token_like_words(&without_of_url(&url, clean, bases))
+                    }
+                    AddressLookup::Lossy(url) => {
+                        if lossy_url_has_corrupted_secret(&url) {
+                            return UNCHECKED_HOST_ADDRESS.to_owned();
+                        }
+                        without_token_like_words(&without_of_url(&url, clean, bases))
+                    }
+                    AddressLookup::Failed | AddressLookup::Unavailable => {
+                        return UNCHECKED_HOST_ADDRESS.to_owned();
+                    }
+                },
+                Source::Address(_) => without_token_like_words(clean),
+            },
+            Some(AddressLookup::Unavailable) | None => without_token_like_words(clean),
         };
         match source {
             Source::Remote(_) => said,
-            Source::Address(url) => without_tokens_of(url, &said),
+            Source::Address(url) => {
+                without_these_with_raw(&token_parts(url), &secret_values(url), &said, bases)
+            }
         }
     })
 }
@@ -299,15 +405,38 @@ fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
         }
         values.push(Cow::Borrowed(password));
     }
-    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
-        let given = rest[at..].split(['?', '#', '&', ';']);
-        for given in given {
-            let value = given.split_once('=').map_or(given, |(_, value)| value);
-            values.push(Cow::Borrowed(value));
-            let read = value.replace('+', " ");
-            // Nothing but spaces would be found in any message.
-            if read != value && !percent_decode(&read).trim().is_empty() {
-                values.push(Cow::Owned(read));
+    if !has_only_a_path(scheme) {
+        let mut seen = BTreeSet::new();
+        // A password can contain `?` or `#`, so the query may begin at the
+        // first `?`/`#` overall, after `/`, or after `@` in the authority.
+        let starts: BTreeSet<usize> = [
+            rest.find(['?', '#']),
+            rest.find('/').and_then(|slash| rest[slash..].find(['?', '#']).map(|i| slash + i)),
+            to_path
+                .rsplit_once('@')
+                .and_then(|(sign_in, host)| host.find(['?', '#']).map(|i| sign_in.len() + 1 + i)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for at in starts {
+            for section in rest[at + 1..].split('#') {
+                // `?` and `;` are literal inside a `&`-delimited query value on
+                // many servers, while others also split on `;` (and nested URLs
+                // contain `?`).
+                let given = section.split('&').chain(section.split(['?', '&', ';']));
+                for given in given {
+                    let value = given.split_once('=').map_or(given, |(_, value)| value);
+                    if !seen.insert(value) {
+                        continue;
+                    }
+                    values.push(Cow::Borrowed(value));
+                    let read = value.replace('+', " ");
+                    // Nothing but spaces would be found in any message.
+                    if read != value && !percent_decode(&read).trim().is_empty() {
+                        values.push(Cow::Owned(read));
+                    }
+                }
             }
         }
     }
@@ -326,65 +455,373 @@ pub fn may_hold_token(url: &str) -> bool {
 /// as the part between slashes that it is, and with all of a line that names a
 /// piece of it in another way, such as the value of `token=…` alone: where that
 /// ends cannot be told. So is a line that has one of its [`secret_values`].
+#[cfg(test)]
 fn without_tokens_of(url: &str, said: &str) -> String {
-    without_these(&token_parts(url), &secret_values(url), said)
+    without_these_with_raw(&token_parts(url), &secret_values(url), said, &[])
 }
 
-/// [`without_tokens_of`] for these parts of an address's path, and these values.
-fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
+/// Trim leading and trailing Unicode whitespace from a byte slice that may
+/// contain invalid UTF-8 bytes inside it.
+fn trim_unicode_whitespace_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(chunk) = bytes.utf8_chunks().next() {
+        let valid = chunk.valid();
+        let trimmed = valid.trim_start();
+        let dropped = valid.len() - trimmed.len();
+        if dropped == 0 {
+            break;
+        }
+        bytes = &bytes[dropped..];
+    }
+    while !bytes.is_empty() {
+        let mut dropped = 0;
+        for len in 1..=bytes.len().min(4) {
+            if let Ok(s) = std::str::from_utf8(&bytes[bytes.len() - len..])
+                && let Some(ch) = s.chars().next()
+                && ch.len_utf8() == len
+                && ch.is_whitespace()
+            {
+                dropped = len;
+                break;
+            }
+        }
+        if dropped == 0 {
+            break;
+        }
+        bytes = &bytes[..bytes.len() - dropped];
+    }
+    bytes
+}
+
+/// Strip leading and trailing whitespace from a raw percent-encoded value,
+/// whether written literally or as `%XX` UTF-8 escapes (such as `%20` or `%09`).
+fn trim_encoded_whitespace(mut s: &str) -> &str {
+    fn hex_byte(s: &str, at: usize) -> Option<u8> {
+        let hex = s.get(at..at + 2)?;
+        hex.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u8::from_str_radix(hex, 16).ok())?
+    }
+    fn leading_percent_ws(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && bytes.get(n * 3) == Some(&b'%') {
+            buf[n] = hex_byte(s, n * 3 + 1)?;
+            n += 1;
+            if let Ok(ch) = std::str::from_utf8(&buf[..n]) {
+                return ch.chars().next().filter(|c| c.is_whitespace()).map(|_| n * 3);
+            }
+        }
+        None
+    }
+    fn trailing_percent_ws(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && bytes.len() >= (n + 1) * 3 {
+            let start = bytes.len() - (n + 1) * 3;
+            if bytes[start] != b'%' {
+                break;
+            }
+            let byte = hex_byte(s, start + 1)?;
+            buf.copy_within(0..n, 1);
+            buf[0] = byte;
+            n += 1;
+            if let Ok(ch) = std::str::from_utf8(&buf[..n]) {
+                return ch.chars().next().filter(|c| c.is_whitespace()).map(|_| n * 3);
+            }
+        }
+        None
+    }
+    loop {
+        let trimmed = s.trim_start();
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(len) = leading_percent_ws(s) {
+            s = &s[len..];
+            continue;
+        }
+        break;
+    }
+    loop {
+        let trimmed = s.trim_end();
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(len) = trailing_percent_ws(s) {
+            s = &s[..s.len() - len];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+/// Replace raw literal spaces and `%20` escapes with `+`, preserving other
+/// `%XX` escapes (so `%2520` is never misread as `%20`).
+fn form_encode_raw_spaces(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            out.push('+');
+            changed = true;
+            i += 1;
+        } else if bytes.get(i..i + 3) == Some(b"%20") {
+            out.push('+');
+            changed = true;
+            i += 3;
+        } else if bytes[i] == b'%'
+            && i + 3 <= bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&s[i..i + 3]);
+            i += 3;
+        } else {
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    changed.then_some(out)
+}
+
+/// [`without_tokens_of`] for these parts of an address's path, and these
+/// values. When `bases` are given (each a pre-redaction text and the mask of
+/// its bytes that survived into `said`), any secret value that matched in any
+/// base and still has bytes surviving in `said` (such as a URL-shaped password
+/// whose query alone was turned into `?…`) also hides the line, while one
+/// replaced whole (such as a sign-in inside the remote's own address) does not.
+fn without_these_with_raw(
+    parts: &[&str],
+    values: &[Cow<'_, str>],
+    said: &str,
+    bases: &[(&str, &[bool])],
+) -> String {
     if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
     let either_way = |c: char| {
         let plain = c.to_string();
         let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
-        format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
+        let mut forms = vec![regex::escape(&plain), format!("(?i:{escaped})")];
+        // A server can repeat a token inside JSON or another escaped string,
+        // and Git's sideband pads lines (8 spaces or `\x1b[K`) and prefixes
+        // each line of a multiline remote message with `remote: `.
+        match c {
+            '"' => forms.push(r#"\\""#.to_owned()),
+            '\\' => forms.push(r"\\\\".to_owned()),
+            '/' => forms.push(r"\\/".to_owned()),
+            '\'' => forms.push(r"\\'".to_owned()),
+            '\x08' => forms.push(r"\\b".to_owned()),
+            '\x0c' => forms.push(r"\\f".to_owned()),
+            '\n' => {
+                forms[0] = r"(?: *|\x1b\[K)\r?\n(?:remote: ?)?".to_owned();
+                forms.push(r"\\n".to_owned());
+            }
+            '\r' => {
+                forms[0] = r"(?: *|\x1b\[K)\r(?:remote: ?)?".to_owned();
+                forms.push(r"\\r".to_owned());
+            }
+            '\t' => forms.push(r"\\t".to_owned()),
+            _ => {}
+        }
+        let mut utf16 = [0u16; 2];
+        let unicode: String =
+            c.encode_utf16(&mut utf16).iter().map(|unit| format!(r"\\u(?i:{unit:04x})")).collect();
+        forms.push(unicode);
+        format!("(?:{})", forms.join("|"))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
-    let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
-    let read_values: BTreeSet<String> = values.iter().map(|value| percent_decode(value)).collect();
-    // A short value can be in a word that has nothing to do with it.
-    let alone = |value: &str, pattern: String| {
-        let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        let is_short = value.chars().count() < 8;
-        let start = match is_short && is_in_word(value.chars().next()) {
-            true => "(?:^|[^0-9A-Za-z]|%[0-9A-Fa-f]{2})",
-            false => "",
-        };
-        let end = match is_short && is_in_word(value.chars().next_back()) {
-            true => "(?:$|[^0-9A-Za-z])",
-            false => "",
-        };
-        format!("{start}{pattern}{end}")
+    // Match decoded raw bytes so non-UTF-8 percent escapes (e.g. `%FF`) match
+    // in any hex case as well as lossy UTF-8 replacement (`U+FFFD` / `%ef%bf%bd`).
+    let way_bytes = |bytes: &[u8]| {
+        let mut pattern = String::new();
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                pattern.push_str(&either_way(c));
+            }
+            let invalid = chunk.invalid();
+            if !invalid.is_empty() {
+                let escaped: String = invalid.iter().map(|byte| format!("%{byte:02x}")).collect();
+                pattern.push_str(&format!("(?:(?i:{escaped})|\u{FFFD}|(?i:%ef%bf%bd))"));
+            }
+        }
+        pattern
     };
-    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
-    let pieces: Vec<String> = runs
-        .into_iter()
-        .map(way)
-        .chain(read_values.iter().map(|value| alone(value, way(value))))
-        .chain(values.iter().map(|value| alone(value, regex::escape(value))))
+    // Escape an as-written string while matching `%HH` hex escapes case-insensitively.
+    let escape_percent_ci = |text: &str| {
+        let bytes = text.as_bytes();
+        let mut pattern = String::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%'
+                && let Some(hex) = text.get(at + 1..at + 3)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                pattern.push_str(&format!("(?i:%{})", hex.to_ascii_lowercase()));
+                at += 3;
+                continue;
+            }
+            let ch = text[at..].chars().next().expect("valid utf-8 boundary");
+            pattern.push_str(&regex::escape(&ch.to_string()));
+            at += ch.len_utf8();
+        }
+        pattern
+    };
+    let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let decoded_parts: BTreeSet<Vec<u8>> =
+        parts.iter().map(|part| percent_decode_bytes(part)).collect();
+    let mut read_values: BTreeSet<String> =
+        values.iter().map(|value| percent_decode(value)).collect();
+    let mut decoded_values: BTreeSet<Vec<u8>> =
+        values.iter().map(|value| percent_decode_bytes(value)).collect();
+    // A server can trim spaces from a value's ends (including a `+` in a query)
+    // before repeating it, and may re-encode interior spaces as `+`. Keep the
+    // untrimmed form too, and skip shorter trimmed values that would match
+    // unrelated lines.
+    let trimmed_read: Vec<String> = read_values
+        .iter()
+        .filter_map(|value| {
+            let trimmed = value.trim();
+            (trimmed.len() != value.len() && trimmed.chars().count() >= 8).then_some(trimmed)
+        })
+        .flat_map(|trimmed| {
+            let plus = trimmed.contains(' ').then(|| trimmed.replace(' ', "+"));
+            [Some(trimmed.to_owned()), plus].into_iter().flatten()
+        })
         .collect();
-    let as_written = parts.iter().map(|part| regex::escape(part));
-    let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
+    read_values.extend(trimmed_read);
+    let trimmed_bytes: Vec<Vec<u8>> = decoded_values
+        .iter()
+        .flat_map(|bytes| {
+            [bytes.trim_ascii(), trim_unicode_whitespace_bytes(bytes)]
+                .into_iter()
+                .filter(|trimmed| {
+                    trimmed.len() != bytes.len()
+                        && String::from_utf8_lossy(trimmed).chars().count() >= 8
+                })
+                .map(|trimmed| trimmed.to_vec())
+        })
+        .collect();
+    decoded_values.extend(trimmed_bytes);
+    let raw_values: BTreeSet<Cow<'_, str>> = values
+        .iter()
+        .flat_map(|value| {
+            let raw = value.as_ref();
+            let trimmed = trim_encoded_whitespace(raw);
+            let keep_trimmed =
+                trimmed.len() != raw.len() && percent_decode(trimmed).trim().chars().count() >= 8;
+            let trimmed_plus =
+                keep_trimmed.then(|| form_encode_raw_spaces(trimmed)).flatten().map(Cow::Owned);
+            [Some(Cow::Borrowed(raw)), keep_trimmed.then_some(Cow::Borrowed(trimmed)), trimmed_plus]
+                .into_iter()
+                .flatten()
+        })
+        .collect();
+    // Multiline secrets can be split across Git's per-line prefixes (such as `remote: `).
+    let value_lines: BTreeSet<&[u8]> = decoded_values
+        .iter()
+        .filter(|bytes| bytes.iter().any(|&b| b == b'\n' || b == b'\r'))
+        .flat_map(|bytes| bytes.split(|&b| b == b'\n' || b == b'\r'))
+        .filter(|line| !String::from_utf8_lossy(line).trim().is_empty())
+        .collect();
+    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
+    let part_pieces: Vec<String> = runs.into_iter().map(way).collect();
+    let value_pieces: Vec<String> = decoded_values
+        .iter()
+        .map(|bytes| way_bytes(bytes))
+        .chain(value_lines.iter().map(|line| way_bytes(line)))
+        .chain(read_values.iter().map(|value| way(value)))
+        .chain(raw_values.iter().map(|value| escape_percent_ci(value)))
+        .collect();
+    let as_written = parts.iter().map(|part| escape_percent_ci(part));
+    let whole: Vec<String> =
+        decoded_parts.iter().map(|part| way_bytes(part)).chain(as_written).collect();
     let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
-    let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
+    let part_piece = match part_pieces.is_empty() {
+        true => Ok(None),
+        false => Regex::new(&part_pieces.join("|")).map(Some),
+    };
+    let value_piece = match value_pieces.is_empty() {
+        true => Ok(None),
+        false => Regex::new(&value_pieces.join("|")).map(Some),
+    };
+    let (Ok(whole), Ok(part_piece), Ok(value_piece)) = (whole, part_piece, value_piece) else {
         return "…".to_owned();
     };
-    let shown = |line: &str| match piece.is_match(line) {
-        true if line.ends_with('\n') => "…\n".to_owned(),
-        true => "…".to_owned(),
-        false => line.to_owned(),
+    let redact = |text: &str| match text.ends_with('\n') {
+        true => "…\n".to_owned(),
+        false => "…".to_owned(),
     };
-    // One can have a line break in it, escaped, and so go on in the next line.
-    if read_parts.iter().chain(&read_values).any(|text| text.contains('\n')) {
-        return shown(said);
+    let survives_in_raw = |raw_slice: &str, surviving: &[bool]| -> bool {
+        value_piece.as_ref().is_some_and(|re| {
+            re.find_iter(raw_slice).any(|m| surviving[m.start()..m.end()].iter().any(|&kept| kept))
+        })
+    };
+    let has_value = |line: &str, raw_lines: &[(&str, &[bool])]| {
+        value_piece.as_ref().is_some_and(|re| re.is_match(line))
+            || raw_lines.iter().any(|&(raw_slice, surv)| survives_in_raw(raw_slice, surv))
+    };
+    let has_part = |line: &str| part_piece.as_ref().is_some_and(|re| re.is_match(line));
+    // Check values against the unmasked text first so replacing a path token
+    // with `/…/` cannot hide part of a password or query value that overlaps it.
+    let mask_whole = !parts.is_empty() && !read_parts.iter().any(|part| part.contains('/'));
+    let redact_line = |line: &str, raw_lines: &[(&str, &[bool])]| {
+        if has_value(line, raw_lines) {
+            return redact(line);
+        }
+        let line = match mask_whole {
+            true => whole.replace_all(line, "/…/"),
+            false => Cow::Borrowed(line),
+        };
+        match has_part(&line) {
+            true => redact(&line),
+            false => line.into_owned(),
+        }
+    };
+    // A path token with a line break can carry a non-mixed line onto the next
+    // line, so hide the whole output when it matches. Multiline secret values
+    // already match each non-blank line in `value_lines`, so they are checked
+    // per line below and keep unrelated Git diagnostics intact.
+    if read_parts.iter().any(|text| text.contains(['\n', '\r'])) {
+        return redact_line(said, bases);
     }
-    // One with a `/` of its own, escaped, can go on where another one ends.
-    let said = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
-        true => Cow::Borrowed(said),
-        false => whole.replace_all(said, "/…/"),
-    };
-    said.split_inclusive('\n').map(shown).collect()
+    let said_newlines = said.bytes().filter(|&b| b == b'\n').count();
+    let aligned_bases: Vec<Vec<(&str, &[bool])>> = bases
+        .iter()
+        .filter(|&&(text, _)| text.bytes().filter(|&b| b == b'\n').count() == said_newlines)
+        .map(|&(text, surviving)| {
+            let mut offset = 0;
+            text.split_inclusive('\n')
+                .map(|raw_line| {
+                    let end = offset + raw_line.len();
+                    let surv = &surviving[offset..end];
+                    offset = end;
+                    (raw_line, surv)
+                })
+                .collect()
+        })
+        .collect();
+    let mut line_bases = Vec::with_capacity(aligned_bases.len());
+    said.split_inclusive('\n')
+        .enumerate()
+        .map(|(idx, line)| {
+            line_bases.clear();
+            for base_lines in &aligned_bases {
+                if let Some(&entry) = base_lines.get(idx) {
+                    line_bases.push(entry);
+                }
+            }
+            redact_line(line, &line_bases)
+        })
+        .collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -1778,9 +2215,19 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
             }
             let clone = ["git", "clone", "--", url, dest];
             // What kept it from being run at all can name the address too.
-            let out = runner
-                .run(&clone, Some(parent), NETWORK)
-                .map_err(|error| without_tokens_of(url, &without_secrets(&error)))?;
+            let out = runner.run(&clone, Some(parent), NETWORK).map_err(|error| {
+                let redacted = without_secrets_in_output_with_surviving(&error);
+                let mut bases: Vec<(&str, &[bool])> = vec![(&error, &redacted.raw_surviving)];
+                if let Some((ref unesc, ref surv)) = redacted.unescaped {
+                    bases.push((unesc.as_str(), surv.as_slice()));
+                }
+                without_these_with_raw(
+                    &token_parts(url),
+                    &secret_values(url),
+                    &redacted.clean,
+                    &bases,
+                )
+            })?;
             if out.succeeded() {
                 Ok(Cloned::New)
             } else {
@@ -1890,6 +2337,8 @@ pub struct CreatedHostWorktree {
     pub branch: String,
     /// What a new branch was started from.
     pub base: Option<String>,
+    /// The commit a new branch was started at, by its full name.
+    pub commit: Option<String>,
     /// What did not go as hoped, the worktree existing all the same.
     pub warnings: Vec<String>,
 }
@@ -1902,18 +2351,19 @@ pub fn create_worktree(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
 ) -> Result<CreatedHostWorktree, String> {
-    create_worktree_in(runner, new, None, |_| Ok(()))
+    create_worktree_in(runner, new, None, |_, _| Ok(()))
 }
 
 /// [`create_worktree`], in the repository that `new.repo` was `found` to be.
 /// Another can be put at its path meanwhile, as fetching takes a while, so it is
 /// looked at again right before the worktree is made. `before_add` runs right
-/// before `git worktree add` with the resolved path of the worktree to be made.
+/// before `git worktree add` with the resolved path of the worktree to be made
+/// and the commit a new branch starts at (if any).
 fn create_worktree_in(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
     found: Option<&RepoProbe>,
-    mut before_add: impl FnMut(&str) -> Result<(), String>,
+    mut before_add: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<CreatedHostWorktree, String> {
     if !is_valid_worktree_name(new.name) {
         return Err("Name contains invalid characters".to_owned());
@@ -1967,15 +2417,32 @@ fn create_worktree_in(
             one_line(new.repo)
         ));
     }
-    before_add(&dest)?;
-    let add = match &base {
+    let commit = match &base {
+        Some(base) => {
+            let object = if base == "HEAD" {
+                "HEAD^{commit}".to_owned()
+            } else {
+                format!("refs/remotes/{base}^{{commit}}")
+            };
+            let out = git_ok(
+                runner,
+                new.repo,
+                &["rev-parse", "--verify", "--end-of-options", &object],
+                QUICK,
+            )?;
+            Some(printed_commit(&out)?.to_owned())
+        }
+        None => None,
+    };
+    before_add(&dest, commit.as_deref())?;
+    let add = match &commit {
         // git makes a local branch that follows the remote's when only
         // the remote has it.
         None => vec!["worktree", "add", "--", &dest, branch],
-        Some(base) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, base],
+        Some(commit) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, commit],
     };
     git_ok(runner, new.repo, &add, SLOW)?;
-    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
+    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, commit, warnings })
 }
 
 /// What to start a new branch from for one that starts from the remote's
@@ -2066,6 +2533,32 @@ fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<boo
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
     Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The commit `branch` points to in `repo`, by its full name, or `None` when
+/// no such local branch exists. `Err` when git could not tell.
+pub fn branch_target(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    if !is_branch_name(branch) {
+        return Ok(None);
+    }
+    let reference = format!("refs/heads/{branch}");
+    let out = git_ok(
+        runner,
+        repo,
+        &["for-each-ref", "--format=%(refname)%00%(objectname)", &reference],
+        QUICK,
+    )
+    .map_err(|error| without_sign_ins_of_path(repo, &error))?;
+    let prefix = format!("{reference}\0");
+    let Some(rest) = out.strip_prefix(&prefix) else {
+        return Ok(None);
+    };
+    let line = rest.split('\n').next().unwrap_or_default();
+    Ok(Some(printed_commit(line)?.to_owned()))
 }
 
 /// The short name of the branch checked out in `folder`, or `None` if HEAD is
@@ -2198,6 +2691,7 @@ pub fn create_worktree_at_commit(
         path,
         branch: branch.to_owned(),
         base: Some(commit.to_owned()),
+        commit: printed_commit(commit).ok().map(str::to_owned),
         warnings: Vec::new(),
     })
 }
@@ -2480,7 +2974,7 @@ pub fn changes_since(
         stats.additions =
             stats.additions.saturating_add(counted.stdout.trim().parse().unwrap_or(0));
     }
-    let uncommitted = !git_ok_allow_lossy(
+    let mut uncommitted = !git_ok_allow_lossy(
         runner,
         worktree,
         &["status", "--porcelain", "--untracked-files=all"],
@@ -2489,72 +2983,22 @@ pub fn changes_since(
     .stdout
     .trim()
     .is_empty();
+    if !uncommitted {
+        uncommitted = uncommitted_count(runner, worktree)? > 0;
+    }
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
-/// Run in the repository with the path of a worktree: removes it by force, but prints
-/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
-/// file can be saved between two commands for a host.
-const REMOVE_UNCHANGED_SCRIPT: &str = r#"
-changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
-if [ -n "$changes" ]; then echo changed; exit; fi
-exec git worktree remove --force -- "$1""#;
-
-/// How many files in a working copy have changes that are not committed, also
-/// those that the settings there leave out of `git status`.
-pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
-    // Not each file in a folder that is new: there can be more than a host may say.
-    let status = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
-    git_ok(runner, worktree, &status, SLOW)
-        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
-}
-
-/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
-/// prints `G` and the folder of each repository its submodules have, also of those
-/// not checked out just now, and after it `A` and the folder of the one it is or
-/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
-/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
-/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
-/// git makes of one that is in no file. `X`, also for the commit, says that this
-/// could not be read, or not all of it. `U` says that an ignored repository in the
-/// worktree has uncommitted changes. Each ends in a NUL, as does the `.` that comes
-/// last. `!` stands for what could not be looked at, and `S` comes before the
-/// commits of submodules that a repository around them points to, a line for each,
-/// in its index and in its last commit.
+/// Shared POSIX shell helpers for decoding Git C-quoted paths (`unquote`) and
+/// finding tracked files marked `--assume-unchanged` or `--skip-worktree` that
+/// exist on disk and differ from the index (`marked_edits`).
 ///
-/// A submodule that was taken out of the index can still have its repository in its
-/// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked or ignored: of directories, `ls-files --others` lists no
-/// others, and bare repositories are found by their `HEAD` file (whether tracked,
-/// untracked, or ignored). One of those with its repository outside the worktree
-/// can be a worktree of another, which stays; one whose repository is inside the
-/// worktree goes with it.
-///
-/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
-/// but one can have its repository in its own directory. The folders are written
-/// as git does, for git to find them on Windows too.
-const SUBMODULES_SCRIPT: &str = r#"
-mode=${1:-all}
-need_commits=0
-need_uncommitted=0
-case $mode in
-  all) need_commits=1; need_uncommitted=1 ;;
-  commits) need_commits=1 ;;
-  uncommitted) need_uncommitted=1 ;;
-  *) exit 2 ;;
-esac
+/// Files left out by a sparse checkout are also marked `S` (`skip-worktree`),
+/// do not exist on disk, and are skipped.
+const MARKED_EDITS_SH: &str = r#"
 nl='
 '
-is_inside() {
-  case $1 in
-    "$2" | "$2"/*) return 0 ;;
-  esac
-  [ "$2" = / ]
-}
-set_real() {
-  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
-  real=${real%"$nl."}
-}
+tab=$(printf '\t')
 unquote() {
   unquoted=$(printf '%s\n' "$1" | LC_ALL=C awk '
     {
@@ -2567,7 +3011,7 @@ unquote() {
       while (i <= n) {
         c = substr(s, i, 1)
         if (c != "\\") { out = out c; i++; continue }
-        if (i == n) exit 1
+        if (i == n) { bad = 1; exit 1 }
         e = substr(s, i + 1, 1)
         if (e == "\\") { out = out "\\"; i += 2 }
         else if (e == "\"") { out = out "\""; i += 2 }
@@ -2580,15 +3024,249 @@ unquote() {
         else if (e == "v") { out = out "\v"; i += 2 }
         else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
           v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
-          if (v == 0 || v > 255) exit 1
+          if (v == 0 || v > 255) { bad = 1; exit 1 }
           out = out sprintf("%c", v)
           i += 4
-        } else { exit 1 }
+        } else { bad = 1; exit 1 }
       }
       printf "%s\n.", out
     }
   ') || return 1
   unquoted=${unquoted%"$nl."}
+}
+exists_in_wt() {
+  base=$1; rel=$2
+  case $rel in '' | /* | */ | *//* | .. | ../* | */.. | */../* | . | ./* | */. | */./*) return 2 ;; esac
+  cur=$base
+  rest=$rel
+  while :; do
+    case $rest in
+      */*)
+        part=${rest%%/*}
+        rest=${rest#*/}
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then
+          return 1
+        fi
+        if [ ! -x "$cur" ]; then
+          return 2
+        fi
+        ;;
+      *)
+        cur=$cur/$rest
+        [ -e "$cur" ] || [ -L "$cur" ]
+        return $?
+        ;;
+    esac
+  done
+}
+marked_edits() (
+  wt=$1; shift
+  raw=$(git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name --sparse 2>/dev/null)
+  rc=$?
+  if [ "$rc" -eq 129 ]; then
+    raw=$(git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name) || return 1
+  elif [ "$rc" -ne 0 ]; then
+    git -C "$wt" "$@" -c core.quotePath=true ls-files -v -s --full-name --sparse >/dev/null
+    return "$rc"
+  fi
+  [ -n "$raw" ] || return 0
+  marked=$(printf '%s\n' "$raw" | LC_ALL=C sed -n -e '/^[Sa-z] 040000 /d' -e 's/^[Sa-z] //p')
+  [ -n "$marked" ] || return 0
+  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/tempest-idx.XXXXXX") || return 1
+  trap 'rm -rf -- "$tmpd"' EXIT
+  printf '%s\n' "$marked" > "$tmpd/marked" || return 1
+  : > "$tmpd/entries" || return 1
+  have_any=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case $line in
+      *"$tab"*) ;;
+      *) return 1 ;;
+    esac
+    meta=${line%%"$tab"*}
+    raw_path=${line#*"$tab"}
+    [ -n "$raw_path" ] || return 1
+    case $meta in
+      [0-7][0-7][0-7][0-7][0-7][0-7]' '[0-9a-f]*' '[0-3]) ;;
+      *) return 1 ;;
+    esac
+    stage=${meta##* }
+    if [ "$stage" != 0 ]; then
+      printf '%s\n' "$raw_path"
+      continue
+    fi
+    case $raw_path in
+      \"*) unquote "$raw_path" || return 1; path=$unquoted ;;
+      *) path=$raw_path ;;
+    esac
+    exists_in_wt "$wt" "$path"
+    ex=$?
+    if [ "$ex" -eq 0 ]; then
+      printf '%s\n' "$line" >> "$tmpd/entries" || return 1
+      have_any=1
+    elif [ "$ex" -ne 1 ]; then
+      return 1
+    fi
+  done < "$tmpd/marked"
+  [ "$have_any" = 1 ] || return 0
+  GIT_INDEX_FILE="$tmpd/index" git -C "$wt" "$@" update-index --index-info < "$tmpd/entries" || return 1
+  GIT_INDEX_FILE="$tmpd/index" git -C "$wt" "$@" -c core.fsmonitor=false -c core.quotePath=true diff --no-ext-diff --no-textconv --ignore-submodules=none --name-only
+)
+"#;
+
+/// Run in a worktree: prints the number of uncommitted entries, including edits
+/// to tracked files marked `--assume-unchanged` or `--skip-worktree`.
+const UNCOMMITTED_COUNT_BODY: &str = r#"
+status=$(git -C . -c core.quotePath=true status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+edits=$(marked_edits .) || exit
+if [ -z "$edits" ]; then
+  if [ -z "$status" ]; then
+    echo 0
+  else
+    printf '%s\n' "$status" | LC_ALL=C awk 'length($0) > 0 { n++ } END { print n + 0 }'
+  fi
+  exit 0
+fi
+if [ -z "$status" ]; then
+  printf '%s\n' "$edits" | LC_ALL=C awk 'length($0) > 0 { n++ } END { print n + 0 }'
+  exit 0
+fi
+{
+  printf '%s\n' "$status" | LC_ALL=C sed 's/^/S/'
+  printf '%s\n' "$edits" | LC_ALL=C sed 's/^/E/'
+} | LC_ALL=C awk '
+  function unq(s,   out, i, n, c, e, v) {
+    if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+      s = substr(s, 2, length(s) - 2)
+      out = ""
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") { out = out c; i++; continue }
+        if (i == n) { bad = 1; exit 1 }
+        e = substr(s, i + 1, 1)
+        if (e == "\\") { out = out "\\"; i += 2 }
+        else if (e == "\"") { out = out "\""; i += 2 }
+        else if (e == "a") { out = out "\a"; i += 2 }
+        else if (e == "b") { out = out "\b"; i += 2 }
+        else if (e == "f") { out = out "\f"; i += 2 }
+        else if (e == "n") { out = out "\n"; i += 2 }
+        else if (e == "r") { out = out "\r"; i += 2 }
+        else if (e == "t") { out = out "\t"; i += 2 }
+        else if (e == "v") { out = out "\v"; i += 2 }
+        else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+          v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
+          if (v == 0 || v > 255) { bad = 1; exit 1 }
+          out = out sprintf("%c", v)
+          i += 4
+        } else { bad = 1; exit 1 }
+      }
+      return out
+    }
+    return s
+  }
+  length($0) > 1 {
+    kind = substr($0, 1, 1)
+    body = substr($0, 2)
+    if (kind == "S") {
+      xy = substr(body, 1, 2)
+      rest = substr(body, 4)
+      if (substr(xy, 1, 1) == "R" || substr(xy, 1, 1) == "C") {
+        if (substr(rest, 1, 1) == "\"") {
+          i = 2
+          n = length(rest)
+          while (i <= n) {
+            c = substr(rest, i, 1)
+            if (c == "\\") { i += 2; continue }
+            if (c == "\"") { break }
+            i++
+          }
+          if (substr(rest, i + 1, 4) == " -> ") rest = substr(rest, i + 5)
+        } else {
+          p = index(rest, " -> ")
+          if (p > 0) rest = substr(rest, p + 4)
+        }
+      }
+      key = unq(rest)
+    } else {
+      key = unq(body)
+    }
+    if (length(key) > 0 && !(key in seen)) {
+      seen[key] = 1
+      count++
+    }
+  }
+  END { if (!bad) print count + 0 }
+'
+"#;
+
+/// Run in the repository with the path of a worktree: removes it by force, but prints
+/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
+/// file can be saved between two commands for a host.
+const REMOVE_UNCHANGED_BODY: &str = r#"
+changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+if [ -n "$changes" ]; then echo changed; exit; fi
+edits=$(marked_edits "$1") || exit
+if [ -n "$edits" ]; then echo changed; exit; fi
+exec git worktree remove --force -- "$1"
+"#;
+
+/// How many files in a working copy have changes that are not committed, also
+/// those that the settings there leave out of `git status` (including tracked
+/// files marked `--assume-unchanged` or `--skip-worktree`).
+pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
+    // Not each file in a folder that is new: there can be more than a host may say.
+    let script = format!("{MARKED_EDITS_SH}{UNCOMMITTED_COUNT_BODY}");
+    let out = runner.run(&["/bin/sh", "-c", &script], Some(worktree), SLOW)?;
+    let text = printed_by("status", out)?;
+    text.trim().parse::<usize>().map_err(|_| "Unexpected output from git status".to_owned())
+}
+
+/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
+/// prints `G` and the folder of each repository its submodules have, also of those
+/// not checked out just now, and after it `A` and the folder of the one it is or
+/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
+/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
+/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
+/// git makes of one that is in no file. `X`, also for the commit, says that this
+/// could not be read, or not all of it. `U` says that a submodule or other
+/// repository in the worktree has uncommitted changes. Each ends in a NUL, as does
+/// the `.` that comes last. `!` stands for what could not be looked at, and `S`
+/// comes before the commits of submodules that a repository around them points to,
+/// a line for each, in its index and in its last commit.
+///
+/// A submodule that was taken out of the index can still have its repository in its
+/// own directory, so those of the last commit are looked at too, and any repository
+/// that is untracked or ignored: of directories, `ls-files --others` lists no
+/// others, and bare repositories are found by their `HEAD` file (whether tracked,
+/// untracked, or ignored). One of those with its repository outside the worktree
+/// can be a worktree of another, which stays; one whose repository is inside the
+/// worktree goes with it.
+///
+/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
+/// but one can have its repository in its own directory. The folders are written
+/// as git does, for git to find them on Windows too.
+const SUBMODULES_SCRIPT_BODY: &str = r#"
+mode=${1:-all}
+need_commits=0
+need_uncommitted=0
+case $mode in
+  all) need_commits=1; need_uncommitted=1 ;;
+  commits) need_commits=1 ;;
+  uncommitted) need_uncommitted=1 ;;
+  *) exit 2 ;;
+esac
+is_inside() {
+  case $1 in
+    "$2" | "$2"/*) return 0 ;;
+  esac
+  [ "$2" = / ]
+}
+set_real() {
+  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
+  real=${real%"$nl."}
 }
 # Scrub free-form text (subjects, clone/pull URLs, author names/emails, branch
 # names) from reflog entries on the host so credentials never leave the host.
@@ -2873,7 +3551,6 @@ stored_if_new() {
   if is_inside "$1" "$own_real/modules"; then return 0; fi
   stored "$2/modules" "$2"
 }
-tab=$(printf '\t')
 cr=$(printf '\r')
 # Said outright, as one whose directory was renamed names the old one.
 in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
@@ -2894,6 +3571,9 @@ checked_out() (
       printf '%s\n' "$tracked" | LC_ALL=C sed -n 's/^H/B/p'
       { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
         LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/O\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+    elif [ "$need_uncommitted" = 1 ]; then
+      { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+        LC_ALL=C sed -n 's/^\(.*\/"\{0,1\}\)$/O\1/p'
     fi
     { in_it "$1" -c core.quotePath=false ls-files --others --ignored --exclude-standard || echo '"/'; } |
       if [ "$need_commits" = 1 ]; then
@@ -2927,9 +3607,19 @@ checked_out() (
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       at=${at%/}
       [ -e "$1/$at/.git" ] || continue
-      if [ "$kind" = I ] && [ "$need_uncommitted" = 1 ]; then
-        changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
-        [ -z "$changes" ] || printf 'U\0'
+      if [ "$need_uncommitted" = 1 ]; then
+        if [ "$kind" = I ]; then
+          changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
+          if [ -n "$changes" ]; then
+            printf 'U\0'
+          else
+            edits=$(marked_edits "$1/$at" --git-dir .git --work-tree .) || { printf '!\0'; continue; }
+            [ -z "$edits" ] || printf 'U\0'
+          fi
+        else
+          edits=$(marked_edits "$1/$at" --git-dir .git --work-tree .) || { printf '!\0'; continue; }
+          [ -z "$edits" ] || printf 'U\0'
+        fi
       fi
       dir=$2
       if [ "$need_commits" = 1 ]; then
@@ -3034,8 +3724,8 @@ fn submodule_work_for(
         (false, false) => unreachable!(),
     };
     let unsure = || "The host could not say what the submodules in it have".to_owned();
-    let out =
-        runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT, "sh", mode], Some(worktree), SLOW)?;
+    let script = format!("{MARKED_EDITS_SH}{SUBMODULES_SCRIPT_BODY}");
+    let out = runner.run(&["/bin/sh", "-c", &script, "sh", mode], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
@@ -3150,8 +3840,437 @@ impl HostRemoval {
     }
 }
 
+/// Delete a local branch on a host in a single script so checkout, rebase/bisect,
+/// ref deletion, post-delete verification, and config cleanup do not span multiple
+/// network round-trips.
+///
+/// Arguments: `$1` = `--git-common-dir`, `$2` = branch name, `$3` = expected commit,
+/// `$4` = repository main checkout path, `$5` = POSIX ERE matching local config keys
+/// of `branch.<name>`.
+///
+/// Exit codes:
+/// - `0`: deleted (and local branch config removed when unchanged and not recreated).
+/// - `10`: checked out in a worktree (stdout is its path, without trailing newline).
+/// - `11`: a worktree is in the middle of a rebase or bisect of this branch.
+/// - `12`: `git update-ref --no-deref -d` failed (stderr has git's message).
+/// - `13`: checked out in a worktree during deletion and restoring the ref failed (stdout is path).
+/// - `14`: rebase/bisect started during deletion and restoring the ref failed.
+/// - `15`: post-delete verification failed and restoring the ref failed.
+/// - `16`: a checkout or index update is in progress in a worktree (stdout is its path).
+/// - `17`: a checkout or index update was in progress during deletion and restoring failed (stdout is path).
+/// - any other non-zero code: inspection error (fail closed).
+const DELETE_BRANCH_SCRIPT: &str = "\
+nl='
+'
+cr=$(printf '\\r')
+common=$1
+branch=$2
+at=$3
+repo=$4
+cfg_re=$5
+ref=\"refs/heads/$branch\"
+
+head_in() {
+  dir=$1
+  [ -r \"$dir\" ] && [ -x \"$dir\" ] || exit 2
+  [ -e \"$dir/HEAD\" ] || return 1
+  out=$(git --git-dir=\"$dir\" symbolic-ref -q HEAD 2>/dev/null && echo .)
+  rc=$?
+  case $rc in
+    0) [ \"${out%\"$nl.\"}\" = \"$ref\" ] && return 0 ;;
+    1) return 1 ;;
+    *) exit 2 ;;
+  esac
+  return 1
+}
+
+worktree_path_of() {
+  dir=$1
+  if [ \"$dir\" = \"$common\" ]; then
+    printf '%s\\n' \"$repo\"
+    return 0
+  fi
+  if [ -r \"$dir/gitdir\" ]; then
+    gd=$(cat -- \"$dir/gitdir\" && echo .) || exit 2
+    gd=${gd%\"$nl.\"}
+    gd=${gd%\"$cr\"}
+    gd=${gd%/.git}
+    if [ -n \"$gd\" ]; then
+      if resolved=$(CDPATH= cd -P -- \"$dir\" 2>/dev/null && CDPATH= cd -P -- \"$gd\" 2>/dev/null && pwd -P && echo .); then
+        printf '%s\\n' \"${resolved%\"$nl.\"}\"
+      else
+        printf '%s\\n' \"$gd\"
+      fi
+      return 0
+    fi
+  fi
+  printf '%s\\n' \"$dir\"
+}
+
+check_checked_out() {
+  if head_in \"$common\"; then
+    worktree_path_of \"$common\"
+    return 0
+  fi
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      if head_in \"$dir\"; then
+        worktree_path_of \"$dir\"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+check_file() {
+  [ -e \"$1\" ] || return 1
+  [ -f \"$1\" ] || return 1
+  [ -r \"$1\" ] || exit 2
+  while IFS= read -r line || [ -n \"$line\" ]; do
+    [ \"$line\" = \"$2\" ] && return 0
+    :
+  done < \"$1\" || exit 2
+  return 1
+}
+
+check_sub() {
+  [ -d \"$1\" ] || return 0
+  [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
+}
+
+check_state_dir() {
+  [ -r \"$1\" ] && [ -x \"$1\" ] || exit 2
+  check_sub \"$1/rebase-merge\"
+  check_sub \"$1/rebase-apply\"
+  check_file \"$1/rebase-merge/head-name\" \"$ref\" ||
+  check_file \"$1/rebase-apply/head-name\" \"$ref\" ||
+  check_file \"$1/rebase-merge/update-refs\" \"$ref\" ||
+  check_file \"$1/BISECT_START\" \"$branch\"
+}
+
+check_rebased_or_bisected() {
+  check_state_dir \"$common\" && return 0
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      check_state_dir \"$dir\" && return 0
+    done
+  fi
+  return 1
+}
+
+dump_branch_config() {
+  git config --local --null --get-regexp \"$cfg_re\" 2>/dev/null
+  rc=$?
+  case $rc in
+    0) printf '0' ;;
+    1) printf '1' ;;
+    *) printf 'E' ;;
+  esac
+}
+
+read_branch_config() {
+  out=$(dump_branch_config | LC_ALL=C od -An -v -tx1 | tr -d ' \\t\\n') || return 1
+  case $out in
+    *30) printf '%s' \"$out\"; return 0 ;;
+    31) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+restore_if_absent() {
+  if git update-ref --no-deref \"$ref\" \"$at\" \"\" 2>/dev/null; then
+    return 0
+  fi
+  git show-ref --verify --quiet \"$ref\"
+}
+
+check_dir_busy() {
+  dir=$1
+  [ -r \"$dir\" ] && [ -x \"$dir\" ] || exit 2
+  check_sub \"$dir/reftable\"
+  [ -e \"$dir/index.lock\" ] || [ -e \"$dir/HEAD.lock\" ] || [ -e \"$dir/reftable/tables.list.lock\" ]
+}
+
+check_busy() {
+  if check_dir_busy \"$common\"; then
+    worktree_path_of \"$common\"
+    return 0
+  fi
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      if check_dir_busy \"$dir\"; then
+        worktree_path_of \"$dir\"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+wait_until_quiet() {
+  busy=$(check_busy && echo .)
+  rc=$?
+  case $rc in
+    0) ;;
+    1) return 1 ;;
+    *) exit 2 ;;
+  esac
+  if sleep 0.05 2>/dev/null; then
+    step=0.05
+    tries=40
+  else
+    step=1
+    tries=2
+  fi
+  while [ \"$tries\" -gt 0 ]; do
+    busy=$(check_busy && echo .)
+    rc=$?
+    case $rc in
+      0) ;;
+      1)
+        sleep \"$step\"
+        busy=$(check_busy && echo .)
+        rc=$?
+        case $rc in
+          0) ;;
+          1) return 1 ;;
+          *) exit 2 ;;
+        esac
+        ;;
+      *) exit 2 ;;
+    esac
+    tries=$((tries - 1))
+    [ \"$tries\" -gt 0 ] && sleep \"$step\"
+  done
+  printf '%s\\n' \"${busy%\"$nl.\"}\"
+  return 0
+}
+
+pre_check_head() {
+  busy=$(wait_until_quiet && echo .)
+  rc=$?
+  case $rc in
+    0) printf '%s' \"${busy%\"$nl.\"}\"; exit 16 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+
+  used=$(check_checked_out && echo .)
+  rc=$?
+  case $rc in
+    0) printf '%s' \"${used%\"$nl.\"}\"; exit 10 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+}
+
+post_check_head() {
+  busy=$(wait_until_quiet && echo .)
+  rc=$?
+  case $rc in
+    0)
+      if restore_if_absent; then
+        printf '%s' \"${busy%\"$nl.\"}\"
+        exit 16
+      fi
+      printf '%s' \"${busy%\"$nl.\"}\"
+      exit 17
+      ;;
+    1) ;;
+    *)
+      if restore_if_absent; then
+        exit 2
+      fi
+      exit 15
+      ;;
+  esac
+
+  used=$(check_checked_out && echo .)
+  rc=$?
+  case $rc in
+    0)
+      if restore_if_absent; then
+        printf '%s' \"${used%\"$nl.\"}\"
+        exit 10
+      fi
+      printf '%s' \"${used%\"$nl.\"}\"
+      exit 13
+      ;;
+    1) ;;
+    *)
+      if restore_if_absent; then
+        exit 2
+      fi
+      exit 15
+      ;;
+  esac
+}
+
+pre_check_head
+
+check_rebased_or_bisected
+rc=$?
+case $rc in
+  0) exit 11 ;;
+  1) ;;
+  *) exit 2 ;;
+esac
+
+pre_check_head
+
+has_cfg=0
+if before_cfg=$(read_branch_config) && [ -n \"$before_cfg\" ]; then
+  has_cfg=1
+fi
+
+if ! git update-ref --no-deref -d \"$ref\" \"$at\"; then
+  exit 12
+fi
+
+post_check_head
+
+check_rebased_or_bisected
+rc=$?
+case $rc in
+  0)
+    if restore_if_absent; then
+      exit 11
+    fi
+    exit 14
+    ;;
+  1) ;;
+  *)
+    if restore_if_absent; then
+      exit 2
+    fi
+    exit 15
+    ;;
+esac
+
+post_check_head
+
+if [ \"$has_cfg\" -eq 1 ]; then
+  git show-ref --verify --quiet \"$ref\"
+  if [ $? -eq 1 ]; then
+    if after_cfg=$(read_branch_config) && [ \"$after_cfg\" = \"$before_cfg\" ]; then
+      git config --local --remove-section \"branch.$branch\" 2>/dev/null || :
+    fi
+  fi
+fi
+exit 0";
+
+/// Escape POSIX ERE metacharacters in `text` for `git config --get-regexp`.
+fn escape_posix_ere(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '.' | '[' | ']' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '|' | '(' | ')' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Delete a local branch in `repo` only if it still points to `branch.at`,
+/// is not checked out in any worktree, and is not being rebased or bisected.
+fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Result<(), String> {
+    let BranchAt { name, at } = branch;
+    if !is_branch_name(name) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    let at = printed_commit(at).map_err(|_| "The branch's commit was not valid".to_owned())?;
+    if at.bytes().all(|b| b == b'0') {
+        return Err("The branch's commit was not valid".to_owned());
+    }
+    // `git branch -D` cannot be told which commit is expected. What it does
+    // besides is done here in one host script: it keeps a branch another
+    // worktree is on or will go back to (re-checking and restoring if a
+    // checkout or rebase slipped in before `update-ref -d`), and removes the
+    // branch's settings only if it had settings before deletion and was not
+    // recreated afterwards.
+    let Some(common) = ask_for_path(runner, repo, "--git-common-dir")? else {
+        return Err(format!("{repo} is not a git repository"));
+    };
+    let cfg_re = format!("^branch\\.{}\\.[^.]+$", escape_posix_ere(name));
+    let argv = ["/bin/sh", "-c", DELETE_BRANCH_SCRIPT, "_", &common, name, at, repo, &cfg_re];
+    let out = runner.run(&argv, Some(repo), QUICK)?;
+    match out.code {
+        Some(0) => Ok(()),
+        Some(10) => {
+            out.require_complete_utf8("checking branch worktrees")?;
+            Err(format!("it is checked out at {}", shown_host_path(&out.stdout)))
+        }
+        Some(11) => Err("a worktree is in the middle of a rebase or bisect of it".to_owned()),
+        Some(12) => {
+            let moved = matches!(
+                branch_target(runner, repo, name),
+                Ok(Some(now)) if !now.eq_ignore_ascii_case(at)
+            );
+            if moved {
+                return Err(BRANCH_MOVED_ERROR.to_owned());
+            }
+            let reason = out.reason();
+            Err(if reason.is_empty() { "git update-ref failed".to_owned() } else { reason })
+        }
+        Some(13) => {
+            let where_checked_out = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!(
+                "it was deleted while checked out {where_checked_out} and could not be restored (previous commit: {at})"
+            ))
+        }
+        Some(14) => Err(format!(
+            "it was deleted while a worktree started a rebase or bisect of it and could not be restored (previous commit: {at})"
+        )),
+        Some(15) => Err(format!(
+            "it was deleted, could not be verified afterwards, and could not be restored (previous commit: {at})"
+        )),
+        Some(16) => {
+            let where_busy = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!("a checkout or index update is in progress {where_busy}"))
+        }
+        Some(17) => {
+            let where_busy = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!(
+                "it was deleted while a checkout or index update was in progress {where_busy} and could not be restored (previous commit: {at})"
+            ))
+        }
+        None => Err("Deleting the branch took too long".to_owned()),
+        Some(_) => {
+            let reason = out.reason();
+            Err(if reason.is_empty() {
+                "Could not check whether the branch is in use".to_owned()
+            } else {
+                reason
+            })
+        }
+    }
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
-/// asked. The main checkout is never removed. What would be lost with it and
+/// asked, provided the branch still points where it did when it was looked at.
+/// The main checkout is never removed. What would be lost with it and
 /// `removal` does not allow for keeps it. A branch that could not be deleted is
 /// reported, the worktree being gone all the same.
 pub fn remove_worktree(
@@ -3159,7 +4278,7 @@ pub fn remove_worktree(
     repo: &str,
     worktree: &str,
     removal: HostRemoval,
-    delete_branch: Option<&str>,
+    delete_branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
     // Git can name the clone in what it says, also of a branch.
     let shown = |said: String| without_sign_ins_of_path(repo, &said);
@@ -3173,7 +4292,7 @@ fn remove_worktree_and_say(
     repo: &str,
     worktree: &str,
     removal: HostRemoval,
-    delete_branch: Option<&str>,
+    branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
     if worktree == repo {
         return Err("The repository's main checkout is not removed".to_owned());
@@ -3207,7 +4326,7 @@ fn remove_worktree_and_say(
             );
         }
     }
-    if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
+    if need_changes && uncommitted_count(runner, worktree)? > 0 {
         return Err(changed());
     }
     let remove = |force: &[&str]| {
@@ -3223,7 +4342,8 @@ fn remove_worktree_and_say(
             if submodule_work_for(runner, worktree, true, false)?.uncommitted {
                 return Err(changed());
             }
-            let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
+            let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
+            let argv = ["/bin/sh", "-c", &script, "sh", worktree];
             let out = runner.run(&argv, Some(repo), SLOW)?;
             match printed_by("worktree", out)? {
                 said if said.trim() == "changed" => Err(changed()),
@@ -3231,10 +4351,10 @@ fn remove_worktree_and_say(
             }
         })?,
     };
-    let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
+    let Some(branch) = branch else {
         return Ok(None);
     };
-    Ok(git_ok(runner, repo, &["branch", "-D", "--", branch], QUICK).err())
+    Ok(delete_branch(runner, repo, branch).err())
 }
 
 /// Run a repository's prepare script in a new worktree, through the
@@ -3245,6 +4365,17 @@ pub fn run_prepare_script(
     script: &str,
     worktree: &str,
 ) -> Result<Option<String>, String> {
+    run_prepare_script_collecting(runner, script, worktree)
+        .map(|opt| opt.map(|(message, _secrets)| message))
+}
+
+/// Like [`run_prepare_script`], also returning the extracted secret values from
+/// the script output so a sibling launch error can mask bare copies too.
+pub fn run_prepare_script_collecting(
+    runner: &dyn HostRunner,
+    script: &str,
+    worktree: &str,
+) -> Result<Option<(String, CollectedSecrets)>, String> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
     // As one, in the order it was written: an address can be written partly to
     // each, and its sign-in is only found in the whole.
@@ -3261,11 +4392,14 @@ pub fn run_prepare_script(
         None => String::new(),
     };
     let said = format!("{}{}", whole(&out.stdout), whole(&out.stderr));
-    let said = without_secrets_in_output(&said);
-    Ok(Some(match out.code {
-        Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
-        None => "Prepare script did not finish in time".to_owned(),
-    }))
+    let (said, secrets) = without_secrets_in_output_collecting(&said);
+    Ok(Some((
+        match out.code {
+            Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
+            None => "Prepare script did not finish in time".to_owned(),
+        },
+        secrets,
+    )))
 }
 
 /// [`run_prepare_script`] unless `script` is blank. Returns what went wrong,
@@ -3274,8 +4408,9 @@ pub fn prepare_worktree(runner: &dyn HostRunner, script: &str, worktree: &str) -
     if script.trim().is_empty() {
         return None;
     }
-    run_prepare_script(runner, script, worktree)
-        .unwrap_or_else(|error| Some(format!("The prepare script could not be run: {error}")))
+    run_prepare_script(runner, script, worktree).unwrap_or_else(|error| {
+        Some(format!("The prepare script could not be run: {}", without_secrets_in_output(&error)))
+    })
 }
 
 /// A worktree to start on a machine, for a repository that may not be
@@ -3437,16 +4572,17 @@ pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
 ) -> Result<StartedHostWorktree, String> {
-    start_worktree_with(runner, start, |_| Ok(()))
+    start_worktree_with(runner, start, |_, _| Ok(()))
 }
 
 /// Like [`start_worktree`], calling `before_add` right before `git worktree add`
-/// with the resolved path of the worktree to be made. If `before_add` returns an
-/// error, `git worktree add` is not run.
+/// with the resolved path of the worktree to be made and the commit a new branch
+/// starts at (if any). If `before_add` returns an error, `git worktree add` is
+/// not run.
 pub fn start_worktree_with(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
-    before_add: impl FnMut(&str) -> Result<(), String>,
+    before_add: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<StartedHostWorktree, String> {
     let (repo, cloned) = match &start.repo {
         Some(repo) => (repo.clone(), None),
@@ -4539,7 +5675,14 @@ mod tests {
                 assert_eq!(shown.branch.as_deref(), Some("new"));
             }
             // It is not this repository's to delete.
-            assert!(remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some("old")).is_err());
+            let old_branch = BranchAt {
+                name: "old".into(),
+                at: branch_target(&runner, &b, "old").unwrap().unwrap(),
+            };
+            assert!(
+                remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some(&old_branch))
+                    .is_err()
+            );
             // Not being told in time is not the same as it being this one's.
             let all = [kept.as_str(), &side];
             for (script, untold) in [(OF_OTHERS_SCRIPT, &all[..]), (IS_OWN_SCRIPT, &all[1..])] {
@@ -4672,8 +5815,12 @@ mod tests {
         assert_eq!(at(&task), Some(by_git.clone()));
         assert_eq!((at(&by_git), at(&home)), (Some(by_git.clone()), None));
         assert!(remove_worktree(&runner, &repo, &task, HostRemoval::Forced, None).is_err());
+        let task_branch = BranchAt {
+            name: "task".into(),
+            at: branch_target(&runner, &repo, "task").unwrap().unwrap(),
+        };
         assert_eq!(
-            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some("task")),
+            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some(&task_branch)),
             Ok(None)
         );
         assert!(!std::path::Path::new(&by_git).exists());
@@ -5006,12 +6153,81 @@ mod tests {
             ("token=s3cret", "bad token 's3cret'\nfatal: 403", "…\nfatal: 403"),
             ("a=1&token=s%33cret;b", "bad token%3Ds3cre%74", "…"),
             ("s3cret", "remote: s3cret\n", "…\n"),
-            ("token=s3cret", "no s3crets here", "no s3crets here"),
+            ("token=s3cret", "no s3crets here", "…"),
+            ("token=s3cret", "fatal: 403", "fatal: 403"),
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
             ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
             ("token=+abcdefg", "no  abcdefgXYZ", "…"),
             ("token=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("token=swordfish+", "remote: rejected token 'swordfish'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+swordfish", "remote: rejected token 'swordfish'\nfatal: 403", "…\nfatal: 403"),
+            (
+                "token=+swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            ("token=a1b2c3d4+", "remote: rejected token 'a1b2c3d4'", "…"),
+            (
+                "token=1234567+",
+                "remote: rejected token '1234567'",
+                "remote: rejected token '1234567'",
+            ),
+            ("token=swordfish%20", "remote: rejected token 'swordfish'", "…"),
+            ("token=%20swordfish+", "remote: rejected token 'swordfish'", "…"),
+            ("token=s%77ordfish+", "remote: rejected token 'swordfish'", "…"),
+            (
+                "token=s%33cret+",
+                "remote: rejected token 's3cret'",
+                "remote: rejected token 's3cret'",
+            ),
+            ("token=%2520%2520%2520+", "remote:   three spaces", "remote:   three spaces"),
+            ("token=%2520%2520%2520+", "remote: rejected '%20%20%20'", "…"),
+            ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=swordfish%FF+", "remote: rejected token 'swordfish%ff'", "…"),
+            ("token=+swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=%20blue%20bird%FF%20", "remote: rejected 'blue+bird%FF'", "…"),
+            ("token=+blue+bird+", "remote: rejected 'blue+bird'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue+river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue%20river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue%22river+", r#"remote: {"rejected":"blue\"river"}"#, "…"),
+            ("token=blue%22river+", r#"remote: {"rejected":"blue\u0022river"}"#, "…"),
+            ("token=blue%5Criver+", r#"remote: {"rejected":"blue\\river"}"#, "…"),
+            ("token=blue%2Friver+", r#"remote: {"rejected":"blue\/river"}"#, "…"),
+            ("token=blue%3Criver+", r#"remote: {"rejected":"blue\u003criver"}"#, "…"),
+            ("token=bluecaf%C3%A9", r#"remote: {"rejected":"bluecaf\u00e9"}"#, "…"),
+            (
+                "token=blue%F0%9F%98%80river+",
+                r#"remote: {"rejected":"blue\ud83d\ude00river"}"#,
+                "…",
+            ),
+            ("token=blue%0Ariver+", r#"remote: {"rejected":"blue\nriver"}"#, "…"),
+            ("token=blue%0Ariver+", "remote: blue\nremote: river\nfatal: 403", "…\n…\nfatal: 403"),
+            (
+                "token=blue%0Ariver+",
+                "remote: blue        \nremote: river\nfatal: 403",
+                "…\n…\nfatal: 403",
+            ),
+            (
+                "token=blue%0Ariver+",
+                "remote: blue\x1b[K\nremote: river\nfatal: 403",
+                "…\n…\nfatal: 403",
+            ),
+            (
+                "token=blue%0Ariver+",
+                "remote: blue\r\nremote: river\r\nfatal: 403",
+                "…\n…\nfatal: 403",
+            ),
+            (
+                "token=blue%0A%0Ariver+",
+                "remote: blue\nremote:\nremote: river\nfatal: 403",
+                "…\nremote:\n…\nfatal: 403",
+            ),
+            ("token=blue%0Driver+", "remote: blue\rremote: river", "…"),
+            ("token=a", r#"remote: {"reason":"\u0061\u0020failed"}"#, "…"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
             ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
@@ -5023,6 +6239,8 @@ mod tests {
         // However long it is, what does not name it is shown.
         let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
         assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
+        assert_eq!(trim_encoded_whitespace("%+9swordfish%FF"), "%+9swordfish%FF");
+        assert_eq!(trim_encoded_whitespace(" %20swordfish%FF%C2%A0"), "swordfish%FF");
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
         // Where the path ends, a token in it does too.
         for (end, shown) in [("?ref=x/app.git", "?…"), ("#mirror/app.git", "#…")] {
@@ -5446,15 +6664,61 @@ mod tests {
             ("https://a.test/x?t=private+", "fatal: 403\nno private \n", "fatal: 403\n…"),
             ("https://a.test/x?t=+private", "\n private expired\n403\n", "…\n403"),
             ("https://a.test/x?t=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            // A server can trim a leading or trailing space before repeating a token.
+            (
+                "https://forge.example/app.git?token=swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=a1b2c3d4e5f6a7b8+",
+                "remote: rejected token 'a1b2c3d4e5f6a7b8'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=+swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=swordfish%20",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://me:swordfish%20@forge.example/app.git",
+                "remote: rejected 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://me:p?x=1@forge.example/app.git?token=+abc?defg+",
+                "remote: rejected 'abc?defg'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=blue%22river+",
+                r#"remote: {"rejected":"blue\"river"}"#,
+                "…",
+            ),
+            (
+                "https://forge.example/app.git?token=blue%0Ariver+",
+                "remote: blue\nremote: river\nfatal: 403",
+                "…\n…\nfatal: 403",
+            ),
+            (
+                "https://me:enant1234567890%2Fswordfish@forge.test/tenant1234567890/app.git",
+                r#"remote: rejected /\u0074enant1234567890/swordfish"#,
+                "…",
+            ),
             ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
             // A `+` is one in a password.
             ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
             ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
-            // A name is shown, and so is what only has the password in a word.
+            // A plain user name is shown; a short password inside another word is still hidden.
             (
                 "https://git:pw@forge.test/app.git",
-                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git pwd",
-                "fatal: no 'https://…@forge.test/app.git'\nnot a git pwd",
+                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git user\nnot a git pwd",
+                "fatal: no 'https://…@forge.test/app.git'\nnot a git user\n…",
             ),
             // A short value of the query, with an `@` in it or not.
             ("https://forge.test/app.git?key=abc", "remote: key abc expired\n403", "…\n403"),
@@ -5495,9 +6759,396 @@ mod tests {
         assert_eq!(failed_with(&Went(None), "/r", given, &out), "…");
         assert_eq!(failed_with(&Went(None), "/r", origin, &out), "no private");
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
+        assert_eq!(shown(None, Some(128), said), "fatal: token=…, (…)");
+        let said = "fatal: id=a1b2c3d4e5f6a7b8/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
         assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
+
+        // A JSON-escaped address in Git stderr hides its sign-in, query and tokens too.
+        assert_eq!(
+            shown(
+                Some("https://forge.example/repo"),
+                Some(128),
+                r#"remote: {"upstream":"https:\/\/me:orchard@mirror.example\/repo"}"#,
+            ),
+            r#"remote: {"upstream":"https://…@mirror.example/repo"}"#
+        );
+        // A JSON-escaped URL-shaped password echoed by the server still hides its line.
+        assert_eq!(
+            shown(
+                Some("https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo"),
+                Some(128),
+                r#"remote: {"err":"https:\/\/privatephrase?x"}"#,
+            ),
+            "…"
+        );
+        // Changing hex case on a non-UTF-8 percent escape in a password still hides its line.
+        for echoed in [
+            "remote: rejected orchard%ff\nfatal: 403",
+            "remote: rejected orchard%Ff\nfatal: 403",
+            "remote: rejected orch%61rd%ff\nfatal: 403",
+            "remote: rejected orchard\u{FFFD}\nfatal: 403",
+        ] {
+            assert_eq!(
+                shown(Some("https://me:orchard%FF@forge.example/repo"), Some(128), echoed),
+                "…\nfatal: 403",
+                "{echoed}"
+            );
+        }
+        assert_eq!(
+            shown(
+                Some("https://me:orchard%FF%0Awinter%FE@forge.example/repo"),
+                Some(128),
+                "remote: orchard%ff\nremote: winter%fe\nfatal: 403",
+            ),
+            "…\n…\nfatal: 403"
+        );
+        // Literal `%+X` is not a hex escape and still matches literally.
+        assert_eq!(
+            shown(
+                Some("https://me:secret%+fword@forge.example/repo"),
+                Some(128),
+                "remote: bad password secret%+fword\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            shown(
+                Some("https://me:orchard%+1@forge.example/repo"),
+                Some(128),
+                "remote: rejected orchard%+1\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        // Unicode and ASCII whitespace trimmed from a password with a non-UTF-8 byte still match.
+        assert_eq!(
+            shown(
+                Some("https://me:swordfish%FF%C2%A0@forge.example/repo"),
+                Some(128),
+                "remote: rejected swordfish%ff\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            shown(
+                Some("https://me:orchid%FF%C2%A0%20@forge.example/repo"),
+                Some(128),
+                "remote: rejected orchid%ff%C2%A0\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            shown(
+                Some("https://me:%20orchard%C2%A0%20@forge.example/repo"),
+                Some(128),
+                "remote: rejected [orchard\u{00A0}]\nfatal: 403",
+            ),
+            "…\nfatal: 403"
+        );
+        // A password with literal backslashes (`\/`) echoed verbatim is still hidden even when `\/` unescaping ran.
+        assert_eq!(
+            shown(
+                Some("https://me:https%3A%5C%2F%5C%2Fprivatephrase%3Fx@forge.example/repo"),
+                Some(128),
+                r"remote: rejected https:\/\/privatephrase?x",
+            ),
+            "…"
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_without_origin_hides_rewritten_password_and_tokens() {
+        // When `git remote get-url` fails (no remote named `origin`), git may
+        // have rewritten `origin` via `url.*.insteadOf`, or `origin` may have
+        // been removed since: hide secrets from the rewritten address AND
+        // token-like words.
+        let (_dir, runner, _) = fixture();
+        let seed = format!("{}/seed", runner.home);
+        sh(
+            &runner,
+            &seed,
+            "git config url.https://me:passphrase@forge.example/repo.insteadOf origin",
+        );
+        let out = RunOutput {
+            code: Some(128),
+            stderr: "remote: passphrase is wrong\n\
+                     remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n\
+                     fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403\n"
+                .to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            failed_with(&runner, &seed, Source::Remote("origin"), &out),
+            "…\n\
+             remote: token '…' was revoked\n\
+             fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403"
+        );
+
+        // Secrets from the rewritten address are hidden before token-like
+        // words, so a secret containing a token-like piece plus a plain tail
+        // cannot leak the tail.
+        sh(
+            &runner,
+            &seed,
+            "git config --unset url.https://me:passphrase@forge.example/repo.insteadOf && \
+             git config url.https://me:a1b2c3d4e5f6a7b8,pw@forge.example/repo.insteadOf origin",
+        );
+        let out = RunOutput {
+            code: Some(128),
+            stderr: "remote: rejected a1b2c3d4e5f6a7b8,pw\nfatal: 403\n".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(failed_with(&runner, &seed, Source::Remote("origin"), &out), "…\nfatal: 403");
+
+        // When `git remote get-url` times out or cannot be run, do not issue a
+        // second lookup to `git ls-remote --get-url`.
+        struct NoFallback(Result<RunOutput, String>);
+        impl HostRunner for NoFallback {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                assert_ne!(argv.get(1), Some(&"ls-remote"), "unexpected fallback: {argv:?}");
+                self.0.clone()
+            }
+        }
+        let timed_out = RunOutput { code: None, ..Default::default() };
+        let err_out = RunOutput {
+            code: Some(128),
+            stderr: "remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n".to_owned(),
+            ..Default::default()
+        };
+        for response in [Err("disconnected".to_owned()), Ok(timed_out)] {
+            assert_eq!(
+                failed_with(&NoFallback(response), "/r", Source::Remote("origin"), &err_out),
+                "remote: token '…' was revoked"
+            );
+        }
+
+        // End-to-end: `create_worktree` in a clone whose only remote is
+        // `upstream`, with `insteadOf` rewriting `origin` to a URL with a
+        // password that the server repeats in its error.
+        struct RewrittenOriginFetch(Scratch);
+        impl HostRunner for RewrittenOriginFetch {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if matches!(argv, ["git", "fetch", "--prune", "origin"]) {
+                    return Ok(RunOutput {
+                        code: Some(128),
+                        stderr: "remote: passphrase is wrong\nfatal: 403\n".to_owned(),
+                        ..Default::default()
+                    });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "upstream-only");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(&runner, &repo, "git remote rename origin upstream");
+        sh(
+            &runner,
+            &repo,
+            "git config url.https://me:passphrase@forge.example/repo.insteadOf origin",
+        );
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
+        let warnings =
+            create_worktree(&RewrittenOriginFetch(runner), &new).unwrap().warnings.join("\n");
+        assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
+        assert!(!warnings.contains("passphrase"), "{warnings}");
+    }
+
+    #[test]
+    fn a_failed_fetch_hides_url_shaped_short_multiline_lossy_and_unverified_passwords() {
+        /// A host where `git remote get-url` reports no remote and
+        /// `git ls-remote --get-url` returns a scripted response.
+        struct FallbackSays(Result<RunOutput, String>);
+        impl HostRunner for FallbackSays {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv {
+                    ["git", "remote", "get-url", _] => Ok(RunOutput {
+                        code: Some(2),
+                        stderr: "error: No such remote 'origin'\n".to_owned(),
+                        ..Default::default()
+                    }),
+                    ["git", "ls-remote", "--get-url", _] => self.0.clone(),
+                    _ => unreachable!("unexpected argv: {argv:?}"),
+                }
+            }
+        }
+        let rewritten = |url: &str, lossy: bool, said: &str| {
+            let runner = FallbackSays(Ok(RunOutput {
+                code: Some(0),
+                stdout: format!("{url}\n"),
+                stdout_lossy: lossy,
+                ..Default::default()
+            }));
+            let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
+            failed_with(&runner, "/r", Source::Remote("origin"), &out)
+        };
+
+        // F1: URL-shaped password echoed by the server (partially redacted by
+        // `without_secrets`) still hides its line, while a sign-in inside the
+        // remote's own URL that `without_secrets` replaced whole stays shown.
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo",
+                false,
+                "remote: rejected https://privatephrase?x\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo",
+                false,
+                "fatal: no 'https://me:https%3A%2F%2Fprivatephrase%3Fx@forge.example/repo'\n",
+            ),
+            "fatal: no 'https://…@forge.example/repo'"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:privatephrase%3Fx@forge.example/repo",
+                false,
+                "remote: rejected https://privatephrase?x\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:https%3A%2F%2Fu%3Ap%40privatephrase%2Frepo@forge.example/repo",
+                false,
+                "fatal: http://forge.example/repo rejected https://u:p@privatephrase/repo\n",
+            ),
+            "…"
+        );
+
+        // F2: A raw non-UTF-8 byte in the repository path still hides an intact
+        // password; a lossy byte inside the authority or query fails closed.
+        assert_eq!(
+            rewritten(
+                "https://me:passphrase@forge.example/proj-\u{FFFD}/repo",
+                true,
+                "remote: passphrase is wrong\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:pw\u{FFFD}secret@forge.example/repo",
+                true,
+                "remote: pw%ffsecret is wrong\nfatal: 403\n",
+            ),
+            UNCHECKED_HOST_ADDRESS
+        );
+        assert_eq!(
+            rewritten(
+                "https://forge.example/repo?k=pw\u{FFFD}secret",
+                true,
+                "remote: pw%ffsecret is wrong\nfatal: 403\n",
+            ),
+            UNCHECKED_HOST_ADDRESS
+        );
+
+        // F3: A short password fused into an identifier is still hidden.
+        assert_eq!(
+            rewritten(
+                "https://me:peach@forge.example/repo",
+                false,
+                "remote: invalid account svcpeach\nfatal: 403\n",
+            ),
+            "…\nfatal: 403"
+        );
+
+        // F4: A multiline password split across Git's per-line `remote: `
+        // prefix is still hidden per line while unrelated diagnostics stay.
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nremote: winter\n",
+            ),
+            "…\n…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0D%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nremote: winter\n",
+            ),
+            "…\n…"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "remote: summer\nfatal: certificate verification failed\n",
+            ),
+            "…\nfatal: certificate verification failed"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:maple%0Awinter@forge.example/repo",
+                false,
+                "remote: maple\nfatal: repository moved to forge.example/new-repo\n",
+            ),
+            "…\nfatal: repository moved to forge.example/new-repo"
+        );
+        assert_eq!(
+            rewritten(
+                "https://me:summer%0Awinter@forge.example/repo",
+                false,
+                "fatal: no 'https://me:summer%0Awinter@forge.example/repo'\nfatal: 403\n",
+            ),
+            "fatal: no 'https://…@forge.example/repo'\nfatal: 403"
+        );
+
+        // F5: When the fallback `ls-remote --get-url` fails, times out, is
+        // truncated, or cannot run, fail closed so an ordinary password cannot
+        // leak.
+        let fetch_err = RunOutput {
+            code: Some(128),
+            stderr: "remote: passphrase is wrong\nfatal: 403\n".to_owned(),
+            ..Default::default()
+        };
+        for fallback in [
+            Err("disconnected".to_owned()),
+            Ok(RunOutput { code: None, ..Default::default() }),
+            Ok(RunOutput {
+                code: Some(128),
+                stderr: "fatal: bad config\n".to_owned(),
+                ..Default::default()
+            }),
+            Ok(RunOutput {
+                code: Some(0),
+                stdout: "https://me:pass".to_owned(),
+                truncated: true,
+                ..Default::default()
+            }),
+        ] {
+            let shown =
+                failed_with(&FallbackSays(fallback), "/r", Source::Remote("origin"), &fetch_err);
+            assert_eq!(shown, UNCHECKED_HOST_ADDRESS);
+            assert!(!shown.contains("passphrase"), "{shown}");
+        }
     }
 
     #[test]
@@ -5775,13 +7426,23 @@ mod tests {
         // Uncommitted work stops a removal unless it is forced.
         sh(&runner, &made.path, "echo draft > c.txt");
         assert_eq!(uncommitted_count(&runner, &made.path), Ok(1));
+        let feature_branch = BranchAt {
+            name: "feature".into(),
+            at: branch_target(&runner, &repo, "feature").unwrap().unwrap(),
+        };
         assert!(
-            remove_worktree(&runner, &repo, &made.path, HostRemoval::Unforced, Some("feature"))
-                .is_err()
+            remove_worktree(
+                &runner,
+                &repo,
+                &made.path,
+                HostRemoval::Unforced,
+                Some(&feature_branch)
+            )
+            .is_err()
         );
         assert!(Path::new(&made.path).exists());
         assert_eq!(
-            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some("feature")),
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some(&feature_branch)),
             Ok(None)
         );
         assert!(!Path::new(&made.path).exists());
@@ -6275,6 +7936,16 @@ mod tests {
             run_prepare_script(&runner, script, &home).unwrap().unwrap(),
             "Prepare script failed (exit 1):\n\
              GET https://registry.example/pkg returned 403 while installing @team/tool"
+        );
+        // Non-address secrets (verbose Authorization headers, `set -x` / `env`
+        // assignments) are also redacted on SSH hosts.
+        let script = "echo '> Authorization: Bearer demo-token-12345' >&2; \
+                      echo 'NPM_TOKEN=demo-token-12345' >&2; exit 1";
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\n\
+             > Authorization: Bearer …\n\
+             NPM_TOKEN=…"
         );
 
         // An address over ssh before it does not keep a query from being hidden.
@@ -7097,7 +8768,7 @@ mod tests {
 
         // Returning an error from `before_add` prevents `git worktree add` from running.
         let mut seen_dest = None;
-        let err = start_worktree_with(&runner, &start, |dest| {
+        let err = start_worktree_with(&runner, &start, |dest, _| {
             seen_dest = Some(dest.to_owned());
             Err("disk full".to_owned())
         })
@@ -7108,13 +8779,20 @@ mod tests {
 
         // With `skip_list: true`, `before_add` runs right before adding and listing is skipped.
         let mut saw = None;
-        let started = start_worktree_with(&runner, &start, |path| {
+        let mut saw_commit = None;
+        let started = start_worktree_with(&runner, &start, |path, commit| {
             assert!(!Path::new(path).exists(), "before_add runs before worktree exists");
             saw = Some(path.to_owned());
+            saw_commit = commit.map(str::to_owned);
             Ok(())
         })
         .unwrap();
         assert_eq!(saw.as_deref(), Some(started.created.path.as_str()));
+        assert_eq!(saw_commit, started.created.commit);
+        assert_eq!(
+            started.created.commit.as_deref(),
+            branch_target(&runner, &repo, "me/task-1").unwrap().as_deref()
+        );
         assert!(Path::new(&started.created.path).is_dir());
         assert_eq!(started.list_error, None);
         assert_eq!(started.listed.worktrees.len(), 1);
@@ -7151,5 +8829,770 @@ mod tests {
                 .succeeded()
         );
         assert_eq!(current_branch(&runner, &wt).unwrap(), None);
+    }
+
+    #[test]
+    fn marked_file_edits_on_host_are_counted_and_keep_worktree() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let repo = format!("{home}/app");
+        let wt = format!("{home}/wt-marked");
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        sh(
+            &runner,
+            &repo,
+            "mkdir -p keep drop \
+             && printf 'orig\\n' > keep/settings.ini \
+             && printf 'crlf\\n' > keep/crlf.txt \
+             && printf 'keep/crlf.txt text eol=crlf\\n' > .gitattributes \
+             && printf 'dollar\\n' > 'keep/$(echo nope).txt' \
+             && printf 'omitted\\n' > drop/omitted.txt \
+             && git add . && git commit -q -m files \
+             && git worktree add -q ../wt-marked",
+        );
+
+        // Sparse-checkout omitted files (`S`, absent on disk) do not count.
+        sh(
+            &runner,
+            &wt,
+            "git sparse-checkout init --cone && git sparse-checkout set keep \
+             && rm keep/crlf.txt && git checkout -q -- keep/crlf.txt \
+             && git update-index --assume-unchanged keep/settings.ini keep/crlf.txt 'keep/$(echo nope).txt'",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(0));
+
+        // Editing an `--assume-unchanged` file with shell metacharacters is counted
+        // and blocks both Unforced and WithCommits removal.
+        sh(&runner, &wt, "printf 'edited\\n' > 'keep/$(echo nope).txt'");
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(1));
+        for removal in [HostRemoval::Unforced, HostRemoval::WithCommits] {
+            let err = remove_worktree(&runner, &repo, &wt, removal, None).unwrap_err();
+            assert!(err.contains("uncommitted changes"), "{removal:?}: {err}");
+        }
+        assert!(Path::new(&wt).join("keep/$(echo nope).txt").exists());
+
+        // Switching to `--skip-worktree` and editing counts too; restoring returns to 0.
+        sh(
+            &runner,
+            &wt,
+            "printf 'dollar\\n' > 'keep/$(echo nope).txt' \
+             && git update-index --no-assume-unchanged keep/settings.ini \
+             && git update-index --skip-worktree keep/settings.ini",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(0));
+        sh(&runner, &wt, "printf 'skip edit\\n' > keep/settings.ini");
+        assert_eq!(uncommitted_count(&runner, &wt), Ok(1));
+        let err = remove_worktree(&runner, &repo, &wt, HostRemoval::Unforced, None).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+
+        // Agreeing to discard changes removes the worktree.
+        assert_eq!(remove_worktree(&runner, &repo, &wt, HostRemoval::WithChanges, None), Ok(None));
+        assert!(!Path::new(&wt).exists());
+
+        // Staged + marked + locally edited files with spaces or ` -> ` in rename sources
+        // must each be counted once rather than double-counted.
+        let wt_dedup = format!("{home}/wt-dedup");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "printf 's1\\n' > 'local settings.ini' \
+                 && printf 'r1\\n' > 'old -> name' \
+                 && git add . && git commit -q -m dedup \
+                 && git worktree add -q {wt_dedup}"
+            ),
+        );
+        sh(
+            &runner,
+            &wt_dedup,
+            "printf 's2\\n' > 'local settings.ini' \
+             && git add 'local settings.ini' \
+             && git update-index --assume-unchanged 'local settings.ini' \
+             && printf 's3\\n' > 'local settings.ini' \
+             && git mv 'old -> name' 'new -> dest' \
+             && git update-index --assume-unchanged 'new -> dest' \
+             && printf 'r2\\n' > 'new -> dest'",
+        );
+        assert_eq!(uncommitted_count(&runner, &wt_dedup), Ok(2));
+
+        // A marked-file edit inside a tracked submodule is reported by `submodule_work`.
+        let wt_sub = format!("{home}/wt-sub-marked");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git -c protocol.file.allow=always submodule -q add {remote} lib \
+                 && git commit -q -m sub \
+                 && git worktree add -q {wt_sub}"
+            ),
+        );
+        sh(
+            &runner,
+            &wt_sub,
+            "git -c protocol.file.allow=always submodule -q update --init \
+             && git -C lib update-index --assume-unchanged a.txt",
+        );
+        assert_eq!(submodule_work(&runner, &wt_sub), Ok(SubmoduleWork::default()));
+        sh(&runner, &format!("{wt_sub}/lib"), "printf 'sub edit\\n' > a.txt");
+        assert_eq!(
+            submodule_work(&runner, &wt_sub),
+            Ok(SubmoduleWork { commits: false, uncommitted: true })
+        );
+        let err =
+            remove_worktree(&runner, &repo, &wt_sub, HostRemoval::WithCommits, None).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert!(Path::new(&wt_sub).join("lib/a.txt").exists());
+    }
+
+    #[test]
+    fn a_branch_is_deleted_only_where_it_was_seen() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let old = OldGit::new(&runner, &home);
+
+        // `branch_target` ignores a tag with the same name and preserves trailing U+00A0.
+        sh(
+            &runner,
+            &repo,
+            "git branch topic && git tag topic && git config branch.topic.remote origin",
+        );
+        let topic_at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_eq!(branch_target(&old, &repo, "topic").unwrap().as_deref(), Some(&*topic_at));
+        assert_eq!(branch_target(&runner, &repo, "missing").unwrap(), None);
+        assert_eq!(branch_target(&runner, &repo, "-bad").unwrap(), None);
+        let seen = BranchAt { name: "topic".into(), at: topic_at.clone() };
+
+        // Checked out in another worktree: worktree removed, branch kept, and
+        // query tokens in the other worktree's directory name are hidden.
+        let elsewhere = format!("{home}/elsewhere?access_token=s3cret-value");
+        let scratch_wt = format!("{home}/scratch-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q '{elsewhere}' topic && git worktree add -q -b scratch {scratch_wt}"
+            ),
+        );
+        let error =
+            remove_worktree(&runner, &repo, &scratch_wt, HostRemoval::Unforced, Some(&seen))
+                .unwrap()
+                .expect("branch checked out elsewhere is kept");
+        assert!(error.contains("checked out at"), "{error}");
+        assert!(!error.contains("s3cret-value"), "query secret leaked: {error}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*topic_at));
+
+        // Rebase or bisect in progress on that branch in another worktree: branch kept;
+        // a rebase or bisect of a different branch does not block deleting an unrelated branch.
+        for (start, stop) in [
+            ("git bisect start -q && git checkout -q --detach", "git bisect reset 2>&1"),
+            ("! git rebase -q --force-rebase --exec false HEAD~1 2>&1", "git rebase --abort"),
+        ] {
+            sh(&runner, &elsewhere, "git commit -q --allow-empty -m more");
+            let at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+            sh(&runner, &elsewhere, start);
+            let wt = format!("{home}/tmp-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -d {wt}"));
+            let error = remove_worktree(
+                &old,
+                &repo,
+                &wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "topic".into(), at }),
+            )
+            .unwrap()
+            .expect("branch being rebased or bisected is kept");
+            assert!(error.contains("rebase or bisect"), "{error}");
+
+            // Unrelated branch can still be deleted while `elsewhere` is rebasing/bisecting `topic`.
+            let unrelated_wt = format!("{home}/unrelated-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -b unrelated {unrelated_wt}"));
+            let unrelated_at = branch_target(&runner, &repo, "unrelated").unwrap().unwrap();
+            assert_eq!(
+                remove_worktree(
+                    &old,
+                    &repo,
+                    &unrelated_wt,
+                    HostRemoval::Unforced,
+                    Some(&BranchAt { name: "unrelated".into(), at: unrelated_at }),
+                ),
+                Ok(None)
+            );
+            assert_eq!(branch_target(&runner, &repo, "unrelated").unwrap(), None);
+            sh(&runner, &elsewhere, stop);
+        }
+
+        // A new commit made after `seen` keeps the branch and its config.
+        sh(&runner, &elsewhere, "git commit -q --allow-empty -m late");
+        let late = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_ne!(late, topic_at);
+        let error = remove_worktree(&old, &repo, &elsewhere, HostRemoval::Unforced, Some(&seen))
+            .unwrap()
+            .expect("moved branch is kept");
+        assert_eq!(error, BRANCH_MOVED_ERROR);
+        assert!(!Path::new(&elsewhere).exists());
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*late));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // Invalid commit values never delete the branch.
+        for bad_at in ["", "not-hex", "0000000000000000000000000000000000000000", &late[..12]] {
+            let wt = format!("{home}/bad-at-wt");
+            sh(&runner, &repo, &format!("git worktree add -q -d {wt}"));
+            let err = remove_worktree(
+                &runner,
+                &repo,
+                &wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "topic".into(), at: bad_at.into() }),
+            )
+            .unwrap()
+            .expect("invalid commit refuses branch deletion");
+            assert!(err.contains("not valid"), "{bad_at}: {err}");
+            assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*late));
+        }
+
+        // Matching commit deletes the branch and its config, leaving the tag intact.
+        let on_topic = format!("{home}/on-topic");
+        sh(&runner, &repo, &format!("git worktree add -q {on_topic} topic"));
+        let current = BranchAt { name: "topic".into(), at: late };
+        assert_eq!(
+            remove_worktree(&old, &repo, &on_topic, HostRemoval::Unforced, Some(&current)),
+            Ok(None)
+        );
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap(), None);
+        assert!(
+            git(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK).unwrap().code
+                != Some(0)
+        );
+        assert!(ref_exists(&runner, &repo, "refs/tags/topic").unwrap());
+
+        // Missing branch (even when `topic/sub` IS checked out) reports git's error,
+        // not `BRANCH_MOVED_ERROR` and not `"checked out at"`.
+        let sub_wt = format!("{home}/sub-wt");
+        let missing_wt = format!("{home}/missing-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b topic/sub {sub_wt} && git worktree add -q -d {missing_wt}"
+            ),
+        );
+        let error =
+            remove_worktree(&runner, &repo, &missing_wt, HostRemoval::Unforced, Some(&seen))
+                .unwrap()
+                .expect("missing branch reports error");
+        assert_ne!(error, BRANCH_MOVED_ERROR);
+        assert!(!error.contains("checked out at"), "{error}");
+
+        // Trailing Unicode whitespace (U+00A0) is preserved without affecting `plain`.
+        let nbsp_branch = "plain\u{00A0}";
+        let nbsp_wt = format!("{home}/nbsp-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!("git branch plain && git worktree add -q -b '{nbsp_branch}' {nbsp_wt}"),
+        );
+        let nbsp_at = branch_target(&runner, &repo, nbsp_branch).unwrap().unwrap();
+        assert_eq!(
+            remove_worktree(
+                &runner,
+                &repo,
+                &nbsp_wt,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: nbsp_branch.into(), at: nbsp_at }),
+            ),
+            Ok(None)
+        );
+        assert!(branch_target(&runner, &repo, "plain").unwrap().is_some());
+        assert_eq!(branch_target(&runner, &repo, nbsp_branch).unwrap(), None);
+    }
+
+    /// A host runner whose `git` wrapper runs a shell hook right before or after
+    /// `git update-ref --no-deref -d`, for deterministic race tests.
+    struct GitHook<'a> {
+        runner: &'a dyn HostRunner,
+        path: String,
+    }
+
+    impl<'a> GitHook<'a> {
+        fn new(runner: &'a dyn HostRunner, home: &str, name: &str, body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = format!("{home}/hook-{name}");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{body}\n");
+            let git_bin = format!("{bin}/git");
+            std::fs::write(&git_bin, script).unwrap();
+            std::fs::set_permissions(&git_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!("PATH={bin}:{}", std::env::var("PATH").unwrap());
+            Self { runner, path }
+        }
+    }
+
+    impl HostRunner for GitHook<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let env = ["env", &self.path];
+            self.runner.run(&[&env, argv].concat(), cwd, within)
+        }
+    }
+
+    #[test]
+    fn concurrent_checkout_or_rebase_during_branch_delete_restores_the_branch() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+
+        let other = format!("{home}/other");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git branch topic && git config --local branch.topic.remote origin \
+                 && git worktree add -q -d {other}"
+            ),
+        );
+        let at = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        let seen = BranchAt { name: "topic".into(), at: at.clone() };
+
+        // 1. Another worktree checks out `topic` right between the pre-check
+        //    and `git update-ref --no-deref -d`: post-check restores `topic`
+        //    to `at` and preserves its config.
+        let wt1 = format!("{home}/wt1");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt1}"));
+        let checkout_hook = GitHook::new(
+            &runner,
+            &home,
+            "checkout",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   git -C '{other}' checkout -q topic\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&checkout_hook, &repo, &wt1, HostRemoval::Unforced, Some(&seen))
+            .unwrap()
+            .expect("concurrent checkout keeps the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at));
+        assert_eq!(current_branch(&runner, &other).unwrap().as_deref(), Some("topic"));
+        assert_eq!(head_commit(&runner, &other).unwrap(), at);
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 2. Another worktree checks out `topic` before `update-ref -d` AND
+        //    makes a new commit before the post-check restores: the restore
+        //    never overwrites the newer commit.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt2 = format!("{home}/wt2");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt2}"));
+        let commit_after_del_hook = GitHook::new(
+            &runner,
+            &home,
+            "checkout-commit",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   git -C '{other}' checkout -q topic\n\
+                   git \"$@\" || exit $?\n\
+                   git -C '{other}' commit -q --allow-empty -m 'committed after delete'\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(
+            &commit_after_del_hook,
+            &repo,
+            &wt2,
+            HostRemoval::Unforced,
+            Some(&seen),
+        )
+        .unwrap()
+        .expect("concurrent checkout + commit keeps the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        let after_commit = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        assert_ne!(after_commit, at, "restore must never clobber a newer commit");
+        assert_eq!(head_commit(&runner, &other).unwrap(), after_commit);
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 3. Another worktree starts a rebase of `topic` right before
+        //    `update-ref -d`: post-check restores `topic` and reports rebase.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let at2 = branch_target(&runner, &repo, "topic").unwrap().unwrap();
+        let seen2 = BranchAt { name: "topic".into(), at: at2.clone() };
+        let other_gitdir =
+            ask_for_path(&runner, &other, "--git-dir").unwrap().expect("worktree gitdir");
+        let wt3 = format!("{home}/wt3");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt3}"));
+        let rebase_hook = GitHook::new(
+            &runner,
+            &home,
+            "rebase",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   mkdir -p '{other_gitdir}/rebase-merge'\n\
+                   printf 'refs/heads/topic\\n' > '{other_gitdir}/rebase-merge/head-name'\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&rebase_hook, &repo, &wt3, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("concurrent rebase keeps the branch");
+        assert!(err.contains("rebase or bisect"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 4. If restoring the ref after a concurrent checkout fails (e.g. a
+        //    lock conflict leaves the ref absent), report that it was deleted
+        //    and could not be restored instead of claiming it survived.
+        std::fs::remove_dir_all(format!("{other_gitdir}/rebase-merge")).unwrap();
+        let wt4 = format!("{home}/wt4");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt4}"));
+        let fail_restore_hook = GitHook::new(
+            &runner,
+            &home,
+            "fail-restore",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   git -C '{other}' checkout -q topic\n\
+                 elif [ \"$1 $2\" = 'update-ref --no-deref' ] && [ \"$3\" = 'refs/heads/topic' ] && [ \"$5\" = '' ]; then\n\
+                   echo 'fatal: cannot lock ref' >&2\n\
+                   exit 128\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err =
+            remove_worktree(&fail_restore_hook, &repo, &wt4, HostRemoval::Unforced, Some(&seen2))
+                .unwrap()
+                .expect("failed restore reports an error");
+        assert!(err.contains("could not be restored"), "{err}");
+        assert!(err.contains(&at2), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap(), None);
+
+        // 5. Even if stdout from a failed restore (exit 13) is not valid UTF-8,
+        //    the recovery commit ID is still reported.
+        struct LossyRestore<'a>(&'a dyn HostRunner);
+        impl HostRunner for LossyRestore<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if argv.get(2) == Some(&DELETE_BRANCH_SCRIPT) {
+                    return Ok(RunOutput {
+                        code: Some(13),
+                        stdout: "/srv/bad-\u{FFFD}".to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                        stdout_lossy: true,
+                    });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let lossy_err = delete_branch(&LossyRestore(&runner), &repo, &seen2)
+            .expect_err("lossy restore failure still returns recovery error");
+        assert!(lossy_err.contains("could not be restored"), "{lossy_err}");
+        assert!(lossy_err.contains(&at2), "{lossy_err}");
+        assert!(!lossy_err.contains('\u{FFFD}'), "{lossy_err}");
+
+        // 6. An in-flight checkout holding `index.lock` while `update-ref -d`
+        //    runs, and only attaching HEAD after `index.lock` clears, is waited
+        //    out, detected, and restored without losing the branch.
+        sh(&runner, &repo, &format!("git update-ref refs/heads/topic {at2}"));
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt5 = format!("{home}/wt5");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt5}"));
+        let inflight_hook = GitHook::new(
+            &runner,
+            &home,
+            "inflight-checkout",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   : > '{other_gitdir}/index.lock'\n\
+                   (sleep 0.2; rm -f '{other_gitdir}/index.lock'; git --git-dir='{other_gitdir}' symbolic-ref HEAD refs/heads/topic) </dev/null >/dev/null 2>&1 &\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&inflight_hook, &repo, &wt5, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("in-flight checkout keeps and restores the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+        assert_eq!(current_branch(&runner, &other).unwrap().as_deref(), Some("topic"));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 7. A persistent `index.lock` in another worktree fails closed before
+        //    deleting the ref.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt6 = format!("{home}/wt6");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt6}"));
+        std::fs::write(format!("{other_gitdir}/index.lock"), b"").unwrap();
+        let err = remove_worktree(&runner, &repo, &wt6, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("persistent index.lock refuses branch deletion");
+        std::fs::remove_file(format!("{other_gitdir}/index.lock")).unwrap();
+        assert!(err.contains("in progress"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+    }
+
+    #[test]
+    fn recreating_a_branch_before_config_cleanup_preserves_its_settings() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+
+        // 1. Deleted branch had NO local config, and another process recreates
+        //    it with tracking settings right after `update-ref -d`.
+        let wt1 = format!("{home}/recreate-nocfg");
+        sh(&runner, &repo, &format!("git worktree add -q --no-track -b fresh {wt1} HEAD"));
+        let fresh_at = branch_target(&runner, &repo, "fresh").unwrap().unwrap();
+        let hook1 = GitHook::new(
+            &runner,
+            &home,
+            "recreate-nocfg",
+            "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/fresh' ]; then\n\
+               git \"$@\" || exit $?\n\
+               git branch fresh HEAD\n\
+               git config --local branch.fresh.remote upstream\n\
+               git config --local branch.fresh.merge refs/heads/fresh\n\
+               exit 0\n\
+             fi\n\
+             exec git \"$@\"",
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook1,
+                &repo,
+                &wt1,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "fresh".into(), at: fresh_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.fresh.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "upstream"
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.fresh.merge"], QUICK)
+                .unwrap()
+                .trim(),
+            "refs/heads/fresh"
+        );
+
+        // 2. Deleted branch DID have local config, and another process recreates
+        //    it right after `update-ref -d` (even with the same `remote` value).
+        let wt2 = format!("{home}/recreate-withcfg");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b tracked {wt2} HEAD \
+                 && git config --local branch.tracked.remote origin"
+            ),
+        );
+        let tracked_at = branch_target(&runner, &repo, "tracked").unwrap().unwrap();
+        let hook2 = GitHook::new(
+            &runner,
+            &home,
+            "recreate-withcfg",
+            "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/tracked' ]; then\n\
+               git \"$@\" || exit $?\n\
+               git branch tracked HEAD\n\
+               git config --local branch.tracked.remote origin\n\
+               git config --local branch.tracked.merge refs/heads/tracked\n\
+               exit 0\n\
+             fi\n\
+             exec git \"$@\"",
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook2,
+                &repo,
+                &wt2,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "tracked".into(), at: tracked_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.tracked.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.tracked.merge"], QUICK)
+                .unwrap()
+                .trim(),
+            "refs/heads/tracked"
+        );
+
+        // 3. Regex metacharacters in branch name clean up only that exact
+        //    branch's config section and leave sibling sub-branches untouched.
+        let special = "feat/1.0+fix(a)";
+        let sibling = "feat/1.0+fix(a).sub";
+        let wt3 = format!("{home}/special-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b '{special}' {wt3} HEAD \
+                 && git branch '{sibling}' \
+                 && git config --local 'branch.{special}.remote' origin \
+                 && git config --local 'branch.{sibling}.remote' upstream"
+            ),
+        );
+        let special_at = branch_target(&runner, &repo, special).unwrap().unwrap();
+        assert_eq!(
+            remove_worktree(
+                &runner,
+                &repo,
+                &wt3,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: special.into(), at: special_at }),
+            ),
+            Ok(None)
+        );
+        assert!(
+            git(&runner, &repo, &["config", "--local", &format!("branch.{special}.remote")], QUICK)
+                .unwrap()
+                .code
+                != Some(0)
+        );
+        assert_eq!(
+            git_ok(
+                &runner,
+                &repo,
+                &["config", "--local", &format!("branch.{sibling}.remote")],
+                QUICK
+            )
+            .unwrap()
+            .trim(),
+            "upstream"
+        );
+
+        // 4. A multiline config value cannot collide with a separate entry added
+        //    before config cleanup (`--null` preserves NUL record boundaries).
+        let wt4 = format!("{home}/multiline-wt");
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b multi {wt4} HEAD \
+                 && git config --local branch.multi.description \"$(printf 'first\\nbranch.multi.remote origin')\""
+            ),
+        );
+        let multi_at = branch_target(&runner, &repo, "multi").unwrap().unwrap();
+        let hook4 = GitHook::new(
+            &runner,
+            &home,
+            "multiline-cfg",
+            "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/multi' ]; then\n\
+               git \"$@\" || exit $?\n\
+               git config --local branch.multi.description first\n\
+               git config --local branch.multi.remote origin\n\
+               exit 0\n\
+             fi\n\
+             exec git \"$@\"",
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook4,
+                &repo,
+                &wt4,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "multi".into(), at: multi_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.multi.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 5. Repeated 16-byte blocks in a config value (e.g. 128 vs 144 'A's)
+        //    must not collapse in `od` and hide a settings edit.
+        let wt5 = format!("{home}/repeat-wt");
+        let a128 = "A".repeat(128);
+        let a144 = "A".repeat(144);
+        sh(
+            &runner,
+            &repo,
+            &format!(
+                "git worktree add -q -b repeat {wt5} HEAD \
+                 && git config --local branch.repeat.description '{a128}'"
+            ),
+        );
+        let repeat_at = branch_target(&runner, &repo, "repeat").unwrap().unwrap();
+        let hook5 = GitHook::new(
+            &runner,
+            &home,
+            "repeat-cfg",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/repeat' ]; then\n\
+                   git \"$@\" || exit $?\n\
+                   git config --local branch.repeat.description '{a144}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        assert_eq!(
+            remove_worktree(
+                &hook5,
+                &repo,
+                &wt5,
+                HostRemoval::Unforced,
+                Some(&BranchAt { name: "repeat".into(), at: repeat_at }),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.repeat.description"], QUICK)
+                .unwrap()
+                .trim(),
+            a144
+        );
     }
 }

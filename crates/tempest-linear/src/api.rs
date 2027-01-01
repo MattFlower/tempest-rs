@@ -30,7 +30,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::{REDACTED, redact};
+use crate::redact::{REDACTED, redact, redact_folded, redact_prompt};
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -680,7 +680,8 @@ impl Answer {
         let Some(secret) = secret_of(authorization) else {
             return self;
         };
-        let clean = |text: &str| redact(text, [secret]);
+        let (lower, upper) = (secret.to_lowercase(), secret.to_uppercase());
+        let clean = |text: &str| redact(text, [secret, &lower, &upper]);
         match self {
             Answer::Data(mut data) => {
                 claude::redact_json_strings(&mut data, &clean);
@@ -703,6 +704,15 @@ impl Answer {
 fn secret_of(authorization: &str) -> Option<&str> {
     let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
     (secret.len() >= 8).then_some(secret)
+}
+
+/// The secret part of a kept `Authorization` header for cleaning saved text
+/// (which is never parsed for error phrases like `"not found"`), so shorter
+/// self-hosted ptrack keys are redacted too. `redact` already disables fuzzy
+/// matching across line breaks and escape sequences below 8 characters.
+fn saved_secret_of(authorization: &str) -> Option<&str> {
+    let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization).trim();
+    (!secret.is_empty()).then_some(secret)
 }
 
 fn read_answer(tracker: IssueTracker, reply: &http::Reply) -> Answer {
@@ -836,16 +846,86 @@ impl LinearClient {
     /// `text` without the key kept for this tracker. Answers are cleaned as
     /// they come; this is for what Tempest saved itself before they were,
     /// such as the identifier of an issue a worktree was linked to then.
-    /// Also where it was put in small letters, as the workspace of an address
-    /// is. Reads the sign-in as kept, never refreshing it. When it cannot be
-    /// read, or there is none any more, nothing of `text` is left but an
-    /// identifier alone (`TEM-9`), as the key could be in anything else.
+    /// Also where it was put in small letters (as the workspace of an address
+    /// is) or in capital letters (as a normalized identifier is). Reads the
+    /// sign-in as kept, never refreshing it. When it cannot be read, or there
+    /// is none any more, nothing of `text` is left but an identifier alone
+    /// (`TEM-9`), as the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
+        let Ok(kept) = self.auth.kept() else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        Self::without_secret_with_credentials(text, kept.as_ref())
+    }
+
+    /// As [`Self::without_secret`], using an already-read sign-in snapshot so
+    /// a concurrent reconnect cannot pair an earlier address with another key.
+    pub(crate) fn without_secret_with_credentials(
+        text: &str,
+        kept: Option<&Credentials>,
+    ) -> String {
+        let Some(kept) = kept else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::without_secret`], for text that was already folded to one
+    /// line (`one_line`) before being saved, so a key split over a line break
+    /// now has a space in the middle.
+    pub fn without_secret_folded(&self, text: &str) -> String {
         let Ok(Some(kept)) = self.auth.kept() else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
-        match secret_of(&kept.authorization()) {
-            Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// `text` with only the kept key taken out (as is, lowercase, uppercase).
+    /// Unlike [`Self::without_secret`], leaves unrelated error text intact when
+    /// signed out or when the Keychain cannot be read.
+    pub fn redact_kept_secret(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// where a line break used to be inside the key.
+    pub fn redact_kept_secret_folded(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// As [`Self::redact_kept_secret`], also bridging spaces from `one_line`
+    /// and Markdown blockquote markers (`> `) after line breaks in a saved
+    /// agent prompt.
+    pub fn redact_kept_secret_prompt(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match saved_secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_prompt(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
             None => text.to_owned(),
         }
     }
@@ -854,14 +934,14 @@ impl LinearClient {
     /// piece of it: a name can be made from an issue's identifier and title
     /// ([`IssueDetail::worktree_name`]), in small letters and cut off. Also when
     /// the sign-in cannot be read, or there is none any more.
-    pub(crate) fn is_secret_in_name(&self, name: &str) -> bool {
+    pub fn is_secret_in_name(&self, name: &str) -> bool {
         /// How much of the key gives it away. Its start is the same for all.
         const PIECE: usize = 12;
         let Ok(Some(kept)) = self.auth.kept() else {
             return true;
         };
         let authorization = kept.authorization();
-        let secret = secret_of(&authorization).unwrap_or_default();
+        let secret = saved_secret_of(&authorization).filter(|s| s.len() >= 4).unwrap_or_default();
         let (name, secret) = (issue_slug(name, usize::MAX), issue_slug(secret, usize::MAX));
         // Both are ASCII alone.
         let mut pieces = secret.as_bytes().windows(PIECE.min(secret.len()).max(1));

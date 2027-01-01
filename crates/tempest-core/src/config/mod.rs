@@ -14,7 +14,21 @@ use std::io;
 use std::path::Path;
 
 /// Write a file by way of a temporary sibling, so a crash never leaves it half-written.
+/// On Unix, preserves the destination file's existing permission bits when overwriting
+/// an existing file (preventing a `0600` config from widening to `0644`, F4/F7).
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_with_mode(path, contents, None)
+}
+
+/// Write a file atomically, optionally forcing a specific Unix permission mode
+/// (e.g. `Some(0o600)` when persisting an unmigrated legacy credential, F4/F7).
+/// When `force_mode` is `None` and `path` already exists, its existing mode is
+/// preserved without a world-readable intermediate window.
+pub(crate) fn write_atomic_with_mode(
+    path: &Path,
+    contents: &[u8],
+    force_mode: Option<u32>,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -24,8 +38,49 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".tmp-{}-{write}", std::process::id()));
-    std::fs::write(&temporary, contents)?;
-    std::fs::rename(&temporary, path)
+    let write_res: io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Preserve all 12 Unix permission + special mode bits (0o7777,
+            // stripping only file-type bits) when overwriting an existing file
+            // without a forced credential mode (F4/F7/F9).
+            let existing_mode =
+                std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777);
+            let target_mode = force_mode.or(existing_mode);
+            let create_mode = if target_mode.is_some() { 0o600 } else { 0o666 };
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(create_mode)
+                .open(&temporary)?;
+            file.write_all(contents)?;
+            if let Some(mode) = target_mode
+                && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode))
+            {
+                if (mode & 0o7000) != 0 {
+                    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = force_mode;
+            let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+            std::fs::write(&temporary, contents)?;
+            if let Some(perms) = existing_perms {
+                let _ = std::fs::set_permissions(&temporary, perms);
+            }
+        }
+        std::fs::rename(&temporary, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write_res
 }
 
 /// Write a sensitive file atomically with mode `0600` inside dedicated `0700`
@@ -192,8 +247,42 @@ pub fn write_atomic_private_under(
 
 #[cfg(all(test, unix))]
 mod private_write_tests {
-    use super::write_atomic_private_under;
+    use super::{write_atomic, write_atomic_private_under};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn write_atomic_preserves_existing_permission_and_special_mode_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, b"v1").unwrap();
+        // Set a restricted permission mode plus sticky bit (`0o1600`) when supported
+        // by the filesystem; if the OS strips or rejects special bits, fall back to
+        // `0o2600` or `0o600` so the test asserts exact preservation of whatever bits
+        // are present on the existing file.
+        let desired = if std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o1600))
+            .is_ok()
+            && (std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777) == 0o1600
+        {
+            0o1600
+        } else if std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o2600)).is_ok()
+            && (std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777) == 0o2600
+        {
+            0o2600
+        } else {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            0o600
+        };
+        let before = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(before, desired);
+
+        write_atomic(&file, b"v2").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
+        let after = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            after, before,
+            "write_atomic must preserve all existing mode bits (expected {before:04o}, got {after:04o})"
+        );
+    }
 
     #[test]
     fn write_atomic_private_under_creates_0700_dirs_0600_file_and_refuses_symlinks() {

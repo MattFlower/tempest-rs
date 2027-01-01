@@ -20,9 +20,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Map;
-use tempest_core::agents::PermissionMode;
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::agents::{PermissionMode, bypass_not_ruled_out};
+use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::hosts;
+use tempest_core::redact::{
+    CollectedSecrets, without_secrets_in_output, without_secrets_in_output_with_extra,
+    without_secrets_in_path,
+};
 use tempest_core::schedule::{
     ActiveRunLedger, CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome,
     RunRecord, RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
@@ -186,6 +190,35 @@ impl ScheduleEnv<'_> {
         Ok(())
     }
 
+    /// Whether the agent that asks was started with `refuse_bypass`. launchd
+    /// runs what is saved here with no agent to ask about, so it is asked
+    /// now, of the core this store belongs to as well as the one named: the
+    /// caller may have named another.
+    fn caller_refuses_bypass(&self) -> Result<bool, ControlError> {
+        let Some(connect) = self.connect_session else {
+            return Ok(false);
+        };
+        let own = tempest_hc::session_name_for_config_dir(self.paths.root());
+        let named = self.hc_session_override.filter(|named| *named != own);
+        for session in [Some(own.as_str()), named].into_iter().flatten() {
+            let asked = match connect(Some(session), false) {
+                Ok(Some(control)) => control.caller_refuses_bypass(),
+                // No core there, so no agent in it.
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            };
+            match asked {
+                Ok(false) => {}
+                Ok(true) => return Ok(true),
+                // Schedules can be managed with herdr-core down, but not by
+                // an agent that cannot be asked about.
+                Err(error) if in_agent_terminal() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn sync_backend(&self, schedule: &Schedule) -> Result<(), ControlError> {
         if !schedule.enabled {
             self.backend
@@ -208,6 +241,36 @@ impl ScheduleEnv<'_> {
         );
         self.backend.install(&spec).map_err(|err| ControlError::new(500, "scheduler_error", err))
     }
+}
+
+fn in_agent_terminal() -> bool {
+    std::env::var("TEMPEST_AGENT_ID").is_ok_and(|id| !id.trim().is_empty())
+}
+
+/// Why `schedule` cannot be run with its permission checks kept, as far as it
+/// and Tempest's settings tell. The agent's own are looked at when it starts.
+fn without_checks(schedule: &Schedule, config: &AppConfig) -> Option<String> {
+    if schedule.permission_mode == PermissionMode::Bypass {
+        return Some("This schedule is set to bypass all permissions".to_owned());
+    }
+    bypass_not_ruled_out(AgentKind::from(schedule.agent).as_str(), config)
+}
+
+/// `lasting`: the schedule itself is held to its checks, whoever runs it, and
+/// the user may hear of this long after an agent made it so.
+fn bypass_refused(why: &str, lasting: bool) -> ControlError {
+    let lift = match lasting {
+        true => " Only the user can lift that, by setting it to bypass all permissions.",
+        false => "",
+    };
+    ControlError::new(
+        409,
+        "bypass_refused",
+        format!(
+            "{why}. A schedule that an agent started from a phone adds, changes, enables or runs \
+             must keep its permission checks.{lift}"
+        ),
+    )
 }
 
 /// One schedule enriched with computed display metadata for CLI/UI listing.
@@ -416,15 +479,23 @@ pub fn list_schedules(
         None => None,
     };
 
-    let summaries = file
+    let matching: Vec<_> = file
         .schedules
         .into_iter()
         .filter(|s| resolved_repo_path.as_deref().is_none_or(|p| s.repo_path == p))
         .filter(|s| enabled_filter.is_none_or(|wanted| s.enabled == wanted))
+        .collect();
+    let latest_runs = if matching.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        history.latest_by_schedule()
+    };
+    let summaries = matching
+        .into_iter()
         .map(|schedule| {
             let cadence_label = schedule.cadence.describe();
             let next_run_at = schedule.next_run_ms(now).map(iso8601);
-            let last_run = history.latest_for(&schedule.id);
+            let last_run = latest_runs.get(&schedule.id).cloned();
             let launchd_label = env.backend.label_for(&schedule.id);
             let installed = env.backend.status(&schedule.id).is_some_and(|st| st.loaded);
             let permission_warning = schedule.permission_mode.warning().map(str::to_owned);
@@ -472,9 +543,15 @@ pub fn add_schedule(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        refuse_bypass: env.caller_refuses_bypass()?,
         unknown: Map::new(),
     };
     validate_schedule(&schedule).map_err(ControlError::bad_request)?;
+    if schedule.refuse_bypass
+        && let Some(why) = without_checks(&schedule, &AppConfig::load(env.paths))
+    {
+        return Err(bypass_refused(&why, false));
+    }
 
     let store = ScheduleStore::of(env.paths);
     let saved = store.transact(
@@ -505,8 +582,20 @@ pub fn edit_schedule(
     patch: EditScheduleParams,
 ) -> Result<ScheduleMutationResult, ControlError> {
     env.ensure_local("edit")?;
+    let refuse_bypass = env.caller_refuses_bypass()?;
+    edit_schedule_as(env, id_or_name, patch, refuse_bypass)
+}
+
+/// [`edit_schedule`] for a caller that must keep its permission checks, or not.
+fn edit_schedule_as(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+    patch: EditScheduleParams,
+    refuse_bypass: bool,
+) -> Result<ScheduleMutationResult, ControlError> {
     reject_ssh_spec(patch.repo.as_deref())?;
     let store = ScheduleStore::of(env.paths);
+    let config = refuse_bypass.then(|| AppConfig::load(env.paths));
 
     let (saved, _previous) = store.transact(
         |file| {
@@ -592,6 +681,19 @@ pub fn edit_schedule(
             }
             updated.updated_at = now;
             validate_schedule(&updated).map_err(ControlError::bad_request)?;
+            if let Some(config) = &config {
+                // Not one that ran without checks before, either: that is
+                // the user's choice for it, not the agent's to touch.
+                if let Some(why) =
+                    without_checks(&current, config).or_else(|| without_checks(&updated, config))
+                {
+                    return Err(bypass_refused(&why, false));
+                }
+                updated.refuse_bypass = true;
+            } else if patch.permission_mode == Some(PermissionMode::Bypass) {
+                // The user has decided about this one.
+                updated.refuse_bypass = false;
+            }
 
             env.sync_backend(&updated)?;
             let slot = file
@@ -613,17 +715,17 @@ pub fn edit_schedule(
     Ok(ScheduleMutationResult { schedule: saved, launchd_label, next_run_at, permission_warning })
 }
 
-/// Enable or disable (pause) a schedule and update its LaunchAgent.
+/// Enable or disable (pause) a schedule and update its LaunchAgent. Any agent
+/// may pause one: that starts nothing.
 pub fn set_schedule_enabled(
     env: &ScheduleEnv<'_>,
     id_or_name: &str,
     enabled: bool,
 ) -> Result<ScheduleMutationResult, ControlError> {
-    edit_schedule(
-        env,
-        id_or_name,
-        EditScheduleParams { enabled: Some(enabled), ..Default::default() },
-    )
+    env.ensure_local("edit")?;
+    let refuse_bypass = enabled && env.caller_refuses_bypass()?;
+    let patch = EditScheduleParams { enabled: Some(enabled), ..Default::default() };
+    edit_schedule_as(env, id_or_name, patch, refuse_bypass)
 }
 
 /// Uninstall a schedule's LaunchAgent and delete it from `schedules.json`
@@ -744,13 +846,13 @@ pub fn run_schedule_with_hooks(
     let started_at = iso8601(now);
     let run_id = format!("run-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
 
-    let make_record = |trigger: RunTrigger,
-                       scheduled_for: Option<String>,
-                       outcome: RunOutcome,
-                       worktree_path: Option<String>,
-                       agent_id: Option<String>,
-                       error: Option<String>,
-                       warning: Option<String>| RunRecord {
+    let make_raw_record = |trigger: RunTrigger,
+                           scheduled_for: Option<String>,
+                           outcome: RunOutcome,
+                           worktree_path: Option<String>,
+                           agent_id: Option<String>,
+                           error: Option<String>,
+                           warning: Option<String>| RunRecord {
         id: run_id.clone(),
         schedule_id: schedule.id.clone(),
         schedule_name: schedule.name.clone(),
@@ -765,13 +867,42 @@ pub fn run_schedule_with_hooks(
         unknown: Map::new(),
     };
 
-    let append_history = |record: &RunRecord| -> Option<String> {
-        history.append(record).err().map(|err| format!("Failed to write run history: {err}"))
+    let make_record = |trigger: RunTrigger,
+                       scheduled_for: Option<String>,
+                       outcome: RunOutcome,
+                       worktree_path: Option<String>,
+                       agent_id: Option<String>,
+                       error: Option<String>,
+                       warning: Option<String>| {
+        let mut record = make_raw_record(
+            trigger,
+            scheduled_for,
+            outcome,
+            worktree_path,
+            agent_id,
+            error,
+            warning,
+        );
+        record.redact_secrets();
+        record
+    };
+
+    let append_history = |record: &mut RunRecord| {
+        let mut to_store = record.clone();
+        to_store.redact_secrets();
+        if let Err(err) = history.append(&to_store) {
+            let msg = format!("Failed to write run history: {err}");
+            record.warning = Some(match record.warning.take() {
+                Some(prev) => format!("{prev}; {msg}"),
+                None => msg,
+            });
+        }
+        record.redact_secrets();
     };
 
     // If launchd fired a stale trigger for a paused schedule, skip quietly.
     if opts.scheduled && !schedule.enabled {
-        let mut record = make_record(
+        let mut record = make_raw_record(
             RunTrigger::Scheduled,
             None,
             RunOutcome::SkippedDuplicate,
@@ -780,20 +911,22 @@ pub fn run_schedule_with_hooks(
             Some("Skipped: schedule is paused.".into()),
             None,
         );
-        if let Some(warn) = append_history(&record) {
-            record.warning = Some(warn);
-        }
+        append_history(&mut record);
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     }
 
     // 1. Per-schedule overlap lock (prevents two simultaneous `schedule run` processes).
     let Some(_schedule_lock) =
         ScheduleLock::try_acquire(env.paths, &schedule.id).map_err(|err| {
-            ControlError::new(500, "lock_failed", format!("Could not acquire schedule lock: {err}"))
+            ControlError::new(
+                500,
+                "lock_failed",
+                without_secrets_in_output(&format!("Could not acquire schedule lock: {err}")),
+            )
         })?
     else {
         let trigger = if opts.scheduled { RunTrigger::Scheduled } else { RunTrigger::Manual };
-        let mut record = make_record(
+        let mut record = make_raw_record(
             trigger,
             None,
             RunOutcome::SkippedOverlap,
@@ -802,9 +935,7 @@ pub fn run_schedule_with_hooks(
             Some("Skipped: another run of this schedule is already starting.".into()),
             None,
         );
-        if let Some(warn) = append_history(&record) {
-            record.warning = Some(warn);
-        }
+        append_history(&mut record);
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     };
 
@@ -831,7 +962,10 @@ pub fn run_schedule_with_hooks(
                 let error = ControlError::new(
                     500,
                     "schedule_state_error",
-                    format!("Could not read durable schedule state for '{}': {err}", schedule.id),
+                    without_secrets_in_output(&format!(
+                        "Could not read durable schedule state for '{}': {err}",
+                        schedule.id
+                    )),
                 );
                 let record = make_record(
                     RunTrigger::Scheduled,
@@ -843,8 +977,10 @@ pub fn run_schedule_with_hooks(
                     None,
                 );
                 let _ = history.append(&record);
-                env.notifier
-                    .notify(&format!("Tempest schedule failed: {}", schedule.name), &error.message);
+                env.notifier.notify(
+                    &format!("Tempest schedule failed: {}", schedule.name),
+                    record.error.as_deref().unwrap_or(&error.message),
+                );
                 return Err(error);
             }
         };
@@ -883,7 +1019,7 @@ pub fn run_schedule_with_hooks(
                     claim.run_id
                 ),
             };
-            let mut record = make_record(
+            let mut record = make_raw_record(
                 RunTrigger::Scheduled,
                 prev_slot.map(iso8601),
                 RunOutcome::SkippedDuplicate,
@@ -892,9 +1028,7 @@ pub fn run_schedule_with_hooks(
                 Some(reason),
                 None,
             );
-            if let Some(warn) = append_history(&record) {
-                record.warning = Some(warn);
-            }
+            append_history(&mut record);
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         }
 
@@ -907,7 +1041,7 @@ pub fn run_schedule_with_hooks(
                 (RunTrigger::CatchUp, Some(scheduled_for_ms), Some(iso8601(scheduled_for_ms)))
             }
             CatchUpDecision::Skip { reason } => {
-                let mut record = make_record(
+                let mut record = make_raw_record(
                     RunTrigger::Scheduled,
                     prev_slot.map(iso8601),
                     RunOutcome::SkippedDuplicate,
@@ -916,9 +1050,7 @@ pub fn run_schedule_with_hooks(
                     Some(reason),
                     None,
                 );
-                if let Some(warn) = append_history(&record) {
-                    record.warning = Some(warn);
-                }
+                append_history(&mut record);
                 return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
             }
         }
@@ -928,8 +1060,9 @@ pub fn run_schedule_with_hooks(
 
     // Helper to record failure + post notification on error.
     let fail = |worktree_path: Option<String>,
-                error: ControlError|
+                mut error: ControlError|
      -> Result<RunScheduleResult, ControlError> {
+        error.message = without_secrets_in_output(&error.message);
         let record = make_record(
             trigger,
             scheduled_for.clone(),
@@ -940,9 +1073,22 @@ pub fn run_schedule_with_hooks(
             None,
         );
         let _ = history.append(&record);
-        env.notifier.notify(&format!("Tempest schedule failed: {}", schedule.name), &error.message);
+        env.notifier.notify(
+            &format!("Tempest schedule failed: {}", schedule.name),
+            record.error.as_deref().unwrap_or(&error.message),
+        );
         Err(error)
     };
+
+    // Asked here as well as by `launch`, which looks for the caller only in
+    // the session this schedule runs in, and before a worktree is made.
+    let refuse_bypass = match env.caller_refuses_bypass() {
+        Ok(caller_refuses) => schedule.refuse_bypass || caller_refuses,
+        Err(error) => return fail(None, error),
+    };
+    if refuse_bypass && let Some(why) = without_checks(&schedule, &AppConfig::load(env.paths)) {
+        return fail(None, bypass_refused(&why, schedule.refuse_bypass));
+    }
 
     // 3. Connect to this schedule's target herdr-core session (honoring persisted
     //    `hc_session_override` so manual CLI, GUI, and launchd always agree).
@@ -962,11 +1108,13 @@ pub fn run_schedule_with_hooks(
                 ControlError::new(
                     500,
                     "lock_failed",
-                    format!("Could not acquire concurrency gate: {err}"),
+                    without_secrets_in_output(&format!(
+                        "Could not acquire concurrency gate: {err}"
+                    )),
                 )
             })?
         else {
-            let mut record = make_record(
+            let mut record = make_raw_record(
                 trigger,
                 scheduled_for,
                 RunOutcome::SkippedConcurrencyCap,
@@ -975,9 +1123,7 @@ pub fn run_schedule_with_hooks(
                 Some("Skipped: timed out waiting for concurrent schedule launches.".into()),
                 None,
             );
-            if let Some(warn) = append_history(&record) {
-                record.warning = Some(warn);
-            }
+            append_history(&mut record);
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         };
 
@@ -1011,7 +1157,7 @@ pub fn run_schedule_with_hooks(
                 && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
         });
         if same_schedule_active {
-            let mut record = make_record(
+            let mut record = make_raw_record(
                 trigger,
                 scheduled_for,
                 RunOutcome::SkippedOverlap,
@@ -1020,9 +1166,7 @@ pub fn run_schedule_with_hooks(
                 Some("Skipped: a previous run of this schedule is still active.".into()),
                 None,
             );
-            if let Some(warn) = append_history(&record) {
-                record.warning = Some(warn);
-            }
+            append_history(&mut record);
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         }
 
@@ -1123,7 +1267,7 @@ pub fn run_schedule_with_hooks(
 
             let total_active = count_unique_active_runs(&reserved_run_ids, &active_terminal_runs);
             if concurrency_cap_reached(total_active, max_concurrent) {
-                let mut record = make_record(
+                let mut record = make_raw_record(
                     trigger,
                     scheduled_for,
                     RunOutcome::SkippedConcurrencyCap,
@@ -1134,9 +1278,7 @@ pub fn run_schedule_with_hooks(
                     )),
                     None,
                 );
-                if let Some(warn) = append_history(&record) {
-                    record.warning = Some(warn);
-                }
+                append_history(&mut record);
                 return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
             }
         }
@@ -1145,7 +1287,7 @@ pub fn run_schedule_with_hooks(
             ControlError::new(
                 500,
                 "lock_failed",
-                format!("Could not reserve concurrency slot: {err}"),
+                without_secrets_in_output(&format!("Could not reserve concurrency slot: {err}")),
             )
         })?;
         ledger.runs.insert(run_id.clone(), target_session.clone());
@@ -1163,18 +1305,21 @@ pub fn run_schedule_with_hooks(
     };
 
     // 5. Prepare the target worktree OUTSIDE the global concurrency gate.
-    let (worktree_path, prepare_script_error) = match &schedule.target {
+    let (worktree_path, prepare_script_error, prepare_secrets) = match &schedule.target {
         ScheduleTarget::ExistingWorktree { worktree_path } => {
             if !Path::new(worktree_path).is_dir() {
                 return fail(
                     Some(worktree_path.clone()),
                     ControlError::not_found(
                         "workspace_not_found",
-                        format!("Worktree directory no longer exists: {worktree_path}"),
+                        format!(
+                            "Worktree directory no longer exists: {}",
+                            without_secrets_in_path(worktree_path)
+                        ),
                     ),
                 );
             }
-            (worktree_path.clone(), None)
+            (worktree_path.clone(), None, CollectedSecrets::default())
         }
         ScheduleTarget::NewWorktree { name_pattern, base_branch } => {
             let repos = control.manager().repos();
@@ -1187,7 +1332,7 @@ pub fn run_schedule_with_hooks(
                             "repo_not_found",
                             format!(
                                 "Repository is no longer configured in Tempest: {}",
-                                schedule.repo_path
+                                without_secrets_in_path(&schedule.repo_path)
                             ),
                         ),
                     );
@@ -1209,7 +1354,9 @@ pub fn run_schedule_with_hooks(
                 &name,
                 base_branch.as_deref(),
             ) {
-                Ok(created) => (created.worktree.path, created.prepare_error),
+                Ok(created) => {
+                    (created.worktree.path, created.prepare_error, created.prepare_secrets)
+                }
                 Err(err) => {
                     return fail(
                         None,
@@ -1224,12 +1371,17 @@ pub fn run_schedule_with_hooks(
         }
     };
 
+    let fail_after_prepare = |worktree_path: Option<String>, mut error: ControlError| {
+        error.message = without_secrets_in_output_with_extra(&error.message, &prepare_secrets);
+        fail(worktree_path, error)
+    };
+
     // 6. Persist a pre-launch durable slot claim BEFORE contacting herdr-core to
     //    launch the agent (fail closed if the claim cannot be written).
     if let Some(slot_ms) = scheduled_slot_ms
         && let Err(err) = history.claim_scheduled_slot(&schedule.id, slot_ms, &run_id, now)
     {
-        return fail(
+        return fail_after_prepare(
             Some(worktree_path),
             ControlError::new(
                 500,
@@ -1250,6 +1402,8 @@ pub fn run_schedule_with_hooks(
         plan_mode: schedule.permission_mode == PermissionMode::Plan,
         omlx: false,
         permission_mode: Some(schedule.permission_mode),
+        refuse_bypass,
+        request_id: None,
         label: Some(schedule.name.clone()),
         focus: false,
         notify_on_complete: None,
@@ -1267,6 +1421,9 @@ pub fn run_schedule_with_hooks(
             } else {
                 Ok(agent)
             }
+        }
+        Err(error) if error.code == "bypass_refused" => {
+            Err(bypass_refused(&error.message, schedule.refuse_bypass))
         }
         Err(error) => Err(error),
     };
@@ -1333,7 +1490,7 @@ pub fn run_schedule_with_hooks(
                             && let Err(clear_err) =
                                 history.clear_pending_claim(&schedule.id, &run_id)
                         {
-                            return fail(
+                            return fail_after_prepare(
                                 Some(worktree_path),
                                 ControlError::new(
                                     error.status,
@@ -1345,18 +1502,18 @@ pub fn run_schedule_with_hooks(
                                 ),
                             );
                         }
-                        return fail(Some(worktree_path), error);
+                        return fail_after_prepare(Some(worktree_path), error);
                     } else {
                         // 5xx / transport error is ambiguous (e.g. reply lost and
                         // terminal pruned or core restarted): retain `pending_claim`
                         // to prevent a duplicate unattended run of the same slot.
-                        return fail(Some(worktree_path), error);
+                        return fail_after_prepare(Some(worktree_path), error);
                     }
                 }
                 Err(_) => {
                     // Could not query herdr-core to confirm: keep `pending_claim` on disk
                     // (fail closed against duplicate launch on replay).
-                    return fail(Some(worktree_path), error);
+                    return fail_after_prepare(Some(worktree_path), error);
                 }
             }
         }
@@ -1369,7 +1526,7 @@ pub fn run_schedule_with_hooks(
     {
         warnings.push(format!("Failed to persist schedule slot state: {err}"));
     }
-    let mut record = make_record(
+    let mut record = make_raw_record(
         trigger,
         scheduled_for,
         RunOutcome::Launched,
@@ -1378,13 +1535,16 @@ pub fn run_schedule_with_hooks(
         None,
         (!warnings.is_empty()).then(|| warnings.join("; ")),
     );
-    if let Err(err) = history.append(&record) {
+    let mut to_store = record.clone();
+    to_store.redact_secrets_with_extra(&prepare_secrets);
+    if let Err(err) = history.append(&to_store) {
         let msg = format!("Failed to persist run history: {err}");
         record.warning = Some(match record.warning.take() {
             Some(prev) => format!("{prev}; {msg}"),
             None => msg,
         });
     }
+    record.redact_secrets_with_extra(&prepare_secrets);
     Ok(RunScheduleResult { record, agent: Some(launched), prepare_script_error })
 }
 

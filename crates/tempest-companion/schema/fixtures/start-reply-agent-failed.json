@@ -1,0 +1,26 @@
+{
+  "requestId": "request-0",
+  "repeated": true,
+  "state": "done",
+  "worktree": {
+    "id": "worktree-2",
+    "name": "slow",
+    "path": "/Users/demo/worktrees/code-app/slow",
+    "repoId": "repo-1",
+    "repoName": "app",
+    "status": null,
+    "dot": null,
+    "host": null,
+    "hidden": false,
+    "title": null
+  },
+  "agentId": null,
+  "agent": null,
+  "agentError": {
+    "kind": "launch_failed",
+    "message": "Failed to prepare claude command: Configured path '/Users/demo/fake-agent' is not executable"
+  },
+  "notes": [
+    "Prepare script failed (exit 3):\nno"
+  ]
+}

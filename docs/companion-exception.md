@@ -263,6 +263,8 @@ same schema and fixtures, and the phone changes only its transport.
 - Starting Tempest's own agent kinds in a worktree Tempest knows, through
   `tempest-control`. A prompt is text given to the agent. It is never
   a command line.
+- Creating a worktree, but only in a repository Tempest already has: a
+  phone may not add repositories. **Decided by the user 2026-12-30.**
 - Watching a live terminal, and typing into it (see the open question
   below).
 

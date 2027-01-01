@@ -15,6 +15,7 @@ use super::{
     DiffStats, ResolvedBase, SUBMODULE_COMMITS_ERROR, SubmoduleWork, Tool, VcsError, VcsProvider,
     WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms, symlink_modified_ms,
 };
+use crate::redact::{without_secrets_in_output, without_secrets_in_path};
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
 pub struct GitProvider {
@@ -446,7 +447,8 @@ impl GitProvider {
             0 => Ok(true),
             1 if stderr.trim().is_empty() => Ok(false),
             _ => Err(VcsError::new(format!(
-                "git show-ref --verify --quiet {full_ref} failed (exit {code}): {stderr}"
+                "git show-ref --verify --quiet {} failed (exit {code}): {stderr}",
+                without_secrets_in_path(full_ref)
             ))),
         }
     }
@@ -734,27 +736,24 @@ impl GitProvider {
             if !dot_git.exists() {
                 continue;
             }
-            if scan.check_uncommitted && is_ignored && !scan.found.uncommitted {
-                let (code, out, why) = self.run_raw(
-                    &[
-                        "--git-dir",
-                        ".git",
-                        "--work-tree",
-                        ".",
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=normal",
-                        "--ignore-submodules=none",
-                    ],
-                    &submodule,
-                )?;
-                if code != 0 {
-                    return Err(VcsError::new(format!(
-                        "git status failed: {}",
-                        crate::redact::without_secrets_in_output(why.trim())
-                    )));
-                }
-                if !out.is_empty() {
+            if scan.check_uncommitted && !scan.found.uncommitted {
+                let prefix = ["--git-dir", ".git", "--work-tree", "."];
+                let dirty = if is_ignored {
+                    has_uncommitted_changes_with(
+                        &self.git,
+                        &prefix,
+                        &[
+                            "status",
+                            "--porcelain",
+                            "--untracked-files=normal",
+                            "--ignore-submodules=none",
+                        ],
+                        &submodule,
+                    )?
+                } else {
+                    has_marked_uncommitted_changes(&self.git, &prefix, &submodule)?
+                };
+                if dirty {
                     scan.found.uncommitted = true;
                     if !scan.check_commits {
                         return Ok(());
@@ -845,7 +844,9 @@ impl GitProvider {
         let mut git = self.git.command(&[&in_it[..], &GITLINK_HISTORY].concat())?;
         git.current_dir(&self.repo_path);
         git.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let failed = |why: String| VcsError::new(format!("git log failed: {why}"));
+        let failed = |why: String| {
+            VcsError::new(format!("git log failed: {}", without_secrets_in_output(&why)))
+        };
         let mut child = git.spawn().map_err(|error| failed(error.to_string()))?;
         // It tells of every file that was ever changed, which can be too much to keep.
         let lines =
@@ -955,7 +956,8 @@ struct Submodules {
     /// whose each is: a path can have had another submodule before, or a worktree
     /// of one, and asking once too often loses nothing.
     recorded: BTreeSet<String>,
-    /// Whether any ignored repository in the worktree has uncommitted changes.
+    /// Whether any submodule or other repository in the worktree has
+    /// uncommitted changes not reported by the outer worktree's status.
     uncommitted: bool,
 }
 
@@ -1585,8 +1587,7 @@ impl VcsProvider for GitProvider {
     }
 
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError> {
-        let out = self.run(&UNCOMMITTED_STATUS, worktree_path)?;
-        Ok(!out.trim().is_empty())
+        has_git_uncommitted_changes(&self.git, worktree_path)
     }
 
     fn create_worktree_from_base(
@@ -1867,7 +1868,10 @@ impl VcsProvider for GitProvider {
         let used_at =
             self.run(&["for-each-ref", "--format=%(worktreepath)", &reference], &self.repo_path)?;
         if !used_at.trim().is_empty() {
-            return Err(VcsError::new(format!("it is checked out at {}", used_at.trim())));
+            return Err(VcsError::new(format!(
+                "it is checked out at {}",
+                without_secrets_in_path(used_at.trim())
+            )));
         }
         if self.is_rebased_or_bisected(name)? {
             return Err(VcsError::new("a worktree is in the middle of a rebase or bisect of it"));
@@ -1998,6 +2002,234 @@ impl VcsProvider for GitProvider {
         let reference = format!("refs/remotes/origin/{branch}");
         self.run(&["rev-parse", "--verify", &reference], &self.repo_path).is_ok()
     }
+}
+
+/// Whether a Git working tree has uncommitted changes, including edits to
+/// tracked files marked `--assume-unchanged` or `--skip-worktree` that exist on
+/// disk. Files omitted by a sparse checkout are also marked `S`, are not on
+/// disk, and do not count.
+pub(crate) fn has_git_uncommitted_changes(
+    git: &Tool,
+    worktree_path: &Path,
+) -> Result<bool, VcsError> {
+    has_uncommitted_changes_with(git, &[], &UNCOMMITTED_STATUS, worktree_path)
+}
+
+fn has_uncommitted_changes_with(
+    git: &Tool,
+    prefix: &[&str],
+    status_args: &[&str],
+    worktree_path: &Path,
+) -> Result<bool, VcsError> {
+    let mut args = Vec::with_capacity(2 + prefix.len() + status_args.len());
+    args.extend_from_slice(&["-c", "color.ui=never"]);
+    args.extend_from_slice(prefix);
+    args.extend_from_slice(status_args);
+    let (code, stdout, stderr) = git.output_raw(&args, worktree_path)?;
+    if code != 0 {
+        return Err(VcsError::new(format!(
+            "git status failed: {}",
+            without_secrets_in_output(stderr.trim())
+        )));
+    }
+    if !stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(true);
+    }
+    has_marked_uncommitted_changes(git, prefix, worktree_path)
+}
+
+/// Whether any tracked file marked `--assume-unchanged` or `--skip-worktree`
+/// exists on disk in `worktree_path` and differs from the index.
+fn has_marked_uncommitted_changes(
+    git: &Tool,
+    prefix: &[&str],
+    worktree_path: &Path,
+) -> Result<bool, VcsError> {
+    let run_ls_files = |extra: &[&str]| {
+        let mut args = Vec::with_capacity(2 + prefix.len() + 5 + extra.len());
+        args.extend_from_slice(&["-c", "color.ui=never"]);
+        args.extend_from_slice(prefix);
+        args.extend_from_slice(&["ls-files", "-v", "-s", "--full-name"]);
+        args.extend_from_slice(extra);
+        args.push("-z");
+        git.output_raw(&args, worktree_path)
+    };
+    let (mut code, mut stdout, mut stderr) = run_ls_files(&["--sparse"])?;
+    // Git before 2.34 does not know `--sparse`.
+    if code == 129 {
+        (code, stdout, stderr) = run_ls_files(&[])?;
+    }
+    if code != 0 {
+        return Err(VcsError::new(format!(
+            "git ls-files failed: {}",
+            without_secrets_in_output(stderr.trim())
+        )));
+    }
+    if stdout.is_empty() {
+        return Ok(false);
+    }
+
+    let mut missing_prefixes: HashSet<PathBuf> = HashSet::new();
+    let mut index_info = Vec::new();
+    for record in stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        if record.len() < 3 || record[1] != b' ' {
+            return Err(VcsError::new("Unexpected output from git ls-files"));
+        }
+        let tag = record[0];
+        if tag != b'S' && !tag.is_ascii_lowercase() {
+            continue;
+        }
+        let body = &record[2..];
+        let Some(tab) = body.iter().position(|&b| b == b'\t') else {
+            return Err(VcsError::new("Unexpected output from git ls-files"));
+        };
+        let meta = &body[..tab];
+        let path_bytes = &body[tab + 1..];
+        if path_bytes.is_empty() {
+            return Err(VcsError::new("Unexpected output from git ls-files"));
+        }
+        let mut fields = meta.split(|&b| b == b' ');
+        let (Some(mode), Some(_oid), Some(stage), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(VcsError::new("Unexpected output from git ls-files"));
+        };
+        // Sparse directory entries (`S 040000 <tree> 0\tdir/`) are omitted from
+        // disk; Git's own `status` expands the index if any file is placed in one.
+        if mode == b"040000" {
+            continue;
+        }
+        // An unmerged stage entry is always uncommitted work.
+        if stage != b"0" {
+            return Ok(true);
+        }
+        let rel = strict_rel_path_from_bytes(path_bytes)?;
+        if path_exists_in_worktree(worktree_path, &rel, &mut missing_prefixes)? {
+            index_info.extend_from_slice(body);
+            index_info.push(0);
+        }
+    }
+    if index_info.is_empty() {
+        return Ok(false);
+    }
+
+    let temp_dir = tempfile::tempdir().map_err(|error| {
+        VcsError::new(format!(
+            "Could not create temporary git index directory: {}",
+            without_secrets_in_output(&error.to_string())
+        ))
+    })?;
+    let temp_index = temp_dir.path().join("index");
+    let index_env = [("GIT_INDEX_FILE", temp_index.as_os_str())];
+
+    let mut update_args = Vec::with_capacity(2 + prefix.len() + 3);
+    update_args.extend_from_slice(&["-c", "color.ui=never"]);
+    update_args.extend_from_slice(prefix);
+    update_args.extend_from_slice(&["update-index", "-z", "--index-info"]);
+    let (code, _, stderr) = git.output_raw_with_os_env_and_stdin(
+        &update_args,
+        worktree_path,
+        &index_env,
+        Some(&index_info),
+    )?;
+    if code != 0 {
+        return Err(VcsError::new(format!(
+            "git update-index failed: {}",
+            without_secrets_in_output(stderr.trim())
+        )));
+    }
+
+    let mut diff_args = Vec::with_capacity(4 + prefix.len() + 5);
+    diff_args.extend_from_slice(&["-c", "color.ui=never", "-c", "core.fsmonitor=false"]);
+    diff_args.extend_from_slice(prefix);
+    diff_args.extend_from_slice(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--quiet",
+    ]);
+    let (code, _, stderr) =
+        git.output_raw_with_os_env_and_stdin(&diff_args, worktree_path, &index_env, None)?;
+    match code {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(VcsError::new(format!(
+            "git diff failed: {}",
+            without_secrets_in_output(stderr.trim())
+        ))),
+    }
+}
+
+fn strict_rel_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, VcsError> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(OsStr::from_bytes(bytes)).to_path_buf())
+    }
+    #[cfg(not(unix))]
+    {
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| VcsError::new("Non-UTF-8 path in git index"))?;
+        Ok(PathBuf::from(text))
+    }
+}
+
+fn path_exists_in_worktree(
+    root: &Path,
+    rel: &Path,
+    missing_prefixes: &mut HashSet<PathBuf>,
+) -> Result<bool, VcsError> {
+    use std::path::Component;
+
+    let mut prefix = PathBuf::new();
+    let mut current = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        return Err(VcsError::new("Unexpected empty path in git index"));
+    }
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(VcsError::new(format!(
+                "Unexpected path in git index: {}",
+                without_secrets_in_output(&without_secrets_in_path(&rel.to_string_lossy()))
+            )));
+        };
+        prefix.push(part);
+        if missing_prefixes.contains(&prefix) {
+            return Ok(false);
+        }
+        current.push(part);
+        let is_parent = components.peek().is_some();
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                if is_parent {
+                    missing_prefixes.insert(prefix);
+                }
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(VcsError::new(format!(
+                    "Could not inspect {}: {}",
+                    without_secrets_in_output(&without_secrets_in_path(&current.to_string_lossy())),
+                    without_secrets_in_output(&error.to_string())
+                )));
+            }
+        };
+        if is_parent && !meta.file_type().is_dir() {
+            // Do not traverse through a symlink or file where the index expects a directory.
+            missing_prefixes.insert(prefix);
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn rel_path_from_bytes(bytes: &[u8]) -> PathBuf {
@@ -2942,6 +3174,291 @@ mod tests {
         assert_eq!(
             raw_git.diff_stats_from(&raw_repo, non_utf8_base.trim()).unwrap(),
             DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+        );
+    }
+
+    #[test]
+    fn git_errors_hide_sign_ins_from_config_paths_and_values() {
+        let (_guard, root) = scratch();
+
+        // 1. Broken included config file at a path naming an address with a sign-in
+        //    (the exact TEM-151 scenario).
+        let repo = git_repo(&root, "app-include");
+        let broken_dir = root.join("https:").join("build:s3cret@forge.test");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let broken_cfg = broken_dir.join("config");
+        std::fs::write(&broken_cfg, "[broken\nnot valid\n").unwrap();
+        let config_path = repo.join(".git/config");
+        let existing = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!("{existing}\n[include]\n\tpath = {}\n", broken_cfg.display()),
+        )
+        .unwrap();
+
+        let git = GitProvider::new(&repo, tool("git"));
+        let list_err = git.list_worktrees(&root).unwrap_err();
+        assert!(!list_err.0.contains("s3cret"), "list_worktrees leaked: {}", list_err.0);
+        assert!(list_err.0.contains("…@forge.test"), "{}", list_err.0);
+
+        let status_err = git.has_uncommitted_changes(&repo).unwrap_err();
+        assert!(!status_err.0.contains("s3cret"), "status leaked: {}", status_err.0);
+
+        // 2. Broken boolean config value holding an address with a sign-in
+        //    (e.g. `core.bare` set by a script before `git status` or `git worktree add`).
+        let repo2 = git_repo(&root, "app-bare");
+        let base_commit = tool("git").run(&["rev-parse", "HEAD"], &repo2).unwrap();
+        let base_commit = base_commit.trim();
+        sh(&repo2, "git config core.bare 'https://build:s3cret@forge.test/repo'");
+        let git2 = GitProvider::new(&repo2, tool("git"));
+
+        let add_err =
+            git2.create_worktree_at("wt", &root.join("wt"), "wt-branch", base_commit).unwrap_err();
+        assert!(!add_err.0.contains("s3cret"), "create_worktree_at leaked: {}", add_err.0);
+        assert!(add_err.0.contains("https://…@forge.test/repo"), "{}", add_err.0);
+
+        let list_err2 = git2.list_worktrees(&root).unwrap_err();
+        assert!(!list_err2.0.contains("s3cret"), "list_worktrees leaked: {}", list_err2.0);
+        assert!(list_err2.0.contains("https://…@forge.test/repo"), "{}", list_err2.0);
+    }
+
+    #[test]
+    fn has_uncommitted_changes_detects_edits_in_assume_unchanged_and_skip_worktree_files() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        sh(
+            &repo,
+            "printf 'orig\\n' > settings.ini \
+             && printf 'crlf\\n' > crlf.txt \
+             && printf 'crlf.txt text eol=crlf\\n' > .gitattributes \
+             && printf 'a\\n' > 'has space \"quote\".txt' \
+             && printf 'b\\n' > --dash.txt \
+             && git add . && git commit -q -m files",
+        );
+
+        let wt = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("feat", &wt, None, false).unwrap();
+        // Force a checkout of crlf.txt so disk has CRLF while the index holds LF.
+        sh(
+            &wt,
+            "rm crlf.txt && git checkout -q -- crlf.txt && git config diff.external /bin/false",
+        );
+        assert!(!git.has_uncommitted_changes(&wt).unwrap());
+
+        // Marking files without editing them must not count as uncommitted changes,
+        // even with CRLF conversion and `diff.external` set.
+        sh(
+            &wt,
+            "git update-index --assume-unchanged -- settings.ini crlf.txt 'has space \"quote\".txt' --dash.txt",
+        );
+        assert!(!git.has_uncommitted_changes(&wt).unwrap());
+
+        // Editing an `--assume-unchanged` file must be detected and block checked removal.
+        std::fs::write(wt.join("settings.ini"), "edited\n").unwrap();
+        assert!(git.has_uncommitted_changes(&wt).unwrap());
+        let err = git.archive_worktree_checked("feat", &wt, false).unwrap_err();
+        assert_eq!(err.0, DIRTY_WORKTREE_ERROR);
+        assert!(wt.join("settings.ini").exists());
+        let err = git.archive_clean_worktree("feat", &wt, false).unwrap_err();
+        assert_eq!(err.0, DIRTY_WORKTREE_ERROR);
+        assert!(wt.join("settings.ini").exists());
+
+        // Restoring the file makes the worktree clean again.
+        std::fs::write(wt.join("settings.ini"), "orig\n").unwrap();
+        assert!(!git.has_uncommitted_changes(&wt).unwrap());
+
+        // Editing a CRLF-converted marked file must be detected.
+        std::fs::write(wt.join("crlf.txt"), "crlf edited\r\n").unwrap();
+        assert!(git.has_uncommitted_changes(&wt).unwrap());
+        std::fs::write(wt.join("crlf.txt"), "crlf\r\n").unwrap();
+        assert!(!git.has_uncommitted_changes(&wt).unwrap());
+
+        // Editing a marked file with spaces/quotes or leading dashes must be detected.
+        std::fs::write(wt.join("has space \"quote\".txt"), "changed\n").unwrap();
+        assert!(git.has_uncommitted_changes(&wt).unwrap());
+        std::fs::write(wt.join("has space \"quote\".txt"), "a\n").unwrap();
+        assert!(!git.has_uncommitted_changes(&wt).unwrap());
+
+        // `--skip-worktree` behaves the same when on disk.
+        sh(
+            &wt,
+            "git update-index --no-assume-unchanged settings.ini && git update-index --skip-worktree settings.ini",
+        );
+        assert!(!git.has_uncommitted_changes(&wt).unwrap());
+        std::fs::write(wt.join("settings.ini"), "local skip edit\n").unwrap();
+        assert!(git.has_uncommitted_changes(&wt).unwrap());
+        let err = git.archive_worktree_checked("feat", &wt, false).unwrap_err();
+        assert_eq!(err.0, DIRTY_WORKTREE_ERROR);
+
+        // Both flags set together are also detected.
+        sh(&wt, "git update-index --assume-unchanged settings.ini");
+        assert!(git.has_uncommitted_changes(&wt).unwrap());
+
+        // Replacing a marked file with a broken symlink counts as a change.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(wt.join("settings.ini")).unwrap();
+            assert!(!git.has_uncommitted_changes(&wt).unwrap());
+            std::os::unix::fs::symlink("/nonexistent/target", wt.join("settings.ini")).unwrap();
+            assert!(git.has_uncommitted_changes(&wt).unwrap());
+        }
+
+        // Forced removal (`allow_dirty: true`) still succeeds.
+        git.archive_worktree_checked("feat", &wt, true).unwrap();
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn sparse_checkout_omitted_files_do_not_count_as_uncommitted() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "sparse-app");
+        sh(
+            &repo,
+            "mkdir -p keep drop/nested \
+             && printf 'keep\\n' > keep/k.txt \
+             && printf 'drop\\n' > drop/d.txt \
+             && printf 'nested\\n' > drop/nested/n.txt \
+             && git add . && git commit -q -m tree",
+        );
+
+        let git = GitProvider::new(&repo, tool("git"));
+        for (name, extra) in [("sparse-std", ""), ("sparse-idx", "--sparse-index")] {
+            let wt = root.join(name);
+            git.create_worktree(name, &wt, None, false).unwrap();
+            sh(
+                &wt,
+                &format!("git sparse-checkout init --cone {extra} && git sparse-checkout set keep"),
+            );
+            assert!(!wt.join("drop/d.txt").exists());
+            assert!(
+                !git.has_uncommitted_changes(&wt).unwrap(),
+                "{name}: sparse-omitted S entries must not count as uncommitted"
+            );
+
+            // A marked file that IS checked out and edited must still count.
+            sh(&wt, "git update-index --skip-worktree keep/k.txt");
+            assert!(!git.has_uncommitted_changes(&wt).unwrap());
+            std::fs::write(wt.join("keep/k.txt"), "edited\n").unwrap();
+            assert!(git.has_uncommitted_changes(&wt).unwrap());
+            assert_eq!(
+                git.archive_worktree_checked(name, &wt, false).unwrap_err().0,
+                DIRTY_WORKTREE_ERROR
+            );
+            std::fs::write(wt.join("keep/k.txt"), "keep\n").unwrap();
+            assert!(!git.has_uncommitted_changes(&wt).unwrap());
+
+            // Clean sparse checkout archives without `--force`.
+            git.archive_worktree_checked(name, &wt, false).unwrap();
+            assert!(!wt.exists());
+        }
+    }
+
+    #[test]
+    fn submodule_marked_file_edits_count_as_uncommitted() {
+        let (_guard, root) = scratch();
+        let sub = git_repo(&root, "sub");
+        sh(&sub, "printf 'orig\\n' > settings.ini && git add settings.ini && git commit -q -m s");
+
+        let repo = git_repo(&root, "outer");
+        sh(
+            &repo,
+            &format!(
+                "git -c protocol.file.allow=always submodule -q add {} lib \
+                 && echo ignored/ > .gitignore \
+                 && git add . && git commit -q -m sub",
+                sub.display()
+            ),
+        );
+
+        let wt = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("feat", &wt, None, false).unwrap();
+        sh(&wt, "git -c protocol.file.allow=always submodule -q update --init");
+        assert_eq!(git.submodule_work(&wt).unwrap(), SubmoduleWork::default());
+
+        // Tracked submodule with an `--assume-unchanged` edit inside it.
+        let lib = wt.join("lib");
+        sh(&lib, "git update-index --assume-unchanged settings.ini");
+        assert_eq!(git.submodule_work(&wt).unwrap(), SubmoduleWork::default());
+        std::fs::write(lib.join("settings.ini"), "edited\n").unwrap();
+        assert!(git.submodule_work(&wt).unwrap().uncommitted);
+        assert_eq!(
+            git.archive_clean_worktree("feat", &wt, false).unwrap_err().0,
+            DIRTY_WORKTREE_ERROR
+        );
+        std::fs::write(lib.join("settings.ini"), "orig\n").unwrap();
+        assert!(!git.submodule_work(&wt).unwrap().uncommitted);
+
+        // Ignored nested repository with a `--skip-worktree` edit inside it.
+        sh(
+            &wt,
+            &format!(
+                "git clone -q {} ignored/own \
+                 && git -C ignored/own update-index --skip-worktree settings.ini",
+                sub.display()
+            ),
+        );
+        assert!(!git.submodule_work(&wt).unwrap().uncommitted);
+        std::fs::write(wt.join("ignored/own/settings.ini"), "edited\n").unwrap();
+        assert!(git.submodule_work(&wt).unwrap().uncommitted);
+        assert_eq!(
+            git.archive_clean_worktree("feat", &wt, true).unwrap_err().0,
+            DIRTY_WORKTREE_ERROR
+        );
+        assert!(wt.join("ignored/own/settings.ini").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marked_path_inspection_error_redacts_embedded_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "secret-path");
+        let secret_key = "AKIA0123456789ABCDEF";
+        sh(
+            &repo,
+            &format!(
+                "mkdir -p private && printf 'x\\n' > private/{secret_key} \
+                 && git add . && git commit -q -m secret \
+                 && git update-index --assume-unchanged private/{secret_key}"
+            ),
+        );
+        let private_dir = repo.join("private");
+        std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let git = GitProvider::new(&repo, tool("git"));
+        let result = git.has_uncommitted_changes(&repo);
+        // Restore permissions before asserting so tempfile cleanup always succeeds.
+        std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = result.unwrap_err();
+        assert!(
+            !err.0.contains(secret_key),
+            "inspection error leaked credential in filename: {}",
+            err.0
+        );
+
+        // Also redact multiline URL sign-ins and queries inside path components.
+        let repo2 = git_repo(&root, "secret-url-path");
+        let multiline_dir =
+            repo2.join("https:").join("example.test").join("search?q=case\nPatient-Jane-Doe");
+        std::fs::create_dir_all(&multiline_dir).unwrap();
+        std::fs::write(multiline_dir.join("settings.ini"), "x\n").unwrap();
+        sh(
+            &repo2,
+            "git add . && git commit -q -m url && git update-index --assume-unchanged 'https:/example.test/search?q=case\nPatient-Jane-Doe/settings.ini'",
+        );
+        std::fs::set_permissions(&multiline_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let git2 = GitProvider::new(&repo2, tool("git"));
+        let result2 = git2.has_uncommitted_changes(&repo2);
+        std::fs::set_permissions(&multiline_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err2 = result2.unwrap_err();
+        assert!(
+            !err2.0.contains("Patient-Jane-Doe"),
+            "inspection error leaked multiline URL query: {}",
+            err2.0
         );
     }
 }

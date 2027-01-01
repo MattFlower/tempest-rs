@@ -72,7 +72,7 @@ git push origin vVERSION
 1. Wait a few seconds, then `gh run list --repo REPO --limit 3`.
 2. Find the Release Build run the tag started and watch it in the background, with a 20-minute timeout (a cold Rust build, two notarisations): `gh run watch RUN_ID --repo REPO --exit-status`.
 3. When it completes:
-   - **success**: check the release with `gh release view vVERSION --repo REPO` and give the user its URL.
+   - **success**: check the release with `gh release view vVERSION --repo REPO` and give the user its URL. Its assets must include `latest.json`: installed copies of Tempest look for updates there, at `https://github.com/REPO/releases/latest/download/latest.json`.
    - **failure**: fetch the logs with `gh run view RUN_ID --repo REPO --log-failed` and report the error. Do not delete the tag or retry without asking.
 
 ## Notes

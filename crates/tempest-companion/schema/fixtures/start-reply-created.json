@@ -1,0 +1,39 @@
+{
+  "requestId": "request-1",
+  "repeated": false,
+  "state": "done",
+  "worktree": {
+    "id": "worktree-3",
+    "name": "fix-login",
+    "path": "/Users/demo/worktrees/code-app/fix-login",
+    "repoId": "repo-1",
+    "repoName": "app",
+    "status": "idle",
+    "dot": null,
+    "host": null,
+    "hidden": false,
+    "title": "Fix the login"
+  },
+  "agentId": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f80",
+  "agent": {
+    "id": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f80",
+    "kind": "claude",
+    "label": "Claude",
+    "status": "idle",
+    "needs": null,
+    "statusSince": 1796000000000,
+    "worktreePath": "/Users/demo/worktrees/code-app/fix-login",
+    "worktreeId": "worktree-3",
+    "worktreeName": "fix-login",
+    "host": null,
+    "parentId": null,
+    "createdAt": 1796000000000,
+    "placement": null,
+    "exitCode": null,
+    "reportsStatus": false,
+    "turn": 0,
+    "requestId": "request-1"
+  },
+  "agentError": null,
+  "notes": []
+}

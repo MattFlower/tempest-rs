@@ -130,6 +130,18 @@ first, and each job refuses to register if `git` is older than 2.54
   If the Mac mini is also used interactively, prefix the command with
   `nice -n 10` so desktop apps always stay snappy.
 
+- **When it cannot start a runner**: the script waits 10 seconds and tries
+  again, then twice as long after each failure in a row, up to 10 minutes. If
+  GitHub does not accept the Mac's `gh` login (an expired or revoked token), it
+  stops with exit status 77. Run `gh auth login -h github.com` and start it
+  again.
+
+  It stops because GitHub counts a rejected token's requests as anonymous, and
+  allows only 60 of those an hour for all the machines behind one address. A
+  runner that kept trying would use them up for the whole network. For the same
+  reason, a LaunchAgent for it should not have `KeepAlive` set to restart it
+  whatever its exit status.
+
 - **Cleanup** (if a Mac rebooted or lost power mid-job):
   ```sh
   scripts/tart-runner.sh cleanup

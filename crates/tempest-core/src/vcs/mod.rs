@@ -13,7 +13,9 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
-pub(crate) use git::{GITLINK_HISTORY, Head, LogText, has_own_commits};
+pub(crate) use git::{
+    GITLINK_HISTORY, Head, LogText, has_git_uncommitted_changes, has_own_commits,
+};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::ffi::OsStr;
@@ -23,6 +25,10 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, PathResolver};
+use crate::redact::{
+    without_secrets_in_command, without_secrets_in_output, without_secrets_in_path,
+    without_secrets_in_plain_output,
+};
 use crate::types::VcsType;
 
 /// Error message marker returned when a clean-only removal encounters
@@ -40,7 +46,7 @@ pub struct SubmoduleWork {
     /// Commits or stashes in a submodule or other repository that are on no
     /// remote branch.
     pub commits: bool,
-    /// Uncommitted changes in an ignored repository.
+    /// Uncommitted changes in a submodule or other repository in the worktree.
     pub uncommitted: bool,
 }
 
@@ -115,7 +121,9 @@ pub fn detect_vcs(
         configured: configured.clone(),
         resolver: resolver.clone(),
     };
-    match detect_vcs_type(repo_path).map_err(|error| VcsError::new(error.to_string()))? {
+    match detect_vcs_type(repo_path).map_err(|error| {
+        VcsError::new(format!("Not a repository: {}", without_secrets_in_path(&error.0)))
+    })? {
         VcsType::Jj => Ok(Box::new(JjProvider::new(repo_path, tool("jj", &config.jj_path)))),
         VcsType::Git => Ok(Box::new(GitProvider::new(repo_path, tool("git", &config.git_path)))),
     }
@@ -470,6 +478,66 @@ pub(crate) fn symlink_modified_ms(path: &Path) -> Option<i64> {
     system_time_ms(std::fs::symlink_metadata(path).ok()?.modified().ok()?)
 }
 
+/// Decode stderr bytes preserving standalone 8-bit C1 control bytes
+/// (`0x80..=0x9F`, such as raw CSI `0x9B`) as their C1 Unicode scalars
+/// (`U+0080..=U+009F`) instead of `U+FFFD`, so escape stripping and redaction
+/// still recognize raw 8-bit terminal escapes.
+fn decode_stderr_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        match chunk.invalid() {
+            [] => {}
+            // Only a standalone 8-bit C1 byte (not a continuation byte of a
+            // truncated UTF-8 sequence like `[0xE2, 0x9D]`) maps to C1.
+            [byte] if (0x80..=0x9F).contains(byte) => out.push(char::from(*byte)),
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+/// Clean text that a local VCS tool printed on stderr before returning or
+/// embedding it in an error message: sign-ins, queries, fragments, and
+/// token-like path segments in any address (including single-slash,
+/// escaped-slash, and escape- or CR-split forms), as well as non-address
+/// secrets (auth headers, `Bearer` tokens, secret assignments, well-known
+/// token prefixes, JWTs, and PEM private keys), are replaced with `…`.
+fn clean_stderr(bytes: &[u8]) -> String {
+    without_secrets_in_plain_output(&decode_stderr_bytes(bytes))
+}
+
+/// Clean stderr captured with a byte cap of `max_bytes` (having read up to
+/// `max_bytes + 1` bytes). When truncated, nothing of the partial output is
+/// repeated, because a cut-off address does not show where its sign-in ends.
+fn clean_bounded_stderr(bytes: &[u8], max_bytes: u64) -> String {
+    if bytes.len() as u64 > max_bytes {
+        "what it said was cut off".to_owned()
+    } else {
+        clean_stderr(bytes)
+    }
+}
+
+/// Format a command invocation (`binary arg1 arg2 ...`) for an error message,
+/// redacting split credential flags and bare copies across arguments while
+/// keeping address redaction per argument so an address in one argument cannot
+/// swallow `@` in a later argument (such as `jj -r @-`).
+pub(crate) fn redacted_command(binary: &str, args: &[&str]) -> String {
+    without_secrets_in_command(binary, args)
+}
+
+fn resolve_error(error: impl std::fmt::Display) -> VcsError {
+    VcsError::new(without_secrets_in_output(&error.to_string()))
+}
+
+fn io_command_error(binary: &str, args: &[&str], error: impl std::fmt::Display) -> VcsError {
+    VcsError::new(format!(
+        "{}: {}",
+        redacted_command(binary, args),
+        without_secrets_in_output(&error.to_string())
+    ))
+}
+
 /// A command-line tool: how to find it and how to run it.
 #[derive(Clone, Debug)]
 pub struct Tool {
@@ -499,7 +567,7 @@ impl Tool {
         let program = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
-            .map_err(|error| VcsError::new(error.to_string()))?;
+            .map_err(resolve_error)?;
         let mut cmd = Command::new(program);
         cmd.args(args).env("PATH", self.resolver.search_path());
         Ok(cmd)
@@ -516,24 +584,7 @@ impl Tool {
         args: &[&str],
         cwd: &Path,
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
-        let program = self
-            .resolver
-            .resolve(&self.binary, self.configured.as_deref())
-            .map_err(|error| VcsError::new(error.to_string()))?;
-        let output = Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .env("PATH", self.resolver.search_path())
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| {
-                VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-            })?;
-        Ok((
-            output.status.code().unwrap_or(-1),
-            output.stdout,
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ))
+        self.run_with_env_raw(args, cwd, &[], None)
     }
 
     /// The same, with more in the tool's environment.
@@ -568,6 +619,18 @@ impl Tool {
         self.run_with_env_raw(args, cwd, &[], Some(input))
     }
 
+    /// Run with OS-string environment overrides and optional stdin, returning
+    /// raw stdout bytes without lossy UTF-8 conversion.
+    pub(crate) fn output_raw_with_os_env_and_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.run_with_env_raw(args, cwd, env, input)
+    }
+
     fn run_with_env(
         &self,
         args: &[&str],
@@ -591,7 +654,7 @@ impl Tool {
         let program = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
-            .map_err(|error| VcsError::new(error.to_string()))?;
+            .map_err(resolve_error)?;
         let mut command = Command::new(program);
         command
             .args(args)
@@ -603,15 +666,12 @@ impl Tool {
             .stderr(Stdio::piped());
         let (output, write_result) = match input {
             None => (
-                command.output().map_err(|error| {
-                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-                })?,
+                command.output().map_err(|error| io_command_error(&self.binary, args, error))?,
                 Ok(()),
             ),
             Some(bytes) => {
-                let mut child = command.spawn().map_err(|error| {
-                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-                })?;
+                let mut child =
+                    command.spawn().map_err(|error| io_command_error(&self.binary, args, error))?;
                 let mut stdin = child.stdin.take();
                 let (output, write_result) = std::thread::scope(|scope| {
                     let writer = stdin.take().map(|mut pipe| {
@@ -629,9 +689,7 @@ impl Tool {
                     };
                     (output, write_result)
                 });
-                let output = output.map_err(|error| {
-                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-                })?;
+                let output = output.map_err(|error| io_command_error(&self.binary, args, error))?;
                 (output, write_result)
             }
         };
@@ -642,12 +700,12 @@ impl Tool {
             && let Err(error) = write_result
         {
             return Err(VcsError::new(format!(
-                "{} {}: failed writing stdin: {error}",
-                self.binary,
-                args.join(" ")
+                "{}: failed writing stdin: {}",
+                redacted_command(&self.binary, args),
+                without_secrets_in_output(&error.to_string())
             )));
         }
-        Ok((code, output.stdout, String::from_utf8_lossy(&output.stderr).into_owned()))
+        Ok((code, output.stdout, clean_stderr(&output.stderr)))
     }
 
     /// Run with the child's working directory bound directly to a pinned open
@@ -667,7 +725,7 @@ impl Tool {
         let program = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
-            .map_err(|error| VcsError::new(error.to_string()))?;
+            .map_err(resolve_error)?;
         let mut command = Command::new(program);
         command
             .args(args)
@@ -689,15 +747,12 @@ impl Tool {
         }
         let (output, write_result) = match input {
             None => (
-                command.output().map_err(|error| {
-                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-                })?,
+                command.output().map_err(|error| io_command_error(&self.binary, args, error))?,
                 Ok(()),
             ),
             Some(bytes) => {
-                let mut child = command.spawn().map_err(|error| {
-                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-                })?;
+                let mut child =
+                    command.spawn().map_err(|error| io_command_error(&self.binary, args, error))?;
                 let mut stdin = child.stdin.take();
                 let (output, write_result) = std::thread::scope(|scope| {
                     let writer = stdin.take().map(|mut pipe| {
@@ -715,9 +770,7 @@ impl Tool {
                     };
                     (output, write_result)
                 });
-                let output = output.map_err(|error| {
-                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-                })?;
+                let output = output.map_err(|error| io_command_error(&self.binary, args, error))?;
                 (output, write_result)
             }
         };
@@ -726,12 +779,12 @@ impl Tool {
             && let Err(error) = write_result
         {
             return Err(VcsError::new(format!(
-                "{} {}: failed writing stdin: {error}",
-                self.binary,
-                args.join(" ")
+                "{}: failed writing stdin: {}",
+                redacted_command(&self.binary, args),
+                without_secrets_in_output(&error.to_string())
             )));
         }
-        Ok((code, output.stdout, String::from_utf8_lossy(&output.stderr).into_owned()))
+        Ok((code, output.stdout, clean_stderr(&output.stderr)))
     }
 
     /// Run and capture stdout up to `max_bytes` (plus stderr up to 64 KiB).
@@ -774,7 +827,7 @@ impl Tool {
         let binary = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
-            .map_err(|error| VcsError::new(error.to_string()))?;
+            .map_err(resolve_error)?;
         let mut command = Command::new(&binary);
         command
             .args(args)
@@ -783,9 +836,8 @@ impl Tool {
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-        })?;
+        let mut child =
+            command.spawn().map_err(|error| io_command_error(&self.binary, args, error))?;
         let mut stdin_pipe = child.stdin.take();
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
@@ -802,7 +854,7 @@ impl Tool {
             let err_reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
                 let mut buf = Vec::new();
                 if let Some(pipe) = stderr_pipe.take() {
-                    pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf)?;
+                    pipe.take(MAX_STDERR_BYTES + 1).read_to_end(&mut buf)?;
                 }
                 Ok(buf)
             });
@@ -825,12 +877,9 @@ impl Tool {
                 .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
             (write_res, out_res.map(|_| out_buf), err_res)
         });
-        let status = child.wait().map_err(|error| {
-            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-        })?;
-        let stdout_bytes = stdout_res.map_err(|error| {
-            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-        })?;
+        let status = child.wait().map_err(|error| io_command_error(&self.binary, args, error))?;
+        let stdout_bytes =
+            stdout_res.map_err(|error| io_command_error(&self.binary, args, error))?;
         if stdout_bytes.len() as u64 > max_bytes {
             return Err(VcsError::new(format!(
                 "Output is too large to diff (exceeds {} MB).",
@@ -842,13 +891,13 @@ impl Tool {
             && let Err(error) = write_res
         {
             return Err(VcsError::new(format!(
-                "{} {}: failed writing stdin: {error}",
-                self.binary,
-                args.join(" ")
+                "{}: failed writing stdin: {}",
+                redacted_command(&self.binary, args),
+                without_secrets_in_output(&error.to_string())
             )));
         }
         let stderr_bytes = stderr_res.unwrap_or_default();
-        Ok((code, stdout_bytes, String::from_utf8_lossy(&stderr_bytes).into_owned()))
+        Ok((code, stdout_bytes, clean_bounded_stderr(&stderr_bytes, MAX_STDERR_BYTES)))
     }
 
     /// Run and capture up to `max_bytes` of raw stdout without buffering the
@@ -867,7 +916,7 @@ impl Tool {
         let binary = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
-            .map_err(|error| VcsError::new(error.to_string()))?;
+            .map_err(resolve_error)?;
         let mut command = Command::new(&binary);
         command
             .args(args)
@@ -876,16 +925,15 @@ impl Tool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-        })?;
+        let mut child =
+            command.spawn().map_err(|error| io_command_error(&self.binary, args, error))?;
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let (stdout_res, stderr_res) = std::thread::scope(|scope| {
             let err_reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
                 let mut buf = Vec::new();
                 if let Some(pipe) = stderr_pipe.take() {
-                    pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf)?;
+                    pipe.take(MAX_STDERR_BYTES + 1).read_to_end(&mut buf)?;
                 }
                 Ok(buf)
             });
@@ -902,23 +950,19 @@ impl Tool {
                 .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
             (out_res.map(|_| out_buf), err_res)
         });
-        let status = child.wait().map_err(|error| {
-            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-        })?;
-        let mut stdout_bytes = stdout_res.map_err(|error| {
-            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-        })?;
+        let status = child.wait().map_err(|error| io_command_error(&self.binary, args, error))?;
+        let mut stdout_bytes =
+            stdout_res.map_err(|error| io_command_error(&self.binary, args, error))?;
         let truncated = stdout_bytes.len() as u64 > max_bytes;
         if truncated {
             stdout_bytes.truncate(max_bytes as usize);
             return Ok((stdout_bytes, true));
         }
         if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_res.unwrap_or_default()).into_owned();
+            let stderr = clean_bounded_stderr(&stderr_res.unwrap_or_default(), MAX_STDERR_BYTES);
             return Err(VcsError::new(format!(
-                "{} {} failed (exit {}): {}",
-                self.binary,
-                args.join(" "),
+                "{} failed (exit {}): {}",
+                redacted_command(&self.binary, args),
                 status.code().unwrap_or(-1),
                 stderr.trim()
             )));
@@ -926,14 +970,13 @@ impl Tool {
         Ok((stdout_bytes, false))
     }
 
-    /// Run and return stdout; a non-zero exit is an error carrying stderr.
+    /// Run and return stdout; a non-zero exit is an error carrying cleaned stderr.
     pub(crate) fn run(&self, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
         let output = self.output(args, cwd)?;
         if output.code != 0 {
             return Err(VcsError::new(format!(
-                "{} {} failed (exit {}): {}",
-                self.binary,
-                args.join(" "),
+                "{} failed (exit {}): {}",
+                redacted_command(&self.binary, args),
                 output.code,
                 output.stderr
             )));
@@ -1331,6 +1374,167 @@ mod tests {
             parse_diff_stat_summary("0 files changed, 0 insertions(+), 0 deletions(-)"),
             DiffStats::default()
         );
+    }
+
+    #[test]
+    fn tool_errors_and_stderr_hide_secrets_and_truncated_stderr() {
+        let (_guard, root) = test_support::scratch();
+        let sh = test_support::tool("sh");
+
+        // Tool::run cleans sign-ins, queries, path tokens, single-slash and
+        // escaped-slash addresses from stderr, and cleans command arguments
+        // independently so an address in one arg never swallows `@` in a later arg.
+        let err = sh
+            .run(
+                &[
+                    "-c",
+                    concat!(
+                        "printf '%s\\n' ",
+                        "'fatal: bad config line 2 in file /tmp/https://build:s3cret@forge.test/config' ",
+                        "'fatal: single /tmp/https:/build:s3cret@forge.test/config' ",
+                        "'fatal: escaped https:\\/\\/build:s3cret@forge.test/repo' ",
+                        "'fatal: query https://forge.test/repo?token=q_secret#frag_secret' ",
+                        "'fatal: token https://forge.test/tok1234567890abcd/repo' >&2; exit 128"
+                    ),
+                    "--",
+                    "/tmp/https://arguser:argpass@forge.test/wt",
+                    "/tmp/https://forge.test/ws",
+                    "-r",
+                    "@-",
+                ],
+                &root,
+            )
+            .unwrap_err();
+        for leaked in
+            ["s3cret", "build:", "q_secret", "frag_secret", "tok1234567890abcd", "argpass"]
+        {
+            assert!(!err.0.contains(leaked), "leaked {leaked:?} in: {}", err.0);
+        }
+        assert!(err.0.contains("https://…@forge.test/config"), "{}", err.0);
+        assert!(err.0.contains("https:/…@forge.test/config"), "{}", err.0);
+        assert!(err.0.contains("https://…@forge.test/repo"), "{}", err.0);
+        assert!(err.0.contains("https://forge.test/repo?…"), "{}", err.0);
+        assert!(err.0.contains("https://forge.test/…/repo"), "{}", err.0);
+        assert!(err.0.contains("/tmp/https://…@forge.test/wt"), "{}", err.0);
+        assert!(err.0.contains("/tmp/https://forge.test/ws -r @-"), "{}", err.0);
+
+        // Bounded stderr truncation refuses to repeat partial output that could
+        // cut an address before `@`.
+        let (code, _, stderr) = sh
+            .output_raw_bounded(
+                &[
+                    "-c",
+                    "python3 -c 'import sys; sys.stderr.write(\"a\" * 65520 + \"https://build:s3cret@forge.test/repo\")'; exit 1",
+                ],
+                &root,
+                1024,
+            )
+            .unwrap();
+        assert_eq!(code, 1);
+        assert!(!stderr.contains("s3cret"), "{stderr}");
+        assert_eq!(stderr, "what it said was cut off");
+
+        let prefix_err = sh
+            .output_raw_prefix(
+                &[
+                    "-c",
+                    "python3 -c 'import sys; sys.stderr.write(\"a\" * 4085 + \"https://build:s3cret@forge.test/repo\")'; exit 1",
+                ],
+                &root,
+                1024,
+            )
+            .unwrap_err();
+        assert!(!prefix_err.0.contains("s3cret"), "{}", prefix_err.0);
+        assert!(prefix_err.0.contains("what it said was cut off"), "{}", prefix_err.0);
+
+        // Tool::run also hides non-address secrets from both stderr and command
+        // arguments (`Bearer` tokens, `Authorization` headers, secret assignments,
+        // and provider tokens).
+        let ghp = "ghp_0123456789abcdef0123456789abcdef0123";
+        let non_addr_err = sh
+            .run(
+                &[
+                    "-c",
+                    &format!(
+                        "printf '%s\\n' \
+                         'fatal: authentication failed: Bearer sample-value' \
+                         'Authorization: Basic dXNlcjpwYXNz' \
+                         'GITHUB_TOKEN=secret-token-12345' \
+                         'rejected {ghp}' >&2; exit 128"
+                    ),
+                    "--",
+                    "http.extraHeader=Authorization: Bearer arg-bearer-123",
+                    &format!("/tmp/{ghp}/repo"),
+                ],
+                &root,
+            )
+            .unwrap_err();
+        for leaked in ["sample-value", "dXNlcjpwYXNz", "secret-token-12345", ghp, "arg-bearer-123"]
+        {
+            assert!(!non_addr_err.0.contains(leaked), "leaked {leaked:?} in: {}", non_addr_err.0);
+        }
+        assert!(
+            non_addr_err.0.contains("fatal: authentication failed: Bearer …"),
+            "{}",
+            non_addr_err.0
+        );
+        assert!(non_addr_err.0.contains("Authorization: Basic …"), "{}", non_addr_err.0);
+        assert!(non_addr_err.0.contains("GITHUB_TOKEN=…"), "{}", non_addr_err.0);
+        assert!(non_addr_err.0.contains("rejected …"), "{}", non_addr_err.0);
+        assert!(
+            non_addr_err.0.contains("http.extraHeader=Authorization: Bearer …"),
+            "{}",
+            non_addr_err.0
+        );
+        assert!(non_addr_err.0.contains("/tmp/…/repo"), "{}", non_addr_err.0);
+
+        // Split credential flags (`--token value`), bare copies across args,
+        // password assignments after a URL in an arg, raw 8-bit CSI (`0x9B`),
+        // and CR-split schemes are all hidden.
+        let emit = root.join("emit-split-secrets.sh");
+        std::fs::write(
+            &emit,
+            "printf 'fatal: https:\\23331m//build:s3cret@forge.test/cfg\\nhttps:\\r//cruser:crpass@forge.test/cfg\\n' >&2\nexit 128\n",
+        )
+        .unwrap();
+        let emit_path = emit.to_string_lossy().into_owned();
+        let split_err = sh
+            .run(
+                &[
+                    &emit_path,
+                    "--token",
+                    "split-flag-secret",
+                    "split-flag-secret",
+                    "Deploy https://forge.test/repo PASSWORD=ops@private-suffix",
+                ],
+                &root,
+            )
+            .unwrap_err();
+        for leaked in
+            ["s3cret", "build:", "cruser", "crpass", "split-flag-secret", "private-suffix"]
+        {
+            assert!(!split_err.0.contains(leaked), "leaked {leaked:?} in: {}", split_err.0);
+        }
+        assert!(split_err.0.contains("https://…@forge.test/cfg"), "{}", split_err.0);
+        assert!(split_err.0.contains("https:\n//…@forge.test/cfg"), "{}", split_err.0);
+        assert!(split_err.0.contains("--token … …"), "{}", split_err.0);
+        assert!(
+            split_err.0.contains("Deploy https://forge.test/repo PASSWORD=…"),
+            "{}",
+            split_err.0
+        );
+
+        // Truncated UTF-8 bytes whose continuation byte is in 0x80..=0x9F
+        // (such as E2 9D) must decode to U+FFFD rather than a C1 OSC introducer
+        // that would swallow the rest of the diagnostic.
+        let truncated_utf8 = clean_stderr(b"bad path \xe2\x9d: permission denied");
+        assert_eq!(truncated_utf8, "bad path \u{FFFD}: permission denied");
+
+        // detect_vcs hides sign-ins in a non-repository path.
+        let not_repo = root.join("https:").join("build:s3cret@forge.test");
+        let detect_err =
+            detect_vcs(&not_repo, &AppConfig::default(), &test_support::resolver()).err().unwrap();
+        assert!(!detect_err.0.contains("s3cret"), "{}", detect_err.0);
     }
 }
 

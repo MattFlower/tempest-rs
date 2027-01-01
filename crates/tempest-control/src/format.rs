@@ -294,13 +294,15 @@ pub fn messages(result: &AgentMessagesResult) -> String {
 }
 
 pub fn fan_out_run_json(run: &FanOutRun) -> serde_json::Value {
-    let discrepancies = run.include_discrepancies();
+    let mut clean = run.clone();
+    clean.redact_secrets();
+    let discrepancies = clean.include_discrepancies();
     if discrepancies.is_empty() {
-        serde_json::json!({ "ok": true, "run": run })
+        serde_json::json!({ "ok": true, "run": clean })
     } else {
         serde_json::json!({
             "ok": true,
-            "run": run,
+            "run": clean,
             "includeDiscrepancies": discrepancies,
         })
     }
@@ -342,18 +344,20 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
         .contestants
         .iter()
         .map(|c| {
-            let status = if let Some(err) = &c.launch_error {
+            let mut clean = c.clone();
+            clean.redact_secrets();
+            let status = if let Some(err) = &clean.launch_error {
                 format!("launch error: {}", sanitize_terminal_lines(err))
-            } else if let Some(err) = &c.prepare_error {
+            } else if let Some(err) = &clean.prepare_error {
                 format!("running (prepare warning: {})", sanitize_terminal_lines(err))
             } else {
                 "launched".to_owned()
             };
             vec![
-                c.display_label(),
-                c.worktree_name.clone(),
-                c.branch_name.clone(),
-                c.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
+                clean.display_label(),
+                clean.worktree_name,
+                clean.branch_name,
+                clean.agent_id.unwrap_or_else(|| "-".to_owned()),
                 status,
             ]
         })
@@ -663,7 +667,8 @@ pub fn schedule_removed(result: &RemoveScheduleResult) -> String {
 }
 
 pub fn schedule_run(result: &RunScheduleResult) -> String {
-    let r = &result.record;
+    let mut r = result.record.clone();
+    r.redact_secrets();
     let mut lines = vec![format!(
         "Schedule '{}' ({}) — {} [{}]",
         r.schedule_name,
@@ -692,15 +697,17 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
     }
     let rows: Vec<Vec<String>> = records
         .iter()
-        .map(|r| {
+        .map(|record| {
+            let mut r = record.clone();
+            r.redact_secrets();
             let detail = r.error.as_deref().or(r.warning.as_deref()).unwrap_or("-");
             vec![
-                r.started_at.clone(),
-                r.schedule_name.clone(),
+                r.started_at,
+                r.schedule_name,
                 r.trigger.label().to_owned(),
                 r.outcome.label().to_owned(),
-                r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
-                r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
+                r.agent_id.unwrap_or_else(|| "-".to_owned()),
+                r.worktree_path.unwrap_or_else(|| "-".to_owned()),
                 sanitize_terminal_lines(detail),
             ]
         })
@@ -1186,5 +1193,79 @@ mod tests {
             tricky_json["includeDiscrepancies"][0]["notCopied"][0]["path"],
             "bad\n\x1b[31mfile\u{9b}2J"
         );
+
+        // Secrets in contestant prepare/launch errors are redacted in both text and JSON.
+        let mut leaky = run;
+        leaky.contestants[0].prepare_error =
+            Some("Prepare failed:\nhttps://build:demo-pass@forge.test/app.git".into());
+        leaky.contestants[1].launch_error =
+            Some("https://example.com/file?access_token=demo123".into());
+        let leaky_text = fan_out_run(&leaky);
+        assert!(
+            !leaky_text.contains("demo-pass") && !leaky_text.contains("demo123"),
+            "{leaky_text}"
+        );
+        assert!(leaky_text.contains("https://…@forge.test/app.git"), "{leaky_text}");
+        assert!(leaky_text.contains("https://example.com/file?…"), "{leaky_text}");
+        let leaky_json = fan_out_run_json(&leaky);
+        let serialized = leaky_json.to_string();
+        assert!(
+            !serialized.contains("demo-pass") && !serialized.contains("demo123"),
+            "{serialized}"
+        );
+        assert_eq!(
+            leaky_json["run"]["contestants"][0]["prepareError"],
+            "Prepare failed:\nhttps://…@forge.test/app.git"
+        );
+        assert_eq!(
+            leaky_json["run"]["contestants"][1]["launchError"],
+            "https://example.com/file?…"
+        );
+
+        // Cross-field bare repetition: secret labeled in prepareError is masked in launchError.
+        leaky.contestants[0].prepare_error = Some("PASSWORD=demo-pass-42".into());
+        leaky.contestants[0].launch_error = Some("authentication rejected for demo-pass-42".into());
+        let cross_text = fan_out_run(&leaky);
+        assert!(!cross_text.contains("demo-pass-42"), "{cross_text}");
+        assert!(cross_text.contains("launch error: authentication rejected for …"), "{cross_text}");
+        let cross_json = fan_out_run_json(&leaky).to_string();
+        assert!(!cross_json.contains("demo-pass-42"), "{cross_json}");
+    }
+
+    #[test]
+    fn schedule_history_and_run_text_redact_secrets() {
+        let record: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "scheduleId": "s1",
+            "scheduleName": "Nightly",
+            "startedAt": "2026-12-03T09:00:00.000Z",
+            "trigger": "scheduled",
+            "outcome": "launched",
+            "worktreePath": "/tmp/https:/alice:path-pass@forge.test/repo",
+            "warning": "Prepare failed: https://build:demo-pass@forge.test/app.git",
+            "error": "Fetch failed: https://example.com/file?access_token=demo123",
+            "agentId": "a1",
+        }))
+        .unwrap();
+        let history = schedule_history(std::slice::from_ref(&record));
+        assert!(
+            !history.contains("demo-pass")
+                && !history.contains("demo123")
+                && !history.contains("path-pass"),
+            "{history}"
+        );
+        assert!(history.contains("/tmp/https:/…@forge.test/repo"), "{history}");
+        assert!(history.contains("https://example.com/file?…"), "{history}");
+        let run = RunScheduleResult { record, agent: None, prepare_script_error: None };
+        let shown = schedule_run(&run);
+        assert!(
+            !shown.contains("demo-pass")
+                && !shown.contains("demo123")
+                && !shown.contains("path-pass"),
+            "{shown}"
+        );
+        assert!(shown.contains("  worktree: /tmp/https:/…@forge.test/repo"), "{shown}");
+        assert!(shown.contains("https://…@forge.test/app.git"), "{shown}");
+        assert!(shown.contains("https://example.com/file?…"), "{shown}");
     }
 }

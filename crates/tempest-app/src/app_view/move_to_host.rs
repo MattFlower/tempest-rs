@@ -850,13 +850,35 @@ impl AppCore {
         // Add the listed worktrees to the EXISTING linked host repo without re-adding a removed
         // link, and persist both `host_folders` and `moved_worktrees`. Ones that are gone are
         // left to `sync_host_repos`, which also closes what is open in them.
-        let changed = self.host_folders.add_listed(
+        if !self.host_folders.is_another_machine(
             &outcome.binding.machine,
-            &outcome.binding.host_repo,
-            &outcome.setup.listed,
-        );
-        if changed {
-            self.save_host_folders(cx);
+            &outcome.binding.target,
+            &outcome.binding.machine_id,
+        ) {
+            let bound = self.host_folders.bind_machine(
+                &outcome.binding.machine,
+                &outcome.binding.target,
+                &outcome.binding.machine_id,
+            );
+            let replaced = self.hand_over_made_worktree(
+                &outcome.binding.machine,
+                &outcome.binding.host_repo,
+                &record.host_path,
+                &outcome.setup.host_worktree_path,
+                &outcome.setup.listed,
+            );
+            let handed_over = replaced.is_some();
+            if let Some(replaced) = replaced {
+                self.forget_replaced_worktrees(&[replaced], cx);
+            }
+            let added = self.host_folders.add_listed_uncontested(
+                &outcome.binding.machine,
+                &outcome.binding.host_repo,
+                &outcome.setup.listed,
+            );
+            if bound || handed_over || added {
+                self.save_host_folders(cx);
+            }
         }
         self.moved_worktrees.set(record);
         self.save_moved_worktrees(cx);
@@ -3674,18 +3696,21 @@ fn build_move_host_candidates(local_repo: &str, core: &AppCore) -> Vec<HostCandi
     }
     let mut candidates: Vec<HostCandidate> = machines
         .into_iter()
-        .map(|machine| {
+        .filter_map(|machine| {
             let live = core.machines.iter().find(|m| m.name == machine);
             let connected = live.is_some_and(|m| m.is_connected());
             let machine_id = live.map(|m| m.id.clone()).unwrap_or_default();
             let target = live.map(|m| m.target.clone()).unwrap_or_default();
+            if core.host_folders.is_another_machine(&machine, &target, &machine_id) {
+                return None;
+            }
             let takes_work = core.host_folders.takes_work(&machine);
             let linked_repo = core
                 .host_folders
                 .repos_linked_to(local_repo)
                 .find(|r| r.machine == machine)
                 .map(|r| r.path.clone());
-            HostCandidate { machine, machine_id, target, connected, takes_work, linked_repo }
+            Some(HostCandidate { machine, machine_id, target, connected, takes_work, linked_repo })
         })
         .collect();
     candidates
@@ -5972,6 +5997,386 @@ mod tests {
                 "failed ordinary-provider retry tab must be retired from saved pane tree"
             );
             assert!(!core.first_prompts.contains_key(&(host_wt.clone(), retry_term_id)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn move_to_host_candidates_exclude_a_host_whose_name_belongs_to_another_machine(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::app_on_repo;
+        use tempest_core::hosts::HostRepo;
+        use tempest_hc::Machine;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let repo_path = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].path.clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: "/srv/client-alpha".into(),
+                    name: "client-alpha".into(),
+                    local_repo: Some(repo_path.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                assert!(core.host_folders.bind_machine("box", "host-a", "core-a"));
+                core.machines.push(Machine {
+                    name: "box".into(),
+                    target: "host-b".into(),
+                    id: "core-b".into(),
+                    state: "connected".into(),
+                    ..Default::default()
+                });
+                let candidates = build_move_host_candidates(&repo_path, core);
+                assert!(
+                    !candidates.iter().any(|c| c.machine == "box"),
+                    "reassigned host must not be offered with the old machine's linked repo"
+                );
+            });
+        });
+    }
+
+    /// Move Worktree to Host making a worktree where another repository had one
+    /// forgets the old repository's ticket (in memory and `issue-links.json`)
+    /// and pull request state/watch, persists the updated `hosts.json`, and
+    /// leaves other paths in the listing (such as a locked worktree whose
+    /// folder is gone, or a path a second concurrent move is completing) under
+    /// their current owner without forgetting their state.
+    #[gpui_kit::test]
+    fn move_to_host_forgets_replaced_worktree_issue_and_pr_only_for_moved_path(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::Instant;
+
+        use super::super::issue_links::IssueLinksOnDisk;
+
+        let (_dir, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let local_wt = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+        eventually(cx, "pr_watch loaded", |cx| core.read_with(cx, |core, _| core.pr_work.loaded));
+
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let listing = |secs, entries: &[(&str, Option<&str>)]| hosts::HostListing {
+            asked: at(secs),
+            answered: at(secs + 1),
+            worktrees: entries
+                .iter()
+                .map(|(p, b)| hosts::ListedHostWorktree {
+                    path: (*p).to_owned(),
+                    branch: b.map(str::to_owned),
+                })
+                .collect(),
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+        };
+        let issue_json = |number: u64| {
+            serde_json::json!({
+                "source": "linear",
+                "number": number,
+                "title": format!("Issue {number}"),
+                "url": format!("https://linear.app/tempest-rs/issue/TEM-{number}"),
+                "identifier": format!("TEM-{number}"),
+            })
+        };
+        let disk_issue_id = |wt: &str| -> Option<String> {
+            let text = std::fs::read_to_string(paths.issue_links_file()).ok()?;
+            let map: serde_json::Value = serde_json::from_str(&text).ok()?;
+            map.get(wt)?.get("identifier")?.as_str().map(str::to_owned)
+        };
+        let machine: tempest_hc::Machine = serde_json::from_value(serde_json::json!({
+            "name": "devbox", "target": "devbox", "id": "m-1", "state": "connected",
+        }))
+        .unwrap();
+
+        let task = "ssh://devbox/w/task";
+        let locked = "ssh://devbox/w/locked";
+        let second = "ssh://devbox/w/second";
+        let pull_task = "https://github.com/o/a/pull/21";
+        let pull_locked = "https://github.com/o/a/pull/22";
+        let pull_second = "https://github.com/o/a/pull/23";
+
+        let initial_links = serde_json::json!({
+            task: issue_json(17),
+            locked: issue_json(18),
+            second: issue_json(19),
+            &local_wt: issue_json(99),
+        });
+        std::fs::write(paths.issue_links_file(), initial_links.to_string()).unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines = vec![machine.clone()];
+                core.host_folders = Default::default();
+                core.host_folders.bind_machine("devbox", "devbox", "m-1");
+                core.host_folders.add_repo(HostRepo {
+                    machine: "devbox".into(),
+                    path: "/a".into(),
+                    name: "a".into(),
+                    local_repo: None,
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.add_repo(HostRepo {
+                    machine: "devbox".into(),
+                    path: "/b".into(),
+                    name: "b".into(),
+                    local_repo: Some(local_wt.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.add_listed(
+                    "devbox",
+                    "/a",
+                    &listing(
+                        0,
+                        &[
+                            ("/a", Some("main")),
+                            ("/w/task", Some("a-task")),
+                            ("/w/locked", Some("a-locked")),
+                            ("/w/second", Some("a-second")),
+                        ],
+                    ),
+                );
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                for (wt, branch, pull) in [
+                    (task, "a-task", pull_task),
+                    (locked, "a-locked", pull_locked),
+                    (second, "a-second", pull_second),
+                ] {
+                    core.discovered_branch_heads.insert(wt.into(), Some(branch.into()));
+                    let watch = core.pr_watch.entry(pull);
+                    watch.auto_archive = true;
+                    watch.worktree_path = Some(wt.into());
+                }
+            });
+            app.select_worktree(task, window, cx);
+            app.select_worktree(locked, window, cx);
+            app.select_worktree(second, window, cx);
+        });
+        eventually(cx, "old PR states saved in session", |cx| {
+            core.update(cx, |core, cx| {
+                for (wt, pull) in [(task, pull_task), (locked, pull_locked), (second, pull_second)]
+                {
+                    let open = serde_json::json!({ "prURL": pull });
+                    core.remember_pr(wt, serde_json::from_value(open).unwrap(), cx);
+                }
+                core.session.as_ref().is_some_and(|s| {
+                    s.pr_state(task).is_some()
+                        && s.pr_state(locked).is_some()
+                        && s.pr_state(second).is_some()
+                })
+            })
+        });
+
+        let make_outcome =
+            |move_id: &str, host_repo: &str, host_wt: &str, listed: hosts::HostListing| {
+                MoveExecutionOutcome {
+                    move_id: move_id.into(),
+                    binding: HostTargetBinding {
+                        machine: "devbox".into(),
+                        machine_id: "m-1".into(),
+                        target: "devbox".into(),
+                        host_repo: host_repo.into(),
+                        launch_epoch: 0,
+                    },
+                    push: LocalPushResult {
+                        branch: "feat".into(),
+                        commit: "deadbeef".into(),
+                        remote: "origin".into(),
+                        created_wip_commit: false,
+                    },
+                    setup: HostWorktreeSetup {
+                        host_worktree_path: host_wt.into(),
+                        created_new: true,
+                        head_commit: "deadbeef".into(),
+                        host_common_dir_id: None,
+                        warnings: Vec::new(),
+                        listed,
+                    },
+                    copied_transcript_dest: None,
+                    agent_kind: None,
+                    local_agent_terminal_id: None,
+                    local_agent_session: None,
+                    local_agent_turn: None,
+                    exact_session_id: None,
+                    expected_session_sha256: None,
+                    handoff_prompt: None,
+                    fallback_handoff_prompt: None,
+                    use_omlx: false,
+                }
+            };
+
+        // 1. Move `/b` into `/w/task` (previously owned by `/a`), with `/w/locked`
+        //    and a concurrent move's `/w/second` also present in `/b`'s listing.
+        let listed_b = listing(
+            2,
+            &[
+                ("/b", Some("main")),
+                ("/w/task", Some("feat")),
+                ("/w/locked", Some("b-locked")),
+                ("/w/second", Some("b-second")),
+            ],
+        );
+        let outcome = make_outcome("move-1", "/b", "/w/task", listed_b.clone());
+        core.update(cx, |core, cx| {
+            let (folder, _) =
+                core.complete_move_execution(&local_wt, &local_wt, outcome, cx).unwrap();
+            assert_eq!(folder, task);
+        });
+        eventually(cx, "old ticket forgotten on disk and hosts.json saved", |_| {
+            let saved_hosts = hosts::HostFolders::load(&paths);
+            disk_issue_id(task).is_none()
+                && saved_hosts.find(task).and_then(|f| f.repo.as_deref()) == Some("/b")
+        });
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(task).and_then(|f| f.repo.as_deref()), Some("/b"));
+            assert!(!core.issue_links.contains_key(task));
+            assert!(!core.discovered_branch_heads.contains_key(task));
+            assert!(core.worktree_pr_state(task).is_none());
+            assert!(core.session.as_ref().and_then(|s| s.pr_state(task)).is_none());
+            let task_watch = core.pr_watch.get(pull_task);
+            assert!(!task_watch.auto_archive);
+            assert_eq!(task_watch.worktree_path, None);
+
+            // `/w/locked` and `/w/second` remain under `/a` with their issues
+            // and PR state intact; the local worktree's issue stays too.
+            assert_eq!(core.host_folders.find(locked).and_then(|f| f.repo.as_deref()), Some("/a"));
+            assert_eq!(core.host_folders.find(second).and_then(|f| f.repo.as_deref()), Some("/a"));
+            assert_eq!(
+                core.issue_links.get(locked).and_then(|l| l.identifier.as_deref()),
+                Some("TEM-18")
+            );
+            assert_eq!(
+                core.issue_links.get(second).and_then(|l| l.identifier.as_deref()),
+                Some("TEM-19")
+            );
+            assert_eq!(
+                core.issue_links.get(&local_wt).and_then(|l| l.identifier.as_deref()),
+                Some("TEM-99")
+            );
+            assert!(core.discovered_branch_heads.contains_key(locked));
+            assert!(core.worktree_pr_state(locked).is_some());
+            assert!(core.session.as_ref().and_then(|s| s.pr_state(locked)).is_some());
+            let locked_watch = core.pr_watch.get(pull_locked);
+            assert!(locked_watch.auto_archive);
+            assert_eq!(locked_watch.worktree_path.as_deref(), Some(locked));
+        });
+        assert_eq!(disk_issue_id(locked).as_deref(), Some("TEM-18"));
+        assert_eq!(disk_issue_id(second).as_deref(), Some("TEM-19"));
+        assert_eq!(disk_issue_id(&local_wt).as_deref(), Some("TEM-99"));
+
+        // 1b. The concurrent second move into `/w/second` now completes: because
+        //     move-1 did not steal `/w/second`, move-2 sees `/a` still owns it,
+        //     hands it over to `/b`, and forgets `/a`'s ticket and PR watch.
+        let outcome_second = make_outcome("move-1b", "/b", "/w/second", listed_b);
+        core.update(cx, |core, cx| {
+            let (folder, _) =
+                core.complete_move_execution(&local_wt, &local_wt, outcome_second, cx).unwrap();
+            assert_eq!(folder, second);
+        });
+        eventually(cx, "second concurrent move forgets /a's ticket on disk", |_| {
+            disk_issue_id(second).is_none()
+        });
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(second).and_then(|f| f.repo.as_deref()), Some("/b"));
+            assert!(!core.issue_links.contains_key(second));
+            assert!(core.worktree_pr_state(second).is_none());
+            let watch = core.pr_watch.get(pull_second);
+            assert!(!watch.auto_archive && watch.worktree_path.is_none());
+        });
+
+        // 2. Reusing `/w/task` for the same repo `/b` keeps `/b`'s own issue and PR watch.
+        let pull_b = "https://github.com/o/b/pull/55";
+        let with_b = serde_json::json!({
+            task: issue_json(55),
+            locked: issue_json(18),
+            &local_wt: issue_json(99),
+        });
+        std::fs::write(paths.issue_links_file(), with_b.to_string()).unwrap();
+        core.update(cx, |core, cx| {
+            core.issue_links.show(IssueLinksOnDisk::read(&paths));
+            core.discovered_branch_heads.insert(task.into(), Some("feat".into()));
+            let watch = core.pr_watch.entry(pull_b);
+            watch.auto_archive = true;
+            watch.worktree_path = Some(task.into());
+            core.remember_pr(
+                task,
+                serde_json::from_value(serde_json::json!({ "prURL": pull_b })).unwrap(),
+                cx,
+            );
+            let same = make_outcome(
+                "move-2",
+                "/b",
+                "/w/task",
+                listing(4, &[("/b", Some("main")), ("/w/task", Some("feat"))]),
+            );
+            core.complete_move_execution(&local_wt, &local_wt, same, cx).unwrap();
+        });
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert_eq!(
+                core.issue_links.get(task).and_then(|l| l.identifier.as_deref()),
+                Some("TEM-55")
+            );
+            assert!(core.worktree_pr_state(task).is_some());
+            let watch = core.pr_watch.get(pull_b);
+            assert!(watch.auto_archive && watch.worktree_path.as_deref() == Some(task));
+        });
+        assert_eq!(disk_issue_id(task).as_deref(), Some("TEM-55"));
+
+        // 3. A stale listing for another repo `/c` (older than `/b`'s `as_of`)
+        //    neither takes `/w/task` over nor forgets `/b`'s issue or PR watch.
+        core.update(cx, |core, cx| {
+            core.host_folders.add_repo(HostRepo {
+                machine: "devbox".into(),
+                path: "/c".into(),
+                name: "c".into(),
+                local_repo: Some(local_wt.clone()),
+                origin: None,
+                managed: false,
+            });
+            let stale = make_outcome(
+                "move-3",
+                "/c",
+                "/w/task",
+                listing(1, &[("/c", Some("main")), ("/w/task", Some("feat"))]),
+            );
+            core.complete_move_execution(&local_wt, &local_wt, stale, cx).unwrap();
+        });
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.host_folders.find(task).and_then(|f| f.repo.as_deref()), Some("/b"));
+            assert_eq!(
+                core.issue_links.get(task).and_then(|l| l.identifier.as_deref()),
+                Some("TEM-55")
+            );
+            assert!(core.worktree_pr_state(task).is_some());
+            let watch = core.pr_watch.get(pull_b);
+            assert!(watch.auto_archive && watch.worktree_path.as_deref() == Some(task));
+        });
+        assert_eq!(disk_issue_id(task).as_deref(), Some("TEM-55"));
+
+        // 4. When the machine is already bound and `/c`'s main checkout is
+        //    already listed, `hand_over` alone still triggers saving `hosts.json`
+        //    even though `add_listed_uncontested` sees no further changes.
+        core.update(cx, |core, cx| {
+            core.host_folders.add_listed("devbox", "/c", &listing(5, &[("/c", Some("main"))]));
+            let hand_over_only = make_outcome(
+                "move-4",
+                "/c",
+                "/w/task",
+                listing(6, &[("/c", Some("main")), ("/w/task", Some("feat"))]),
+            );
+            core.complete_move_execution(&local_wt, &local_wt, hand_over_only, cx).unwrap();
+        });
+        eventually(cx, "hand_over alone persists hosts.json and forgets /b's issue", |_| {
+            let saved_hosts = hosts::HostFolders::load(&paths);
+            saved_hosts.find(task).and_then(|f| f.repo.as_deref()) == Some("/c")
+                && disk_issue_id(task).is_none()
         });
     }
 }

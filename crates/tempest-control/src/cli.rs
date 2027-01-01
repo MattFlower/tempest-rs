@@ -120,6 +120,8 @@ fn launch_params(
         plan_mode: launch.plan_mode,
         omlx: launch.omlx,
         permission_mode: None,
+        refuse_bypass: false,
+        request_id: None,
         label: launch.label.clone(),
         focus: launch.focus,
         notify_on_complete: launch.notify_on_complete,
@@ -534,54 +536,123 @@ fn execute(
             show_review(io, json, &report, all);
         }
         Command::ReviewBackend { backend, endpoint, clear_endpoint, model, clear_model } => {
-            let mut config = tempest_core::config::AppConfig::load(schedule_env.paths);
-            let mut changed = false;
-            if let Some(new_backend) = backend {
-                config.set_change_review_backend(new_backend);
-                changed = true;
-            }
-            if clear_endpoint || endpoint.is_some() || clear_model || model.is_some() {
-                let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
-                if clear_endpoint {
-                    local.endpoint = None;
-                    config.change_review_local_omlx_endpoint_invalid = false;
-                } else if let Some(raw_ep) = endpoint {
-                    let Some(normalized) =
-                        tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
-                    else {
-                        return Err(ControlError::new(
-                            400,
-                            "invalid_endpoint",
-                            "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
-                        ));
-                    };
-                    local.endpoint = Some(normalized);
-                    config.change_review_local_omlx_endpoint_invalid = false;
+            let wants_update = backend.is_some()
+                || clear_endpoint
+                || endpoint.is_some()
+                || clear_model
+                || model.is_some();
+            // Validate CLI arguments before touching disk or acquiring the lock.
+            let normalized_endpoint = if let Some(raw_ep) = endpoint {
+                let Some(normalized) =
+                    tempest_core::config::normalize_loopback_http_endpoint(&raw_ep)
+                else {
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_endpoint",
+                        "Invalid local oMLX endpoint: must be a loopback http:// URL with no credentials or path (e.g. http://127.0.0.1:8989).",
+                    ));
+                };
+                Some(normalized)
+            } else {
+                None
+            };
+            let normalized_model = if let Some(raw_model) = model {
+                let trimmed = raw_model.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_model",
+                        format!("'{raw_model}' is not a valid oMLX model ID."),
+                    ));
                 }
-                if clear_model {
-                    local.model = None;
-                } else if let Some(raw_model) = model {
-                    let trimmed = raw_model.trim();
-                    if trimmed.is_empty()
-                        || trimmed.starts_with('-')
-                        || trimmed.chars().any(char::is_control)
-                    {
-                        return Err(ControlError::new(
-                            400,
-                            "invalid_model",
-                            format!("'{raw_model}' is not a valid oMLX model ID."),
-                        ));
-                    }
-                    local.model = Some(trimmed.to_owned());
+                Some(trimmed.to_owned())
+            } else {
+                None
+            };
+            let (config, changed) = if wants_update {
+                // Pre-migrate any legacy plaintext `changeReviewLocalOmlx.apiKey`
+                // OUTSIDE `config.json.lock` so a pending Keychain prompt never
+                // blocks unrelated config writers (F10/F1/F3).
+                let pre_migrated_key = tempest_core::config::AppConfig::load(schedule_env.paths)
+                    .legacy_change_review_local_omlx_api_key;
+                let wrote_pre_key = if let Some(legacy_key) = pre_migrated_key.as_deref() {
+                    migrate_legacy_key_before_save(
+                        tempest_core::secrets::MacKeychain::from_env(),
+                        Some(legacy_key),
+                    )
+                    .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?
+                } else {
+                    false
+                };
+                let update_res = tempest_core::config::AppConfig::update_locked(
+                    schedule_env.paths,
+                    |config| {
+                        // Only clear `legacy_change_review_local_omlx_api_key` when
+                        // disk still matches the exact key we migrated outside the
+                        // lock; if another writer concurrently replaced it with a
+                        // different legacy key, abort instead of erasing the
+                        // replacement key or blocking inside the lock (F7/F10/F3).
+                        if config.legacy_change_review_local_omlx_api_key.is_some() {
+                            if config.legacy_change_review_local_omlx_api_key == pre_migrated_key {
+                                config.clear_legacy_change_review_local_omlx_api_key();
+                            } else {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::AlreadyExists,
+                                    "config.json changed concurrently with a new legacy changeReviewLocalOmlx.apiKey; please retry the command.",
+                                ));
+                            }
+                        }
+                        if let Some(new_backend) = backend {
+                            config.set_change_review_backend(new_backend);
+                        }
+                        if clear_endpoint
+                            || normalized_endpoint.is_some()
+                            || clear_model
+                            || normalized_model.is_some()
+                        {
+                            let mut local =
+                                config.change_review_local_omlx.clone().unwrap_or_default();
+                            if clear_endpoint {
+                                local.endpoint = None;
+                                config.clear_invalid_change_review_local_omlx_endpoint();
+                            } else if let Some(ep) = normalized_endpoint {
+                                local.endpoint = Some(ep);
+                                config.clear_invalid_change_review_local_omlx_endpoint();
+                            }
+                            if clear_model {
+                                local.model = None;
+                            } else if let Some(m) = normalized_model {
+                                local.model = Some(m);
+                            }
+                            config.change_review_local_omlx = local.normalized();
+                        }
+                        Ok::<_, std::io::Error>((true, true))
+                    },
+                );
+                if let Err(err) = &update_res
+                    && wrote_pre_key
+                    && err.kind() == std::io::ErrorKind::AlreadyExists
+                    && let Some(stale_key) = pre_migrated_key.as_deref()
+                    && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
+                {
+                    // Roll back our stale write ONLY if Keychain still holds it
+                    // so a concurrent replacement key on disk can migrate cleanly (F3/F7).
+                    tempest_core::secrets::rollback_legacy_omlx_api_key(&keychain, stale_key);
                 }
-                config.change_review_local_omlx = local.normalized();
-                changed = true;
-            }
-            if changed {
-                config
-                    .save(schedule_env.paths)
-                    .map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?;
-            }
+                update_res.map_err(|err| ControlError::new(500, "save_failed", err.to_string()))?
+            } else {
+                // F11: read-only `tempest review backend` queries also migrate
+                // and scrub any legacy plaintext `apiKey` when Keychain is
+                // available, without failing the query if Keychain is locked.
+                let config = try_migrate_legacy_key_on_read(
+                    schedule_env.paths,
+                    tempest_core::secrets::MacKeychain::from_env(),
+                );
+                (config, false)
+            };
             let active = config.change_review_backend();
             let endpoint_invalid = config.change_review_local_omlx_endpoint_invalid();
             let resolved_endpoint =
@@ -1653,6 +1724,83 @@ fn garden_summary(r: &tempest_core::arch::gardener::GardenRunReport) -> String {
     arch_line(&info)
 }
 
+fn migrate_legacy_key_before_save<S: tempest_core::secrets::SecretStore>(
+    keychain: Result<S, tempest_core::secrets::SecretError>,
+    legacy_key: Option<&str>,
+) -> std::io::Result<bool> {
+    let Some(legacy_key) = legacy_key else {
+        return Ok(false);
+    };
+    let store = keychain.map_err(|err| {
+        std::io::Error::other(format!(
+            "Failed to open Keychain before saving config (refusing to drop legacy changeReviewLocalOmlx.apiKey): {err}"
+        ))
+    })?;
+    let wrote = tempest_core::secrets::migrate_legacy_omlx_api_key(&store, Some(legacy_key))
+        .map_err(|err| {
+            // Redact the legacy key if a secret-store helper echoed it in stderr (F3).
+            let mut detail = err.to_string();
+            let trimmed = legacy_key.trim();
+            if !trimmed.is_empty() {
+                detail = detail.replace(trimmed, "[REDACTED]");
+            }
+            if !legacy_key.is_empty() && legacy_key != trimmed {
+                detail = detail.replace(legacy_key, "[REDACTED]");
+            }
+            std::io::Error::other(format!(
+                "Failed to migrate legacy changeReviewLocalOmlx.apiKey into Keychain (refusing to drop it from config.json): {detail}"
+            ))
+        })?;
+    Ok(wrote)
+}
+
+fn try_migrate_legacy_key_on_read<S: tempest_core::secrets::SecretStore>(
+    paths: &tempest_core::config::Paths,
+    keychain: Result<S, tempest_core::secrets::SecretError>,
+) -> tempest_core::config::AppConfig {
+    let config = tempest_core::config::AppConfig::load(paths);
+    if config.legacy_change_review_local_omlx_api_key.is_none() || !paths.config_file().is_file() {
+        return config;
+    }
+    let Ok(store) = keychain else {
+        return config;
+    };
+    // Single-pass two-phase CAS: perform Keychain migration outside
+    // `config.json.lock` so an unanswered unlock prompt never blocks unrelated
+    // writers (F10), then clear `apiKey` under lock only if it still matches
+    // the exact migrated value (never erasing a concurrent replacement key, F7).
+    let snapshot = tempest_core::config::AppConfig::load(paths);
+    let Some(candidate_key) = snapshot.legacy_change_review_local_omlx_api_key.clone() else {
+        return snapshot;
+    };
+    let Ok(wrote_new_entry) =
+        tempest_core::secrets::migrate_legacy_omlx_api_key(&store, Some(&candidate_key))
+    else {
+        return snapshot;
+    };
+    let cas = tempest_core::config::AppConfig::update_locked(paths, |fresh| {
+        if fresh.legacy_change_review_local_omlx_api_key.as_deref() == Some(candidate_key.as_str())
+        {
+            fresh.clear_legacy_change_review_local_omlx_api_key();
+            Ok::<_, std::io::Error>((true, true))
+        } else {
+            Ok::<_, std::io::Error>((false, false))
+        }
+    });
+    match cas {
+        Ok((updated, true)) => updated,
+        Ok((fresh, false)) => {
+            if wrote_new_entry && fresh.legacy_change_review_local_omlx_api_key.is_some() {
+                // Roll back our stale write ONLY if Keychain still holds
+                // `candidate_key` so the replacement key on disk migrates cleanly (F3/F7).
+                tempest_core::secrets::rollback_legacy_omlx_api_key(&store, &candidate_key);
+            }
+            fresh
+        }
+        Err(_) => snapshot,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,6 +2418,98 @@ mod tests {
             reverted.change_review_local_omlx_endpoint(),
             tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
         );
+
+        // F1/F3: if Keychain cannot be opened or refuses the write, the CLI
+        // update aborts before saving config.json so the legacy apiKey is preserved.
+        std::fs::write(
+            paths.config_file(),
+            serde_json::to_string_pretty(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": {
+                    "endpoint": "http://127.0.0.1:8989",
+                    "model": "Q1",
+                    "apiKey": "only-credential-do-not-drop"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let failed_open: Result<_, _> =
+            tempest_core::config::AppConfig::update_locked(&paths, |cfg| {
+                migrate_legacy_key_before_save::<tempest_core::secrets::MacKeychain>(
+                    Err(tempest_core::secrets::SecretError::Unsupported),
+                    cfg.legacy_change_review_local_omlx_api_key.as_deref(),
+                )?;
+                Ok::<_, std::io::Error>((true, ()))
+            });
+        assert!(failed_open.is_err());
+        let still_on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(still_on_disk.contains("only-credential-do-not-drop"));
+
+        // F3: a secret-store error that echoes the legacy credential is redacted.
+        struct EchoingFailStore;
+        impl tempest_core::secrets::SecretStore for EchoingFailStore {
+            fn set(
+                &self,
+                name: &str,
+                value: &str,
+            ) -> Result<(), tempest_core::secrets::SecretError> {
+                Err(tempest_core::secrets::SecretError::Keychain {
+                    action: "save",
+                    name: name.to_owned(),
+                    detail: format!("store rejected value {value}"),
+                })
+            }
+            fn get(
+                &self,
+                _name: &str,
+            ) -> Result<Option<String>, tempest_core::secrets::SecretError> {
+                Ok(None)
+            }
+            fn delete(&self, _name: &str) -> Result<(), tempest_core::secrets::SecretError> {
+                Ok(())
+            }
+        }
+        let echoed_err = migrate_legacy_key_before_save(
+            Ok(EchoingFailStore),
+            Some("local-demo-key-do-not-echo"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!echoed_err.contains("local-demo-key-do-not-echo"), "{echoed_err}");
+        assert!(echoed_err.contains("[REDACTED]"), "{echoed_err}");
+
+        // F11: read-only CLI query helper migrates legacy apiKey into a
+        // persistent store and scrubs config.json, while leaving config.json
+        // untouched if Keychain is unavailable.
+        struct MemStore(std::sync::Mutex<Option<String>>);
+        impl tempest_core::secrets::SecretStore for MemStore {
+            fn set(
+                &self,
+                name: &str,
+                value: &str,
+            ) -> Result<(), tempest_core::secrets::SecretError> {
+                if name == "OMLX_API_KEY" {
+                    *self.0.lock().unwrap() = Some(value.to_owned());
+                }
+                Ok(())
+            }
+            fn get(
+                &self,
+                name: &str,
+            ) -> Result<Option<String>, tempest_core::secrets::SecretError> {
+                Ok(if name == "OMLX_API_KEY" { self.0.lock().unwrap().clone() } else { None })
+            }
+            fn delete(&self, _name: &str) -> Result<(), tempest_core::secrets::SecretError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        let store = MemStore(std::sync::Mutex::new(None));
+        let cfg_after_read = try_migrate_legacy_key_on_read(&paths, Ok(store));
+        assert_eq!(cfg_after_read.legacy_change_review_local_omlx_api_key, None);
+        let scrubbed = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(!scrubbed.contains("only-credential-do-not-drop") && !scrubbed.contains("apiKey"));
     }
 
     #[test]

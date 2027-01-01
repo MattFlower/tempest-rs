@@ -19,7 +19,7 @@ use super::checks;
 use super::review::{self, Check, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, PrDefaultsConfig, read_json, to_pretty_json, write_atomic};
 use crate::time::parse_iso8601;
-use crate::types::{UNCOMMITTED_CHANGES, UNCOMMITTED_STATUS, VcsType};
+use crate::types::{UNCOMMITTED_CHANGES, VcsType};
 
 /// How long a head must go without any checks before it is taken to have
 /// none, and merged.
@@ -88,6 +88,19 @@ pub struct Watch {
     /// pull request from the Session panel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defaults_opted_out: bool,
+    /// It was taken for a worktree's own and let go of as another repository's:
+    /// PR defaults are not for it until a worktree has it for its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub let_go: bool,
+    /// The head commit for which Tempest's Merge when ready succeeded
+    /// (`gh pr merge` returned success), awaiting confirmation that GitHub
+    /// transitioned the pull request to merged so the session can be informed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merged_head: Option<String>,
+    /// Whether the session has already been informed that this auto-merged
+    /// pull request was merged (or no live session could be informed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_notified: bool,
 }
 
 impl Watch {
@@ -105,6 +118,8 @@ impl Watch {
             && !self.dismissed
             && !self.finished
             && !self.defaults_opted_out
+            && !self.merge_notified
+            && self.auto_merged_head.is_none()
             && self.fix_since.is_none()
             && self.agent_id.is_none()
             && self.worktree_path.is_none()
@@ -233,13 +248,23 @@ impl Watch {
         };
         if defaults.auto_fix == Some(true) {
             watch.enable_auto_fix(agent_id, now_iso);
+        } else if watch.merge_when_ready {
+            watch.agent_id = agent_id;
         }
         watch
+    }
+
+    /// Record that the session has been informed of the auto-merge (or that no
+    /// live session was reachable) so it is not notified again.
+    pub fn mark_merge_notified(&mut self) {
+        self.merge_notified = true;
+        self.auto_merged_head = None;
     }
 
     /// Nothing more is to be done about it.
     pub fn finish(&mut self) {
         self.finished = true;
+        self.auto_merged_head = None;
         self.handled.clear();
     }
 }
@@ -327,6 +352,7 @@ fn merge_duplicate_watch(
 ) {
     let dismissed = into.dismissed || other.dismissed;
     let defaults_opted_out = into.defaults_opted_out || other.defaults_opted_out;
+    let let_go = into.let_go || other.let_go;
     if prefer_candidate_watch(into, *into_is_canonical, &other, other_is_canonical) {
         std::mem::swap(into, &mut other);
         *into_is_canonical = other_is_canonical;
@@ -336,14 +362,21 @@ fn merge_duplicate_watch(
         into.manually_sent_check_runs.insert(key);
         into.touch_check_run_head(&head);
     }
+    if other.merge_notified {
+        into.mark_merge_notified();
+    } else if into.auto_merged_head.is_none() && !into.merge_notified && into.merge_when_ready {
+        into.auto_merged_head = other.auto_merged_head;
+    }
     if defaults_opted_out {
         into.defaults_opted_out = true;
     }
+    into.let_go = let_go;
     if dismissed {
         into.dismissed = true;
         into.auto_fix = false;
         into.merge_when_ready = false;
         into.auto_archive = false;
+        into.auto_merged_head = None;
     }
 }
 
@@ -603,6 +636,11 @@ pub enum Action {
     /// Type this into the agent's terminal; once it is there, pass the
     /// delivery to [`Watch::delivered`]. Until then the news stays news.
     Tell { message: String, delivery: Delivery },
+    /// Inform the agent session that Tempest's auto-merge (`Merge when ready`)
+    /// merged the pull request. Once delivered (or found already recorded in
+    /// the target's scoped inbox after a restart, or permanently unreachable),
+    /// call [`Watch::mark_merge_notified`].
+    NotifyMerged { message: String },
     /// Merge, if the head is still this commit.
     Merge { head_oid: String },
     /// Archive the worktree; delete its branch only after a merge. Once
@@ -643,6 +681,39 @@ fn clip(body: &str) -> String {
     format!("{clipped}…")
 }
 
+/// Wrap `text` in a CommonMark inline code span using a backtick fence longer
+/// than any consecutive backtick run in `text`, preserving literal backticks.
+fn inline_code_span(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
+/// Format the message sent to an agent session once Tempest's auto-merge
+/// (`Merge when ready`) has merged its pull request.
+pub fn format_auto_merged_message(detail: &Detail) -> String {
+    let number = detail.number;
+    let url = checks::safe_http_url(&detail.url).unwrap_or("");
+    let url_part = if url.is_empty() { String::new() } else { format!(" ({url})") };
+    let base = checks::sanitize_inline(&detail.base_ref_name);
+    let base_part =
+        if base.is_empty() { String::new() } else { format!(" into {}", inline_code_span(&base)) };
+    format!("[Tempest auto-merge] Pull request #{number}{url_part} has been merged{base_part}.")
+}
+
 /// Decide what to do about a pull request now (`now_ms`, since the
 /// epoch), given what GitHub says about it and who `gh` is signed in as.
 /// Records what it decides in `watch`, so that the same news is not acted
@@ -660,12 +731,31 @@ pub fn decide(
         return actions;
     }
     if matches!(detail.state, DetailState::Merged | DetailState::Closed) {
+        if detail.state == DetailState::Merged
+            && watch.merge_when_ready
+            && !watch.merge_notified
+            && let Some(head) = watch.auto_merged_head.as_deref()
+        {
+            if detail.head_ref_oid.is_empty() {
+                return actions;
+            }
+            if head.eq_ignore_ascii_case(&detail.head_ref_oid) {
+                actions.push(Action::NotifyMerged { message: format_auto_merged_message(detail) });
+                return actions;
+            }
+        }
+        watch.auto_merged_head = None;
         if watch.auto_archive {
             actions.push(Action::Archive { delete_branch: detail.state == DetailState::Merged });
         } else {
             watch.finish();
         }
         return actions;
+    }
+    if watch.auto_merged_head.as_deref().is_some_and(|head| {
+        !detail.head_ref_oid.is_empty() && !head.eq_ignore_ascii_case(&detail.head_ref_oid)
+    }) {
+        watch.auto_merged_head = None;
     }
     let pending = detail.checks.iter().any(|check| check.state == CheckState::Pending);
     let failing: Vec<_> =
@@ -928,30 +1018,56 @@ pub fn fetch(
 /// Why a worktree is not archived when looking for unsaved work failed.
 pub const UNSURE: &str = "it could not be told whether it has unsaved work";
 
-/// Why archiving a worktree would lose work, if it would: changes not
-/// committed, or commits that are not in the pull request's head (which
-/// deleting the branch would drop). `None` when it is safe.
+/// Why a worktree is not archived when it is no longer on the pull request's
+/// branch.
+pub const OTHER_BRANCH: &str = "it is no longer on the pull request's branch";
+
+/// Why archiving a worktree would lose work, if it would: it is no longer on
+/// the pull request's branch, has changes not committed, or has commits that
+/// are not in the pull request's head (which deleting the branch would drop).
+/// `None` when it is safe.
 pub fn archive_blocker(
     tools: &Tools,
     worktree: &Path,
     vcs: VcsType,
+    head_branch: &str,
     head_oid: &str,
 ) -> Option<&'static str> {
     const DIRTY: &str = UNCOMMITTED_CHANGES;
     const AHEAD: &str = "it has commits that are not in the pull request";
+    if head_branch.is_empty() {
+        return Some(OTHER_BRANCH);
+    }
     if !review::is_commit_oid(head_oid) {
         return Some(UNSURE);
     }
     match vcs {
         VcsType::Git => {
-            let Ok(status) = tools.git.output(&UNCOMMITTED_STATUS, worktree) else {
+            let Ok((code, stdout, stderr)) =
+                tools.git.output_raw(&["symbolic-ref", "-q", "HEAD"], worktree)
+            else {
                 return Some(UNSURE);
             };
-            if status.code != 0 {
-                return Some(UNSURE);
+            let current = match code {
+                0 => {
+                    let Ok(text) = std::str::from_utf8(&stdout) else {
+                        return Some(OTHER_BRANCH);
+                    };
+                    let reference = text.strip_suffix('\n').unwrap_or(text);
+                    let reference = reference.strip_suffix('\r').unwrap_or(reference);
+                    reference.strip_prefix("refs/heads/").filter(|branch| !branch.is_empty())
+                }
+                // Exit 1 with no stderr is `git symbolic-ref -q` for a detached HEAD.
+                1 if stderr.trim().is_empty() => None,
+                _ => return Some(UNSURE),
+            };
+            if current != Some(head_branch) {
+                return Some(OTHER_BRANCH);
             }
-            if !status.stdout.trim().is_empty() {
-                return Some(DIRTY);
+            match tools.has_git_uncommitted_changes(worktree) {
+                Ok(true) => return Some(DIRTY),
+                Ok(false) => {}
+                Err(_) => return Some(UNSURE),
             }
             let args = ["merge-base", "--is-ancestor", "HEAD", head_oid];
             let mut answer = tools.git.output(&args, worktree);
@@ -985,6 +1101,31 @@ pub fn archive_blocker(
                 let output = tools.jj.output(&args, worktree).ok()?;
                 (output.code == 0).then(|| !output.stdout.trim().is_empty())
             };
+            let bookmarks_on = |rev: &str| {
+                let template = r#"local_bookmarks.map(|b| json(b.name()) ++ "\n").join("")"#;
+                let args = [
+                    "log",
+                    "-r",
+                    rev,
+                    "--no-graph",
+                    "--color=never",
+                    "-T",
+                    template,
+                    "--ignore-working-copy",
+                ];
+                let output = tools.jj.output(&args, worktree).ok()?;
+                if output.code != 0 {
+                    return None;
+                }
+                let mut names = Vec::new();
+                for line in output.stdout.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    names.push(serde_json::from_str::<String>(line).ok()?);
+                }
+                Some(names)
+            };
             // The working-copy commit holds what git would call uncommitted;
             // this also brings it up to date with the files.
             let diff = tools.jj.output(&["diff", "-r", "@", "--summary"], worktree);
@@ -992,12 +1133,29 @@ pub fn archive_blocker(
                 Ok(output) if output.code == 0 => !output.stdout.trim().is_empty(),
                 _ => return Some(UNSURE),
             };
+            let Some(at_in_head) = in_head("@") else {
+                return Some(UNSURE);
+            };
+            let Some(at_bookmarks) = bookmarks_on("@") else {
+                return Some(UNSURE);
+            };
+            let on_branch = if !at_bookmarks.is_empty() {
+                at_bookmarks.iter().any(|name| name == head_branch)
+            } else if at_in_head {
+                false
+            } else {
+                let Some(parent_bookmarks) = bookmarks_on("@-") else {
+                    return Some(UNSURE);
+                };
+                parent_bookmarks.iter().any(|name| name == head_branch)
+            };
+            if !on_branch {
+                return Some(OTHER_BRANCH);
+            }
             // A pull request opened from a working copy with work in it is
             // that very commit.
-            match in_head("@") {
-                Some(true) => return None,
-                Some(false) => {}
-                None => return Some(UNSURE),
+            if at_in_head {
+                return None;
             }
             if changed {
                 return Some(DIRTY);
@@ -1033,6 +1191,7 @@ mod tests {
             base_ref_name: "main".into(),
             head_ref_oid: "abcdef1234567".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 0,
             deletions: 0,
             changed_files: 0,
@@ -1539,16 +1698,84 @@ mod tests {
             &crate::config::AppConfig::default(),
             &crate::config::PathResolver::default(),
         );
-        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Git, head);
+        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Git, "main", head);
         assert_eq!(blocker(&pushed), None);
         std::fs::write(work.join("a"), "changed").unwrap();
         assert_eq!(blocker(&pushed), Some("it has uncommitted changes"));
         git(&["checkout", "-q", "--", "a"]);
+        // Switched to another branch at a commit in the pull request.
+        git(&["checkout", "-q", "-b", "maintenance"]);
+        assert_eq!(blocker(&pushed), Some(OTHER_BRANCH));
+        // Detached HEAD at a commit in the pull request.
+        git(&["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(blocker(&pushed), Some(OTHER_BRANCH));
+        git(&["checkout", "-q", "main"]);
+        assert_eq!(blocker(&pushed), None);
+        assert_eq!(archive_blocker(&tools, work, VcsType::Git, "", &pushed), Some(OTHER_BRANCH));
         // A commit made after the pull request's head.
         let later = commit("b");
         assert_eq!(blocker(&pushed), Some("it has commits that are not in the pull request"));
         assert_eq!(blocker(&later), None);
         assert!(blocker("HEAD").is_some());
+    }
+
+    #[test]
+    fn archive_blocker_detects_marked_file_edits_and_ignores_sparse_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(work)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(work.join("keep")).unwrap();
+        std::fs::create_dir_all(work.join("drop")).unwrap();
+        std::fs::write(work.join("keep/settings.ini"), "orig\n").unwrap();
+        std::fs::write(work.join("drop/omitted.txt"), "omitted\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let blocker = || archive_blocker(&tools, work, VcsType::Git, "main", &head);
+        assert_eq!(blocker(), None);
+
+        // Sparse-checkout omitted files (`S`, not on disk) must not block archiving.
+        git(&["sparse-checkout", "init", "--cone"]);
+        git(&["sparse-checkout", "set", "keep"]);
+        assert!(!work.join("drop/omitted.txt").exists());
+        assert_eq!(blocker(), None);
+
+        // `--assume-unchanged` edit on disk blocks archiving.
+        git(&["update-index", "--assume-unchanged", "keep/settings.ini"]);
+        assert_eq!(blocker(), None);
+        std::fs::write(work.join("keep/settings.ini"), "edited\n").unwrap();
+        assert_eq!(blocker(), Some(UNCOMMITTED_CHANGES));
+        std::fs::write(work.join("keep/settings.ini"), "orig\n").unwrap();
+        assert_eq!(blocker(), None);
+
+        // `--skip-worktree` edit on disk blocks archiving.
+        git(&["update-index", "--no-assume-unchanged", "keep/settings.ini"]);
+        git(&["update-index", "--skip-worktree", "keep/settings.ini"]);
+        assert_eq!(blocker(), None);
+        std::fs::write(work.join("keep/settings.ini"), "skip edited\n").unwrap();
+        assert_eq!(blocker(), Some(UNCOMMITTED_CHANGES));
     }
 
     #[test]
@@ -1579,13 +1806,14 @@ mod tests {
             |rev: &str| jj(&["log", "-r", rev, "--no-graph", "-T", "commit_id"]).unwrap();
         std::fs::write(work.join("a"), "a").unwrap();
         jj(&["describe", "-m", "work"]);
+        jj(&["bookmark", "create", "feature", "-r", "@"]);
         // The pull request was opened from `@` itself, with work in it.
         let head = commit_of("@");
         let tools = Tools::new(
             &crate::config::AppConfig::default(),
             &crate::config::PathResolver::default(),
         );
-        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Jj, head);
+        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Jj, "feature", head);
         assert_eq!(blocker(&head), None);
         // More work on top of it is not in the pull request.
         std::fs::write(work.join("a"), "changed").unwrap();
@@ -1595,6 +1823,112 @@ mod tests {
         let later = commit_of("@-");
         assert_eq!(blocker(&later), None);
         assert_eq!(blocker(&head), Some("it has commits that are not in the pull request"));
+        // Switched to another bookmark pointing at a commit in the pull request.
+        jj(&["bookmark", "create", "maintenance", "-r", "@-"]);
+        jj(&["bookmark", "delete", "feature"]);
+        assert_eq!(blocker(&later), Some(OTHER_BRANCH));
+        jj(&["edit", "maintenance"]);
+        assert_eq!(blocker(&later), Some(OTHER_BRANCH));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jj_archive_blocker_checks_bookmarks_on_working_copy_and_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let fake_jj = dir.path().join("fake-jj");
+        let script = format!(
+            r#"#!/bin/sh
+state="{}"
+if [ "$1" = "diff" ]; then
+    cat "$state/diff"
+    exit 0
+fi
+rev=""
+tmpl=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -r) rev="$2"; shift 2 ;;
+        -T) tmpl="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ "$tmpl" = "commit_id" ]; then
+    case "$rev" in
+        "@ & "*) cat "$state/in_head_at"; exit 0 ;;
+        "@- & "*) cat "$state/in_head_parent"; exit 0 ;;
+    esac
+else
+    if [ -f "$state/fail_bookmarks" ]; then
+        exit 1
+    fi
+    case "$rev" in
+        "@") cat "$state/bookmarks_at"; exit 0 ;;
+        "@-") cat "$state/bookmarks_parent"; exit 0 ;;
+    esac
+fi
+exit 1
+"#,
+            state.display()
+        );
+        std::fs::write(&fake_jj, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_jj).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_jj, perms).unwrap();
+
+        let config = crate::config::AppConfig {
+            jj_path: Some(fake_jj.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &crate::config::PathResolver::default());
+        let set = |name: &str, value: &str| std::fs::write(state.join(name), value).unwrap();
+        let oid = "abcdef1234567";
+        let check = || archive_blocker(&tools, dir.path(), VcsType::Jj, "feature", oid);
+
+        // `@` itself is in the PR and carries `feature`.
+        set("diff", "M a\n");
+        set("in_head_at", "abcdef1234567\n");
+        set("in_head_parent", "");
+        set("bookmarks_at", "\"feature\"\n");
+        set("bookmarks_parent", "");
+        assert_eq!(check(), None);
+
+        // Multiple bookmarks including `feature` (e.g. fast-forward merged `main`) still match.
+        set("bookmarks_at", "\"feature\"\n\"main\"\n");
+        assert_eq!(check(), None);
+
+        // Switched `@` to another bookmark at a commit in the PR.
+        set("bookmarks_at", "\"maintenance\"\n");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+
+        // Bookmark removed from `@` while `@` is in the PR.
+        set("bookmarks_at", "");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+
+        // Empty `@` on top of `@-` carrying `feature` (`jj new` after pushing).
+        set("diff", "");
+        set("in_head_at", "");
+        set("in_head_parent", "abcdef1234567\n");
+        set("bookmarks_at", "");
+        set("bookmarks_parent", "\"feature\"\n");
+        assert_eq!(check(), None);
+
+        // Empty `@` on top of `@-` carrying another bookmark in the PR (`jj new maintenance`).
+        set("bookmarks_parent", "\"maintenance\"\n");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+
+        // Uncommitted changes on top of `feature` report dirty, while on `maintenance` report branch.
+        set("diff", "M a\n");
+        assert_eq!(check(), Some(OTHER_BRANCH));
+        set("bookmarks_parent", "\"feature\"\n");
+        assert_eq!(check(), Some(UNCOMMITTED_CHANGES));
+
+        // Failing bookmark query fails closed with `UNSURE`.
+        set("fail_bookmarks", "1");
+        assert_eq!(check(), Some(UNSURE));
     }
 
     #[test]
@@ -1892,5 +2226,217 @@ mod tests {
             poll(&mut watch, &resolved_on_base, None, Some("me")),
             [Action::Merge { head_oid: resolved_on_base.head_ref_oid }]
         );
+    }
+
+    #[test]
+    fn an_auto_merged_pull_request_informs_the_session_once() {
+        let mut watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        let merged = detail(DetailState::Merged, &[]);
+        let actions = poll(&mut watch, &merged, None, None);
+        assert_eq!(
+            actions,
+            [Action::NotifyMerged {
+                message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
+            }]
+        );
+        // Watch stays active until the notification is delivered or skipped.
+        assert!(watch.is_active());
+        assert!(!watch.finished);
+        assert!(!watch.merge_notified);
+
+        // Retries on subsequent polls until marked notified.
+        assert_eq!(poll(&mut watch, &merged, None, None), actions);
+
+        // Once notified, a follow-up poll finishes without notifying again.
+        watch.mark_merge_notified();
+        assert!(watch.merge_notified);
+        assert!(watch.auto_merged_head.is_none());
+        assert!(poll(&mut watch, &merged, None, None).is_empty());
+        assert!(!watch.is_active());
+        assert!(watch.finished);
+
+        // With auto-archive on, notify comes first and archiving follows on the next poll.
+        let mut archive_watch = Watch {
+            merge_when_ready: true,
+            auto_archive: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        assert_eq!(
+            poll(&mut archive_watch, &merged, None, None),
+            [Action::NotifyMerged {
+                message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
+            }]
+        );
+        archive_watch.mark_merge_notified();
+        assert_eq!(
+            poll(&mut archive_watch, &merged, None, None),
+            [Action::Archive { delete_branch: true }]
+        );
+
+        // Merge queue: stays armed while still open on the same head, clears if a
+        // new commit is pushed or if the PR is closed without merging.
+        let mut queued = Watch {
+            merge_when_ready: true,
+            merge_tried: Some("abcdef1234567".into()),
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        let open_same = detail(DetailState::Open, &[("build", CheckState::Success)]);
+        assert!(poll(&mut queued, &open_same, None, None).is_empty());
+        assert_eq!(queued.auto_merged_head.as_deref(), Some("abcdef1234567"));
+
+        let mut open_new_head = open_same.clone();
+        open_new_head.head_ref_oid = "9999999999999".into();
+        open_new_head.checks = vec![Check {
+            name: "build".into(),
+            workflow: None,
+            state: CheckState::Pending,
+            url: None,
+            started_at: None,
+            completed_at: None,
+            kind: review::CheckKind::Unknown,
+            database_id: None,
+            app_slug: None,
+        }];
+        assert!(poll(&mut queued, &open_new_head, None, None).is_empty());
+        assert!(queued.auto_merged_head.is_none());
+
+        let mut closed_watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        assert!(poll(&mut closed_watch, &detail(DetailState::Closed, &[]), None, None).is_empty());
+        assert!(closed_watch.auto_merged_head.is_none());
+        assert!(closed_watch.finished);
+
+        // If a different head commit is merged between polls (for example a
+        // replacement commit pushed and merged manually after being ejected
+        // from a merge queue), it is NOT credited as a Tempest auto-merge.
+        let mut wrong_head_watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        let mut merged_other_head = detail(DetailState::Merged, &[]);
+        merged_other_head.head_ref_oid = "9999999999999".into();
+        assert!(poll(&mut wrong_head_watch, &merged_other_head, None, None).is_empty());
+        assert!(wrong_head_watch.auto_merged_head.is_none());
+        assert!(!wrong_head_watch.merge_notified);
+        assert!(wrong_head_watch.finished);
+
+        // Hex case differences match the same commit OID, and an incomplete
+        // MERGED poll with an empty headRefOid keeps the receipt pending until
+        // a complete poll arrives.
+        let mut case_and_empty_watch = Watch {
+            merge_when_ready: true,
+            auto_merged_head: Some("ABCDEF1234567".into()),
+            ..Watch::default()
+        };
+        let mut missing_oid = detail(DetailState::Merged, &[]);
+        missing_oid.head_ref_oid.clear();
+        assert!(poll(&mut case_and_empty_watch, &missing_oid, None, None).is_empty());
+        assert_eq!(case_and_empty_watch.auto_merged_head.as_deref(), Some("ABCDEF1234567"));
+        assert!(!case_and_empty_watch.finished);
+        assert_eq!(
+            poll(&mut case_and_empty_watch, &merged, None, None),
+            [Action::NotifyMerged {
+                message: "[Tempest auto-merge] Pull request #12 (https://github.com/o/r/pull/12) has been merged into `main`.".into(),
+            }]
+        );
+
+        // If Merge when ready was turned off, a leftover `auto_merged_head`
+        // is cleared instead of emitting `NotifyMerged`, and `auto_archive`
+        // proceeds directly.
+        let mut disabled_merge_watch = Watch {
+            merge_when_ready: false,
+            auto_archive: true,
+            auto_merged_head: Some("abcdef1234567".into()),
+            ..Watch::default()
+        };
+        assert_eq!(
+            poll(&mut disabled_merge_watch, &merged, None, None),
+            [Action::Archive { delete_branch: true }]
+        );
+        assert!(disabled_merge_watch.auto_merged_head.is_none());
+
+        // Message formatting omits unsafe or credential-bearing URLs, preserves
+        // literal backticks in base refs with safe CommonMark fences, and omits
+        // empty base refs.
+        let mut odd = detail(DetailState::Merged, &[]);
+        odd.url = "javascript:alert(1)".into();
+        odd.base_ref_name = "release/`1`\nnext".into();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged into ``release/`1` next``."
+        );
+        odd.url = "https://reader:example-password@github.com/o/r/pull/12".into();
+        odd.base_ref_name = "ma`in".into();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged into ``ma`in``."
+        );
+        odd.base_ref_name = "`edge`".into();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged into `` `edge` ``."
+        );
+        odd.base_ref_name.clear();
+        assert_eq!(
+            format_auto_merged_message(&odd),
+            "[Tempest auto-merge] Pull request #12 has been merged."
+        );
+
+        // `from_defaults` with merge-when-ready only still records the agent id.
+        let defaults = PrDefaultsConfig { merge_when_ready: Some(true), ..Default::default() };
+        let from_def = Watch::from_defaults(
+            &defaults,
+            Some("agent-m".into()),
+            Some("/wt/m".into()),
+            "2026-12-07T10:00:00Z".into(),
+        );
+        assert!(from_def.merge_when_ready && !from_def.auto_fix);
+        assert_eq!(from_def.agent_id.as_deref(), Some("agent-m"));
+        assert_eq!(from_def.worktree_path.as_deref(), Some("/wt/m"));
+
+        // Duplicate-key merge in WatchStore preserves merge_notified and auto_merged_head.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-watch.json");
+        std::fs::write(
+            &path,
+            json!({
+                "prs": {
+                    "https://github.com/O/R/pull/51": {
+                        "mergeWhenReady": true,
+                        "autoMergedHead": "abcdef1234567"
+                    },
+                    "https://github.com/o/r/pull/51": {
+                        "mergeWhenReady": true
+                    },
+                    "https://github.com/O/R/pull/52": {
+                        "mergeWhenReady": true,
+                        "mergeNotified": true
+                    },
+                    "https://github.com/o/r/pull/52": {
+                        "mergeWhenReady": true,
+                        "autoMergedHead": "abcdef1234567"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = WatchStore::load(path);
+        assert_eq!(
+            store.get("https://github.com/o/r/pull/51").auto_merged_head.as_deref(),
+            Some("abcdef1234567")
+        );
+        let w52 = store.get("https://github.com/o/r/pull/52");
+        assert!(w52.merge_notified && w52.auto_merged_head.is_none());
     }
 }

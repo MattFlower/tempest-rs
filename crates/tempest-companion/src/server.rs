@@ -21,15 +21,17 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::agents::{Agents, HISTORY_LINES};
 use crate::api::{
-    API_VERSIONS, AgentHistory, AgentList, AgentScreen, ApiError, ChallengeReply, ErrorReply,
-    Event, FEATURES, Hello, InputReply, InterruptRequest, KeyRequest, PairReply, PairRequest,
-    SeenReply, SeenRequest, SendRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
+    API_VERSIONS, AgentHistory, AgentList, AgentScreen, ApiError, ChallengeReply,
+    CreateWorktreeRequest, ErrorReply, Event, FEATURES, Hello, InputReply, InterruptRequest,
+    KeyRequest, LaunchOptions, LaunchRequest, PairReply, PairRequest, SeenReply, SeenRequest,
+    SendRequest, SessionReply, SessionRequest, StartReply, StartState, TerminalList, WorktreeList,
 };
 use crate::auth::{Auth, Granted};
 use crate::hub::Hub;
 use crate::listen::Conn;
 use crate::once::{Once, Refusal, is_id};
 use crate::screen::exact;
+use crate::start::Starts;
 use crate::stream::{self, Streams};
 
 /// How often a quiet event stream says it is still there.
@@ -48,6 +50,8 @@ pub struct Companion {
     pub streams: Arc<Streams>,
     /// What phones asked to have typed, so that nothing is typed twice.
     pub asked: Once<Outcome>,
+    /// Agents started and worktrees made for phones, each once.
+    pub starts: Arc<Starts>,
     pub heartbeat: Duration,
 }
 
@@ -93,8 +97,9 @@ pub fn router(companion: Arc<Companion>) -> Router {
         .route("/v1/pair", post(pair))
         .route("/v1/auth/challenge", post(challenge))
         .route("/v1/auth/session", post(session))
-        .route("/v1/worktrees", get(worktrees))
-        .route("/v1/agents", get(agents))
+        .route("/v1/worktrees", get(worktrees).post(create_worktree))
+        .route("/v1/agents", get(agents).post(launch_agent))
+        .route("/v1/launch-options", get(launch_options))
         .route("/v1/terminals", get(terminals))
         .route("/v1/events", get(events))
         .route("/v1/terminals/{id}/stream", get(terminal_stream))
@@ -279,20 +284,7 @@ async fn type_once(
     asked: &[&str],
     work: impl FnOnce(&Agents) -> Outcome + Send + 'static,
 ) -> Result<Json<InputReply>, Failure> {
-    if !is_id(&request_id) {
-        return Err(bad_request(
-            "requestId must be 8 to 64 letters, digits, - and _, and new for each thing typed"
-                .into(),
-        ));
-    }
-    // What an earlier run of the daemon typed, this one does not know.
-    if epoch != companion.hub.epoch() {
-        return Err(Failure(
-            StatusCode::CONFLICT,
-            "epoch_changed",
-            "The daemon has started again since; nothing was typed for this request".into(),
-        ));
-    }
+    check_request(companion, &request_id, epoch, "typed")?;
     let agents = companion.agents.clone();
     let typing = async move {
         tokio::task::spawn_blocking(move || work(&agents))
@@ -305,17 +297,103 @@ async fn type_once(
             outcome.map(|stopped| Json(InputReply { request_id, repeated, stopped }))
         }
         Err(Refusal::Unknown) => Err(unknown_outcome()),
-        Err(Refusal::Reused) => Err(Failure(
-            StatusCode::CONFLICT,
-            "request_id_reused",
-            "This requestId was used for something else".into(),
-        )),
-        Err(Refusal::TooBusy) => Err(Failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_busy",
-            "This phone has too much waiting to be typed".into(),
-        )),
+        Err(refusal) => Err(refusal.failure("typed")),
     }
+}
+
+/// Whether a request that is to be `done` once can be.
+fn check_request(
+    companion: &Companion,
+    request_id: &str,
+    epoch: &str,
+    done: &str,
+) -> Result<(), Failure> {
+    if !is_id(request_id) {
+        return Err(bad_request(format!(
+            "requestId must be 8 to 64 letters, digits, - and _, and new for each thing {done}"
+        )));
+    }
+    // What an earlier run of the daemon did, this one does not know.
+    if epoch != companion.hub.epoch() {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            "epoch_changed",
+            format!("The daemon has started again since; nothing was {done} for this request"),
+        ));
+    }
+    Ok(())
+}
+
+impl Refusal {
+    /// The error for work that is to be `done` once.
+    pub(crate) fn failure(self, done: &str) -> Failure {
+        match self {
+            Refusal::Unknown => Failure(
+                StatusCode::CONFLICT,
+                "delivery_unknown",
+                format!("It may or may not have been {done}"),
+            ),
+            Refusal::Reused => Failure(
+                StatusCode::CONFLICT,
+                "request_id_reused",
+                "This requestId was used for something else".into(),
+            ),
+            Refusal::TooBusy => Failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too_busy",
+                format!("This phone has too much waiting to be {done}"),
+            ),
+        }
+    }
+}
+
+async fn launch_options(
+    State(companion): State<Arc<Companion>>,
+) -> Result<Json<LaunchOptions>, Failure> {
+    let starts = companion.starts.clone();
+    let asked = tokio::task::spawn_blocking(move || starts.options()).await;
+    asked.map(Json).map_err(|_| {
+        Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Something went wrong in the daemon".into(),
+        )
+    })
+}
+
+/// 202 while it is still going on.
+fn started(reply: StartReply) -> (StatusCode, Json<StartReply>) {
+    let status = match reply.state {
+        StartState::Working => StatusCode::ACCEPTED,
+        StartState::Done => StatusCode::OK,
+    };
+    (status, Json(reply))
+}
+
+async fn launch_agent(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+    body: Result<Json<LaunchRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<StartReply>), Failure> {
+    let Json(request) = body.map_err(bad_body)?;
+    check_request(&companion, &request.request_id, &request.epoch, "started")?;
+    let asked = exact(&["launch", &serde_json::to_string(&request).unwrap_or_default()]);
+    let (id, ended) = (request.request_id.clone(), granted.ended.clone());
+    let work = move |starts: &Starts| starts.launch(&request, &ended);
+    companion.starts.run(&granted.phone_id, id, asked, work).await.map(started)
+}
+
+async fn create_worktree(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+    body: Result<Json<CreateWorktreeRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<StartReply>), Failure> {
+    let Json(request) = body.map_err(bad_body)?;
+    check_request(&companion, &request.request_id, &request.epoch, "started")?;
+    let asked = exact(&["create", &serde_json::to_string(&request).unwrap_or_default()]);
+    let (id, ended) = (request.request_id.clone(), granted.ended.clone());
+    let work = move |starts: &Starts| starts.create(&request, &ended);
+    companion.starts.run(&granted.phone_id, id, asked, work).await.map(started)
 }
 
 fn unknown_outcome() -> Failure {

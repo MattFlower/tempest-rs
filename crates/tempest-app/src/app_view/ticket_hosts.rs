@@ -42,6 +42,7 @@ use tempest_core::issue::{
 use tempest_core::move_to_host::same_endpoint;
 use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::AgentKind;
+use tempest_core::vcs::BranchAt;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::windows::needs_git;
 use tempest_hc::{HcClient, HcError, Machine};
@@ -132,6 +133,9 @@ pub(super) struct PendingHostClone {
 pub(super) struct PendingWorktree {
     pub path: String,
     pub branch: String,
+    /// The commit `branch` was started at, so crash recovery deletes the branch
+    /// only if no new commit was made on it.
+    pub branch_at: Option<String>,
     pub host_repo: Option<String>,
     pub machine_target: Option<String>,
     pub machine_id: Option<String>,
@@ -282,6 +286,9 @@ struct Checkout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeptOnHost {
     pub repo: HostRepo,
+    /// The machine (`target`, `id`) that produced this listing, so saving it
+    /// binds to that exact machine even if the name has moved by then.
+    pub on: Identity,
     /// The address of its remote there, to be compared: `repo` is saved, and
     /// has only what the address comes to.
     pub remote: Option<String>,
@@ -338,7 +345,7 @@ pub(super) struct HostTicketWorktree {
     /// As of when it was made ([`TicketHosts::list_again`]).
     pub kept: KeptOnHost,
     folder: String,
-    branch: String,
+    branch: Option<BranchAt>,
     pub made_from: MadeFrom,
     /// When its ticket was saved in `issue-links.json`, unless that failed.
     pub linked_at: Option<Instant>,
@@ -407,6 +414,23 @@ impl TicketHosts {
 
     fn runner(&self, machine: &str) -> Result<Box<dyn HostRunner>, String> {
         Ok((self.core()?.1)(machine))
+    }
+
+    /// A runner pinned to `expected` (`target`, `id`) for `machine`, verifying
+    /// with herdr-core before every command so a listing or worktree operation
+    /// can never run on a replacement machine and get stamped with `expected`.
+    fn runner_pinned(
+        &self,
+        machine: &str,
+        expected: &Identity,
+    ) -> Result<Box<dyn HostRunner>, String> {
+        let (client, make_runner) = self.core()?;
+        Ok(Box::new(PinnedRunner {
+            inner: make_runner(machine),
+            client: client.clone(),
+            machine: machine.to_owned(),
+            expected: expected.clone(),
+        }))
     }
 
     /// The machine a name leads to now, if it leads to one; `Err` if
@@ -867,6 +891,9 @@ impl TicketHosts {
         progress: &mut impl MakeProgress,
     ) -> Result<Checkout, CheckoutError> {
         let machine = &place.machine;
+        if self.folders.borrow().is_another_machine(machine, &place.identity.0, &place.identity.1) {
+            return Err(CheckoutError::Host("that name now leads to another machine".to_owned()));
+        }
         let client = &self.core().map_err(CheckoutError::Host)?.0;
         let now = match self.identity(client, machine) {
             Ok(Some(now)) => now,
@@ -884,7 +911,7 @@ impl TicketHosts {
         if now != place.identity {
             return Err(CheckoutError::Host("that name now leads to another machine".to_owned()));
         }
-        let runner = self.runner(machine).map_err(CheckoutError::Host)?;
+        let runner = self.runner_pinned(machine, &place.identity).map_err(CheckoutError::Host)?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
         let known = match self.clone_on(machine, origin.as_deref()).map_err(CheckoutError::Host)? {
             Some(clone) => usable_clone(&*runner, &clone).map_err(CheckoutError::Host)?.cloned(),
@@ -983,7 +1010,7 @@ impl TicketHosts {
     ) -> Result<HostTicketWorktree, NotMade<W>> {
         let TicketPlace { machine, identity, reservation, .. } = place;
         let Checkout { main, accepted, cloned, taken } = checkout;
-        let runner = self.runner(&machine)?;
+        let runner = self.runner_pinned(&machine, &identity)?;
         let lowercase = |names: Vec<String>| -> HashSet<String> {
             names.into_iter().map(|name| name.to_ascii_lowercase()).collect()
         };
@@ -1013,7 +1040,7 @@ impl TicketHosts {
                 // Listed once the worktree is prepared.
                 skip_list: true,
             },
-            |dest| {
+            |dest, commit| {
                 let ssh_path = hosts::host_path(&machine, dest).ok_or_else(|| {
                     format!("{machine} made it at {dest}, which Tempest cannot use")
                 })?;
@@ -1022,6 +1049,7 @@ impl TicketHosts {
                 let pending_wt = PendingWorktree {
                     path: ssh_path,
                     branch: branch.clone(),
+                    branch_at: commit.map(str::to_owned),
                     host_repo: Some(main.clone()),
                     machine_target: Some(identity.0.clone()),
                     machine_id: Some(identity.1.clone()),
@@ -1042,6 +1070,7 @@ impl TicketHosts {
             }
         })?;
         let folder = started.created.path;
+        let branch = started.created.commit.map(|at| BranchAt { name: started.created.branch, at });
         let path = hosts::host_path(&machine, &folder)
             .ok_or_else(|| format!("{machine} made it at {folder}, which Tempest cannot use"))?;
         // Asked for before the ticket is linked, so that its launch can be put on
@@ -1072,13 +1101,12 @@ impl TicketHosts {
         let linked = match linked {
             Ok(linked) => linked,
             Err(what) => {
-                let branch = Some(started.created.branch.as_str());
                 let removed = host_worktrees::remove_worktree(
                     &*runner,
                     &started.repo,
                     &folder,
                     HostRemoval::Forced,
-                    branch,
+                    branch.as_ref(),
                 );
                 let left = match removed {
                     Ok(None) => None,
@@ -1118,11 +1146,12 @@ impl TicketHosts {
             kept: KeptOnHost {
                 clone_remote: repo.origin.clone(),
                 repo,
+                on: identity,
                 remote: started.origin,
                 listed: started.listed,
             },
             folder,
-            branch: started.created.branch,
+            branch,
             made_from,
             linked_at: linked.ok(),
             notes,
@@ -1222,7 +1251,7 @@ impl TicketHosts {
             &repo.path,
             folder,
             HostRemoval::Forced,
-            Some(branch),
+            branch.as_ref(),
         )?;
         placement::release_worktree(&self.paths, &made.path);
         self.own.borrow_mut().retain(|own| *own != made.path);
@@ -1234,12 +1263,12 @@ impl TicketHosts {
     /// in the clone `made_from` tells of. `Err` when that could not be told.
     /// Before an agent is started there, ask [`Self::not_to_start_in`] too.
     pub fn find(&self, path: &str, made_from: &MadeFrom) -> Result<Found, String> {
-        let (mut repo, remote) = match self.find_clone(path, made_from)? {
+        let (mut repo, remote, on) = match self.find_clone(path, made_from)? {
             Found::Kept(clone) => clone,
             Found::Gone => return Ok(Found::Gone),
             Found::NotOurs(why) => return Ok(Found::NotOurs(why)),
         };
-        let runner = self.runner(&repo.machine)?;
+        let runner = self.runner_pinned(&repo.machine, &on)?;
         let mut listed = host_worktrees::list_worktrees(runner.as_ref(), &repo.path)?;
         // It was found to be this clone's just now.
         if let Some((_, folder)) = hosts::parse_host_path(path) {
@@ -1259,7 +1288,7 @@ impl TicketHosts {
                 .map_err(|error| format!("{}: {error}", one_line(&repo.machine)))?,
         };
         let clone_remote = clone_remote.as_deref().map(RemoteId::of_clone);
-        Ok(Found::Kept(KeptOnHost { repo, remote, clone_remote, listed }))
+        Ok(Found::Kept(KeptOnHost { repo, on, remote, clone_remote, listed }))
     }
 
     /// The clone of a worktree that [`Self::find`] looks for, and the address of
@@ -1268,7 +1297,7 @@ impl TicketHosts {
         &self,
         path: &str,
         made_from: &MadeFrom,
-    ) -> Result<Found<(HostRepo, Option<String>)>, String> {
+    ) -> Result<Found<(HostRepo, Option<String>, Identity)>, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(Found::NotOurs(format!("{} is not on a host", shown_path(path))));
         };
@@ -1279,6 +1308,9 @@ impl TicketHosts {
         };
         if !known.is_connected() {
             return Err(format!("{host_name} is out of reach"));
+        }
+        if self.folders.borrow().is_another_machine(machine, &known.target, &known.id) {
+            return Ok(Found::NotOurs(format!("{host_name} is now the name of another machine")));
         }
         let runner = self.runner(machine)?;
         let runner = runner.as_ref();
@@ -1366,7 +1398,7 @@ impl TicketHosts {
             origin: probe.origin.as_deref().filter(|_| !is_linked).map(RemoteId::of_clone),
             managed: false,
         };
-        Ok(Found::Kept((repo, probe.origin)))
+        Ok(Found::Kept((repo, probe.origin, identity_of(known))))
     }
 
     /// Why an agent that waits is not to be started in the worktree at `path`,
@@ -1377,7 +1409,7 @@ impl TicketHosts {
         made_from: &MadeFrom,
     ) -> Result<Option<String>, String> {
         match self.find_clone(path, made_from)? {
-            Found::Kept((clone, remote)) => {
+            Found::Kept((clone, remote, _)) => {
                 self.not_to_start_in(&clone, remote.as_deref(), made_from)
             }
             Found::Gone => Ok(Some(format!("{} is gone", one_line(path)))),
@@ -1448,6 +1480,46 @@ impl TicketHosts {
     #[cfg(test)]
     pub fn touched_host(&self, machine: &str) -> bool {
         self.systems.borrow().contains_key(machine) || self.has_agent.borrow().contains_key(machine)
+    }
+}
+
+/// Runs programs on `machine` only while herdr-core still maps `machine` to
+/// `expected` (`target`, `id`).
+struct PinnedRunner {
+    inner: Box<dyn HostRunner>,
+    client: HcClient,
+    machine: String,
+    expected: Identity,
+}
+
+impl HostRunner for PinnedRunner {
+    fn run(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        within: std::time::Duration,
+    ) -> Result<tempest_core::host_worktrees::RunOutput, String> {
+        if self.expected.0.trim().is_empty() || self.expected.1.is_empty() {
+            return Err(format!(
+                "herdr-core did not say which machine {} is, so nothing was sent to it.",
+                self.machine
+            ));
+        }
+        let listed = self
+            .client
+            .machine_list()
+            .map_err(|error| host_worktrees::without_secrets(&error.to_string()))?;
+        let known = listed
+            .named(&self.machine)
+            .map_err(|error| host_worktrees::without_secrets(&error.to_string()))?;
+        match known {
+            Some(known) if identity_of(known) == self.expected => self.inner.run(argv, cwd, within),
+            Some(_) => Err(format!(
+                "{} is now the name of another machine, so nothing was sent to it.",
+                self.machine
+            )),
+            None => Err(format!("{} is no longer one of the hosts.", self.machine)),
+        }
     }
 }
 
@@ -1652,12 +1724,14 @@ pub(super) fn discard_pending_worktree_with(
     if on_branch.as_deref() != Some(wt.branch.as_str()) {
         return Ok(PendingWorktreeOutcome::Cleared);
     }
+    let branch =
+        wt.branch_at.as_ref().map(|at| BranchAt { name: wt.branch.clone(), at: at.clone() });
     host_worktrees::remove_worktree(
         runner.as_ref(),
         &probe.main,
         folder,
         HostRemoval::Forced,
-        Some(&wt.branch),
+        branch.as_ref(),
     )?;
     placement::release_worktree(paths, &wt.path);
     Ok(PendingWorktreeOutcome::Cleared)
@@ -1786,11 +1860,18 @@ mod tests {
         shown("/srv/https:/alice:s3cret\x1b[@example.test/app");
         shown("/srv/http\x1b[0ms:/alice:s3cret\x1b[@example.test/app");
         shown("/srv/https:\x1b[0m/alice:s3cret\x1b[@example.test/app");
-        // Nor does having its slashes escaped, as in JSON.
+        // Nor does having its slashes or delimiters escaped, as in JSON.
         shown(r"/srv/https:\/\/alice:s3cret@example.test\/app");
         shown(r"/srv/https:\/alice:s3cret@example.test\/app");
+        shown(r"https:\/\/alice:s3cret\u0040example.test/app");
+        shown(r"/srv/https:\u002f\u002falice:s3cret\u0040example.test\u002fapp");
+        shown(r"/srv/https\u003a\u002f\u002falice:s3cret\u0040example.test\u002fapp");
+        shown(r"/srv/https:\u002fexample.test/app\u003ftoken=t0k3n");
+        shown(r"href=\u0022https\u003a\u002falice:s3cret\u0040example.test/app\u0022");
         shown("/srv/https:\\\x1b[0m/\\/alice:s3cret@example.test/app");
         shown("/srv/https:\\\x1b[0m/alice:s3cret\x1b[@example.test/app");
+        shown("/srv/https\\u003a\x1b[0m\\u002f\\u002falice:s3cret\x1b]0;@\x07example.test/app");
+        shown("/srv/https://alice:s3cret\\u00\x1b[0m40example.test/app");
         assert_eq!(shown(r"C:\srv\app"), r"C:\srv\app");
         // Nor do both at once.
         shown("/srv/https:/\x1b[0m/alice:s3cret\x1b[@example.test/app");
@@ -1812,8 +1893,14 @@ mod tests {
         assert!(two.starts_with("box and "), "{two}");
         assert!(two.ends_with(" did not say which operating systems they run"), "{two}");
         let escaped = said(&[r"https:\/\/alice:s3cret@example.test"]);
+        let unicode_escaped = said(&[r"https:\/\/alice:s3cret\u0040example.test"]);
         for hidden in ["alice", "s3cret", "\n"] {
-            assert!(!two.contains(hidden) && !escaped.contains(hidden), "{two} {escaped}");
+            assert!(
+                !two.contains(hidden)
+                    && !escaped.contains(hidden)
+                    && !unicode_escaped.contains(hidden),
+                "{two} {escaped} {unicode_escaped}"
+            );
         }
     }
 

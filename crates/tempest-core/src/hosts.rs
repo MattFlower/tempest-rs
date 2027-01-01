@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agents::{
     antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
@@ -55,15 +56,28 @@ pub fn is_full_path_there(path: &str) -> bool {
     path.starts_with('/') || is_drive_path(path)
 }
 
+/// Whether `typed` is written as a path that only Windows understands: a
+/// drive (`C:/…`, `c:\…`) or a network share written with backslashes
+/// (`\\server\share`, `\\server\share\…`).
+pub fn is_windows_only_path(typed: &str) -> bool {
+    let forward = typed.replace('\\', "/");
+    is_drive_path(&forward) || (typed.starts_with("\\\\") && is_share_path(&forward))
+}
+
 /// A folder's full path there as someone typed it: `c:\Users\me` is
-/// `C:/Users/me`, as git would say it.
+/// `C:/Users/me` and `\\server\share\App` is `//server/share/App`, as git
+/// would say them. Paths that start with `/` (or `//`) keep any `\` as part
+/// of a folder's name.
 pub fn typed_path_there(typed: &str) -> String {
     let mut forward = typed.replace('\\', "/");
-    if !is_drive_path(&forward) {
-        return typed.to_owned();
+    if is_drive_path(&forward) {
+        forward[..1].make_ascii_uppercase();
+        return forward;
     }
-    forward[..1].make_ascii_uppercase();
-    forward
+    if typed.starts_with("\\\\") && is_share_path(&forward) {
+        return forward;
+    }
+    typed.to_owned()
 }
 
 /// A folder's full path without a `/` at its end, but for a root's (`/`,
@@ -87,11 +101,33 @@ pub fn is_git_shell_path(path: &str) -> bool {
     path.starts_with('/') && !path.starts_with("//")
 }
 
-/// Whether a path is `//server/share/…`, as one on a network share is written
-/// where Windows runs. Elsewhere it is the same as with one `/`.
-fn is_share_path(path: &str) -> bool {
-    path.strip_prefix("//").is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+/// The `//server/share` root of a network share path (`//server/share` or
+/// `//server/share/…`), where neither the server nor the share name is empty
+/// or `.`/`..`.
+pub fn share_root(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("//")?;
+    let (server, after_server) = rest.split_once('/')?;
+    if matches!(server, "" | "." | "..") {
+        return None;
+    }
+    let share = after_server.split_once('/').map_or(after_server, |(share, _)| share);
+    if matches!(share, "" | "." | "..") {
+        return None;
+    }
+    Some(&path[..2 + server.len() + 1 + share.len()])
 }
+
+/// Whether a path is `//server/share` or `//server/share/…`, as one on a
+/// network share is written where Windows runs. Elsewhere it is the same as
+/// with one `/`.
+fn is_share_path(path: &str) -> bool {
+    share_root(path).is_some()
+}
+
+/// Exit code of [`find_folder_line`] and [`LIST_FOLDERS_SCRIPT`] when the
+/// path is a Windows one (`C:/…`, or `\\server\share…` typed with backslashes)
+/// and the machine does not run Windows.
+pub const NOT_WINDOWS_PATH_EXIT: i32 = 22;
 
 /// Finds the folder `$1` (`C:/…`, `//server/share/…`) on a machine that runs
 /// Windows, and prints the path to keep it under. There a folder usually answers
@@ -116,7 +152,7 @@ const FIND_ON_WINDOWS_SCRIPT: &str = "\
 case $(uname -s) in
   MINGW*|MSYS*|CYGWIN*) ;;
   *)
-    case $1 in //*) ;; *) exit 1 ;; esac
+    case ${windows_only-0}:$1 in 0://*) ;; *) exit 22 ;; esac
     [ -d \"$1\" ] || exit 1
     printf '\\n%s/' \"$1\"
     exit 0
@@ -167,15 +203,17 @@ printf '\\n%s/' \"$folder_found\"";
 /// and `//server/share/…` it also prints the path to keep the folder under
 /// ([`found_folder`]): on Windows the one of `alike` ([`HostFolders::alike`]) that
 /// is this folder, or else this path in the capitals the folders really have.
-/// `C:/…` is a full path on Windows only: elsewhere it would be looked for in the
-/// folder the line is run in.
-pub fn find_folder_line(path: &str, alike: &[String]) -> String {
-    if !is_drive_path(path) && !is_share_path(path) {
+/// `C:/…` is a full path on Windows only, and so is a share typed with
+/// backslashes (`windows_only`): elsewhere the line exits with
+/// [`NOT_WINDOWS_PATH_EXIT`].
+pub fn find_folder_line(path: &str, alike: &[String], windows_only: bool) -> String {
+    if !windows_only && !is_drive_path(path) && !is_share_path(path) {
         return format!("test -d {}", shell_quote(path));
     }
     let paths = [without_last_slash(path)].into_iter().chain(alike.iter().map(String::as_str));
     let quoted: Vec<String> = paths.map(shell_quote).collect();
-    format!("set -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
+    let only = usize::from(windows_only);
+    format!("windows_only={only}\nset -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
 }
 
 /// The names in a path, in capitals. Not in small letters: `Σ` has another one
@@ -765,12 +803,17 @@ fi";
 pub const FOLDER_LIST_LIMIT: usize = 10;
 
 /// POSIX `/bin/sh` script (`$1` = folder, `$2` = a pattern from
-/// [`folder_glob`], `$3` = most to print) that prints the names of the
-/// folders in it that match (links to folders too), NUL-terminated, for the
-/// folder picker of Add a Folder on a host, then a lone `/` record if there
-/// were more. Exit codes: 2 not found, 3 not a folder, 4 not to be looked
-/// in (no permission to enter or to read it).
+/// [`folder_glob`], `$3` = most to print, optional `$4` = `"1"` when the path
+/// is Windows-only) that prints the names of the folders in it that match
+/// (links to folders too), NUL-terminated, for the folder picker of Add a
+/// Folder on a host, then a lone `/` record if there were more. Exit codes:
+/// 2 not found, 3 not a folder, 4 not to be looked in (no permission to enter
+/// or to read it), [`NOT_WINDOWS_PATH_EXIT`] (22) when `$4` is `"1"` and the
+/// host does not run Windows.
 pub const LIST_FOLDERS_SCRIPT: &str = "\
+if [ \"${4-0}\" = 1 ]; then
+  case $(uname -s) in MINGW*|MSYS*|CYGWIN*) ;; *) exit 22 ;; esac
+fi
 [ -e \"$1\" ] || exit 2
 [ -d \"$1\" ] || exit 3
 [ -r \"$1\" ] && [ -x \"$1\" ] || exit 4
@@ -834,12 +877,21 @@ pub fn parse_folder_names(raw: &[u8]) -> (Vec<String>, bool) {
 
 /// What is typed in a folder field, split into the folder to list (never
 /// ending in `/` unless it is a root) and the start of a name in it.
-/// `None` for anything that is not an absolute path.
+/// `None` for anything that is not an absolute path, or a network share
+/// path that has not reached `//server/share/`.
 pub fn folder_query(typed: &str) -> Option<(String, &str)> {
     if !is_full_path_there(typed) {
         return None;
     }
     let slash = typed.rfind('/')?;
+    // A network share's root is `//server/share`: neither `//` nor `//server`
+    // is a folder to list.
+    if typed.starts_with("//") && !typed.starts_with("///") {
+        let root = share_root(typed)?;
+        if slash < root.len() {
+            return None;
+        }
+    }
     Some((without_last_slash(&typed[..=slash]).to_owned(), &typed[slash + 1..]))
 }
 
@@ -1252,10 +1304,58 @@ pub struct SyncedWorktrees {
     pub changed: bool,
 }
 
+/// Which machine a host's name led to when folders or repositories were kept
+/// for it: a SHA-256 digest of how it is reached (never the raw SSH target or
+/// `via` command, which could embed credentials) and its core's permanent id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMachineIdentity {
+    #[serde(default)]
+    pub target_digest: String,
+    #[serde(default)]
+    pub id: String,
+}
+
+impl HostMachineIdentity {
+    /// Digest a machine's `target` so `hosts.json` never stores a plaintext
+    /// `via` command or connection string that may contain credentials.
+    pub fn digest_target(target: &str) -> String {
+        hex::encode(Sha256::digest(target.trim().as_bytes()))
+    }
+
+    /// Whether `target` and `id` name the same machine. A machine that gave no
+    /// core id (`id` empty) is never known to match. When only a legacy target
+    /// was recorded (`self.id` empty), matching requires that same target.
+    pub fn matches(&self, target: &str, id: &str) -> bool {
+        let target = target.trim();
+        !self.target_digest.is_empty()
+            && !target.is_empty()
+            && !id.is_empty()
+            && self.target_digest == Self::digest_target(target)
+            && (self.id.is_empty() || self.id == id)
+    }
+
+    /// Whether `target` and `id` are known to be a different machine than this
+    /// one (either the target differs, or both ids are known and differ).
+    pub fn differs_from(&self, target: &str, id: &str) -> bool {
+        if self.target_digest.is_empty() {
+            return false;
+        }
+        let target = target.trim();
+        (!target.is_empty() && self.target_digest != Self::digest_target(target))
+            || (!self.id.is_empty() && !id.is_empty() && self.id != id)
+    }
+}
+
 /// Per-host preferences stored in `hosts.json` (never secrets or passwords).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HostSettings {
+    /// Which machine this host's name led to when folders or repositories were
+    /// kept for it, so another machine later given the same name is never sent
+    /// those saved paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_identity: Option<HostMachineIdentity>,
     /// Whether Keychain environment variables configured in Settings -> Environment
     /// are forwarded to coding agents launched on this host. Always defaults to
     /// `false` so no secret leaves this Mac without explicit per-host consent.
@@ -1383,6 +1483,21 @@ impl HostFolders {
                 repo.remove("remoteId");
             }
         }
+        let settings = saved.get_mut("hostSettings").and_then(|s| s.as_object_mut());
+        for entry in settings.into_iter().flatten().filter_map(|(_, v)| v.as_object_mut()) {
+            if let Some(identity) = entry.get_mut("machineIdentity").and_then(|i| i.as_object_mut())
+                && let Some(serde_json::Value::String(target)) = identity.remove("target")
+            {
+                has_addresses = true;
+                let trimmed = target.trim();
+                if !trimmed.is_empty() && identity.get("targetDigest").is_none() {
+                    identity.insert(
+                        "targetDigest".to_owned(),
+                        serde_json::json!(HostMachineIdentity::digest_target(trimmed)),
+                    );
+                }
+            }
+        }
         let mut folders: HostFolders = serde_json::from_value(saved).ok()?;
         folders.folders.retain(|folder| host_path(&folder.machine, &folder.path).is_some());
         folders.repos.retain(|repo| host_path(&repo.machine, &repo.path).is_some());
@@ -1397,6 +1512,16 @@ impl HostFolders {
             }
         }
         folders.host_settings.retain(|machine, _| is_machine_name(machine));
+        for settings in folders.host_settings.values_mut() {
+            if settings
+                .machine_identity
+                .as_ref()
+                .is_some_and(|identity| identity.target_digest.trim().is_empty())
+            {
+                settings.machine_identity = None;
+            }
+        }
+        folders.host_settings.retain(|_, settings| *settings != HostSettings::default());
         Some((folders, has_addresses))
     }
 
@@ -1413,6 +1538,98 @@ impl HostFolders {
             .client_id
             .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_owned());
         format!("tempest-{id}")
+    }
+
+    /// Whether any folder or repository is currently kept for `machine`.
+    pub fn has_saved_paths(&self, machine: &str) -> bool {
+        self.folders.iter().any(|folder| folder.machine == machine)
+            || self.repos.iter().any(|repo| repo.machine == machine)
+    }
+
+    /// Which machine `machine`'s saved folders and repositories were kept for,
+    /// if recorded.
+    pub fn machine_identity(&self, machine: &str) -> Option<&HostMachineIdentity> {
+        self.host_settings.get(machine).and_then(|settings| settings.machine_identity.as_ref())
+    }
+
+    /// Record which machine `machine` leads to (`target` and non-empty `id`).
+    /// Does not overwrite a different recorded identity while folders or
+    /// repositories are still kept for `machine`. Returns whether anything
+    /// changed.
+    pub fn bind_machine(&mut self, machine: &str, target: &str, id: &str) -> bool {
+        let target = target.trim();
+        if !is_machine_name(machine) || target.is_empty() || id.is_empty() {
+            return false;
+        }
+        let target_digest = HostMachineIdentity::digest_target(target);
+        let next = HostMachineIdentity { target_digest: target_digest.clone(), id: id.to_owned() };
+        if let Some(current) = self.machine_identity(machine) {
+            if *current == next {
+                return false;
+            }
+            let can_upgrade = current.id.is_empty() && current.target_digest == target_digest;
+            if !can_upgrade && self.has_saved_paths(machine) {
+                return false;
+            }
+        }
+        self.host_settings.entry(machine.to_owned()).or_default().machine_identity = Some(next);
+        true
+    }
+
+    /// Remember a legacy target-only identity for `machine` when folders or
+    /// repositories are kept without a recorded identity yet (for example, when
+    /// an older `hosts.json` had `forward_keys_target` or a prior machine
+    /// target that differs from a new machine). Returns whether anything
+    /// changed.
+    pub fn record_legacy_target_if_unbound(&mut self, machine: &str, old_target: &str) -> bool {
+        let old_target = old_target.trim();
+        if !is_machine_name(machine)
+            || old_target.is_empty()
+            || !self.has_saved_paths(machine)
+            || self.machine_identity(machine).is_some()
+        {
+            return false;
+        }
+        self.host_settings.entry(machine.to_owned()).or_default().machine_identity =
+            Some(HostMachineIdentity {
+                target_digest: HostMachineIdentity::digest_target(old_target),
+                id: String::new(),
+            });
+        true
+    }
+
+    /// Whether a machine with `target` and `id` matches the identity recorded
+    /// for `machine`'s saved paths (or no identity is recorded yet). Always
+    /// returns `false` when `target` or `id` is empty.
+    pub fn matches_saved_machine(&self, machine: &str, target: &str, id: &str) -> bool {
+        if target.trim().is_empty() || id.is_empty() {
+            return false;
+        }
+        match self.machine_identity(machine) {
+            Some(saved) if self.has_saved_paths(machine) => saved.matches(target, id),
+            _ => true,
+        }
+    }
+
+    /// Whether `machine` still has saved folders or repositories that belong to
+    /// a different machine than `(target, id)`.
+    pub fn is_another_machine(&self, machine: &str, target: &str, id: &str) -> bool {
+        self.has_saved_paths(machine)
+            && self.machine_identity(machine).is_some_and(|saved| saved.differs_from(target, id))
+    }
+
+    /// Clear `machine`'s recorded identity once it has no saved folders or
+    /// repositories left.
+    fn clear_machine_identity_if_empty(&mut self, machine: &str) {
+        if self.has_saved_paths(machine) {
+            return;
+        }
+        if let Some(settings) = self.host_settings.get_mut(machine) {
+            settings.machine_identity = None;
+            if *settings == HostSettings::default() {
+                self.host_settings.remove(machine);
+            }
+        }
     }
 
     /// Whether the user has explicitly opted in to sending Keychain agent
@@ -1973,6 +2190,23 @@ impl HostFolders {
         self.use_listed(machine, repo_path, listing, None)
     }
 
+    /// The half of [`Self::sync_worktrees`] that forgets nothing and does not
+    /// take over worktrees kept for other repositories, for callers that have
+    /// already handed over the worktree they made ([`Self::hand_over`]).
+    /// Another repository's worktree that also appears in `listing` — such as
+    /// a locked worktree whose folder is gone, or one another concurrent move
+    /// or pickup is handling — stays with its owner for that caller or the
+    /// next regular sync to settle. Returns whether anything changed.
+    pub fn add_listed_uncontested(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        listing: &HostListing,
+    ) -> bool {
+        let mut contested = Vec::new();
+        self.use_listed(machine, repo_path, listing, Some(&mut contested))
+    }
+
     /// [`Self::add_listed`], which with `contested` puts the worktrees that are
     /// kept for other repositories there rather than take them over.
     fn use_listed(
@@ -2146,6 +2380,7 @@ impl HostFolders {
             !ours
         });
         self.forget_seen();
+        self.clear_machine_identity_if_empty(machine);
         gone
     }
 
@@ -2186,6 +2421,10 @@ impl HostFolders {
             }
         }
         self.forget_seen();
+        if let Some((machine, _)) = parse_host_path(worktree_path) {
+            let machine = machine.to_owned();
+            self.clear_machine_identity_if_empty(&machine);
+        }
     }
 
     /// Keep a worktree again that was taken out to be deleted ([`Self::remove`])
@@ -2222,12 +2461,17 @@ impl HostFolders {
 
     /// The paths of the folders kept on `machine` that may be the one at `path`
     /// written in other capitals, `path` itself first. Which of them are is for
-    /// the machine to say, so this rather takes one too many.
+    /// the machine to say, so this rather takes one too many. Empty for paths
+    /// that are neither on a drive nor on a share, whose capitals are not
+    /// looked up on the host.
     pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
+        let Some(same_kind) = [is_drive_path, is_share_path].into_iter().find(|is| is(path)) else {
+            return Vec::new();
+        };
         let (given, wanted) = (without_last_slash(path), names_in_capitals(path));
         let mut alike: Vec<String> = self
             .of(machine)
-            .filter(|folder| names_in_capitals(&folder.path) == wanted)
+            .filter(|folder| same_kind(&folder.path) && names_in_capitals(&folder.path) == wanted)
             .map(|folder| folder.path.clone())
             .collect();
         alike.sort_by_key(|kept| kept != given);
@@ -3860,6 +4104,86 @@ mod tests {
     }
 
     #[test]
+    fn saved_machine_identity_persists_blocks_rebind_until_empty_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut folders = HostFolders::default();
+        let wt = folders.add("box", "/srv/client-a").unwrap();
+        assert!(folders.bind_machine("box", "host-a", "core-a"));
+        assert!(!folders.bind_machine("box", "host-a", "core-a"), "no change when identical");
+        // Refuses to overwrite while saved paths remain.
+        assert!(!folders.bind_machine("box", "host-b", "core-b"));
+        assert!(!folders.bind_machine("box", "host-a", "core-b"));
+        assert!(folders.matches_saved_machine("box", "host-a", "core-a"));
+        assert!(!folders.matches_saved_machine("box", "host-b", "core-b"));
+        assert!(!folders.matches_saved_machine("box", "host-a", "core-b"));
+        assert!(!folders.matches_saved_machine("box", "host-a", ""));
+        assert!(!folders.is_another_machine("box", "host-a", "core-a"));
+        assert!(folders.is_another_machine("box", "host-b", "core-b"));
+        assert!(folders.is_another_machine("box", "host-a", "core-b"));
+        assert!(folders.is_another_machine("box", "host-b", ""));
+        assert!(!folders.is_another_machine("box", "host-a", ""));
+
+        // Survives save/load round-trip without writing plaintext targets
+        // (such as `via` commands with embedded tokens) into hosts.json.
+        let mut via_folders = HostFolders::default();
+        via_folders.add("bridge", "/srv/proj").unwrap();
+        assert!(via_folders.bind_machine(
+            "bridge",
+            "env BUILD_TOKEN=example-secret build-bridge",
+            "core-bridge"
+        ));
+        let via_json = serde_json::to_string(&via_folders).unwrap();
+        assert!(!via_json.contains("example-secret"), "{via_json}");
+        assert!(!via_json.contains("build-bridge"), "{via_json}");
+
+        // Legacy `{ target, id }` machineIdentity shape migrates cleanly to
+        // `targetDigest` without dropping any saved hosts.
+        let legacy_file = paths.root().join("hosts.json");
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let legacy_json = serde_json::json!({
+            "folders": [{ "machine": "box", "path": "/srv/a", "name": "a" }],
+            "hostSettings": {
+                "box": {
+                    "machineIdentity": { "target": "env TOKEN=s3cret bridge", "id": "core-a" }
+                }
+            }
+        });
+        std::fs::write(&legacy_file, legacy_json.to_string()).unwrap();
+        let migrated = HostFolders::load_to_keep(&paths);
+        assert_eq!(migrated.folders.len(), 1);
+        assert!(migrated.matches_saved_machine("box", "env TOKEN=s3cret bridge", "core-a"));
+        assert!(migrated.is_another_machine("box", "other-host", "core-b"));
+        let rewritten = std::fs::read_to_string(&legacy_file).unwrap();
+        assert!(!rewritten.contains("s3cret"), "{rewritten}");
+
+        folders.save(&paths).unwrap();
+        let mut loaded = HostFolders::load(&paths);
+        assert!(loaded.is_another_machine("box", "host-b", "core-b"));
+        assert!(loaded.matches_saved_machine("box", "host-a", "core-a"));
+
+        // Removing the last folder clears the saved identity so a new machine can bind.
+        loaded.remove(&wt);
+        assert!(!loaded.has_saved_paths("box"));
+        assert!(loaded.machine_identity("box").is_none());
+        assert!(loaded.host_settings.is_empty());
+        assert!(!loaded.is_another_machine("box", "host-b", "core-b"));
+        assert!(loaded.bind_machine("box", "host-b", "core-b"));
+        assert!(loaded.matches_saved_machine("box", "host-b", "core-b"));
+
+        // Legacy target-only identity blocks a different target and upgrades on the same target.
+        let mut legacy = HostFolders::default();
+        legacy.add("vps", "/srv/work").unwrap();
+        assert!(legacy.record_legacy_target_if_unbound("vps", "old.example"));
+        assert!(legacy.is_another_machine("vps", "new.example", "core-new"));
+        assert!(!legacy.matches_saved_machine("vps", "new.example", "core-new"));
+        assert!(!legacy.bind_machine("vps", "new.example", "core-new"));
+        assert!(legacy.matches_saved_machine("vps", "old.example", "core-old"));
+        assert!(legacy.bind_machine("vps", "old.example", "core-old"));
+        assert!(legacy.is_another_machine("vps", "old.example", "core-other"));
+    }
+
+    #[test]
     fn host_agent_command_injects_hooks_mcp_session_and_prepends_bin_dir() {
         let inj = HostAgentInjection {
             bin_dir: Some("/home/me/.local/share/tempest/bin".into()),
@@ -5234,6 +5558,34 @@ mod tests {
 
         assert_eq!(typed_path_there("c:\\Users\\me\\"), "C:/Users/me/");
         assert_eq!(typed_path_there("/srv/a\\b"), "/srv/a\\b");
+        assert_eq!(typed_path_there("//srv/a\\b"), "//srv/a\\b");
+        assert_eq!(typed_path_there(r"\\server\share\App"), "//server/share/App");
+        assert_eq!(typed_path_there(r"\\server\share\App\"), "//server/share/App/");
+        assert_eq!(typed_path_there(r"\\server\share"), "//server/share");
+        assert_eq!(typed_path_there(r"\\server\share\"), "//server/share/");
+        assert_eq!(typed_path_there(r"\\server\share/App"), "//server/share/App");
+        assert_eq!(typed_path_there(r"\\wsl$\Ubuntu\home\me"), "//wsl$/Ubuntu/home/me");
+        for not_a_share in [
+            r"\\",
+            r"\\server",
+            r"\\server\",
+            r"\\\server\share",
+            r"\\/server/share",
+            r"\\server\\share",
+            r"\\.\share",
+            r"\\server\.",
+            r"\\server\..",
+        ] {
+            assert_eq!(typed_path_there(not_a_share), not_a_share, "{not_a_share}");
+            assert!(!is_windows_only_path(not_a_share), "{not_a_share}");
+        }
+        assert!(is_windows_only_path(r"c:\Users\me"));
+        assert!(is_windows_only_path("C:/Users/me"));
+        assert!(is_windows_only_path(r"\\server\share\App"));
+        assert!(is_windows_only_path(r"\\server\share"));
+        assert!(!is_windows_only_path("//server/share/App"));
+        assert!(!is_windows_only_path(r"/srv/a\b"));
+        assert!(!is_windows_only_path(r"//srv/a\b"));
 
         let mut folders = HostFolders::default();
         assert_eq!(folders.add("box", "C:/src/app/").as_deref(), Some("ssh://box/C:/src/app"));
@@ -5243,8 +5595,30 @@ mod tests {
         assert_eq!(folder_query("C:/Us"), Some(("C:/".to_owned(), "Us")));
         assert_eq!(folder_query("C:/Users/"), Some(("C:/Users".to_owned(), "")));
         assert_eq!(folder_query("C:"), None);
+        assert_eq!(folder_query("//"), None);
+        assert_eq!(folder_query("//server"), None);
+        assert_eq!(folder_query("//server/"), None);
+        assert_eq!(folder_query("//server/share"), None);
+        assert_eq!(folder_query("//server//share/App"), None);
+        assert_eq!(folder_query("//server/share/"), Some(("//server/share".to_owned(), "")));
+        assert_eq!(folder_query("//server/share//"), Some(("//server/share".to_owned(), "")));
+        assert_eq!(folder_query("//server/share/Ap"), Some(("//server/share".to_owned(), "Ap")));
+        assert_eq!(
+            folder_query("//server/share/App/"),
+            Some(("//server/share/App".to_owned(), ""))
+        );
         let names = ["Users".to_owned(), "Windows".to_owned()];
         assert_eq!(complete_folder("C:/U", &names).as_deref(), Some("C:/Users/"));
+        let share_names = ["App".to_owned(), "Api".to_owned()];
+        assert_eq!(
+            complete_folder("//server/share/a", &share_names).as_deref(),
+            Some("//server/share/Ap")
+        );
+        assert_eq!(
+            complete_folder("//server/share/App", &share_names).as_deref(),
+            Some("//server/share/App/")
+        );
+        assert_eq!(complete_folder("//server/share", &share_names), None);
     }
 
     #[test]
@@ -5256,13 +5630,19 @@ mod tests {
     /// What [`find_folder_line`] finds in `home`, on a machine whose `uname`
     /// says `system`; none if there is no folder.
     fn found_in(home: &Path, system: &str, path: &str, alike: &[&str]) -> Option<String> {
-        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike)
+        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike, false)
     }
 
     /// The same in a shell that has run `first`.
-    fn found_after(home: &Path, first: &str, path: &str, alike: &[&str]) -> Option<String> {
+    fn found_after(
+        home: &Path,
+        first: &str,
+        path: &str,
+        alike: &[&str],
+        windows_only: bool,
+    ) -> Option<String> {
         let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
-        let line = format!("{first}\n{}", find_folder_line(path, &alike));
+        let line = format!("{first}\n{}", find_folder_line(path, &alike, windows_only));
         let mut shell = std::process::Command::new("/bin/sh");
         for locale in ["LANG", "LC_ALL", "LC_CTYPE"] {
             shell.env_remove(locale);
@@ -5358,17 +5738,36 @@ mod tests {
         }
         // Nor is it replaced by what else is printed there.
         let greets = format!("uname() {{ echo Linux; }}; echo '{}/'", at("SRC/other"));
-        assert_eq!(found_after(home.path(), &greets, &twice, &[]), Some(twice.clone()));
+        assert_eq!(found_after(home.path(), &greets, &twice, &[], false), Some(twice.clone()));
+        // A share typed with backslashes is a full path on Windows only, even
+        // when `//…` names an existing folder on Linux or macOS.
+        for system in ["Linux", "Darwin"] {
+            let other_os = format!("uname() {{ echo {system}; }}");
+            assert_eq!(found_after(home.path(), &other_os, &app, &[], true), None);
+        }
+        assert_eq!(
+            found_after(
+                home.path(),
+                &format!("uname() {{ echo {WINDOWS_UNAME}; }}"),
+                &app,
+                &[],
+                true
+            ),
+            Some(app.clone())
+        );
         // One that is kept by the very path it is typed in is found before any
         // name is looked up.
         let stops = format!("uname() {{ echo {WINDOWS_UNAME}; }}; shopt() {{ exit 9; }}");
-        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app]);
+        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app], false);
         assert_eq!(at_once(&format!("{app}/")), Some(app.clone()));
         assert_eq!(at_once(&at("Src/Other")), None);
         // Also in a shell that takes a variable that is not set for an error.
         let strict = format!("uname() {{ echo {WINDOWS_UNAME}; }}; set -u");
         for alike in [&[][..], &[app.as_str()]] {
-            assert_eq!(found_after(home.path(), &strict, &twice, alike), Some(at("Src/Other")));
+            assert_eq!(
+                found_after(home.path(), &strict, &twice, alike, false),
+                Some(at("Src/Other"))
+            );
         }
         if !home.path().join("src").exists() {
             assert_eq!(find(&at("src/My [App]"), &[]), None);
@@ -5416,8 +5815,12 @@ mod tests {
         }
         assert!(folders.alike("box", "C:/src").is_empty());
         folders.add("box", "//server/share/App").unwrap();
+        folders.add("box", "/server/share/App").unwrap();
+        folders.add("box", "/srv/App").unwrap();
         assert_eq!(folders.alike("box", "//SERVER/Share/app/"), ["//server/share/App"]);
         assert!(folders.alike("box", "//server/other/App").is_empty());
+        assert!(folders.alike("box", "/srv/app").is_empty());
+        assert!(folders.alike("box", "/srv/App").is_empty());
     }
 
     #[test]

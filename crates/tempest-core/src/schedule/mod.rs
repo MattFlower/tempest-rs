@@ -202,6 +202,11 @@ pub struct Schedule {
     /// later edits/enables from another environment never silently reroute it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_session_override: Option<String>,
+    /// Its runs keep their permission checks whatever the user has set
+    /// (`LaunchParams::refuse_bypass`), because an agent held to that made
+    /// or changed it. launchd starts a run with no agent to ask about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_bypass: bool,
     /// Unknown fields from future versions are preserved across load/save.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -1080,6 +1085,7 @@ mod tests {
             updated_at: "2026-12-03T10:00:00.000Z".into(),
             enabled_at: Some("2026-12-03T10:00:00.000Z".into()),
             hc_session_override: None,
+            refuse_bypass: false,
             unknown: Map::new(),
         }
     }
@@ -1147,6 +1153,8 @@ mod tests {
         assert_eq!(loaded.max_concurrent_runs, 3);
         assert_eq!(loaded.unknown.get("futureTopLevel"), Some(&Value::from("keep-me")));
         assert_eq!(loaded.schedules.len(), 2);
+        // From before there was such a thing, so the user's own.
+        assert!(loaded.schedules.iter().all(|schedule| !schedule.refuse_bypass));
         assert_eq!(
             loaded.schedules[0].unknown.get("futureScheduleField"),
             Some(&serde_json::json!({ "nested": true }))
@@ -1162,6 +1170,7 @@ mod tests {
         let on_disk: Value =
             serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
         assert_eq!(on_disk["schedules"].as_array().unwrap().len(), 3);
+        assert!(on_disk["schedules"][0].get("refuseBypass").is_none());
         // Nested unknown fields on BOTH the edited record (unchanged cadence/target)
         // and the untouched sibling record survived verbatim!
         assert_eq!(on_disk["schedules"][0]["cadence"]["futureJitterSecs"], serde_json::json!(45));

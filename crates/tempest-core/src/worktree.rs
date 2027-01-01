@@ -26,7 +26,10 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
+use crate::redact::{
+    CollectedSecrets, without_secrets_in_output, without_secrets_in_output_collecting,
+    without_secrets_in_path,
+};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, SubmoduleWork, Tool, VcsError,
@@ -208,7 +211,7 @@ impl PrCheckoutStore {
 fn origin_name(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
     let names = git.output(&["remote"], Path::new(repo_path)).map_err(|error| error.to_string())?;
     if names.code != 0 {
-        return Err(format!("git remote failed: {}", without_sign_ins(names.stderr.trim())));
+        return Err(format!("git remote failed: {}", names.stderr.trim()));
     }
     let names: Vec<&str> =
         names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
@@ -232,7 +235,7 @@ pub fn read_origin_url(git: &Tool, repo_path: &str) -> Result<Option<String>, St
         .map_err(|error| error.to_string())?;
     // 1 is for one that is not set.
     if !matches!(url.code, 0 | 1) {
-        return Err(format!("git config failed: {}", without_sign_ins(url.stderr.trim())));
+        return Err(format!("git config failed: {}", url.stderr.trim()));
     }
     let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
     Ok(url.filter(|url| !url.is_empty()))
@@ -575,6 +578,10 @@ pub struct CreatedWorktree {
     pub include_report: Option<WorktreeIncludeReport>,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
+    /// Secret values extracted while redacting `prepare_error` (in-memory only,
+    /// never persisted) so a subsequent launch error can mask bare copies of
+    /// credentials labeled by the prepare script.
+    pub prepare_secrets: CollectedSecrets,
     /// A repository prepare script was configured but intentionally skipped
     /// (for example on a noninteractive pull request checkout).
     pub prepare_skipped: bool,
@@ -683,8 +690,16 @@ pub enum NotArchived {
     },
     /// Other worktrees are in its folder, as this says to the user. That is
     /// looked for once the archive script has run, which may have made them.
-    HoldsOthers(String),
-    Failed(VcsError),
+    HoldsOthers {
+        why: String,
+        /// The archive script had succeeded before this was found.
+        script_ran: bool,
+    },
+    Failed {
+        error: VcsError,
+        /// The archive script had succeeded before the failure.
+        script_ran: bool,
+    },
 }
 
 impl NotArchived {
@@ -692,9 +707,18 @@ impl NotArchived {
         let why = match error.0.as_str() {
             crate::vcs::DIRTY_WORKTREE_ERROR => UNCOMMITTED_CHANGES,
             crate::vcs::SUBMODULE_COMMITS_ERROR => SUBMODULE_COMMITS,
-            _ => return NotArchived::Failed(error),
+            _ => return NotArchived::Failed { error, script_ran },
         };
         NotArchived::WouldLoseWork { why, script_ran }
+    }
+
+    /// Whether the archive script had succeeded before the archive stopped.
+    pub fn script_ran(&self) -> bool {
+        match self {
+            NotArchived::WouldLoseWork { script_ran, .. }
+            | NotArchived::HoldsOthers { script_ran, .. }
+            | NotArchived::Failed { script_ran, .. } => *script_ran,
+        }
     }
 
     /// That the archive script may be behind what keeps a worktree, to be said
@@ -714,7 +738,7 @@ impl NotArchived {
 
 impl From<VcsError> for NotArchived {
     fn from(error: VcsError) -> NotArchived {
-        NotArchived::Failed(error)
+        NotArchived::Failed { error, script_ran: false }
     }
 }
 
@@ -722,8 +746,8 @@ impl From<NotArchived> for VcsError {
     fn from(kept: NotArchived) -> VcsError {
         match kept {
             NotArchived::WouldLoseWork { .. } => VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR),
-            NotArchived::HoldsOthers(why) => VcsError::new(why),
-            NotArchived::Failed(error) => error,
+            NotArchived::HoldsOthers { why, .. } => VcsError::new(why),
+            NotArchived::Failed { error, .. } => error,
         }
     }
 }
@@ -807,19 +831,27 @@ pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
     slugs
 }
 
+/// Build the login-shell [`Command`] for a prepare or archive script, removing
+/// Tempest's internal browser capability tokens so scripts never inherit or
+/// print them.
+fn script_command(script: &str, cwd: &Path) -> Command {
+    let mut cmd = Command::new(crate::shell::login_shell());
+    cmd.args(["-l", "-c", script])
+        .current_dir(cwd)
+        .env_remove("TEMPEST_BROWSER_TOKEN")
+        .env_remove("TEMPEST_BROWSER_CLI_TOKEN")
+        .stdin(Stdio::null());
+    cmd
+}
+
 /// Run a script with the user's login shell and collect what it printed.
 pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
     let run = || {
         // One pipe for both: an address can be written partly to each, and its
         // sign-in is only found in the whole.
         let (mut said, to_us) = io::pipe()?;
-        let mut child = Command::new(crate::shell::login_shell())
-            .args(["-l", "-c", script])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(to_us.try_clone()?)
-            .stderr(to_us)
-            .spawn()?;
+        let mut child =
+            script_command(script, cwd).stdout(to_us.try_clone()?).stderr(to_us).spawn()?;
         let mut output = Vec::new();
         let read = said.read_to_end(&mut output);
         let status = child.wait()?;
@@ -917,8 +949,12 @@ fn is_gone(path: &Path) -> bool {
 
 /// That a script failed and what it said, to be shown ([`without_secrets_in_output`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    let said = without_secrets_in_output(&result.output);
-    format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
+    script_failure_collecting(kind, result).0
+}
+
+fn script_failure_collecting(kind: &str, result: &ScriptResult) -> (String, CollectedSecrets) {
+    let (said, secrets) = without_secrets_in_output_collecting(&result.output);
+    (format!("{kind} script failed (exit {}):\n{said}", result.exit_code), secrets)
 }
 
 /// Run a repository's prepare script in `cwd`, unless `script` is blank.
@@ -1085,13 +1121,8 @@ pub fn prepare_worktree_exclusive(
 
         let run = || -> io::Result<(std::process::ExitStatus, Vec<u8>, i32)> {
             let (mut said, to_us) = io::pipe()?;
-            let mut cmd = Command::new(crate::shell::login_shell());
-            cmd.args(["-l", "-c", script])
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(to_us.try_clone()?)
-                .stderr(to_us)
-                .process_group(0);
+            let mut cmd = script_command(script, cwd);
+            cmd.stdout(to_us.try_clone()?).stderr(to_us).process_group(0);
             unsafe {
                 cmd.pre_exec(move || {
                     // Inherit the locked file description across exec so the
@@ -1401,9 +1432,72 @@ impl WorktreeManager {
     }
 
     pub fn save_config(&mut self, config: AppConfig) -> std::io::Result<()> {
-        config.save(&self.paths)?;
-        self.config = config;
+        let baseline = crate::config::ChangeReviewBackendBaseline::from_config(&self.config);
+        self.save_config_with_baseline(config, &baseline)
+    }
+
+    /// Save `config` atomically under `config.json.lock`, preserving external
+    /// CLI changes to `changeReviewBackend`, `changeReviewLocalOmlx.endpoint`,
+    /// and `changeReviewLocalOmlx.model` independently whenever each field
+    /// matches `baseline` (the caller's last-synced UI snapshot) (F11/F17/F18).
+    pub fn save_config_with_baseline(
+        &mut self,
+        mut config: AppConfig,
+        baseline: &crate::config::ChangeReviewBackendBaseline,
+    ) -> std::io::Result<()> {
+        let (merged, ()) = AppConfig::update_locked(&self.paths, |disk| {
+            if config.change_review_backend == baseline.backend {
+                config.change_review_backend = disk.change_review_backend;
+            }
+            let cur_ep = config.change_review_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+            let base_ep = baseline.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+            let cur_model = config.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+            let base_model = baseline.local_omlx.as_ref().and_then(|c| c.model.clone());
+
+            let mut merged_local = config.change_review_local_omlx.clone().unwrap_or_default();
+            if cur_ep == base_ep
+                && config.change_review_local_omlx_endpoint_invalid == baseline.endpoint_invalid
+                && config.change_review_local_omlx_raw_invalid_endpoint
+                    == baseline.raw_invalid_endpoint
+            {
+                merged_local.endpoint =
+                    disk.change_review_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+                config.change_review_local_omlx_endpoint_invalid =
+                    disk.change_review_local_omlx_endpoint_invalid;
+                config.change_review_local_omlx_raw_invalid_endpoint =
+                    disk.change_review_local_omlx_raw_invalid_endpoint.clone();
+            }
+            if cur_model == base_model {
+                merged_local.model =
+                    disk.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+            }
+            config.change_review_local_omlx = merged_local.normalized();
+            // Authoritatively reflect disk's unmigrated legacy apiKey state so
+            // an unrelated Settings save neither drops a key whose startup
+            // migration failed (F17) nor resurrects one already scrubbed on disk.
+            config.legacy_change_review_local_omlx_api_key =
+                disk.legacy_change_review_local_omlx_api_key.clone();
+            *disk = config.clone();
+            Ok::<_, std::io::Error>((true, ()))
+        })?;
+        self.config = merged;
         Ok(())
+    }
+
+    /// Clear the in-memory legacy oMLX API key after startup migration
+    /// succeeds and scrubs `config.json`.
+    pub fn clear_legacy_change_review_local_omlx_api_key(&mut self) {
+        self.config.clear_legacy_change_review_local_omlx_api_key();
+    }
+
+    /// Read the current Change Review backend settings from `config.json`
+    /// without mutating `self.config`, so an in-flight unrelated save carrying
+    /// an older UI snapshot cannot mistake the refresh for a user edit back to
+    /// the old backend (F3).
+    pub fn read_change_review_backend_from_disk(
+        &self,
+    ) -> crate::config::ChangeReviewBackendBaseline {
+        crate::config::ChangeReviewBackendBaseline::from_config(&AppConfig::load(&self.paths))
     }
 
     // --- Repositories ---
@@ -1976,17 +2070,20 @@ impl WorktreeManager {
         let prepare = settings.prepare_script;
         let has_prepare = !prepare.trim().is_empty();
         let mut warnings = Vec::new();
-        let (prepare_error, prepare_skipped) = match &options.prepare {
-            PreparePolicy::Skip => (None, has_prepare),
-            PreparePolicy::Defer => (None, false),
+        let (prepare_error, prepare_secrets, prepare_skipped) = match &options.prepare {
+            PreparePolicy::Skip => (None, CollectedSecrets::default(), has_prepare),
+            PreparePolicy::Defer => (None, CollectedSecrets::default(), false),
             PreparePolicy::RunConfigured => {
                 if !has_prepare {
-                    (None, false)
+                    (None, CollectedSecrets::default(), false)
                 } else {
-                    let err = Some(run_script(&prepare, root))
+                    match Some(run_script(&prepare, root))
                         .filter(|result| result.exit_code != 0)
-                        .map(|result| script_failure("Prepare", &result));
-                    (err, false)
+                        .map(|result| script_failure_collecting("Prepare", &result))
+                    {
+                        Some((err, secrets)) => (Some(err), secrets, false),
+                        None => (None, CollectedSecrets::default(), false),
+                    }
                 }
             }
             PreparePolicy::RunIfExact(expected) => {
@@ -1996,17 +2093,20 @@ impl WorktreeManager {
                             "Skipped repository prepare script because it changed while checking out the pull request."
                                 .to_owned(),
                         );
-                        (None, true)
+                        (None, CollectedSecrets::default(), true)
                     } else {
-                        (None, false)
+                        (None, CollectedSecrets::default(), false)
                     }
                 } else if !has_prepare {
-                    (None, false)
+                    (None, CollectedSecrets::default(), false)
                 } else {
-                    let err = Some(run_script(expected, root))
+                    match Some(run_script(expected, root))
                         .filter(|result| result.exit_code != 0)
-                        .map(|result| script_failure("Prepare", &result));
-                    (err, false)
+                        .map(|result| script_failure_collecting("Prepare", &result))
+                    {
+                        Some((err, secrets)) => (Some(err), secrets, false),
+                        None => (None, CollectedSecrets::default(), false),
+                    }
                 }
             }
         };
@@ -2014,6 +2114,7 @@ impl WorktreeManager {
             worktree,
             include_report,
             prepare_error,
+            prepare_secrets,
             prepare_skipped,
             warnings,
             linked_at: None,
@@ -2293,16 +2394,18 @@ impl WorktreeManager {
         let entry = &self.repos[repo_index];
         let worktree = &entry.worktrees[index];
         let script_ran = self.run_archive_script(worktree, script)?;
+        let kept = |error| NotArchived::new(error, script_ran);
         // Before changes are looked for: where Git does not ignore the folder
         // it is in, a worktree counts as one, and could be agreed to be lost.
-        self.refuse_if_it_holds_others(worktree)?;
+        self.refuse_if_it_holds_others(worktree, script_ran)?;
         let removal = match work {
             UnsavedWork::Discard { changes, submodules } => {
                 let path = Path::new(&worktree.path);
                 if let Some(error) =
-                    work_not_agreed_to(entry.provider.as_ref(), path, *changes, *submodules)?
+                    work_not_agreed_to(entry.provider.as_ref(), path, *changes, *submodules)
+                        .map_err(kept)?
                 {
-                    return Err(NotArchived::new(error, script_ran));
+                    return Err(kept(error));
                 }
                 match (*changes, *submodules) {
                     (true, _) => Removal::Forced,
@@ -2317,11 +2420,11 @@ impl WorktreeManager {
                 // Before the check, so that a commit the check did not see is
                 // one the branch has moved to.
                 if let Some(branch) = &mut expected_branch
-                    && let Some(at) = provider.branch_target(&branch.name)?
+                    && let Some(at) = provider.branch_target(&branch.name).map_err(kept)?
                 {
                     branch.at = at;
                 }
-                if let Some(why) = work_to_lose(provider, path, would_lose)? {
+                if let Some(why) = work_to_lose(provider, path, would_lose).map_err(kept)? {
                     return Err(NotArchived::WouldLoseWork { why, script_ran });
                 }
                 match provider.vcs_type() {
@@ -2358,7 +2461,11 @@ impl WorktreeManager {
     /// Refuse to remove a worktree that others are in the folder of: they would
     /// go with it, and their uncommitted work. Goes by what Git and Jujutsu list
     /// now, as the archive script or a command still running can have made one.
-    fn refuse_if_it_holds_others(&self, worktree: &Worktree) -> Result<(), NotArchived> {
+    fn refuse_if_it_holds_others(
+        &self,
+        worktree: &Worktree,
+        script_ran: bool,
+    ) -> Result<(), NotArchived> {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let folder = real(Path::new(&worktree.path));
         let mut inside = std::collections::BTreeSet::new();
@@ -2366,7 +2473,9 @@ impl WorktreeManager {
             let listed = entry.provider.all_worktree_paths(&self.worktree_root(&entry.repo.path));
             let paths = match listed {
                 Ok(paths) => paths,
-                Err(error) if entry.repo.path == worktree.repo_path => return Err(error.into()),
+                Err(error) if entry.repo.path == worktree.repo_path => {
+                    return Err(NotArchived::new(error, script_ran));
+                }
                 // Another repository that cannot be read does not keep this
                 // one's worktrees from being archived. What it had still counts.
                 Err(_) => entry.worktrees.iter().map(|it| PathBuf::from(&it.path)).collect(),
@@ -2409,10 +2518,10 @@ impl WorktreeManager {
             name if crate::issue::one_line(name) == *name => name.clone(),
             name => format!("{name:?}"),
         };
-        Err(NotArchived::HoldsOthers(format!(
-            "Kept {name}: it holds other worktrees ({}).",
-            inside.join(", ")
-        )))
+        Err(NotArchived::HoldsOthers {
+            why: format!("Kept {name}: it holds other worktrees ({}).", inside.join(", ")),
+            script_ran,
+        })
     }
 
     /// Return whether `worktree_id` currently has uncommitted changes according
@@ -2460,13 +2569,15 @@ impl WorktreeManager {
             .into());
         }
         let script_ran = self.run_archive_script(worktree, script)?;
-        self.refuse_if_it_holds_others(worktree)?;
+        self.refuse_if_it_holds_others(worktree, script_ran)?;
         if !expected_identity.matches(path) {
-            return Err(VcsError::new(format!(
-                "Refused to remove {}: directory identity changed before removal.",
-                worktree.name
-            ))
-            .into());
+            return Err(NotArchived::new(
+                VcsError::new(format!(
+                    "Refused to remove {}: directory identity changed before removal.",
+                    worktree.name
+                )),
+                script_ran,
+            ));
         }
         Ok(script_ran)
     }
@@ -2559,7 +2670,7 @@ impl WorktreeManager {
     ) -> Result<ArchivedWorktree, NotArchived> {
         let kept = |error| NotArchived::new(error, script_ran);
         let (repo_index, index) =
-            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+            self.locate(worktree_id).ok_or_else(|| kept(VcsError::new("Worktree not found")))?;
         let entry = &self.repos[repo_index];
         let worktree = entry.worktrees[index].clone();
         let provider = entry.provider.clone();
@@ -2571,16 +2682,15 @@ impl WorktreeManager {
         if let Some(expected) = expected_identity
             && !expected.matches(path)
         {
-            return Err(VcsError::new(format!(
+            return Err(kept(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
                 worktree.name
-            ))
-            .into());
+            ))));
         }
         // Nothing is left to lose of a directory that is gone, and nothing
         // can be asked about it.
         let removal = if is_gone(path) { Removal::Forced } else { removal };
-        if removal != Removal::Forced && provider.has_uncommitted_changes(path)? {
+        if removal != Removal::Forced && provider.has_uncommitted_changes(path).map_err(kept)? {
             return Err(kept(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
         }
         // Re-check the branch right before removing the worktree, since its
@@ -2612,7 +2722,7 @@ impl WorktreeManager {
         let was_listed = matches!(is_listed(), Ok(true));
         let mut leftover = None;
         // The last check, as one can be made at any time until the removal.
-        self.refuse_if_it_holds_others(&worktree)?;
+        self.refuse_if_it_holds_others(&worktree, script_ran)?;
         let removed = match removal {
             Removal::Clean => provider.archive_clean_worktree(&worktree.name, path, false),
             Removal::CleanButCommits => provider.archive_clean_worktree(&worktree.name, path, true),
@@ -3601,6 +3711,52 @@ mod tests {
     }
 
     #[test]
+    fn archiving_keeps_edits_to_assume_unchanged_and_skip_worktree_files() {
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let fixture = Fixture::new();
+            let repo_path = git_repo(&fixture.root, "app");
+            sh(
+                &repo_path,
+                "printf 'orig\\n' > settings.ini && git add settings.ini && git commit -q -m ini",
+            );
+            // An archive script that edits a marked file stops removal after running.
+            let (mut manager, worktree) =
+                to_archive(&fixture, &repo_path, "printf 'written by script\\n' > settings.ini");
+            let path = Path::new(&worktree.path);
+            sh(path, &format!("git update-index {flag} settings.ini"));
+            assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+
+            let kept = manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            );
+            assert_eq!(
+                kept,
+                Err(NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true }),
+                "{flag}: edit made during archive script must keep worktree"
+            );
+            assert!(manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(path.join("settings.ini")).unwrap(),
+                "written by script\n"
+            );
+
+            // Agreeing to discard changes deletes the worktree without re-running the script.
+            manager
+                .archive_worktree_deleting_branch(
+                    &worktree.id,
+                    None,
+                    &UnsavedWork::Discard { changes: true, submodules: false },
+                    ArchiveScript::Skip,
+                )
+                .unwrap();
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn a_worktree_git_removes_only_in_part_is_archived() {
         let fixture = Fixture::new();
         let repo_path = git_repo(&fixture.root, "app");
@@ -3636,8 +3792,73 @@ mod tests {
             &UnsavedWork::Keep,
             ArchiveScript::Run,
         );
-        assert!(matches!(kept, Err(NotArchived::Failed(_))), "{kept:?}");
+        assert!(matches!(kept, Err(NotArchived::Failed { script_ran: false, .. })), "{kept:?}");
         assert_eq!(names(&manager.worktrees(&repo_id)), ["default", "locked"]);
+    }
+
+    #[test]
+    fn a_failed_archive_tells_whether_its_script_ran() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let runs = fixture.root.join("script-runs");
+        let script = format!("echo ran >> '{}'", runs.display());
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, &script);
+        let path = Path::new(&worktree.path);
+        let count = || std::fs::read_to_string(&runs).unwrap_or_default().lines().count();
+
+        // Script succeeds, then removal fails because the worktree is locked.
+        sh(path, "git worktree lock .");
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert!(matches!(kept, Err(NotArchived::Failed { script_ran: true, .. })), "{kept:?}");
+        assert_eq!(count(), 1);
+        assert!(path.exists());
+
+        // Checked removal reports the same when the script ran in Phase 1.
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        let kept = manager.commit_archive_worktree_checked(
+            &worktree.id,
+            None,
+            false,
+            false,
+            &identity,
+            true,
+        );
+        assert!(matches!(kept, Err(NotArchived::Failed { script_ran: true, .. })), "{kept:?}");
+
+        // Unlocking and going on with `Skip` removes it without running the script again.
+        sh(path, "git worktree unlock .");
+        manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Skip,
+            )
+            .unwrap();
+        assert!(!path.exists());
+        assert_eq!(count(), 1);
+
+        // If the archive script itself fails, `script_ran` is false so retrying runs it again.
+        let repo_id = stable_id(&worktree.repo_path);
+        let failing = manager.create_worktree(&repo_id, "failing", None, false).unwrap().worktree;
+        let bad = RepoSettings { archive_script: "exit 1".into(), ..Default::default() };
+        manager.save_repo_settings(&failing.repo_path, &bad).unwrap();
+        let kept = manager.archive_worktree_deleting_branch(
+            &failing.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert!(matches!(kept, Err(NotArchived::Failed { script_ran: false, .. })), "{kept:?}");
+        let identity = crate::fan_out::WorktreeIdentity::capture(Path::new(&failing.path)).unwrap();
+        let kept =
+            manager.prepare_archive_worktree_checked(&failing.id, &identity, ArchiveScript::Run);
+        assert!(matches!(kept, Err(NotArchived::Failed { script_ran: false, .. })), "{kept:?}");
     }
 
     #[test]
@@ -3699,10 +3920,10 @@ mod tests {
 
     /// Why a worktree is kept that holds the one at `inner`.
     fn holds_another(worktree: &Worktree, inner: &str) -> NotArchived {
-        NotArchived::HoldsOthers(format!(
-            "Kept {}: it holds other worktrees ({inner:?}).",
-            worktree.name
-        ))
+        NotArchived::HoldsOthers {
+            why: format!("Kept {}: it holds other worktrees ({inner:?}).", worktree.name),
+            script_ran: true,
+        }
     }
 
     #[test]
@@ -3780,7 +4001,7 @@ mod tests {
             &UnsavedWork::Keep,
             ArchiveScript::Run,
         );
-        let NotArchived::HoldsOthers(why) = kept.unwrap_err() else {
+        let NotArchived::HoldsOthers { why, script_ran: true } = kept.unwrap_err() else {
             panic!("it is not taken for changes");
         };
         assert_eq!(why, r#"Kept done: it holds other worktrees ("deps/library\n2")."#);
@@ -3794,7 +4015,7 @@ mod tests {
             crate::fan_out::WorktreeIdentity::capture(Path::new(&worktree.path)).unwrap();
         let failed =
             manager.prepare_archive_worktree_checked(&worktree.id, &identity, ArchiveScript::Run);
-        assert!(matches!(failed, Err(NotArchived::Failed(_))), "{failed:?}");
+        assert!(matches!(failed, Err(NotArchived::Failed { script_ran: false, .. })), "{failed:?}");
 
         manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
         let kept = manager.archive_worktree(&worktree.id, false).unwrap_err();
@@ -3802,7 +4023,9 @@ mod tests {
         assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
         // Not told from one named "done" if it were shown as it is.
         let spaced = Worktree { name: "done ".into(), ..worktree };
-        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&spaced) else {
+        let Err(NotArchived::HoldsOthers { why, script_ran: false }) =
+            manager.refuse_if_it_holds_others(&spaced, false)
+        else {
             panic!("it is still there");
         };
         assert!(why.starts_with(r#"Kept "done ": it holds"#), "{why}");
@@ -3810,7 +4033,9 @@ mod tests {
         let add = r"git worktree add -q --detach";
         let folder = r"https:\/\/user:example-password@host/child";
         sh(&library, &format!("{add} '{}/{folder}'", spaced.path));
-        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&spaced) else {
+        let Err(NotArchived::HoldsOthers { why, script_ran: false }) =
+            manager.refuse_if_it_holds_others(&spaced, false)
+        else {
             panic!("both are there");
         };
         assert!(why.contains("@host/child") && !why.contains("example-password"), "{why}");
@@ -3825,7 +4050,8 @@ mod tests {
             name: "project".into(),
             ..spaced
         };
-        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&outer_wt)
+        let Err(NotArchived::HoldsOthers { why, script_ran: false }) =
+            manager.refuse_if_it_holds_others(&outer_wt, false)
         else {
             panic!("nested worktree under scheme-prefixed outer path is there");
         };
@@ -3909,6 +4135,39 @@ mod tests {
         ] {
             assert_eq!(without_secrets_in_output(said), shown);
         }
+
+        // Non-address secrets printed by prepare or archive scripts (verbose
+        // HTTP headers, `set -x` / `env` assignments, provider tokens) are
+        // hidden too, while the failure reason stays visible.
+        let script = r#"
+            echo "> Authorization: Bearer demo-token-12345" >&2
+            echo "+ export NPM_TOKEN=demo-token-12345" >&2
+            echo "error: 403 Forbidden from https://registry.example/pkg (ghp_0123456789abcdef0123456789abcdef0123)" >&2
+            exit 7
+        "#;
+        let failed = script_failure("Prepare", &run_script(script, &fixture.root));
+        assert_eq!(
+            failed,
+            "Prepare script failed (exit 7):\n\
+             > Authorization: Bearer …\n\
+             + export NPM_TOKEN=…\n\
+             error: 403 Forbidden from https://registry.example/pkg (…)"
+        );
+        let archive_failed = script_failure("Archive", &run_script(script, &fixture.root));
+        assert_eq!(
+            archive_failed,
+            "Archive script failed (exit 7):\n\
+             > Authorization: Bearer …\n\
+             + export NPM_TOKEN=…\n\
+             error: 403 Forbidden from https://registry.example/pkg (…)"
+        );
+
+        // Internal browser capability tokens are removed from the script's environment.
+        let cmd = script_command("env", &fixture.root);
+        let removed: Vec<&OsStr> =
+            cmd.get_envs().filter_map(|(k, v)| v.is_none().then_some(k)).collect();
+        assert!(removed.contains(&OsStr::new("TEMPEST_BROWSER_TOKEN")));
+        assert!(removed.contains(&OsStr::new("TEMPEST_BROWSER_CLI_TOKEN")));
     }
 
     #[test]
@@ -5179,6 +5438,46 @@ mod tests {
             manager.refresh_worktrees(&repo.id);
             assert_eq!(manager.repos().last().unwrap().can_have_host_worktrees(), !colocated);
         }
+    }
+
+    #[test]
+    fn archive_and_create_worktree_errors_hide_git_sign_ins() {
+        let fixture = Fixture::new();
+        let repo_dir = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_dir.to_str().unwrap()).unwrap();
+        let wt = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+
+        // An archive script sets `core.bare` to an address with a sign-in;
+        // the next Git command fails naming that value, and the error shown
+        // to the user must hide the sign-in.
+        manager
+            .save_repo_settings(
+                &repo.path,
+                &RepoSettings {
+                    archive_script: "git config core.bare 'https://build:s3cret@forge.test/repo'"
+                        .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let archive_err =
+            manager.archive_worktree_checked(&wt.worktree.id, None, false, None).unwrap_err();
+        assert!(
+            !archive_err.0.contains("s3cret"),
+            "archive error leaked password: {}",
+            archive_err.0
+        );
+        assert!(archive_err.0.contains("https://…@forge.test/repo"), "{}", archive_err.0);
+
+        // `create_worktree_at` (used by fan-out) also hides the sign-in when
+        // `git worktree add` fails with the broken config value.
+        let base_commit = "1111111111111111111111111111111111111111";
+        let create_err = manager
+            .create_worktree_at(&repo.id, "contestant-1", "contestant-1", base_commit)
+            .unwrap_err();
+        assert!(!create_err.0.contains("s3cret"), "create_worktree_at leaked: {}", create_err.0);
+        assert!(create_err.0.contains("https://…@forge.test/repo"), "{}", create_err.0);
     }
 
     #[cfg(unix)]

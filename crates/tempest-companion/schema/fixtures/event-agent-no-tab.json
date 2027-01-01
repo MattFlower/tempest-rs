@@ -17,6 +17,7 @@
     "placement": "noTab",
     "exitCode": null,
     "reportsStatus": false,
-    "turn": 0
+    "turn": 0,
+    "requestId": null
   }
 }

@@ -2191,7 +2191,151 @@ pub struct AgentContext<'a> {
     pub runner: &'a dyn CommandRunner,
 }
 
+#[cfg(test)]
+pub(crate) struct StaticSecretStore {
+    name: &'static str,
+    value: std::sync::Mutex<Option<String>>,
+    persistent: bool,
+    fail_get: bool,
+}
+
+#[cfg(test)]
+impl StaticSecretStore {
+    pub(crate) fn new(name: &'static str, value: &str) -> Self {
+        Self {
+            name,
+            value: std::sync::Mutex::new(Some(value.to_owned())),
+            persistent: true,
+            fail_get: false,
+        }
+    }
+
+    pub(crate) fn empty(name: &'static str) -> Self {
+        Self { name, value: std::sync::Mutex::new(None), persistent: true, fail_get: false }
+    }
+
+    pub(crate) fn ephemeral_noop(name: &'static str) -> Self {
+        Self { name, value: std::sync::Mutex::new(None), persistent: false, fail_get: false }
+    }
+
+    pub(crate) fn failing_get(name: &'static str, existing: &str) -> Self {
+        Self {
+            name,
+            value: std::sync::Mutex::new(Some(existing.to_owned())),
+            persistent: true,
+            fail_get: true,
+        }
+    }
+
+    pub(crate) fn stored(&self) -> Option<String> {
+        self.value.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl SecretStore for StaticSecretStore {
+    fn set(&self, name: &str, val: &str) -> Result<(), crate::secrets::SecretError> {
+        if self.persistent && name == self.name {
+            *self.value.lock().unwrap() = Some(val.to_owned());
+        }
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+        if self.fail_get && name == self.name {
+            return Err(crate::secrets::SecretError::Keychain {
+                action: "read",
+                name: name.to_owned(),
+                detail: "simulated transient keychain read error".to_owned(),
+            });
+        }
+        Ok(if name == self.name { self.value.lock().unwrap().clone() } else { None })
+    }
+
+    fn delete(&self, name: &str) -> Result<(), crate::secrets::SecretError> {
+        if self.persistent && name == self.name {
+            *self.value.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+}
+
+/// Outcome of resolving and optionally migrating `OMLX_API_KEY`.
+pub(crate) struct OmlxKeyMigration {
+    pub(crate) key: Option<String>,
+    pub(crate) safe_to_scrub: bool,
+    pub(crate) wrote_new_entry: bool,
+}
+
 impl AgentContext<'_> {
+    /// Resolve `OMLX_API_KEY` from the secret store, migrating a legacy
+    /// plaintext `changeReviewLocalOmlx.apiKey` when the store is persistent
+    /// and holds no existing entry.
+    ///
+    /// - Propagates lookup errors without overwriting Keychain or selecting
+    ///   the stale legacy key (F10).
+    /// - Scrubs `config.json` when Keychain already holds a key (F2/F5), or
+    ///   when a persistent write succeeds and reads back identically (F4).
+    /// - Reports `wrote_new_entry` so callers can roll back a freshly written
+    ///   key on CAS conflict (F7).
+    pub(crate) fn resolve_and_migrate_omlx_api_key(
+        &self,
+        legacy_key: Option<&str>,
+    ) -> OmlxKeyMigration {
+        let legacy =
+            legacy_key.map(str::trim).filter(|k| !k.is_empty() && !k.chars().any(char::is_control));
+        let Some(store) = self.secrets else {
+            return OmlxKeyMigration {
+                key: legacy.map(str::to_owned),
+                safe_to_scrub: false,
+                wrote_new_entry: false,
+            };
+        };
+        match store.get("OMLX_API_KEY") {
+            Err(_) => OmlxKeyMigration { key: None, safe_to_scrub: false, wrote_new_entry: false },
+            Ok(Some(existing)) => OmlxKeyMigration {
+                key: Some(existing),
+                safe_to_scrub: legacy.is_some() && store.is_persistent(),
+                wrote_new_entry: false,
+            },
+            Ok(None) => {
+                let Some(key) = legacy else {
+                    return OmlxKeyMigration {
+                        key: None,
+                        safe_to_scrub: false,
+                        wrote_new_entry: false,
+                    };
+                };
+                if !store.is_persistent() {
+                    return OmlxKeyMigration {
+                        key: Some(key.to_owned()),
+                        safe_to_scrub: false,
+                        wrote_new_entry: false,
+                    };
+                }
+                let persisted = store.set("OMLX_API_KEY", key).is_ok()
+                    && store.get("OMLX_API_KEY").ok().flatten().as_deref() == Some(key);
+                OmlxKeyMigration {
+                    key: Some(key.to_owned()),
+                    safe_to_scrub: persisted,
+                    wrote_new_entry: persisted,
+                }
+            }
+        }
+    }
+
+    /// Roll back a freshly written `OMLX_API_KEY` on CAS conflict if the store
+    /// still holds `expected_key` (F7).
+    pub(crate) fn rollback_omlx_api_key(&self, expected_key: &str) {
+        if let Some(store) = self.secrets {
+            crate::secrets::rollback_legacy_omlx_api_key(store, expected_key);
+        }
+    }
+
     pub(crate) fn run(
         &self,
         agent: ReviewAgentKind,
@@ -3014,6 +3158,7 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
             base_ref_name: "main".into(),
             head_ref_oid: "abc123def456".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 4,
             deletions: 3,
             changed_files: 4,
@@ -4042,6 +4187,7 @@ diff --git a/src/b.rs b/src/b.rs
             base_ref_name: "main".into(),
             head_ref_oid: "head-v2".into(),
             is_cross_repository: false,
+            head_owner: String::new(),
             additions: 2,
             deletions: 0,
             changed_files: 2,

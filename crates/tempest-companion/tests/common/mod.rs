@@ -24,6 +24,7 @@ use tempest_companion::listen::{self, Open, Serving};
 use tempest_companion::net::{Network, Target};
 use tempest_companion::once::Once;
 use tempest_companion::server::Companion;
+use tempest_companion::start::{self, Programs, Starts};
 use tempest_companion::stream::{self, Streams};
 use tempest_companion::tls;
 use tempest_control::service::{Caller, Control};
@@ -57,7 +58,7 @@ raw() {
 menu() {
   # A dot that blinks, as Claude's does.
   if [ "$dot" = '⏺' ]; then dot=' '; else dot='⏺'; fi
-  printf '\033[H\033[2J%s Running %s\r\n\r\n Do you want to run %s?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n esc to cancel\r\n' "$dot" "$1" "$1"
+  printf '\033[H\033[2J\033[38;5;174m%s\033[0m Running %s\r\n\r\n \033[1mDo you want to run %s?\033[0m\r\n \033[38;2;87;105;247m❯ 1. Yes\033[0m\r\n   2. No\r\n\r\n \033[2mesc to cancel\033[0m\r\n' "$dot" "$1" "$1"
 }
 ask() {
   status blocked:kind=permission
@@ -67,6 +68,17 @@ ask() {
   done
   printf '\033[H\033[2J'
   status working
+}
+# A question whose colour changes and whose words do not.
+hues() {
+  hue=1
+  status blocked:kind=permission
+  while :; do
+    printf '\033[H\033[2J\033[3%dmRun this?\033[0m\r\n ❯ 1. Yes\r\n   2. No\r\n' $hue; raw
+    case "$k" in 1) echo "yes hues" >> "$log"; break;; esac
+    hue=$((3 - hue))
+  done
+  printf '\033[H\033[2J'
 }
 # Ctrl-C clears the line, as in an agent, and does not end it.
 trap '' INT
@@ -80,7 +92,8 @@ while IFS= read -r line; do
     ask) ask one;;
     twice) ask one; ask two;;
     long) n=0; while [ $n -lt 2 ]; do raw; [ "$k" = esc ] && n=$((n + 1)); done;;
-    lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); echo "row $i"; done;;
+    lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); printf '\033[3%dmrow %d\033[0m\n' $((i % 8)) $i; done;;
+    hues) hues;;
     bang) printf '\033[H\033[2J! ';;
     trust) status idle; printf '\033[H\033[2J Trust this?\n › 1. Yes\n   2. No\n'; IFS= read -r x; echo "trusted $x" >> "$log";;
     become-a-shell) status idle; trap - INT; exec /bin/sh -i;;
@@ -100,6 +113,8 @@ pub struct Daemon {
     pub port: u16,
     pub fingerprint: String,
     pub serving: Arc<Serving>,
+    pub starts: Arc<Starts>,
+    pub paths: Paths,
     stop: Arc<AtomicBool>,
     _open: Open,
     _dir: Option<tempfile::TempDir>,
@@ -127,7 +142,12 @@ impl Scratch {
         let agent = dir.path().join("fake-agent");
         std::fs::write(&agent, agent_script).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = serde_json::json!({ "claudePath": agent, "claudeArgs": [] });
+        let config = serde_json::json!({
+            "claudePath": agent,
+            "claudeArgs": [],
+            // Not in the user's own.
+            "workspaceRoot": dir.path().canonicalize().unwrap().join("worktrees"),
+        });
         std::fs::write(data.join("config.json"), config.to_string()).unwrap();
         let repo = dir.path().join("app");
         std::fs::create_dir_all(&repo).unwrap();
@@ -212,17 +232,40 @@ impl Daemon {
         heartbeat: Duration,
         streams: stream::Limits,
     ) -> Daemon {
+        Daemon::waiting(files, hub, core, limits, heartbeat, streams, start::WAIT)
+    }
+
+    /// One that answers `working` after `start_wait`.
+    pub fn waiting(
+        files: Files,
+        hub: Arc<Hub>,
+        core: CoreAddress,
+        limits: Limits,
+        heartbeat: Duration,
+        streams: stream::Limits,
+        start_wait: Duration,
+    ) -> Daemon {
         let identity = tls::load_or_make(&files).unwrap();
         let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), limits));
         // Its files are in the data directory's `companion` folder.
         let paths = Paths::new(files.dir().parent().unwrap());
-        let agents = Agents::new(hub.clone(), core.clone(), paths);
+        let agents = Agents::new(hub.clone(), core.clone(), paths.clone());
+        let session = core.socket.file_stem().unwrap().to_string_lossy().into_owned();
+        let starts = Starts::new(
+            hub.clone(),
+            agents.clone(),
+            paths.clone(),
+            Programs::default(),
+            session,
+            start_wait,
+        );
         let companion = Arc::new(Companion {
             hub: hub.clone(),
             auth: auth.clone(),
             streams: Streams::new(agents.clone(), core, streams),
             agents,
             asked: Once::default(),
+            starts: starts.clone(),
             heartbeat,
         });
         let serving = Serving::new(companion, identity.config, tokio::runtime::Handle::current());
@@ -246,6 +289,8 @@ impl Daemon {
             port: open.address.port(),
             fingerprint: identity.fingerprint,
             serving,
+            starts,
+            paths,
             stop,
             _open: open,
             _dir: None,

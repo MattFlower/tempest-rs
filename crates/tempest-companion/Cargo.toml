@@ -32,6 +32,7 @@ serde_json = "1.0.154"
 tempest-control = { path = "../tempest-control" }
 tempest-core = { path = "../tempest-core" }
 tempest-hc = { path = "../tempest-hc" }
+tempest-term = { path = "../tempest-term" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 

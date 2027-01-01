@@ -123,6 +123,23 @@ impl Agents {
         };
         run_review(&context, &Paths::new(self.dir.path().join("data")), worktree, request)
     }
+
+    fn review_with_single_secret(
+        &self,
+        worktree: &Path,
+        request: &ReviewRequest<'_>,
+        secret_name: &'static str,
+        secret_value: &str,
+    ) -> Result<ReviewReport, String> {
+        let store = crate::pr::understanding::StaticSecretStore::new(secret_name, secret_value);
+        let context = AgentContext {
+            config: &self.config,
+            resolver: &self.resolver,
+            secrets: Some(&store),
+            runner: self,
+        };
+        run_review(&context, &Paths::new(self.dir.path().join("data")), worktree, request)
+    }
 }
 
 impl CommandRunner for Agents {
@@ -4550,7 +4567,6 @@ fn local_omlx_hybrid_routes_check_and_harm_sequentially_and_keeps_paid_stages_in
     agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
         endpoint: Some(endpoint.clone()),
         model: Some("Qwen4-35B-A3B-8bit".into()),
-        api_key: None,
     }
     .normalized();
 
@@ -4609,6 +4625,7 @@ fn local_omlx_hybrid_routes_check_and_harm_sequentially_and_keeps_paid_stages_in
             .collect();
         assert_eq!(harm_calls.len(), 1);
         assert_eq!(harm_calls[0]["reasoning_effort"], "off");
+        assert_eq!(harm_calls[0]["thinking_budget"], 0);
         assert_eq!(harm_calls[0]["temperature"], 0.0);
         assert!(harm_calls[0].get("tools").is_none());
         log.len()
@@ -4677,7 +4694,6 @@ fn local_omlx_preflight_unavailable_or_missing_model_falls_back_cleanly_to_paid(
     agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
         endpoint: Some(format!("http://127.0.0.1:{closed_port}")),
         model: Some("Qwen4-35B-A3B-8bit".into()),
-        api_key: None,
     }
     .normalized();
 
@@ -4715,7 +4731,6 @@ fn local_omlx_preflight_unavailable_or_missing_model_falls_back_cleanly_to_paid(
     agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
         endpoint: Some(format!("http://{addr}")),
         model: Some("Qwen4-35B-A3B-8bit".into()),
-        api_key: None,
     }
     .normalized();
 
@@ -4741,4 +4756,1335 @@ fn local_omlx_preflight_unavailable_or_missing_model_falls_back_cleanly_to_paid(
             .fallback_reason
             .is_some()
     );
+}
+
+#[test]
+fn local_omlx_rereview_routes_standing_checks_locally_and_uses_keychain_api_key() {
+    use crate::config::{ChangeReviewBackend, ChangeReviewLocalOmlxConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let repo = repository();
+    let mut agents = Agents::new();
+    // Round 1 (paid): produces one open Fix finding on src/lib.rs line 20.
+    agents.install(
+        "claude",
+        &json!({ "summary": "R1.", "findings": [finding("Broken line 20", 20, "wrong_result", "normal_use")] }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    agents.install(
+        "codex",
+        &json!({ "summary": "R1 codex.", "findings": [] }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+                "quote": "", "source": "", "hand_off": "fix", "why": "Confirmed."
+            }]
+        }),
+    );
+    agents.readings(
+        "claude",
+        &json!({
+            "findings": [{
+                "key": "F1", "reading": "one", "quote": "", "source": "", "other_reading": "", "why": "Clear."
+            }]
+        }),
+    );
+    let r1 = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(r1.in_tier(Tier::Fix).count(), 1);
+
+    // Edit src/lib.rs to fix line 20, then run round 2 with LocalOmlx and NO new reviewer findings.
+    let lib_path = repo.path().join("src/lib.rs");
+    let before = std::fs::read_to_string(&lib_path).unwrap();
+    std::fs::write(&lib_path, before.replace("line twenty\n", "line 20 fixed\n")).unwrap();
+    agents.install(
+        "claude",
+        &json!({ "summary": "R2 clean.", "findings": [] }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let auth_headers = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let auth_bg = auth_headers.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                auth_bg.lock().unwrap().push(v.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let req_body: Value = header_end
+                .and_then(|end| serde_json::from_slice(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({ "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }] })
+                    .to_string()
+            } else if req_body.get("tools").is_some() {
+                json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Checked head." } }]
+                })
+                .to_string()
+            } else {
+                // Standing synthesis turn (with head/ prefix in source to verify normalization).
+                assert_eq!(
+                    req_body["response_format"]["json_schema"]["name"],
+                    "change_review_standing"
+                );
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1",
+                                    "standing": "resolved",
+                                    "quote": "line 20 fixed",
+                                    "source": "head/src/lib.rs:20",
+                                    "why": "Line 20 is now fixed."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    agents.config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(format!("http://{addr}")),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+    }
+    .normalized();
+
+    let r2 = agents
+        .review_with_single_secret(
+            repo.path(),
+            &ReviewRequest::default(),
+            "OMLX_API_KEY",
+            "kc-secret-token-42",
+        )
+        .unwrap();
+    stop.store(true, AtomicOrdering::Relaxed);
+    let _ = handle.join();
+
+    // Paid standing check must NOT have run!
+    assert!(
+        agents.read("claude.standing-prompt").is_empty(),
+        "standing check must run on local oMLX, not paid Claude"
+    );
+    // Keychain secret was sent via Authorization header.
+    let headers = auth_headers.lock().unwrap();
+    assert!(headers.len() >= 2 && headers.iter().all(|h| h == "Bearer kc-secret-token-42"));
+    // Earlier finding was resolved via local oMLX standing check, and provenance is recorded.
+    assert_eq!(r2.round.as_ref().unwrap().resolved, 1);
+    assert_eq!(r2.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+    let standing_stage = r2
+        .stages
+        .as_ref()
+        .and_then(|s| s.standing.as_ref())
+        .expect("standing stage provenance must be recorded");
+    assert_eq!(standing_stage.backend, "local_omlx");
+    assert_eq!(standing_stage.provider, "oMLX");
+    assert_eq!(standing_stage.fallback_reason, None);
+    assert!(
+        page::stages_text(&r2)
+            .unwrap()
+            .contains("Standing: oMLX (Qwen4-35B-A3B-8bit) [local oMLX]")
+    );
+}
+
+#[test]
+fn local_omlx_partial_batch_failure_retries_only_failed_batches_on_paid_for_check_and_harm() {
+    use crate::config::{ChangeReviewBackend, ChangeReviewLocalOmlxConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    let repo = repository();
+    let mut agents = Agents::new();
+    // 10 corroborated findings -> 2 batches of 8 + 2 in both Stage::Check and Stage::Harm.
+    let findings: Vec<Value> = (1..=10)
+        .map(|i| finding(&format!("Issue {i}"), 20, "wrong_result", "normal_use"))
+        .collect();
+    let pairs: Vec<Value> =
+        (1..=10).map(|i| json!({ "a": format!("A{i}"), "b": format!("B{i}") })).collect();
+    agents.install(
+        "claude",
+        &json!({ "summary": "Ten findings.", "findings": findings }),
+        &json!({ "pairs": pairs }),
+        0,
+    );
+    agents.install(
+        "codex",
+        &json!({ "summary": "Ten findings.", "findings": findings }),
+        &json!({ "pairs": pairs }),
+        0,
+    );
+    // Paid fallback answers for batch 2 (F9 and F10).
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": [
+                {"key": "F9", "holds": "yes", "cause": "new_path", "intent": "none", "quote": "", "source": "", "hand_off": "ask", "why": "PAID_PARTIAL_CHECK_F9"},
+                {"key": "F10", "holds": "yes", "cause": "new_path", "intent": "none", "quote": "", "source": "", "hand_off": "ask", "why": "PAID_PARTIAL_CHECK_F10"}
+            ]
+        }),
+    );
+    agents.harms(
+        "claude",
+        &json!({
+            "findings": [
+                {"key": "F9", "harm": "serious", "reach": "ordinary", "because": "PAID_PARTIAL_HARM_F9"},
+                {"key": "F10", "harm": "limited", "reach": "ordinary", "because": "PAID_PARTIAL_HARM_F10"}
+            ]
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let check_batch_num = Arc::new(AtomicUsize::new(0));
+    let harm_batch_num = Arc::new(AtomicUsize::new(0));
+    let cb_bg = check_batch_num.clone();
+    let hb_bg = harm_batch_num.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let req_body: Value = header_end
+                .and_then(|end| serde_json::from_slice(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+
+            let (status, resp_body) = if first_line.starts_with("GET /v1/models/status") {
+                (
+                    "200 OK",
+                    json!({ "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }] })
+                        .to_string(),
+                )
+            } else if req_body.get("tools").is_some() {
+                let n = cb_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 1 {
+                    // Fail batch 2 of Stage::Check!
+                    ("500 Internal Server Error", r#"{"error":"OOM on batch 2"}"#.to_owned())
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "choices": [{ "message": { "role": "assistant", "content": "Ready." } }]
+                        })
+                        .to_string(),
+                    )
+                }
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                let keys =
+                    req_body["response_format"]["json_schema"]["schema"]["properties"]["findings"]
+                        ["items"]["properties"]["key"]["enum"]
+                        .as_array()
+                        .unwrap();
+                let entries: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        json!({
+                            "key": k.as_str().unwrap(),
+                            "holds": "yes",
+                            "cause": "new_path",
+                            "intent": "none",
+                            "quote": "",
+                            "source": "",
+                            "hand_off": "ask",
+                            "why": "LOCAL_CHECK_BATCH1"
+                        })
+                    })
+                    .collect();
+                (
+                    "200 OK",
+                    json!({
+                        "choices": [{ "message": { "role": "assistant", "content": json!({ "findings": entries }).to_string() } }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                // Stage::Harm: succeed on batch 1, fail on batch 2!
+                let n = hb_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 1 {
+                    ("500 Internal Server Error", r#"{"error":"OOM on harm batch 2"}"#.to_owned())
+                } else {
+                    let keys = req_body["response_format"]["json_schema"]["schema"]["properties"]
+                        ["findings"]["items"]["properties"]["key"]["enum"]
+                        .as_array()
+                        .unwrap();
+                    let entries: Vec<Value> = keys
+                        .iter()
+                        .map(|k| {
+                            json!({
+                                "key": k.as_str().unwrap(),
+                                "harm": "limited",
+                                "reach": "ordinary",
+                                "because": "LOCAL_HARM_BATCH1"
+                            })
+                        })
+                        .collect();
+                    (
+                        "200 OK",
+                        json!({
+                            "choices": [{ "message": { "role": "assistant", "content": json!({ "findings": entries }).to_string() } }]
+                        })
+                        .to_string(),
+                    )
+                }
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    agents.config.set_change_review_backend(ChangeReviewBackend::LocalOmlx);
+    agents.config.change_review_local_omlx = ChangeReviewLocalOmlxConfig {
+        endpoint: Some(format!("http://{addr}")),
+        model: Some("Qwen4-35B-A3B-8bit".into()),
+    }
+    .normalized();
+
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    stop.store(true, AtomicOrdering::Relaxed);
+    let _ = handle.join();
+
+    // All 10 findings were checked and moved to Ask (8 locally + 2 via paid retry).
+    assert_eq!(report.in_tier(Tier::Ask).count(), 10);
+    // F6: mixed local + paid retry answers attribute both providers in report.checker.
+    assert_eq!(report.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit) + Claude"));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.check.as_ref().is_some_and(|c| c.why == "LOCAL_CHECK_BATCH1"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.check.as_ref().is_some_and(|c| c.why == "PAID_PARTIAL_CHECK_F9"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.check.as_ref().is_some_and(|c| c.harm_why == "PAID_PARTIAL_HARM_F9"))
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("1 of 2 Stage::Check batch(es)") && n.contains("retried")),
+        "expected partial Check fallback note: {:?}",
+        report.notes
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("1 of 2 Stage::Harm batch(es)") && n.contains("retried")),
+        "expected partial Harm fallback note: {:?}",
+        report.notes
+    );
+    let stages = report.stages.as_ref().unwrap();
+    assert!(stages.check.as_ref().unwrap().fallback_reason.is_some());
+    assert!(stages.harm.as_ref().unwrap().fallback_reason.is_some());
+    assert!(page::stages_text(&report).unwrap().contains("[local oMLX + paid fallback]"));
+}
+
+#[test]
+fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let repo = repository();
+    let mut agents = Agents::new();
+    let claude = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("claude", &claude, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    agents.install("codex", &claude, &NO_PAIRS(), 0);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let auth_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let auth_bg = auth_headers.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                auth_bg.lock().unwrap().push(v.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let req_body: Value = header_end
+                .and_then(|end| serde_json::from_slice(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({ "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }] })
+                    .to_string()
+            } else if req_body.get("tools").is_some() {
+                json!({ "choices": [{ "message": { "role": "assistant", "content": "Ready." } }] })
+                    .to_string()
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "holds": "yes", "cause": "new_path",
+                                    "intent": "none", "quote": "", "source": "",
+                                    "hand_off": "ask", "why": "Checked with migrated key."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "harm": "limited", "reach": "ordinary",
+                                    "because": "Harm checked with migrated key."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // Write a legacy config.json containing plaintext `changeReviewLocalOmlx.apiKey`.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    std::fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "legacy-plaintext-key-99"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    agents.config = AppConfig::load(&paths);
+    assert_eq!(
+        agents.config.change_review_backend(),
+        crate::config::ChangeReviewBackend::LocalOmlx
+    );
+    assert_eq!(
+        agents.config.legacy_change_review_local_omlx_api_key.as_deref(),
+        Some("legacy-plaintext-key-99")
+    );
+
+    let store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: Some(&store),
+        runner: &agents,
+    };
+    let report = run_review(
+        &context,
+        &paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop.store(true, AtomicOrdering::Relaxed);
+    let _ = handle.join();
+
+    // 1. Key was migrated into the secret store.
+    assert_eq!(store.stored().as_deref(), Some("legacy-plaintext-key-99"));
+    // 2. Key was sent on oMLX requests.
+    let headers = auth_headers.lock().unwrap();
+    assert!(headers.len() >= 3 && headers.iter().all(|h| h == "Bearer legacy-plaintext-key-99"));
+    // 3. Plaintext apiKey was scrubbed from config.json on disk.
+    let on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(
+        !on_disk.contains("legacy-plaintext-key-99") && !on_disk.contains("apiKey"),
+        "expected legacy apiKey to be scrubbed from config.json: {on_disk}"
+    );
+    // 4. Local oMLX ran cleanly.
+    assert_eq!(report.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+
+    // F2/F5: when Keychain ALREADY holds OMLX_API_KEY, local_omlx_client_from_config
+    // still scrubs a stale plaintext apiKey from config.json without overwriting Keychain.
+    std::fs::write(
+        paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "stale-plaintext-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_stale = AppConfig::load(&paths);
+    let existing_store =
+        crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "existing-kc-key");
+    let ctx_existing = AgentContext {
+        config: &cfg_stale,
+        resolver: &agents.resolver,
+        secrets: Some(&existing_store),
+        runner: &agents,
+    };
+    let _ = local_omlx_client_from_config(&ctx_existing, &paths, None).unwrap();
+    assert_eq!(existing_store.stored().as_deref(), Some("existing-kc-key"));
+    let scrubbed_again = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(!scrubbed_again.contains("stale-plaintext-key") && !scrubbed_again.contains("apiKey"));
+
+    // F4: an ephemeral no-op store (like SSH HostKeys) must NOT scrub config.json.
+    std::fs::write(
+        paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "host-only-legacy-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_host = AppConfig::load(&paths);
+    let noop_store = crate::pr::understanding::StaticSecretStore::ephemeral_noop("OMLX_API_KEY");
+    let ctx_host = AgentContext {
+        config: &cfg_host,
+        resolver: &agents.resolver,
+        secrets: Some(&noop_store),
+        runner: &agents,
+    };
+    let _ = local_omlx_client_from_config(&ctx_host, &paths, None).unwrap();
+    assert_eq!(noop_store.stored(), None);
+    let preserved_host = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(preserved_host.contains("host-only-legacy-key"));
+
+    // F10: a transient Keychain read error must NOT overwrite Keychain or scrub config.json.
+    let failing_store =
+        crate::pr::understanding::StaticSecretStore::failing_get("OMLX_API_KEY", "current-kc-key");
+    let ctx_fail = AgentContext {
+        config: &cfg_host,
+        resolver: &agents.resolver,
+        secrets: Some(&failing_store),
+        runner: &agents,
+    };
+    let _ = local_omlx_client_from_config(&ctx_fail, &paths, None).unwrap();
+    assert_eq!(failing_store.stored().as_deref(), Some("current-kc-key"));
+    let preserved_fail = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(preserved_fail.contains("host-only-legacy-key"));
+
+    // F6 & F1/F4: if config.json became damaged on disk after load, scrubbing
+    // must neither overwrite the damaged file with defaults nor redirect the
+    // authenticated client to default port 8989.
+    let damaged = r#"{"theme":"custom","worktreeRoot":"/work","#;
+    std::fs::write(paths.config_file(), damaged).unwrap();
+    let damaged_client = local_omlx_client_from_config(&ctx_existing, &paths, None).unwrap();
+    assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), damaged);
+    assert_eq!(damaged_client.endpoint(), format!("http://{addr}"));
+
+    // F14: even a Paid Change Review migrates a legacy plaintext apiKey into
+    // Keychain and scrubs config.json on disk.
+    let paid_paths = Paths::new(agents.dir.path().join("data-paid-migrate"));
+    std::fs::create_dir_all(paid_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        paid_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "paid",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "paid-review-migrates-me"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let paid_cfg = AppConfig::load(&paid_paths);
+    let paid_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_paid = AgentContext {
+        config: &paid_cfg,
+        resolver: &agents.resolver,
+        secrets: Some(&paid_store),
+        runner: &agents,
+    };
+    let _ = run_review(
+        &ctx_paid,
+        &paid_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(paid_store.stored().as_deref(), Some("paid-review-migrates-me"));
+    let paid_on_disk = std::fs::read_to_string(paid_paths.config_file()).unwrap();
+    assert!(
+        !paid_on_disk.contains("paid-review-migrates-me") && !paid_on_disk.contains("apiKey"),
+        "expected paid review to scrub legacy apiKey: {paid_on_disk}"
+    );
+
+    // F1: if config.json on disk is replaced with a newer legacy key before the
+    // review acquires the config lock, the review migrates the fresher key from
+    // disk rather than migrating the stale snapshot key and erasing the newer one.
+    let race_paths = Paths::new(agents.dir.path().join("data-race-migrate"));
+    std::fs::create_dir_all(race_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "paid",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "old-snapshot-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_cfg = AppConfig::load(&race_paths);
+    std::fs::write(
+        race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "paid",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "fresh-disk-replacement-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let race_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_race = AgentContext {
+        config: &stale_cfg,
+        resolver: &agents.resolver,
+        secrets: Some(&race_store),
+        runner: &agents,
+    };
+    let _ = run_review(
+        &ctx_race,
+        &race_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(race_store.stored().as_deref(), Some("fresh-disk-replacement-key"));
+    let race_on_disk = std::fs::read_to_string(race_paths.config_file()).unwrap();
+    assert!(
+        !race_on_disk.contains("fresh-disk-replacement-key") && !race_on_disk.contains("apiKey")
+    );
+
+    // F1 (round 2): when config.json on disk switches BOTH endpoint (A -> B)
+    // and legacy key (key_A -> key_B) before local_omlx_client_from_config runs,
+    // the built client uses endpoint B with key_B rather than sending key_B to A.
+    let ep_race_paths = Paths::new(agents.dir.path().join("data-ep-race"));
+    std::fs::create_dir_all(ep_race_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        ep_race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18111",
+                "apiKey": "key-for-a"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_a = AppConfig::load(&ep_race_paths);
+    std::fs::write(
+        ep_race_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18222",
+                "apiKey": "key-for-b"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ep_race_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_ep_race = AgentContext {
+        config: &cfg_a,
+        resolver: &agents.resolver,
+        secrets: Some(&ep_race_store),
+        runner: &agents,
+    };
+    let client_b = local_omlx_client_from_config(&ctx_ep_race, &ep_race_paths, None).unwrap();
+    assert_eq!(client_b.endpoint(), "http://127.0.0.1:18222");
+    assert_eq!(ep_race_store.stored().as_deref(), Some("key-for-b"));
+
+    // F11: even a Change Review that is already cancelled at entry still
+    // migrates and scrubs a legacy plaintext apiKey before returning cancelled.
+    let cancel_paths = Paths::new(agents.dir.path().join("data-cancelled-migrate"));
+    std::fs::create_dir_all(cancel_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        cancel_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:8989",
+                "apiKey": "cancelled-review-migrates-me"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cancel_cfg = AppConfig::load(&cancel_paths);
+    let cancel_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_cancel = AgentContext {
+        config: &cancel_cfg,
+        resolver: &agents.resolver,
+        secrets: Some(&cancel_store),
+        runner: &agents,
+    };
+    let cancel_flag = std::sync::atomic::AtomicBool::new(true);
+    let cancel_err = run_review(
+        &ctx_cancel,
+        &cancel_paths,
+        repo.path(),
+        &ReviewRequest { full: true, cancel: Some(&cancel_flag), ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(cancel_err.contains("cancelled"), "{cancel_err}");
+    assert_eq!(cancel_store.stored().as_deref(), Some("cancelled-review-migrates-me"));
+    let cancel_on_disk = std::fs::read_to_string(cancel_paths.config_file()).unwrap();
+    assert!(
+        !cancel_on_disk.contains("cancelled-review-migrates-me")
+            && !cancel_on_disk.contains("apiKey")
+    );
+
+    // F10/F12: full `run_review` sequence where in-memory context holds
+    // (endpoint A, key A) and disk changes to (endpoint B, key B) BEFORE entry
+    // migration runs: entry migration stores key B + scrubs disk, and later
+    // local preflight must contact endpoint B (never sending key B to A).
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    listener_a.set_nonblocking(true).unwrap();
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let stop_ab = Arc::new(AtomicBool::new(false));
+    let a_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let b_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let stop_a = stop_ab.clone();
+    let a_hits_bg = a_hits.clone();
+    let handle_a = std::thread::spawn(move || {
+        while !stop_a.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut s, _)) = listener_a.accept() {
+                a_hits_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let stop_b = stop_ab.clone();
+    let b_auths_bg = b_auths.clone();
+    let handle_b = std::thread::spawn(move || {
+        while !stop_b.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener_b.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                b_auths_bg.lock().unwrap().push(v.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let req_body: Value = header_end
+                .and_then(|end| serde_json::from_slice(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({ "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }] })
+                    .to_string()
+            } else if req_body.get("tools").is_some() {
+                json!({ "choices": [{ "message": { "role": "assistant", "content": "Ready." } }] })
+                    .to_string()
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "holds": "yes", "cause": "new_path",
+                                    "intent": "none", "quote": "", "source": "",
+                                    "hand_off": "ask", "why": "Checked on endpoint B."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "harm": "limited", "reach": "ordinary",
+                                    "because": "Harm checked on endpoint B."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let ab_paths = Paths::new(agents.dir.path().join("data-ab-full-review"));
+    std::fs::create_dir_all(ab_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        ab_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_a}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-for-endpoint-a"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_mem_a = AppConfig::load(&ab_paths);
+    // Before `run_review` starts, disk switches to endpoint B + key B.
+    std::fs::write(
+        ab_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_b}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-for-endpoint-b"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ab_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_ab = AgentContext {
+        config: &cfg_mem_a,
+        resolver: &agents.resolver,
+        secrets: Some(&ab_store),
+        runner: &agents,
+    };
+    let report_ab = run_review(
+        &ctx_ab,
+        &ab_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_ab.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_a.join();
+    let _ = handle_b.join();
+
+    assert_eq!(a_hits.load(AtomicOrdering::SeqCst), 0, "endpoint A must never receive key B");
+    let b_seen = b_auths.lock().unwrap();
+    assert!(
+        b_seen.len() >= 3 && b_seen.iter().all(|h| h == "Bearer key-for-endpoint-b"),
+        "expected endpoint B to receive key B: {:?}",
+        *b_seen
+    );
+    assert_eq!(ab_store.stored().as_deref(), Some("key-for-endpoint-b"));
+    assert_eq!(report_ab.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+
+    // F3: when preflight fails with a model ID that embeds the bearer key,
+    // the fallback note must redact the key from both the model ID and reason.
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_c = listener_c.local_addr().unwrap();
+    listener_c.set_nonblocking(true).unwrap();
+    let stop_c = Arc::new(AtomicBool::new(false));
+    let stop_c_bg = stop_c.clone();
+    let handle_c = std::thread::spawn(move || {
+        while !stop_c_bg.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut stream, _)) = listener_c.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"models":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let c_paths = Paths::new(agents.dir.path().join("data-c-redacted-note"));
+    std::fs::create_dir_all(c_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        c_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_c}"),
+                "model": "Qwen4",
+                "apiKey": "demo-token"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_mem_c = AppConfig::load(&c_paths);
+    // Disk updates model to embed the synthetic key before review entry migration.
+    std::fs::write(
+        c_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_c}"),
+                "model": "Qwen4-demo-token",
+                "apiKey": "demo-token"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let c_store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let ctx_c = AgentContext {
+        config: &cfg_mem_c,
+        resolver: &agents.resolver,
+        secrets: Some(&c_store),
+        runner: &agents,
+    };
+    let report_c = run_review(
+        &ctx_c,
+        &c_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_c.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_c.join();
+    assert!(
+        report_c.notes.iter().any(|n| n.contains("Local oMLX (") && n.contains("fell back")),
+        "expected fallback note in {:?}",
+        report_c.notes
+    );
+    assert!(
+        report_c.notes.iter().all(|n| !n.contains("demo-token")),
+        "fallback note must redact bearer key from model ID and reason: {:?}",
+        report_c.notes
+    );
+
+    // F10: if Keychain read fails so the legacy config key is un-scrubbed and
+    // the client holds no key (or a different key), preflight failure still
+    // redacts the legacy key from fallback notes and stage metadata.
+    let listener_f10 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_f10 = listener_f10.local_addr().unwrap();
+    listener_f10.set_nonblocking(true).unwrap();
+    let stop_f10 = Arc::new(AtomicBool::new(false));
+    let stop_f10_bg = stop_f10.clone();
+    let handle_f10 = std::thread::spawn(move || {
+        while !stop_f10_bg.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut stream, _)) = listener_f10.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"models":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let f10_paths = Paths::new(agents.dir.path().join("data-f10-locked-keychain"));
+    std::fs::create_dir_all(f10_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        f10_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_f10}"),
+                "model": "Qwen4-locked-legacy-secret",
+                "apiKey": "locked-legacy-secret"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_f10 = AppConfig::load(&f10_paths);
+    let f10_store = crate::pr::understanding::StaticSecretStore::failing_get(
+        "OMLX_API_KEY",
+        "existing-kc-secret",
+    );
+    let ctx_f10 = AgentContext {
+        config: &cfg_f10,
+        resolver: &agents.resolver,
+        secrets: Some(&f10_store),
+        runner: &agents,
+    };
+    let report_f10 = run_review(
+        &ctx_f10,
+        &f10_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_f10.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_f10.join();
+    assert!(
+        report_f10.notes.iter().all(|n| !n.contains("locked-legacy-secret")),
+        "fallback note must redact un-scrubbed legacy key even when Keychain fails: {:?}",
+        report_f10.notes
+    );
+    let f10_reason = report_f10
+        .stages
+        .as_ref()
+        .and_then(|s| s.check.as_ref())
+        .and_then(|c| c.fallback_reason.as_deref())
+        .unwrap_or("");
+    assert!(
+        !f10_reason.contains("locked-legacy-secret"),
+        "stage fallback_reason must not leak legacy key: {f10_reason}"
+    );
+
+    // F11/F12: HTTP 401 with a bearer key that is a substring of the preflight
+    // URL must be redacted from both `report.notes` and stage `fallback_reason`.
+    let listener_401 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_401 = listener_401.local_addr().unwrap();
+    listener_401.set_nonblocking(true).unwrap();
+    let stop_401 = Arc::new(AtomicBool::new(false));
+    let stop_401_bg = stop_401.clone();
+    let handle_401 = std::thread::spawn(move || {
+        while !stop_401_bg.load(AtomicOrdering::Relaxed) {
+            if let Ok((mut stream, _)) = listener_401.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let f12_paths = Paths::new(agents.dir.path().join("data-f12-401-url-key"));
+    std::fs::create_dir_all(f12_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        f12_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr_401}"),
+                "model": "Qwen4-35B-A3B-8bit"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_f12 = AppConfig::load(&f12_paths);
+    let f12_store =
+        crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "models/status");
+    let ctx_f12 = AgentContext {
+        config: &cfg_f12,
+        resolver: &agents.resolver,
+        secrets: Some(&f12_store),
+        runner: &agents,
+    };
+    let report_f12 = run_review(
+        &ctx_f12,
+        &f12_paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop_401.store(true, AtomicOrdering::Relaxed);
+    let _ = handle_401.join();
+    assert!(
+        report_f12.notes.iter().all(|n| !n.contains("models/status")),
+        "401 fallback note must redact URL-substring bearer key: {:?}",
+        report_f12.notes
+    );
+    let f12_check_reason = report_f12
+        .stages
+        .as_ref()
+        .and_then(|s| s.check.as_ref())
+        .and_then(|c| c.fallback_reason.as_deref())
+        .unwrap_or("");
+    assert!(
+        !f12_check_reason.contains("models/status") && f12_check_reason.contains("[REDACTED]"),
+        "stage fallback_reason must redact URL-substring bearer key: {f12_check_reason}"
+    );
+
+    // F3 & F5/F8: (1) if another process already switched disk to endpoint B and
+    // scrubbed `apiKey` while Keychain holds key B, entry migration retains the
+    // valid disk snapshot for endpoint B rather than pairing key B with stale
+    // in-memory endpoint A; (2) reusing `EntryOmlxSnapshot` keeps key A paired
+    // with endpoint A even if Keychain rotates to key B before preflight.
+    let f3_paths = Paths::new(agents.dir.path().join("data-f3-already-scrubbed"));
+    std::fs::create_dir_all(f3_paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        f3_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18311",
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "key-a"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_f3_stale_a = AppConfig::load(&f3_paths);
+    // Another process updates disk to endpoint B and scrubs apiKey after migrating key-b.
+    std::fs::write(
+        f3_paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "http://127.0.0.1:18322",
+                "model": "Qwen4-35B-A3B-8bit"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let f3_store = crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "key-b");
+    let ctx_f3 = AgentContext {
+        config: &cfg_f3_stale_a,
+        resolver: &agents.resolver,
+        secrets: Some(&f3_store),
+        runner: &agents,
+    };
+    let (f3_key, f3_cfg) = maybe_migrate_and_scrub_legacy_omlx_api_key(&ctx_f3, &f3_paths);
+    assert_eq!(f3_key.as_deref(), Some("key-b"));
+    assert_eq!(
+        f3_cfg.as_ref().map(|c| c.change_review_local_omlx_endpoint()),
+        Some("http://127.0.0.1:18322".to_owned()),
+        "already-scrubbed valid disk snapshot must be retained instead of falling back to stale A"
+    );
+
+    // F5/F8: entry snapshot freezes (key-b, endpoint B); rotating Keychain to
+    // key-c later must not send key-c to endpoint B.
+    let entry_snapshot = EntryOmlxSnapshot { key: f3_key, config: f3_cfg.unwrap() };
+    let f5_rotated_store =
+        crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "key-c");
+    let ctx_f5 = AgentContext {
+        config: &cfg_f3_stale_a,
+        resolver: &agents.resolver,
+        secrets: Some(&f5_rotated_store),
+        runner: &agents,
+    };
+    let (client_f5, _) =
+        local_omlx_client_from_config_with_key(&ctx_f5, &f3_paths, Some(&entry_snapshot)).unwrap();
+    assert_eq!(client_f5.endpoint(), "http://127.0.0.1:18322");
+    assert_eq!(client_f5.redact("header key-b and key-c"), "header [REDACTED] and key-c");
 }

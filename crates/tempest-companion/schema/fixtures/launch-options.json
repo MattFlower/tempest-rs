@@ -1,0 +1,65 @@
+{
+  "repositories": [
+    {
+      "id": "repo-1",
+      "name": "app",
+      "path": "/Users/demo/code/app",
+      "vcs": "git"
+    }
+  ],
+  "agents": [
+    {
+      "kind": "claude",
+      "name": "Claude",
+      "refused": null,
+      "message": null,
+      "planMode": true,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "models": [
+        {
+          "id": "fable",
+          "name": "Fable",
+          "efforts": null
+        },
+        {
+          "id": "opus",
+          "name": "Opus",
+          "efforts": null
+        },
+        {
+          "id": "sonnet",
+          "name": "Sonnet",
+          "efforts": null
+        },
+        {
+          "id": "haiku",
+          "name": "Haiku",
+          "efforts": null
+        }
+      ]
+    },
+    {
+      "kind": "pi",
+      "name": "Pi",
+      "refused": "bypass_refused",
+      "message": "Pi has no permission checks: it runs every command without asking",
+      "planMode": false,
+      "efforts": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "models": []
+    }
+  ]
+}

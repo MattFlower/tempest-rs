@@ -8,13 +8,19 @@
 //!   bounded 500-record display history so high-frequency runs of other
 //!   schedules can never evict another schedule's catch-up marker.
 
-use std::fs::OpenOptions;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::Paths;
+use crate::redact::{
+    CollectedSecrets, without_secrets_in_output_fields,
+    without_secrets_in_output_fields_with_extra, without_secrets_in_path,
+};
 use crate::schedule::{validate_schedule_id, write_private_atomic};
 
 /// Maximum number of run records retained in `schedules/history.jsonl`.
@@ -104,6 +110,180 @@ pub struct RunRecord {
     /// Extra fields from newer versions are preserved on read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
+}
+
+impl RunRecord {
+    /// Scrub sign-ins, tokens, and other secrets from `error`, `warning`, and
+    /// `worktree_path` in place (sharing discovered secret values across
+    /// `error` and `warning` so bare repetitions in the sibling field are
+    /// masked too). Returns `true` if any field changed.
+    pub fn redact_secrets(&mut self) -> bool {
+        self.redact_secrets_with_extra(&CollectedSecrets::default())
+    }
+
+    /// Like [`Self::redact_secrets`], also masking bare copies of secrets
+    /// extracted from an earlier step (such as a failed prepare script).
+    pub fn redact_secrets_with_extra(&mut self, extra_secrets: &CollectedSecrets) -> bool {
+        let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+        if let Some(error) = self.error.as_mut() {
+            fields.push(error);
+        }
+        if let Some(warning) = self.warning.as_mut() {
+            fields.push(warning);
+        }
+        let mut changed = without_secrets_in_output_fields_with_extra(&mut fields, extra_secrets);
+        if let Some(path) = self.worktree_path.as_mut() {
+            let clean = without_secrets_in_path(path);
+            if clean != *path {
+                *path = clean;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Redact secrets in `"error"`, `"warning"`, and `"worktreePath"` string
+/// fields of one JSONL history line. Returns `Some(cleaned_bytes)` only when
+/// the line is a JSON object and at least one field changed; otherwise `None`
+/// so callers keep the original bytes verbatim.
+fn scrub_history_line(raw: &[u8]) -> Option<Vec<u8>> {
+    let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(raw) else {
+        return None;
+    };
+    let mut error = match obj.get("error") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let mut warning = match obj.get("warning") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+    if let Some(s) = error.as_mut() {
+        fields.push(s);
+    }
+    if let Some(s) = warning.as_mut() {
+        fields.push(s);
+    }
+    let mut changed = without_secrets_in_output_fields(&mut fields);
+    if changed {
+        if let Some(s) = error {
+            obj.insert("error".to_owned(), Value::String(s));
+        }
+        if let Some(s) = warning {
+            obj.insert("warning".to_owned(), Value::String(s));
+        }
+    }
+    if let Some(Value::String(path)) = obj.get_mut("worktreePath") {
+        let clean = without_secrets_in_path(path);
+        if clean != *path {
+            *path = clean;
+            changed = true;
+        }
+    }
+    changed.then(|| serde_json::to_vec(&Value::Object(obj)).ok()).flatten()
+}
+
+/// Read `path` only if it is a regular file owned by the current user inside a
+/// verified non-group/world-writable parent directory, without following
+/// symlinks. Returns `Ok(None)` when the file or parent directory does not
+/// exist.
+#[cfg(unix)]
+fn read_regular_history_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let Some(file_name) = path.file_name() else {
+        return Ok(None);
+    };
+    let c_parent = CString::new(parent.as_os_str().as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "parent path contains NUL")
+    })?;
+    let c_name = CString::new(file_name.as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
+    })?;
+
+    let raw_dir = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if dir_st.st_uid != euid || (dir_st.st_mode & 0o022) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing to rewrite history in unsafe directory {}", parent.display()),
+        ));
+    }
+
+    let raw_file = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_file < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let mut file = unsafe { File::from_raw_fd(raw_file) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular history file {}", path.display()),
+        ));
+    }
+    if meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("History file is not owned by the current user: {}", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(Some(buf))
+}
+
+#[cfg(not(unix))]
+fn read_regular_history_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular history file {}", path.display()),
+        ));
+    }
+    let mut file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(Some(buf))
 }
 
 /// Pre-launch durable claim persisted before `control.launch` so a crash
@@ -244,6 +424,75 @@ impl HistoryStore {
         }
     }
 
+    fn open_history_lock(&self) -> std::io::Result<File> {
+        let lock_path = self.paths.schedule_locks_dir().join("history.lock");
+        if let Some(parent) = lock_path.parent() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                if !parent.exists() {
+                    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let lock_file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = lock_file.metadata()?;
+            if !meta.file_type().is_file() || meta.uid() != unsafe { libc::geteuid() } {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Refusing to use unsafe lock file {}", lock_path.display()),
+                ));
+            }
+        }
+        lock_file.lock()?;
+        Ok(lock_file)
+    }
+
+    /// Best-effort rewrite of `schedules/history.jsonl` under `history.lock`
+    /// when a read encountered unredacted secrets in older records. Re-reads
+    /// under the lock so concurrent appends are never lost, preserves clean
+    /// and unparseable lines verbatim, and writes atomically with `0600`.
+    fn scrub_on_disk(&self) -> std::io::Result<()> {
+        let lock_file = self.open_history_lock()?;
+        let Some(existing_bytes) = read_regular_history_file(&self.file)? else {
+            return Ok(());
+        };
+        let mut changed = false;
+        let mut out = Vec::with_capacity(existing_bytes.len());
+        for raw in existing_bytes.split(|&b| b == b'\n') {
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(clean) = scrub_history_line(raw) {
+                changed = true;
+                out.extend_from_slice(&clean);
+            } else {
+                out.extend_from_slice(raw);
+            }
+            out.push(b'\n');
+        }
+        if changed {
+            write_private_atomic(&self.file, &out)?;
+        }
+        drop(lock_file);
+        Ok(())
+    }
+
     /// Append one record atomically under `schedules/locks/history.lock`,
     /// publishing the updated file via temp-file + fsync + rename so concurrent
     /// readers never observe a truncated file.
@@ -252,19 +501,7 @@ impl HistoryStore {
     /// ONLY on `NotFound`) and recovers intact UTF-8 lines bytewise so a
     /// single malformed byte never wipes older records.
     pub fn append(&self, record: &RunRecord) -> std::io::Result<()> {
-        let lock_path = self.paths.schedule_locks_dir().join("history.lock");
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let lock_file = opts.open(&lock_path)?;
-        lock_file.lock()?;
+        let lock_file = self.open_history_lock()?;
 
         let existing_bytes = match std::fs::read(&self.file) {
             Ok(bytes) => bytes,
@@ -276,9 +513,15 @@ impl HistoryStore {
             .filter_map(|raw| std::str::from_utf8(raw).ok())
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .map(str::to_owned)
+            .map(|line| {
+                scrub_history_line(line.as_bytes())
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_else(|| line.to_owned())
+            })
             .collect();
-        let encoded = serde_json::to_string(record).map_err(std::io::Error::other)?;
+        let mut sanitized = record.clone();
+        sanitized.redact_secrets();
+        let encoded = serde_json::to_string(&sanitized).map_err(std::io::Error::other)?;
         lines.push(encoded);
         if lines.len() > self.max_records {
             let keep_from = lines.len() - self.max_records;
@@ -292,24 +535,84 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Read all parseable run records, newest first. Unknown fields are
-    /// tolerated and corrupted / invalid-UTF-8 lines are skipped bytewise
-    /// without discarding intact records.
+    /// Read parseable run records, newest first. Unknown fields are tolerated,
+    /// corrupted / invalid-UTF-8 lines are skipped bytewise without discarding
+    /// intact records, and secrets in `error` and `warning` of the returned
+    /// records are redacted (with a best-effort atomic rewrite on disk when any
+    /// returned record still held them).
     pub fn list(&self, schedule_id: Option<&str>, limit: Option<usize>) -> Vec<RunRecord> {
+        if limit == Some(0) {
+            return Vec::new();
+        }
         let Ok(bytes) = std::fs::read(&self.file) else {
             return Vec::new();
         };
-        let mut records: Vec<RunRecord> = bytes
-            .split(|&b| b == b'\n')
-            .filter(|raw| !raw.is_empty())
-            .filter_map(|raw| serde_json::from_slice::<RunRecord>(raw).ok())
-            .filter(|record| schedule_id.is_none_or(|id| record.schedule_id == id))
-            .collect();
-        records.reverse();
-        if let Some(limit) = limit {
-            records.truncate(limit);
+        let mut any_dirty = false;
+        let mut records = Vec::new();
+        for raw in bytes.split(|&b| b == b'\n').rev() {
+            if raw.is_empty() {
+                continue;
+            }
+            let mut record = match serde_json::from_slice::<RunRecord>(raw) {
+                Ok(record) => record,
+                Err(_) => {
+                    if !any_dirty && scrub_history_line(raw).is_some() {
+                        any_dirty = true;
+                    }
+                    continue;
+                }
+            };
+            if !schedule_id.is_none_or(|id| record.schedule_id == id) {
+                continue;
+            }
+            if record.redact_secrets() {
+                any_dirty = true;
+            }
+            records.push(record);
+            if limit.is_some_and(|max| records.len() >= max) {
+                break;
+            }
+        }
+        if any_dirty {
+            let _ = self.scrub_on_disk();
         }
         records
+    }
+
+    /// The most recent run record for every schedule present in history, read
+    /// in a single pass. Redacts only the newest record per schedule and scrubs
+    /// the file on disk if any of them held secrets.
+    pub fn latest_by_schedule(&self) -> HashMap<String, RunRecord> {
+        let Ok(bytes) = std::fs::read(&self.file) else {
+            return HashMap::new();
+        };
+        let mut any_dirty = false;
+        let mut latest = HashMap::new();
+        for raw in bytes.split(|&b| b == b'\n').rev() {
+            if raw.is_empty() {
+                continue;
+            }
+            let mut record = match serde_json::from_slice::<RunRecord>(raw) {
+                Ok(record) => record,
+                Err(_) => {
+                    if !any_dirty && scrub_history_line(raw).is_some() {
+                        any_dirty = true;
+                    }
+                    continue;
+                }
+            };
+            if latest.contains_key(&record.schedule_id) {
+                continue;
+            }
+            if record.redact_secrets() {
+                any_dirty = true;
+            }
+            latest.insert(record.schedule_id.clone(), record);
+        }
+        if any_dirty {
+            let _ = self.scrub_on_disk();
+        }
+        latest
     }
 
     /// The most recent consumed `scheduled_for` epoch ms for `schedule_id`,
@@ -485,5 +788,176 @@ mod tests {
         let mut _dummy = Vec::new();
         let _ = writeln!(&mut _dummy, "x");
         assert!(store2.append(&sample("run-x", "s1", RunOutcome::Failed)).is_err());
+    }
+
+    #[test]
+    fn history_redacts_legacy_secrets_on_load_append_and_scrubs_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let store = HistoryStore::of(&paths);
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+
+        let legacy_lines = [
+            r#"{"id":"run-1","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"scheduled","outcome":"launched","warning":"Prepare script failed (exit 1):\nfatal: could not read from https://build:demo-pass@forge.test/app.git","futureField":"keep-me"}"#,
+            r#"{"id":"run-2","scheduleId":"s2","scheduleName":"Audit","startedAt":"2026-12-03T10:00:00.000Z","trigger":"manual","outcome":"failed","error":"download failed: https://example.com/file?access_token=demo123\nAuthorization: Bearer secret-token-1234567890"}"#,
+            r#"{"id":"run-3","scheduleId":"s3","scheduleName":"Clean","startedAt":"2026-12-03T11:00:00.000Z","trigger":"manual","outcome":"launched","warning":"plain warning"}"#,
+        ];
+        std::fs::write(store.path(), format!("{}\n", legacy_lines.join("\n"))).unwrap();
+
+        // `latest_by_schedule` reads once, returns redacted records per schedule,
+        // and scrubs legacy secrets across the file on disk.
+        let latest = store.latest_by_schedule();
+        assert_eq!(latest.len(), 3);
+        assert_eq!(latest["s3"].warning.as_deref(), Some("plain warning"));
+        assert_eq!(
+            latest["s1"].warning.as_deref(),
+            Some(
+                "Prepare script failed (exit 1):\nfatal: could not read from https://…@forge.test/app.git"
+            )
+        );
+        assert!(
+            !latest["s2"].error.as_deref().unwrap().contains("demo123")
+                && !latest["s2"].error.as_deref().unwrap().contains("secret-token-1234567890")
+        );
+
+        let on_disk = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!on_disk.contains("demo-pass"), "password leaked on disk: {on_disk}");
+        assert!(!on_disk.contains("demo123"), "query token leaked on disk: {on_disk}");
+        assert!(!on_disk.contains("secret-token-1234567890"), "bearer leaked on disk: {on_disk}");
+        assert!(on_disk.contains("https://…@forge.test/app.git"), "{on_disk}");
+        assert!(on_disk.contains("https://example.com/file?…"), "{on_disk}");
+        assert!(on_disk.contains(r#""futureField":"keep-me""#), "unknown field lost: {on_disk}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "scrubbed history.jsonl must be mode 0600");
+        }
+
+        let all = store.list(None, None);
+        assert_eq!(all.len(), 3);
+        let run1 = all.iter().find(|r| r.id == "run-1").unwrap();
+        assert_eq!(
+            run1.warning.as_deref(),
+            Some(
+                "Prepare script failed (exit 1):\nfatal: could not read from https://…@forge.test/app.git"
+            )
+        );
+        assert_eq!(run1.unknown.get("futureField"), Some(&Value::from("keep-me")));
+        let run2 = all.iter().find(|r| r.id == "run-2").unwrap();
+        let err = run2.error.as_deref().unwrap();
+        assert!(!err.contains("demo123") && !err.contains("secret-token-1234567890"), "{err}");
+        assert!(err.contains("https://example.com/file?…"), "{err}");
+
+        // `latest_for` also returns redacted records.
+        let latest_s1 = store.latest_for("s1").unwrap();
+        assert!(!latest_s1.warning.as_deref().unwrap().contains("demo-pass"));
+
+        // `append` redacts the incoming record and scrubs any unredacted existing lines.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = Paths::new(dir2.path());
+        let store2 = HistoryStore::of(&paths2);
+        std::fs::create_dir_all(store2.path().parent().unwrap()).unwrap();
+        std::fs::write(store2.path(), format!("{}\n", legacy_lines[0])).unwrap();
+        let mut incoming = sample("run-new", "s1", RunOutcome::Failed);
+        incoming.error = Some("curl https://alice:topsecret@example.test/api".into());
+        store2.append(&incoming).unwrap();
+        let disk2 = std::fs::read_to_string(store2.path()).unwrap();
+        assert!(!disk2.contains("demo-pass") && !disk2.contains("topsecret"), "{disk2}");
+        assert!(disk2.contains("https://…@example.test/api"), "{disk2}");
+
+        // Read-only directory and symlinked history still return redacted records without crashing
+        // or modifying symlink targets.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = tempfile::tempdir().unwrap();
+            let ro_paths = Paths::new(ro_dir.path());
+            let ro_store = HistoryStore::of(&ro_paths);
+            let sched_dir = ro_store.path().parent().unwrap();
+            std::fs::create_dir_all(sched_dir).unwrap();
+            std::fs::write(ro_store.path(), format!("{}\n", legacy_lines[0])).unwrap();
+            std::fs::set_permissions(sched_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let loaded = ro_store.list(None, None);
+            std::fs::set_permissions(sched_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert!(!loaded[0].warning.as_deref().unwrap().contains("demo-pass"));
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_paths = Paths::new(sym_dir.path());
+            let sym_store = HistoryStore::of(&sym_paths);
+            std::fs::create_dir_all(sym_store.path().parent().unwrap()).unwrap();
+            let target = sym_dir.path().join("outside.jsonl");
+            std::fs::write(&target, format!("{}\n", legacy_lines[0])).unwrap();
+            std::os::unix::fs::symlink(&target, sym_store.path()).unwrap();
+            let loaded = sym_store.list(None, None);
+            assert_eq!(loaded.len(), 1);
+            assert!(!loaded[0].warning.as_deref().unwrap().contains("demo-pass"));
+            // Symlink and its external target must remain untouched.
+            assert!(
+                std::fs::symlink_metadata(sym_store.path()).unwrap().file_type().is_symlink(),
+                "scrub must not replace symlink"
+            );
+            assert!(
+                std::fs::read_to_string(&target).unwrap().contains("demo-pass"),
+                "scrub must not overwrite symlink target"
+            );
+        }
+    }
+
+    #[test]
+    fn history_redacts_cross_field_repeats_and_scrubs_unrecognized_outcomes() {
+        // Cross-field bare repetition: secret labeled in `warning` and repeated bare in `error`
+        // (and vice versa) is redacted in memory and on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let store = HistoryStore::of(&paths);
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let cross_line = r#"{"id":"run-x","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","warning":"PASSWORD=demo-pass-42","error":"authentication rejected for demo-pass-42"}"#;
+        std::fs::write(store.path(), format!("{cross_line}\n")).unwrap();
+
+        let listed = store.list(None, None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].warning.as_deref(), Some("PASSWORD=…"));
+        assert_eq!(listed[0].error.as_deref(), Some("authentication rejected for …"));
+        let disk = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!disk.contains("demo-pass-42"), "cross-field secret stayed on disk: {disk}");
+
+        // Unrecognized `outcome` line (e.g. written by a newer build) still triggers
+        // disk cleanup on both `list` and `latest_by_schedule` even when it is the
+        // only line in the file.
+        let future_line = r#"{"id":"r","scheduleId":"s","scheduleName":"Nightly","startedAt":"2026-01-01T00:00:00Z","trigger":"manual","outcome":"cancelled","warning":"PASSWORD=demo-pass-99","error":"rejected demo-pass-99"}"#;
+        for via_latest in [false, true] {
+            let fdir = tempfile::tempdir().unwrap();
+            let fpaths = Paths::new(fdir.path());
+            let fstore = HistoryStore::of(&fpaths);
+            std::fs::create_dir_all(fstore.path().parent().unwrap()).unwrap();
+            std::fs::write(fstore.path(), format!("{future_line}\n")).unwrap();
+            if via_latest {
+                assert!(fstore.latest_by_schedule().is_empty());
+            } else {
+                assert!(fstore.list(None, None).is_empty());
+            }
+            let fdisk = std::fs::read_to_string(fstore.path()).unwrap();
+            assert!(!fdisk.contains("demo-pass-99"), "via_latest={via_latest}: {fdisk}");
+            assert!(fdisk.contains(r#""outcome":"cancelled""#), "{fdisk}");
+            assert!(fdisk.contains("PASSWORD=…"), "{fdisk}");
+            assert!(fdisk.contains("rejected …"), "{fdisk}");
+        }
+
+        // Credentials embedded in `worktreePath` are redacted on load and scrubbed on disk.
+        let pdir = tempfile::tempdir().unwrap();
+        let ppaths = Paths::new(pdir.path());
+        let pstore = HistoryStore::of(&ppaths);
+        std::fs::create_dir_all(pstore.path().parent().unwrap()).unwrap();
+        let path_line = r#"{"id":"run-p","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","worktreePath":"/tmp/https:/alice:demo-pass@forge.test/repo","error":"Worktree directory no longer exists: /tmp/https:/alice:demo-pass@forge.test/repo"}"#;
+        std::fs::write(pstore.path(), format!("{path_line}\n")).unwrap();
+        let plisted = pstore.list(None, None);
+        assert_eq!(plisted.len(), 1);
+        assert_eq!(plisted[0].worktree_path.as_deref(), Some("/tmp/https:/…@forge.test/repo"));
+        let pdisk = std::fs::read_to_string(pstore.path()).unwrap();
+        assert!(!pdisk.contains("demo-pass"), "{pdisk}");
     }
 }

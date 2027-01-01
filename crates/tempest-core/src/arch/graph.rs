@@ -113,7 +113,11 @@ fn source_paths(
         }
         let out = git.args(["--", "."]).output().map_err(|e| e.to_string())?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().into());
+            return Err(crate::redact::without_secrets_in_output(&String::from_utf8_lossy(
+                &out.stderr,
+            ))
+            .trim()
+            .to_owned());
         }
         for bytes in out.stdout.split(|c| *c == 0).filter(|p| !p.is_empty()) {
             #[cfg(unix)]

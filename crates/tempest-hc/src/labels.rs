@@ -64,5 +64,11 @@ pub const ARCHIVE_ANSWER: &str = "tempest.archive-answer";
 pub const SCHEDULE: &str = "tempest.schedule";
 /// The run id of the Scheduled Work invocation that launched this terminal.
 pub const SCHEDULE_RUN: &str = "tempest.schedule-run";
+/// `1` when this agent was started so as to keep its permission checks,
+/// whatever the user has set. What it starts is held to the same.
+pub const REFUSE_BYPASS: &str = "tempest.refuse-bypass";
+/// The `requestId` of the phone's request that started this agent, so that
+/// what came of it can be told after the companion daemon has restarted.
+pub const REQUEST: &str = "tempest.request";
 /// `1` when this coding-agent terminal was launched through oMLX (`omlx-cli launch`).
 pub const OMLX: &str = "tempest.omlx";

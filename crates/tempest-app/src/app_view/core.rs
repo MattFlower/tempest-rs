@@ -7,7 +7,7 @@
 //! duplicating background timers, watchers, sockets, or file writers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use tempest_core::config::{
     AppConfig, AutomaticHosts, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
 };
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
+use tempest_core::pr::review::PushTarget;
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
 use tempest_core::types::{AgentKind, PaneTabKind};
@@ -94,9 +95,40 @@ pub(super) enum SidebarInfoUpdate {
         created_at_ms: Option<i64>,
         last_modified_at_ms: Option<i64>,
     },
-    /// The repositories on GitHub (`owner/repo`, in lower case) that the
-    /// worktree's branch is pushed to.
-    BranchRepos(Vec<String>),
+    /// The worktree's branch and where it is pushed to.
+    PushedBranch(PushedBranch),
+}
+
+/// The branch a worktree's work is on, and where it is pushed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PushedBranch {
+    /// In Jujutsu the bookmark of the change before when the current one is empty
+    /// and has none, as after `jj new`: a pull request is opened from that one.
+    pub(super) name: Option<String>,
+    pub(super) to: PushTarget,
+}
+
+impl PushedBranch {
+    const UNREAD: Self = Self { name: None, to: PushTarget::Unread };
+
+    pub(super) fn read(
+        tools: &tempest_core::pr::Tools,
+        folder: &Path,
+        shown: Option<&str>,
+    ) -> Self {
+        let name = shown.map(str::to_owned).or_else(|| {
+            let is_jj = folder.join(".jj").is_dir();
+            is_jj
+                .then(|| {
+                    tempest_core::pr::current_head(tools, folder, tempest_core::types::VcsType::Jj)
+                })
+                .flatten()
+        });
+        let to = name.as_deref().map_or(PushTarget::Unread, |branch| {
+            tempest_core::pr::review::push_target(tools, folder, branch)
+        });
+        Self { name, to }
+    }
 }
 
 /// What `targets` have to say of each worktree, and of the repositories its
@@ -113,24 +145,33 @@ fn read_sidebar_targets(
             let (created_at_ms, last_modified_at_ms) = target.timestamps();
             let entry = SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms };
             infos.push((path.clone(), entry));
-            infos.push((path, SidebarInfoUpdate::BranchRepos(Vec::new())));
+            infos.push((path, SidebarInfoUpdate::PushedBranch(PushedBranch::UNREAD)));
             continue;
         };
-        let folder = std::path::Path::new(&path);
-        let slugs = info
-            .bookmark_name
-            .as_deref()
-            .and_then(|branch| tempest_core::pr::review::branch_slugs(tools, folder, branch))
-            .unwrap_or_default();
+        let branch = PushedBranch::read(tools, Path::new(&path), info.bookmark_name.as_deref());
         infos.push((path.clone(), SidebarInfoUpdate::Full(info)));
-        infos.push((path, SidebarInfoUpdate::BranchRepos(slugs)));
+        infos.push((path, SidebarInfoUpdate::PushedBranch(branch)));
     }
     infos
 }
 
-struct HostTimestampBatches {
-    host: SessionHost,
-    by_machine: Vec<(String, Vec<String>)>,
+/// A `HostRunner` that refuses every command when a machine cannot be bound
+/// (e.g. its name now belongs to another machine).
+struct RefusedHostRunner(String);
+
+impl tempest_core::host_worktrees::HostRunner for RefusedHostRunner {
+    fn run(
+        &self,
+        _argv: &[&str],
+        _cwd: Option<&str>,
+        _within: Duration,
+    ) -> Result<tempest_core::host_worktrees::RunOutput, String> {
+        Err(self.0.clone())
+    }
+}
+
+pub(super) struct HostTimestampBatches {
+    by_machine: Vec<(super::host_repos::BoundHcRunner, Vec<String>)>,
 }
 
 /// Fetch creation and last-modified timestamps for worktrees on connected SSH
@@ -138,12 +179,12 @@ struct HostTimestampBatches {
 fn collect_host_worktree_timestamps(
     batches: Option<HostTimestampBatches>,
 ) -> Vec<(String, SidebarInfoUpdate)> {
-    let Some(HostTimestampBatches { host, by_machine }) = batches else {
+    let Some(HostTimestampBatches { by_machine }) = batches else {
         return Vec::new();
     };
     let mut updates = Vec::new();
-    for (machine, dirs) in by_machine {
-        let runner = super::host_repos::HcRunner { host: host.clone(), machine: machine.clone() };
+    for (runner, dirs) in by_machine {
+        let machine = runner.runner.machine.clone();
         let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
         for (dir, created_at_ms, last_modified_at_ms) in
             tempest_core::host_worktrees::worktree_timestamps(&runner, &dir_refs)
@@ -504,9 +545,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
-    /// The GitHub repositories each worktree's branch is pushed to, by the
-    /// worktree's path: read with the branches in `sidebar_info`.
-    pub(super) branch_repos: HashMap<String, Vec<String>>,
+    /// Each worktree's branch and where it is pushed to, by the worktree's path:
+    /// read with `sidebar_info`.
+    pub(super) pushed_branches: HashMap<String, PushedBranch>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -646,6 +687,10 @@ pub(crate) struct AppCore {
     pub(super) linear_browser: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(super) saving_config: bool,
     pub(super) config_changed_while_saving: bool,
+    /// Last-synced Change Review backend values on the UI thread, passed as the
+    /// merge baseline on saves so background Settings refreshes never race with
+    /// unrelated saves (F3).
+    pub(super) synced_change_review_backend: tempest_core::config::ChangeReviewBackendBaseline,
     pub(super) git_list_width: Option<f32>,
     pub(super) jj_list_width: Option<f32>,
     pub(super) ai_panel_ratio: Option<f32>,
@@ -848,12 +893,24 @@ impl AppCore {
     ) -> Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)> {
         self.host.clone().map(|host| {
             let client = host.client().clone();
+            let folders = self.host_folders.clone();
             let runner_on =
                 move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
-                    Box::new(super::host_repos::HcRunner {
+                    let runner = super::host_repos::HcRunner {
                         host: host.clone(),
                         machine: machine.to_owned(),
-                    })
+                    };
+                    match host.client().machines() {
+                        Ok(machines) => match super::host_repos::BoundHcRunner::for_host(
+                            runner, &machines, &folders,
+                        ) {
+                            Ok(bound) => Box::new(bound),
+                            Err(error) => Box::new(RefusedHostRunner(error)),
+                        },
+                        Err(error) => {
+                            Box::new(RefusedHostRunner(crate::host_fs::hc_error(machine, error)))
+                        }
+                    }
                 };
             (client, Box::new(runner_on) as _)
         })
@@ -923,6 +980,10 @@ impl AppCore {
         }
         clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
         let (machine, path) = (clone.machine.clone(), clone.path.clone());
+        if self.host_folders.is_another_machine(&machine, &target, &id) {
+            return;
+        }
+        self.host_folders.bind_machine(&machine, &target, &id);
         self.host_folders.add_repo(clone);
         self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
@@ -1007,16 +1068,69 @@ impl AppCore {
         })
     }
 
+    /// Hand over a single worktree at `kept_path` (listed by git as
+    /// `listed_path`) from whatever other repository kept it to `repo`, if
+    /// `listed` is newer than what was known of it. Uses the branch from
+    /// `listed` when present (on Git without `-z`, a newline in the path can
+    /// keep the listing from matching). Returns its `ssh://` path when it
+    /// changed hands.
+    pub(super) fn hand_over_made_worktree(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        kept_path: &str,
+        listed_path: &str,
+        listed: &tempest_core::hosts::HostListing,
+    ) -> Option<String> {
+        let path = tempest_core::hosts::host_path(machine, kept_path)?;
+        let owner = self
+            .host_folders
+            .find(&path)
+            .and_then(|folder| folder.repo.clone())
+            .filter(|owner| owner != repo)?;
+        let made = listed.worktrees.iter().find(|worktree| worktree.path == listed_path);
+        let to = (repo, made.and_then(|made| made.branch.as_deref()));
+        self.host_folders
+            .hand_over(machine, &owner, kept_path, Some(to), listed.asked)
+            .then_some(path)
+    }
+
     /// List the worktree at `path`, made on a host, in the sidebar. The record
     /// of its launch goes once that is saved, so that quitting before then
     /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
     /// `sync_host_repos`, which also closes what is open in them.
-    pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
-        let KeptOnHost { repo, clone_remote, listed, .. } = kept;
+    ///
+    /// Returns whether `path` replaced a worktree that another repository kept
+    /// there. When it did, the old repository's pull request state and watches
+    /// are forgotten, while `issue_links` is left alone so pickup's own ticket
+    /// is never removed from memory or `issue-links.json`.
+    pub(super) fn keep_on_host(
+        &mut self,
+        path: &str,
+        kept: &KeptOnHost,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let KeptOnHost { repo, on: (target, id), clone_remote, listed, .. } = kept;
+        if target.trim().is_empty()
+            || id.is_empty()
+            || self.host_folders.is_another_machine(&repo.machine, target, id)
+        {
+            return false;
+        }
+        self.host_folders.bind_machine(&repo.machine, target, id);
         self.host_folders.saw_remote(&repo.machine, &repo.path, clone_remote.as_ref());
         self.host_folders.add_repo(repo.clone());
         self.settle_linked_worktrees(&repo.machine, &repo.path, listed, Some(path));
-        self.host_folders.add_listed(&repo.machine, &repo.path, listed);
+        let replaced = tempest_core::hosts::parse_host_path(path)
+            .filter(|(machine, _)| *machine == repo.machine)
+            .and_then(|(machine, folder)| {
+                self.hand_over_made_worktree(machine, &repo.path, folder, folder, listed)
+            });
+        let was_replaced = replaced.is_some();
+        if let Some(replaced) = replaced {
+            self.forget_replaced_worktree_prs(&[replaced], cx);
+        }
+        self.host_folders.add_listed_uncontested(&repo.machine, &repo.path, listed);
         // The same path can still be listed as another repository's.
         let found = self.host_folders.find(path);
         let listed = found.is_some_and(|folder| folder.repo.as_deref() == Some(&repo.path));
@@ -1029,6 +1143,7 @@ impl AppCore {
             },
             cx,
         );
+        was_replaced
     }
 
     /// Forget the issues of worktrees that are gone from their hosts, so
@@ -1058,15 +1173,13 @@ impl AppCore {
         .detach();
     }
 
-    /// Forget what was known of worktrees that are gone from their hosts, where
-    /// another repository has one at the same path now, which stays open: their
-    /// issues and pull requests are not the new one's.
-    pub(super) fn forget_replaced_worktrees(
+    /// Forget what was known of worktrees' pull requests where another
+    /// repository has one at the same path now, which stays open.
+    pub(super) fn forget_replaced_worktree_prs(
         &mut self,
         replaced: &[String],
         cx: &mut Context<Self>,
     ) {
-        self.forget_host_issues(replaced, cx);
         for path in replaced {
             self.forget_pr_worktree_state(path);
             self.unbind_pr_watches_for_worktree(path, cx);
@@ -1078,6 +1191,18 @@ impl AppCore {
         if !replaced.is_empty() {
             self.schedule_save(cx);
         }
+    }
+
+    /// Forget what was known of worktrees that are gone from their hosts, where
+    /// another repository has one at the same path now, which stays open: their
+    /// issues and pull requests are not the new one's.
+    pub(super) fn forget_replaced_worktrees(
+        &mut self,
+        replaced: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        self.forget_host_issues(replaced, cx);
+        self.forget_replaced_worktree_prs(replaced, cx);
     }
 }
 
@@ -1242,7 +1367,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
-            branch_repos: HashMap::new(),
+            pushed_branches: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -1339,6 +1464,8 @@ impl AppCore {
             linear_browser: None,
             saving_config: false,
             config_changed_while_saving: false,
+            synced_change_review_backend:
+                tempest_core::config::ChangeReviewBackendBaseline::default(),
             git_list_width: None,
             jj_list_width: None,
             ai_panel_ratio: None,
@@ -3447,6 +3574,8 @@ impl AppCore {
         }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        self.synced_change_review_backend =
+            tempest_core::config::ChangeReviewBackendBaseline::from_config(&self.config);
         self.sync_auto_pickup_pauses(cx);
         self.sync_perf_trace(cx);
         let light = self.config.theme == Some(tempest_core::config::Theme::Light);
@@ -3665,6 +3794,7 @@ impl AppCore {
                     this.apply_colocated(&repos);
                     this.apply_worktree_changes(changes, cx);
                     this.apply_sidebar_infos(scan_gen, infos);
+                    this.let_go_of_others_prs(cx);
                     // Runs end and survivors appear without the app's doing.
                     this.refresh_gardening(cx);
                     this.show_launches_on_record(on_record, cx);
@@ -4566,8 +4696,8 @@ impl AppCore {
         };
         for (path, entry) in infos {
             let entry = match entry {
-                SidebarInfoUpdate::BranchRepos(slugs) => {
-                    self.branch_repos.insert(path, slugs);
+                SidebarInfoUpdate::PushedBranch(branch) => {
+                    self.pushed_branches.insert(path, branch);
                     continue;
                 }
                 entry => entry,
@@ -4589,14 +4719,13 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
-                SidebarInfoUpdate::BranchRepos(_) => {}
+                SidebarInfoUpdate::PushedBranch(_) => {}
             }
         }
     }
 
     /// Connected SSH hosts and the worktree directories on each to probe for timestamps.
-    fn host_worktree_timestamp_batches(&self) -> Option<HostTimestampBatches> {
-        let host = self.host.clone()?;
+    pub(super) fn host_worktree_timestamp_batches(&self) -> Option<HostTimestampBatches> {
         let mut by_machine: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for folder in &self.host_folders.folders {
             if folder.repo.is_none() {
@@ -4607,10 +4736,17 @@ impl AppCore {
             }
             by_machine.entry(folder.machine.clone()).or_default().push(folder.path.clone());
         }
-        if by_machine.is_empty() {
+        let bound: Vec<(super::host_repos::BoundHcRunner, Vec<String>)> = by_machine
+            .into_iter()
+            .filter_map(|(machine, dirs)| {
+                let runner = self.bound_host_runner(&machine).ok()?;
+                Some((runner, dirs))
+            })
+            .collect();
+        if bound.is_empty() {
             return None;
         }
-        Some(HostTimestampBatches { host, by_machine: by_machine.into_iter().collect() })
+        Some(HostTimestampBatches { by_machine: bound })
     }
 
     /// Re-read branch, diff and timestamp info for every worktree off the main thread.
@@ -4674,6 +4810,7 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.apply_sidebar_infos(scan_gen, infos);
+                this.let_go_of_others_prs(cx);
                 cx.notify();
             });
         })

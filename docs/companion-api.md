@@ -1457,7 +1457,8 @@ a notification away when its record is deleted must therefore go by the
 record's name, not by `thread`.) So five agents stopping together are one
 banner that changes once. The second carries `"update": true`, so that the
 extension can leave out the sound. If the first is still on its way when
-the ten seconds are over, the second waits to hear of it. When nobody can
+the ten seconds are over, the second waits to hear of it, and what happens
+in that time is a notification of its own. When nobody can
 say whether it got there, the second has its `thread` all the same, without
 `update`. Later news of the same agent is a notification of its own, with a
 `thread` of its own: one may be about several agents, so `thread` does not

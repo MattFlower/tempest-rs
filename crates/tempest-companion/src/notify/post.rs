@@ -99,13 +99,22 @@ impl Call {
     }
 }
 
+/// The time in which what follows a notification is gathered.
+struct Window {
+    until: u64,
+    /// The notification it follows, which what is gathered would replace.
+    first: String,
+    /// What was gathered, once the time is over and `first` is still being
+    /// written.
+    gathered: Option<Vec<About>>,
+}
+
 #[derive(Default)]
 pub struct Post {
     book: PostBook,
     held: Vec<Item>,
     quiet: bool,
-    /// Until when what comes is gathered, and what it would replace.
-    window: Option<(u64, String)>,
+    window: Option<Window>,
     /// What is being written just now.
     writing: Option<String>,
 }
@@ -147,9 +156,10 @@ impl Post {
 
     /// When to come back even if nothing happens.
     pub fn next_due(&self) -> Option<u64> {
-        let (until, first) = self.window.as_ref()?;
+        let window = self.window.as_ref()?;
         // What becomes of the first is heard of, not waited for.
-        (!self.held.is_empty() && self.writing.as_ref() != Some(first)).then_some(*until)
+        let is_known = self.writing.as_ref() != Some(&window.first);
+        (!self.held.is_empty() && is_known).then_some(window.until)
     }
 
     /// Give up taking back what that was tried with for too long. Says
@@ -291,16 +301,35 @@ impl Post {
         if std::mem::take(&mut self.quiet) {
             self.window = None;
         }
-        if self.window.as_ref().is_some_and(|(until, _)| now < *until) {
-            return over;
+        if let Some(window) = &mut self.window {
+            if now < window.until {
+                return over;
+            }
+            // Whether the first got there says whether the next takes its
+            // place. What comes until then is not of the burst any more.
+            if self.writing.as_ref() == Some(&window.first) {
+                window.gathered.get_or_insert_with(|| self.held.iter().map(Item::about).collect());
+                return over;
+            }
         }
-        // Whether the first got there says whether the next takes its place.
-        if self.window.as_ref().is_some_and(|(_, first)| self.writing.as_ref() == Some(first)) {
-            return over;
+        let (first, gathered) =
+            self.window.take().map_or((None, None), |window| (Some(window.first), window.gathered));
+        // If the first did not get there, all of it is still one to send.
+        let mut later = Vec::new();
+        if let Some(gathered) = gathered
+            && !stuck
+            && self.at(Stage::Written).any(|kept| Some(&kept.id) == first.as_ref())
+        {
+            (self.held, later) = std::mem::take(&mut self.held)
+                .into_iter()
+                .partition(|item| gathered.contains(&item.about()));
         }
-        let first = self.window.take().map(|(_, id)| id);
         if !self.held.is_empty() {
             self.make(first, stuck, now);
+        }
+        if !later.is_empty() {
+            self.held = later;
+            self.make(None, stuck, now);
         }
         over
     }
@@ -354,7 +383,7 @@ impl Post {
         let too_many = self.book.log.len().saturating_sub(LOGGED);
         self.book.log.drain(..too_many);
         if replaced.is_none() {
-            self.window = Some((now + GATHER_FOR, id));
+            self.window = Some(Window { until: now + GATHER_FOR, first: id, gathered: None });
         }
     }
 
@@ -734,6 +763,47 @@ mod tests {
             let Call::Write { thread: same, update, .. } = second else { panic!() };
             // Without a word of the first, it may be there all the same.
             assert_eq!((same, update), (thread, arrives));
+        }
+    }
+
+    #[test]
+    fn a_slow_first_does_not_make_the_burst_longer() {
+        for (gathered, arrives) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut bench = Bench::default();
+            bench.news("a", NoticeKind::Finished);
+            bench.step();
+            let first = bench.post.next_call(0, true).unwrap();
+            if gathered {
+                bench.news("b", NoticeKind::Finished);
+            }
+            bench.now = GATHER_FOR;
+            bench.step();
+            bench.now = 15_000;
+            bench.news("c", NoticeKind::Finished);
+            bench.step();
+            assert_eq!(bench.post.book().notices.len(), 1, "one call at a time");
+            bench.now = 18_000;
+            let result = if arrives { Ok(()) } else { Err(unreachable()) };
+            bench.post.done(&first, &result, bench.now);
+            let writes: Vec<(Vec<String>, bool)> = bench
+                .run(0)
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Write { update, .. } => {
+                        Some((agents(call).into_iter().map(String::from).collect(), *update))
+                    }
+                    Call::TakeBack { .. } => None,
+                })
+                .collect();
+            let all = |agents: &[&str]| agents.iter().map(|agent| agent.to_string()).collect();
+            let expected: Vec<(Vec<String>, bool)> = match (gathered, arrives) {
+                (false, true) => vec![(all(&["c"]), false)],
+                (true, true) => vec![(all(&["a", "b"]), true), (all(&["c"]), false)],
+                // The first was not there: it is all still to be told.
+                (false, false) => vec![(all(&["c", "a"]), false)],
+                (true, false) => vec![(all(&["b", "c", "a"]), false)],
+            };
+            assert_eq!(writes, expected, "gathered {gathered}, arrives {arrives}");
         }
     }
 

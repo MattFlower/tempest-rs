@@ -4692,6 +4692,9 @@ impl AppCore {
         for (path, entry) in infos {
             let entry = match entry {
                 SidebarInfoUpdate::PushedBranch(branch) => {
+                    if let Some(prev) = self.pushed_branches.get(&path) {
+                        self.pr_work.note_pushed_branch_change(&path, prev, &branch);
+                    }
                     self.pushed_branches.insert(path, branch);
                     continue;
                 }

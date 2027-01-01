@@ -48,19 +48,32 @@ use crate::pr_review_view::{
 const PUSHED_ELSEWHERE: &str =
     "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
-/// Whether `found`, a pull request into `origin` from a branch of this one's name,
-/// is from this one, which is pushed to `pushed_to` if that is known. One from
-/// a fork is only when that is where it goes.
-fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
-    pushed_to.is_none_or(|slugs| {
-        if !found.is_cross_repository {
-            return slugs.contains(&origin.to_lowercase());
+/// Whether `found`, a pull request into `origin`, belongs to this branch,
+/// whose push destination is `pushed_to`. One from a fork is only when that
+/// is where it goes, and one from a different remote branch name is not.
+fn is_of_branch(
+    found: &pr::detail::PrDetail,
+    origin: &str,
+    pushed_to: &review::PushTarget,
+) -> bool {
+    match pushed_to {
+        review::PushTarget::Unread => true,
+        review::PushTarget::Unknown => false,
+        review::PushTarget::Known { slugs, branch } => {
+            if !found.head_ref_name.is_empty()
+                && branch.as_deref() != Some(found.head_ref_name.as_str())
+            {
+                return false;
+            }
+            if !found.is_cross_repository {
+                return slugs.contains(&origin.to_lowercase());
+            }
+            slugs
+                .iter()
+                .filter_map(|slug| slug.split_once('/'))
+                .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
         }
-        slugs
-            .iter()
-            .filter_map(|slug| slug.split_once('/'))
-            .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
-    })
+    }
 }
 
 /// Where a worktree's own git is asked about its pull request: here, or
@@ -597,9 +610,18 @@ impl AppView {
                             || pr::current_head(&tools, &path, vcs),
                             |head| {
                                 let slug = pr::origin_slug(&tools, &repo)?;
-                                let found = pr::detail::fetch_in(&tools, &slug, head, &repo)?;
-                                let slugs = review::branch_slugs(&tools, &path, head);
-                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
+                                let target = review::push_target(&tools, &path, head);
+                                let lookup_head = match &target {
+                                    review::PushTarget::Known { branch: Some(name), .. } => {
+                                        name.as_str()
+                                    }
+                                    review::PushTarget::Known { branch: None, .. }
+                                    | review::PushTarget::Unknown => return None,
+                                    review::PushTarget::Unread => head,
+                                };
+                                let found =
+                                    pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)?;
+                                is_of_branch(&found, &slug, &target).then_some(found)
                             },
                         ),
                         Err(_) => Ok(None),
@@ -674,17 +696,31 @@ impl AppView {
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                    let url = pr::lookup_pr_url(&tools, &repo, &head)?;
-                    let slugs = review::branch_slugs(&tools, &path, &head);
-                    if let Some(slug) = pr::origin_slug(&tools, &repo)
-                        && slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase()))
-                    {
-                        let found = pr::detail::fetch_in(&tools, &slug, &head, &repo)
-                            .ok_or("Could not read this branch's pull request from GitHub.")?;
-                        if !is_of_branch(&found, &slug, slugs.as_deref()) {
+                    let target = review::push_target(&tools, &path, &head);
+                    let lookup_head = match &target {
+                        review::PushTarget::Known { branch: Some(name), .. } => name.as_str(),
+                        review::PushTarget::Known { branch: None, .. } => {
                             return Err(PUSHED_ELSEWHERE.to_owned());
                         }
-                    }
+                        review::PushTarget::Unknown | review::PushTarget::Unread => head.as_str(),
+                    };
+                    let url = pr::lookup_pr_url(&tools, &repo, lookup_head)?;
+                    let url = if let Some(slug) = pr::origin_slug(&tools, &repo)
+                        && target != review::PushTarget::Unread
+                    {
+                        let found = pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?;
+                        if !is_of_branch(&found, &slug, &target) {
+                            return Err(PUSHED_ELSEWHERE.to_owned());
+                        }
+                        pr::checks::safe_http_url(&found.url)
+                            .map(str::to_owned)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?
+                    } else {
+                        pr::checks::safe_http_url(&url)
+                            .map(str::to_owned)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?
+                    };
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
@@ -3470,21 +3506,34 @@ mod tests {
 
     #[test]
     fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
-        let found = |is_cross_repository: bool, owner: &str| {
+        let found = |is_cross_repository: bool, owner: &str, head_ref: &str| {
             let raw = serde_json::json!({
+                "headRefName": head_ref,
                 "headRepositoryOwner": { "login": owner },
                 "isCrossRepository": is_cross_repository,
             });
             pr::detail::transform(&raw, Default::default())
         };
-        let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
-        assert!(is_its(found(false, "Acme"), "acme/demo"));
-        assert!(!is_its(found(false, "Acme"), "me/demo"));
-        assert!(is_its(found(true, "Me"), "me/demo"));
-        assert!(!is_its(found(true, "Alice"), "me/demo"));
-        assert!(!is_its(found(true, "Alice"), "acme/demo"), "into it, not from it");
-        assert!(!is_of_branch(&found(true, "Me"), "acme/demo", Some(&[])), "not known");
-        assert!(is_of_branch(&found(true, "Me"), "acme/demo", None), "could not be read");
+        let to = |slug: &str, branch: &str| review::PushTarget::Known {
+            slugs: vec![slug.to_owned()],
+            branch: Some(branch.to_owned()),
+        };
+        let is_its = |found, slug: &str| is_of_branch(&found, "Acme/Demo", &to(slug, "topic"));
+        assert!(is_its(found(false, "Acme", "topic"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", "other"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", "topic"), "me/demo"));
+        assert!(is_its(found(true, "Me", "topic"), "me/demo"));
+        assert!(!is_its(found(true, "Me", "other"), "me/demo"));
+        assert!(!is_its(found(true, "Alice", "topic"), "me/demo"));
+        assert!(!is_its(found(true, "Alice", "topic"), "acme/demo"), "into it, not from it");
+        assert!(
+            !is_of_branch(&found(true, "Me", "topic"), "acme/demo", &review::PushTarget::Unknown),
+            "not known"
+        );
+        assert!(
+            is_of_branch(&found(true, "Me", "topic"), "acme/demo", &review::PushTarget::Unread),
+            "could not be read"
+        );
     }
 
     #[test]
@@ -3601,6 +3650,87 @@ mod tests {
         std::fs::write(&gh, &from_fork).unwrap();
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
+
+        // A branch pushed under another name looks up that remote name, not the local one.
+        let gh_renamed = scratch.config.join("gh-renamed");
+        let renamed_script = r#"#!/bin/sh
+case "$*" in
+'pr view topic '*)
+  echo '{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}'
+  ;;
+'pr view alice-topic '*)
+  echo '{"number": 8, "url": "https://github.com/acme/demo/pull/8", "state": "OPEN", "title": "Mine", "headRefName": "alice-topic", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_renamed, renamed_script).unwrap();
+        std::fs::set_permissions(&gh_renamed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh_renamed.to_string_lossy().into_owned());
+        });
+        forget(cx);
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "origin"]);
+        git(
+            &scratch.repo,
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+        );
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/8"));
+        forget(cx);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "view PR opens the pushed branch name's PR", |cx| {
+            known(cx).as_deref() == Some("https://github.com/acme/demo/pull/8")
+        });
+
+        // Numeric pushed branch name (`123`) uses `gh pr list --head=123`; a fork PR
+        // into `origin` from another user's `123` branch must still be rejected.
+        let gh_numeric = scratch.config.join("gh-numeric-fork");
+        let numeric_script = r#"#!/bin/sh
+case "$*" in
+'pr list --head=123 '*)
+  echo '{"number": 9, "url": "https://github.com/acme/demo/pull/9", "state": "OPEN", "title": "Bob fork", "headRefName": "123", "headRepositoryOwner": {"login": "Bob"}, "isCrossRepository": true}'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_numeric, numeric_script).unwrap();
+        std::fs::set_permissions(&gh_numeric, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh_numeric.to_string_lossy().into_owned());
+            core.notice.clear();
+        });
+        forget(cx);
+        git(&scratch.repo, &["config", "remote.origin.push", "refs/heads/topic:refs/heads/123"]);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "fork PR for numeric pushed branch rejected", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        // An empty or credential-bearing detail URL is refused rather than falling back
+        // to an unvalidated URL or saving credentials into session state.
+        for bad_url_json in ["null", "\"https://user:secret@github.com/acme/demo/pull/8\""] {
+            let bad_script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'pr view alice-topic --repo acme/demo --json url') echo '{{\"url\":\"https://github.com/acme/demo/pull/9\"}}' ;;\n\
+                 'pr view alice-topic '*) echo '{{\"number\":8,\"url\":{bad_url_json},\"state\":\"OPEN\",\"title\":\"Mine\",\"headRefName\":\"alice-topic\",\"headRepositoryOwner\":{{\"login\":\"Acme\"}},\"isCrossRepository\":false}}' ;;\n\
+                 *) exit 1 ;;\nesac\n"
+            );
+            std::fs::write(&gh_numeric, bad_script).unwrap();
+            core.update(cx, |core, _| core.notice.clear());
+            forget(cx);
+            git(
+                &scratch.repo,
+                &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+            );
+            view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+            eventually(cx, "unsafe or missing detail URL refused", |cx| {
+                core.read_with(cx, |core, _| {
+                    core.notice.as_deref()
+                        == Some("Could not read this branch's pull request from GitHub.")
+                })
+            });
+            assert_eq!(known(cx), None);
+        }
     }
 
     #[gpui_kit::test]

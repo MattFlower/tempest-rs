@@ -141,6 +141,11 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                 let tail_first = tail.split(char::is_whitespace).next().unwrap_or_default();
                 let tail_is_valid_host = starts_with_valid_host(scheme, tail_first);
                 let tail_has_path_or_query = tail.contains(['/', '?', '#']);
+                let tail_first_seg = tail.split(['/', '?', '#']).next().unwrap_or_default();
+                let tail_has_non_port_colon =
+                    tail_first_seg.split_once(':').is_some_and(|(u, p)| {
+                        !u.is_empty() && !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit())
+                    });
                 let tail_plain_userinfo = !tail.is_empty()
                     && !tail_has_path_or_query
                     && !tail.contains('@')
@@ -152,12 +157,15 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                     let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
                     let leading_ws =
                         next_body.len() - next_body.trim_start_matches([' ', '\t']).len();
-                    let auth_end = next_body[leading_ws..]
-                        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+                    let ws_end = next_body[leading_ws..]
+                        .find(char::is_whitespace)
                         .map_or(next_body.len(), |pos| leading_ws + pos);
                     let mut matched_at: Option<usize> = None;
 
-                    for (rel_at, _) in next_body[leading_ws..auth_end].rmatch_indices('@') {
+                    // Scan left-to-right within the first non-whitespace token so
+                    // `@host` is selected before any `@` inside a trailing query,
+                    // while still allowing password fragments containing `/`, `?`, `#`, or `@`.
+                    for (rel_at, _) in next_body[leading_ws..ws_end].match_indices('@') {
                         let at_in_next = leading_ws + rel_at;
                         let after_at = &next_body[at_in_next + 1..];
                         let host_token =
@@ -170,16 +178,20 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                             continue;
                         }
                         if at_in_next == leading_ws {
-                            if !tail_has_path_or_query
-                                && (!tail_is_valid_host
+                            let allow_at_start = if tail_has_path_or_query {
+                                tail_has_non_port_colon
+                                    || (tail_first_seg.contains(':')
+                                        && starts_with_valid_host(scheme, host_token))
+                            } else {
+                                !tail_is_valid_host
                                     || (tail_plain_userinfo
-                                        && starts_with_valid_host(scheme, host_token)))
-                            {
+                                        && starts_with_valid_host(scheme, host_token))
+                            };
+                            if allow_at_start {
                                 matched_at = Some(at_in_next);
                                 break;
                             }
-                        } else if !next_body[leading_ws..at_in_next].contains(char::is_whitespace)
-                            && tail_plain_userinfo
+                        } else if tail_plain_userinfo
                             && !tail_is_valid_host
                             && starts_with_valid_host(scheme, host_token)
                         {
@@ -5104,6 +5116,26 @@ mod tests {
                 "https://…@b.test",
             ),
             (
+                "clone failed: https://build:pa/ss\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:pa?ss\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:pa#ss\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:line1\nli/ne2@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:line1\nx@y.z@forge.test/repo?contact=ops@private.example",
+                "clone failed: https://…@…",
+            ),
+            (
                 "clone failed: https:\\/\\/build:orchid-417\n@forge.test/app.git",
                 "clone failed: https:\\/\\/…@forge.test/app.git",
             ),
@@ -5113,6 +5145,8 @@ mod tests {
             assert_eq!(without_secrets_in_plain_output(input), expected, "plain: {input:?}");
             assert!(!without_secrets_in_output(input).contains("orchid-417"), "{input:?}");
             assert!(!without_secrets_in_output(input).contains("line1"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("pa/ss"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("li/ne2"), "{input:?}");
             assert!(!without_secrets_in_output(input).contains("private.example"), "{input:?}");
             assert!(!without_secrets_in_output(input).contains("second"), "{input:?}");
         }
@@ -5122,6 +5156,7 @@ mod tests {
             "see https://example.com/docs\ncontact support@example.com",
             "see https://example.com\n@team/tool",
             "see http://intranet/docs\n@team/tool failed",
+            "see http://intranet:8080/docs\n@team/tool failed",
             "see https://example.com/docs\nsupport@example.com",
             "see https://example.com\nsupport@example.com",
         ] {

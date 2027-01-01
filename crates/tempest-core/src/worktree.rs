@@ -32,8 +32,8 @@ use crate::redact::{
 };
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
-    BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, SubmoduleWork, Tool, VcsError,
-    VcsProvider, detect_vcs, detect_vcs_type, path_created_ms,
+    BaseSpec, BranchAt, BranchHealth, DiffStats, GitProvider, ResolvedBase, SubmoduleWork, Tool,
+    VcsError, VcsProvider, detect_vcs, detect_vcs_type, path_created_ms,
 };
 use crate::worktree_include::{
     CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
@@ -2510,6 +2510,43 @@ impl WorktreeManager {
         Ok(true)
     }
 
+    /// Every worktree path registered for `entry`: its own provider's, and
+    /// Git's as well for a colocated Jujutsu repository whose `.git` can hold
+    /// linked worktrees of its own.
+    fn registered_worktree_paths(
+        &self,
+        entry: &RepoEntry,
+        is_target_repo: bool,
+        script_ran: bool,
+    ) -> Result<Vec<PathBuf>, NotArchived> {
+        let root = self.worktree_root(&entry.repo.path);
+        let mut paths = match entry.provider.all_worktree_paths(&root) {
+            Ok(paths) => paths,
+            Err(error) if is_target_repo => {
+                return Err(NotArchived::Failed { error, script_ran });
+            }
+            // Another repository that cannot be read does not keep this
+            // one's worktrees from being archived. What it had still counts.
+            Err(_) => entry.worktrees.iter().map(|it| PathBuf::from(&it.path)).collect(),
+        };
+        if entry.provider.vcs_type() == VcsType::Jj
+            && !is_gone(&Path::new(&entry.repo.path).join(".git"))
+        {
+            let git = GitProvider::new(
+                Path::new(&entry.repo.path),
+                Tool::new("git", self.config.git_path.clone(), self.resolver.clone()),
+            );
+            match git.all_worktree_paths(&root) {
+                Ok(git_paths) => paths.extend(git_paths),
+                Err(error) if is_target_repo => {
+                    return Err(NotArchived::Failed { error, script_ran });
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(paths)
+    }
+
     /// Other worktrees still on disk inside `worktree`, formatted for display.
     /// Goes by what Git and Jujutsu list now, as the archive script or a
     /// command still running can have made one.
@@ -2527,16 +2564,8 @@ impl WorktreeManager {
         let others = self.repos.iter().filter(|entry| entry.repo.path != worktree.repo_path);
         let own = self.repos.iter().filter(|entry| entry.repo.path == worktree.repo_path);
         for entry in others.chain(own) {
-            let listed = entry.provider.all_worktree_paths(&self.worktree_root(&entry.repo.path));
-            let paths = match listed {
-                Ok(paths) => paths,
-                Err(error) if entry.repo.path == worktree.repo_path => {
-                    return Err(NotArchived::new(error, script_ran));
-                }
-                // Another repository that cannot be read does not keep this
-                // one's worktrees from being archived. What it had still counts.
-                Err(_) => entry.worktrees.iter().map(|it| PathBuf::from(&it.path)).collect(),
-            };
+            let is_target_repo = entry.repo.path == worktree.repo_path;
+            let paths = self.registered_worktree_paths(entry, is_target_repo, script_ran)?;
             for path in paths.iter().filter(|path| !is_gone(path)) {
                 if let Ok(within) = real(path).strip_prefix(&folder)
                     && within != Path::new("")
@@ -4766,6 +4795,369 @@ mod tests {
         assert!(!leftover2.contains("demo-pass"), "{leftover2}");
         assert!(!leftover2.contains('\n'), "{leftover2}");
         assert!(Path::new(&wt2.path).exists());
+    }
+
+    #[test]
+    fn a_git_worktree_inside_a_colocated_jj_workspace_is_not_deleted_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let make_colocated = |name: &str| {
+            let repo = git_repo(&fixture.root, name);
+            std::fs::write(repo.join(".gitignore"), ".claude/\n").unwrap();
+            sh(&repo, "git add .gitignore && git commit -q -m ignore");
+            std::fs::create_dir_all(repo.join(".jj/repo")).unwrap();
+            repo
+        };
+
+        // Minimal `jj` stand-in backed by a per-repo workspace list file so
+        // this test runs even on machines without `jj` installed.
+        let jj_shim = fixture.root.join("fake-jj.sh");
+        std::fs::write(
+            &jj_shim,
+            r#"#!/bin/sh
+set -e
+repo_root="$PWD"
+while [ "$repo_root" != "/" ] && [ ! -e "$repo_root/.jj" ]; do
+    repo_root=$(dirname "$repo_root")
+done
+if [ -f "$repo_root/.jj/repo" ]; then
+    store=$(cat "$repo_root/.jj/repo")
+    case "$store" in
+        /*) repo_store="$store" ;;
+        *) repo_store="$repo_root/.jj/$store" ;;
+    esac
+    main_root=$(dirname "$(dirname "$repo_store")")
+else
+    main_root="$repo_root"
+fi
+ws_file="$main_root/.jj/workspaces"
+case " $* " in
+    *" workspace list "*)
+        case " $* " in
+            *"root"*)
+                exit 0
+                ;;
+            *)
+                cat "$ws_file"
+                exit 0
+                ;;
+        esac
+        ;;
+    *" workspace add "*)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                add) shift; target="$1"; shift ;;
+                --name) shift; name="$1"; shift ;;
+                *) shift ;;
+            esac
+        done
+        mkdir -p "$target/.jj"
+        printf '%s\n' "$main_root/.jj/repo" > "$target/.jj/repo"
+        if [ -f "$main_root/.gitignore" ]; then
+            cp "$main_root/.gitignore" "$target/.gitignore"
+        fi
+        printf '%s\n' "$name" >> "$ws_file"
+        exit 0
+        ;;
+    *" workspace forget "*)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                forget) shift; name="$1"; shift ;;
+                *) shift ;;
+            esac
+        done
+        grep -Fvx -- "$name" "$ws_file" > "$ws_file.tmp" || true
+        mv "$ws_file.tmp" "$ws_file"
+        exit 0
+        ;;
+    *" diff "*)
+        exit 0
+        ;;
+    *" file list "*)
+        printf '.gitignore\n'
+        exit 0
+        ;;
+    *" log "*)
+        exit 0
+        ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&jj_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let write_config = |git_path: Option<&Path>| {
+            let mut cfg = json!({
+                "worktreeRoot": fixture.root.join("worktrees"),
+                "jjPath": jj_shim,
+            });
+            if let Some(git) = git_path {
+                cfg["gitPath"] = json!(git);
+            }
+            std::fs::write(fixture.paths.config_file(), cfg.to_string()).unwrap();
+        };
+        write_config(None);
+
+        let repo_path = make_colocated("jj-app");
+        std::fs::write(repo_path.join(".jj/workspaces"), "default\n").unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        assert_eq!(repo.vcs_type, VcsType::Jj);
+        assert!(repo.is_colocated);
+
+        let worktree = manager.create_worktree(&repo.id, "done", None, false).unwrap().worktree;
+        let ws_path = PathBuf::from(&worktree.path);
+        let child = ws_path.join(".claude/worktrees/child");
+        let work = child.join("work.txt");
+
+        // 1. A Git worktree already inside the Jujutsu workspace before
+        // archiving begins keeps the workspace across every archive path.
+        sh(
+            &repo_path,
+            &format!(
+                "git worktree add -q --detach '{}' && echo work > '{}'",
+                child.display(),
+                work.display()
+            ),
+        );
+        let kept_no_script = NotArchived::HoldsOthers {
+            why: "Kept done: it holds other worktrees (\".claude/worktrees/child\").".into(),
+            script_ran: false,
+        };
+        assert_eq!(
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            ),
+            Err(kept_no_script.clone())
+        );
+        assert_eq!(
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Discard { changes: true, submodules: true },
+                ArchiveScript::Run,
+            ),
+            Err(kept_no_script.clone())
+        );
+        let nothing_lost = UnsavedWork::KeepIf(Box::new(|_| None));
+        assert_eq!(
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &nothing_lost,
+                ArchiveScript::Run,
+            ),
+            Err(kept_no_script.clone())
+        );
+        let identity = crate::fan_out::WorktreeIdentity::capture(&ws_path).unwrap();
+        assert_eq!(
+            manager.prepare_archive_worktree_checked(&worktree.id, &identity, ArchiveScript::Run),
+            Err(kept_no_script.clone())
+        );
+        assert_eq!(
+            manager.commit_archive_worktree_checked(
+                &worktree.id,
+                None,
+                true,
+                true,
+                &identity,
+                false
+            ),
+            Err(kept_no_script.clone())
+        );
+        assert_eq!(
+            manager.archive_worktree(&worktree.id, false).unwrap_err().0,
+            "Kept done: it holds other worktrees (\".claude/worktrees/child\")."
+        );
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "work\n");
+
+        // `all_repo_worktree_paths` (used when removing a repository from
+        // Tempest) keeps returning only Jujutsu's workspace paths, not Git
+        // worktrees that may be opened separately.
+        let repo_paths = manager.all_repo_worktree_paths(&repo.id);
+        assert!(repo_paths.contains(&worktree.path));
+        assert!(!repo_paths.iter().any(|p| p == &child.to_string_lossy()));
+
+        // 2. A Git worktree created while the archive script runs is kept too.
+        sh(&repo_path, &format!("git worktree remove --force '{}'", child.display()));
+        let script = format!(
+            "git -C '{}' worktree add -q --detach \"$PWD/.claude/worktrees/child\" \
+             && echo script-work > .claude/worktrees/child/work.txt",
+            repo_path.display()
+        );
+        manager
+            .save_repo_settings(
+                &worktree.repo_path,
+                &RepoSettings { archive_script: script, ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            ),
+            Err(holds_another(&worktree, ".claude/worktrees/child"))
+        );
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "script-work\n");
+
+        // 3. When Git fails on the target colocated repository, archiving fails
+        // closed rather than deleting the workspace with the Git worktree inside.
+        let failing_git = fixture.root.join("failing-git.sh");
+        std::fs::write(
+            &failing_git,
+            "#!/bin/sh\necho 'fatal: simulated git failure' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = manager.config().clone();
+        cfg.git_path = Some(failing_git.to_string_lossy().into_owned());
+        manager.save_config(cfg).unwrap();
+        let failed = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &UnsavedWork::Discard { changes: true, submodules: true },
+            ArchiveScript::Skip,
+        );
+        assert!(
+            matches!(failed, Err(NotArchived::Failed { script_ran: true, .. })),
+            "expected fail-closed error when git fails on target colocated repo, got: {failed:?}"
+        );
+        assert!(work.exists());
+
+        // Restore working git, remove the nested Git worktree, and verify the
+        // workspace now archives cleanly.
+        let mut cfg = manager.config().clone();
+        cfg.git_path = None;
+        manager.save_config(cfg).unwrap();
+        sh(&repo_path, &format!("git worktree remove --force '{}'", child.display()));
+        manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Skip,
+            )
+            .unwrap();
+        assert!(!ws_path.exists());
+
+        // 4. Another open colocated Jujutsu repository holding a Git worktree
+        // inside a different repo's workspace also prevents archiving it.
+        let other_repo_path = git_repo(&fixture.root, "plain-app");
+        std::fs::write(other_repo_path.join(".gitignore"), ".claude/\n").unwrap();
+        sh(&other_repo_path, "git add .gitignore && git commit -q -m ignore");
+        let other_repo = manager.add_repo(other_repo_path.to_str().unwrap()).unwrap();
+        let other_wt =
+            manager.create_worktree(&other_repo.id, "outer", None, false).unwrap().worktree;
+        let foreign_child = Path::new(&other_wt.path).join(".claude/worktrees/from-jj");
+        sh(&repo_path, &format!("git worktree add -q --detach '{}'", foreign_child.display()));
+        assert_eq!(
+            manager.archive_worktree_deleting_branch(
+                &other_wt.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            ),
+            Err(NotArchived::HoldsOthers {
+                why: "Kept outer: it holds other worktrees (\".claude/worktrees/from-jj\").".into(),
+                script_ran: false,
+            })
+        );
+        assert!(foreign_child.exists());
+        sh(&repo_path, &format!("git worktree remove --force '{}'", foreign_child.display()));
+
+        // 5. A failing Git check on an unrelated open colocated Jujutsu
+        // repository does not block archiving another repository's clean
+        // workspace, and a non-colocated Jujutsu repository never invokes Git.
+        let selective_git = fixture.root.join("selective-git.sh");
+        let real_git = resolver().resolve("git", None).unwrap();
+        std::fs::write(
+            &selective_git,
+            format!(
+                "#!/bin/sh\nif [ \"$PWD\" = '{}' ]; then\n  echo 'fatal: broken other repo' >&2\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+                repo_path.display(),
+                real_git.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&selective_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = manager.config().clone();
+        cfg.git_path = Some(selective_git.to_string_lossy().into_owned());
+        manager.save_config(cfg).unwrap();
+        manager
+            .archive_worktree_deleting_branch(
+                &other_wt.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(!Path::new(&other_wt.path).exists());
+
+        // Non-colocated Jujutsu repo (no `.git`) archives even with failing git.
+        let non_coloc = fixture.root.join("jj-only");
+        std::fs::create_dir_all(non_coloc.join(".jj/repo")).unwrap();
+        std::fs::write(non_coloc.join(".gitignore"), ".claude/\n").unwrap();
+        std::fs::write(non_coloc.join(".jj/workspaces"), "default\n").unwrap();
+        let mut cfg = manager.config().clone();
+        cfg.git_path = Some(failing_git.to_string_lossy().into_owned());
+        manager.save_config(cfg).unwrap();
+        let non_coloc_repo = manager.add_repo(non_coloc.to_str().unwrap()).unwrap();
+        assert!(!non_coloc_repo.is_colocated);
+        let non_coloc_wt =
+            manager.create_worktree(&non_coloc_repo.id, "solo", None, false).unwrap().worktree;
+        manager
+            .archive_worktree_deleting_branch(
+                &non_coloc_wt.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(!Path::new(&non_coloc_wt.path).exists());
+    }
+
+    #[test]
+    fn a_git_worktree_made_inside_a_real_jj_workspace_is_not_deleted_with_it() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-coloc");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init --colocate . && echo .claude/ > .gitignore && jj --quiet describe -m first && jj --quiet new",
+        );
+        let script = format!(
+            "git -C '{}' worktree add -q --detach \"$PWD/.claude/worktrees/child\" \
+             && echo work > .claude/worktrees/child/work.txt",
+            repo_path.display()
+        );
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, &script);
+        let path = Path::new(&worktree.path);
+        let child = path.join(".claude/worktrees/child");
+        let work = child.join("work.txt");
+        let mut archive = |script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, script)
+        };
+
+        let kept = Err(holds_another(&worktree, ".claude/worktrees/child"));
+        assert_eq!(archive(ArchiveScript::Run), kept);
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "work\n");
+
+        // Once the Git worktree is gone, archiving succeeds.
+        sh(&repo_path, &format!("git worktree remove --force '{}'", child.display()));
+        archive(ArchiveScript::Skip).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

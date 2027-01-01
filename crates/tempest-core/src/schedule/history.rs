@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::Paths;
-use crate::redact::without_secrets_in_output_fields;
+use crate::redact::{without_secrets_in_output_fields, without_secrets_in_path};
 use crate::schedule::{validate_schedule_id, write_private_atomic};
 
 /// Maximum number of run records retained in `schedules/history.jsonl`.
@@ -110,10 +110,10 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
-    /// Scrub sign-ins, tokens, and other secrets from `error` and `warning` in
-    /// place (sharing discovered secret values across both fields so bare
-    /// repetitions in the sibling field are masked too). Returns `true` if
-    /// either field changed.
+    /// Scrub sign-ins, tokens, and other secrets from `error`, `warning`, and
+    /// `worktree_path` in place (sharing discovered secret values across
+    /// `error` and `warning` so bare repetitions in the sibling field are
+    /// masked too). Returns `true` if any field changed.
     pub fn redact_secrets(&mut self) -> bool {
         let mut fields: Vec<&mut String> = Vec::with_capacity(2);
         if let Some(error) = self.error.as_mut() {
@@ -122,14 +122,22 @@ impl RunRecord {
         if let Some(warning) = self.warning.as_mut() {
             fields.push(warning);
         }
-        without_secrets_in_output_fields(&mut fields)
+        let mut changed = without_secrets_in_output_fields(&mut fields);
+        if let Some(path) = self.worktree_path.as_mut() {
+            let clean = without_secrets_in_path(path);
+            if clean != *path {
+                *path = clean;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
-/// Redact secrets in `"error"` and `"warning"` string fields of one JSONL
-/// history line. Returns `Some(cleaned_bytes)` only when the line is a JSON
-/// object and at least one field changed; otherwise `None` so callers keep the
-/// original bytes verbatim.
+/// Redact secrets in `"error"`, `"warning"`, and `"worktreePath"` string
+/// fields of one JSONL history line. Returns `Some(cleaned_bytes)` only when
+/// the line is a JSON object and at least one field changed; otherwise `None`
+/// so callers keep the original bytes verbatim.
 fn scrub_history_line(raw: &[u8]) -> Option<Vec<u8>> {
     let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(raw) else {
         return None;
@@ -149,16 +157,23 @@ fn scrub_history_line(raw: &[u8]) -> Option<Vec<u8>> {
     if let Some(s) = warning.as_mut() {
         fields.push(s);
     }
-    if !without_secrets_in_output_fields(&mut fields) {
-        return None;
+    let mut changed = without_secrets_in_output_fields(&mut fields);
+    if changed {
+        if let Some(s) = error {
+            obj.insert("error".to_owned(), Value::String(s));
+        }
+        if let Some(s) = warning {
+            obj.insert("warning".to_owned(), Value::String(s));
+        }
     }
-    if let Some(s) = error {
-        obj.insert("error".to_owned(), Value::String(s));
+    if let Some(Value::String(path)) = obj.get_mut("worktreePath") {
+        let clean = without_secrets_in_path(path);
+        if clean != *path {
+            *path = clean;
+            changed = true;
+        }
     }
-    if let Some(s) = warning {
-        obj.insert("warning".to_owned(), Value::String(s));
-    }
-    serde_json::to_vec(&Value::Object(obj)).ok()
+    changed.then(|| serde_json::to_vec(&Value::Object(obj)).ok()).flatten()
 }
 
 /// Read `path` only if it is a regular file owned by the current user inside a
@@ -922,5 +937,18 @@ mod tests {
             assert!(fdisk.contains("PASSWORD=…"), "{fdisk}");
             assert!(fdisk.contains("rejected …"), "{fdisk}");
         }
+
+        // Credentials embedded in `worktreePath` are redacted on load and scrubbed on disk.
+        let pdir = tempfile::tempdir().unwrap();
+        let ppaths = Paths::new(pdir.path());
+        let pstore = HistoryStore::of(&ppaths);
+        std::fs::create_dir_all(pstore.path().parent().unwrap()).unwrap();
+        let path_line = r#"{"id":"run-p","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","worktreePath":"/tmp/https:/alice:demo-pass@forge.test/repo","error":"Worktree directory no longer exists: /tmp/https:/alice:demo-pass@forge.test/repo"}"#;
+        std::fs::write(pstore.path(), format!("{path_line}\n")).unwrap();
+        let plisted = pstore.list(None, None);
+        assert_eq!(plisted.len(), 1);
+        assert_eq!(plisted[0].worktree_path.as_deref(), Some("/tmp/https:/…@forge.test/repo"));
+        let pdisk = std::fs::read_to_string(pstore.path()).unwrap();
+        assert!(!pdisk.contains("demo-pass"), "{pdisk}");
     }
 }

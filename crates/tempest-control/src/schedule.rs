@@ -23,6 +23,7 @@ use serde_json::Map;
 use tempest_core::agents::{PermissionMode, bypass_not_ruled_out};
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::hosts;
+use tempest_core::redact::{without_secrets_in_output, without_secrets_in_path};
 use tempest_core::schedule::{
     ActiveRunLedger, CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome,
     RunRecord, RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
@@ -896,7 +897,11 @@ pub fn run_schedule_with_hooks(
     // 1. Per-schedule overlap lock (prevents two simultaneous `schedule run` processes).
     let Some(_schedule_lock) =
         ScheduleLock::try_acquire(env.paths, &schedule.id).map_err(|err| {
-            ControlError::new(500, "lock_failed", format!("Could not acquire schedule lock: {err}"))
+            ControlError::new(
+                500,
+                "lock_failed",
+                without_secrets_in_output(&format!("Could not acquire schedule lock: {err}")),
+            )
         })?
     else {
         let trigger = if opts.scheduled { RunTrigger::Scheduled } else { RunTrigger::Manual };
@@ -936,7 +941,10 @@ pub fn run_schedule_with_hooks(
                 let error = ControlError::new(
                     500,
                     "schedule_state_error",
-                    format!("Could not read durable schedule state for '{}': {err}", schedule.id),
+                    without_secrets_in_output(&format!(
+                        "Could not read durable schedule state for '{}': {err}",
+                        schedule.id
+                    )),
                 );
                 let record = make_record(
                     RunTrigger::Scheduled,
@@ -1031,8 +1039,9 @@ pub fn run_schedule_with_hooks(
 
     // Helper to record failure + post notification on error.
     let fail = |worktree_path: Option<String>,
-                error: ControlError|
+                mut error: ControlError|
      -> Result<RunScheduleResult, ControlError> {
+        error.message = without_secrets_in_output(&error.message);
         let record = make_record(
             trigger,
             scheduled_for.clone(),
@@ -1078,7 +1087,9 @@ pub fn run_schedule_with_hooks(
                 ControlError::new(
                     500,
                     "lock_failed",
-                    format!("Could not acquire concurrency gate: {err}"),
+                    without_secrets_in_output(&format!(
+                        "Could not acquire concurrency gate: {err}"
+                    )),
                 )
             })?
         else {
@@ -1255,7 +1266,7 @@ pub fn run_schedule_with_hooks(
             ControlError::new(
                 500,
                 "lock_failed",
-                format!("Could not reserve concurrency slot: {err}"),
+                without_secrets_in_output(&format!("Could not reserve concurrency slot: {err}")),
             )
         })?;
         ledger.runs.insert(run_id.clone(), target_session.clone());
@@ -1280,7 +1291,10 @@ pub fn run_schedule_with_hooks(
                     Some(worktree_path.clone()),
                     ControlError::not_found(
                         "workspace_not_found",
-                        format!("Worktree directory no longer exists: {worktree_path}"),
+                        format!(
+                            "Worktree directory no longer exists: {}",
+                            without_secrets_in_path(worktree_path)
+                        ),
                     ),
                 );
             }
@@ -1297,7 +1311,7 @@ pub fn run_schedule_with_hooks(
                             "repo_not_found",
                             format!(
                                 "Repository is no longer configured in Tempest: {}",
-                                schedule.repo_path
+                                without_secrets_in_path(&schedule.repo_path)
                             ),
                         ),
                     );

@@ -1241,17 +1241,30 @@ mod tests {
             "startedAt": "2026-12-03T09:00:00.000Z",
             "trigger": "scheduled",
             "outcome": "launched",
+            "worktreePath": "/tmp/https:/alice:path-pass@forge.test/repo",
             "warning": "Prepare failed: https://build:demo-pass@forge.test/app.git",
             "error": "Fetch failed: https://example.com/file?access_token=demo123",
             "agentId": "a1",
         }))
         .unwrap();
         let history = schedule_history(std::slice::from_ref(&record));
-        assert!(!history.contains("demo-pass") && !history.contains("demo123"), "{history}");
+        assert!(
+            !history.contains("demo-pass")
+                && !history.contains("demo123")
+                && !history.contains("path-pass"),
+            "{history}"
+        );
+        assert!(history.contains("/tmp/https:/…@forge.test/repo"), "{history}");
         assert!(history.contains("https://example.com/file?…"), "{history}");
         let run = RunScheduleResult { record, agent: None, prepare_script_error: None };
         let shown = schedule_run(&run);
-        assert!(!shown.contains("demo-pass") && !shown.contains("demo123"), "{shown}");
+        assert!(
+            !shown.contains("demo-pass")
+                && !shown.contains("demo123")
+                && !shown.contains("path-pass"),
+            "{shown}"
+        );
+        assert!(shown.contains("  worktree: /tmp/https:/…@forge.test/repo"), "{shown}");
         assert!(shown.contains("https://…@forge.test/app.git"), "{shown}");
         assert!(shown.contains("https://example.com/file?…"), "{shown}");
     }

@@ -1218,6 +1218,25 @@ impl PushTarget {
         matches!(self, Self::Known(slugs) if slugs.iter().any(|slug| slug == owner_repo))
     }
 
+    /// The GitHub repositories this branch is pushed to, in lower case.
+    /// Empty when that is not known; `None` when it could not be read.
+    pub fn slugs(self) -> Option<Vec<String>> {
+        match self {
+            Self::Known(slugs) => Some(slugs),
+            Self::Unknown => Some(Vec::new()),
+            Self::Unread => None,
+        }
+    }
+
+    /// Whether this branch is known not to go to `owner_repo`, or nothing says it does.
+    pub fn is_pushed_elsewhere(&self, owner_repo: &str) -> bool {
+        match self {
+            Self::Known(slugs) => !slugs.contains(&owner_repo.to_lowercase()),
+            Self::Unknown => true,
+            Self::Unread => false,
+        }
+    }
+
     /// Whether a pull request into `detail`'s repository, from a branch of this
     /// one's name, is known to be from another repository than this one goes to.
     pub fn rules_out(&self, detail: &Detail) -> bool {
@@ -1236,19 +1255,75 @@ impl PushTarget {
     }
 }
 
+/// The `git config -z --get-regexp` pattern for branch push settings.
+pub(super) const PUSH_CONFIG_KEYS: &str =
+    r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
+
 /// The GitHub repositories the branch checked out in `worktree` is pushed to, in
 /// lower case. Empty when that is not known; `None` when it could not be read.
 pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<String>> {
-    match push_target(tools, worktree, branch) {
-        PushTarget::Known(slugs) => Some(slugs),
-        PushTarget::Unknown => Some(Vec::new()),
-        PushTarget::Unread => None,
-    }
+    push_target(tools, worktree, branch).slugs()
 }
 
 /// Where the branch checked out in `worktree` is pushed to.
 pub fn push_target(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
     read_push_target(tools, worktree, branch).unwrap_or(PushTarget::Unread)
+}
+
+/// Where a Git branch is pushed to, given callbacks that run `git`, `git config`
+/// (returning empty output on exit status 1), and `ssh -G` on the target machine.
+pub(super) fn push_target_from_git(
+    branch: &str,
+    git: &impl Fn(&[&str]) -> Option<String>,
+    git_config: &impl Fn(&[&str]) -> Option<String>,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Option<PushTarget> {
+    // A bookmark is shown with a mark when it has moved or is in conflict.
+    let branch = branch.trim_end_matches(['*', '?']);
+    let listed = git(&["remote", "-v"])?;
+    let remotes = parse_pushed_to(&listed);
+    if remotes.is_empty() {
+        return None;
+    }
+    let config = git_config(&["config", "-z", "--get-regexp", PUSH_CONFIG_KEYS])?;
+    let mut home = branch_home_in_config(&config, branch);
+    if home == BranchHome::Unknown && remotes.len() > 1 {
+        home = pushed_home(git, &remotes, branch)?;
+    }
+    Some(resolve_push_target(&listed, &remotes, home, ssh_host))
+}
+
+fn resolve_push_target(
+    listed: &str,
+    remotes: &[(String, Vec<String>)],
+    home: BranchHome,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> PushTarget {
+    let target_of = |remote: &str| {
+        let slugs = match remotes.iter().find(|(name, _)| name == remote) {
+            Some((_, slugs)) => slugs.clone(),
+            // `gh pr checkout` gives a fork by its address.
+            None => {
+                parse_github_remote(remote).map(|slug| slug.to_lowercase()).into_iter().collect()
+            }
+        };
+        if slugs.is_empty() && !is_on_another_server(listed, remote, ssh_host) {
+            return PushTarget::Unknown;
+        }
+        PushTarget::Known(slugs)
+    };
+    match home {
+        BranchHome::Remote(remote) => target_of(&remote),
+        BranchHome::Several(names) => {
+            // Two names of one repository are no reason for doubt.
+            let mut each = names.iter().map(|name| target_of(name));
+            let first = each.next().unwrap_or(PushTarget::Unknown);
+            if each.all(|target| target == first) { first } else { PushTarget::Unknown }
+        }
+        // The only place it can go to.
+        BranchHome::Unknown if remotes.len() == 1 => target_of(&remotes[0].0),
+        BranchHome::PullRequest | BranchHome::Unknown => PushTarget::Unknown,
+    }
 }
 
 fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<PushTarget> {
@@ -1272,8 +1347,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     if remotes.is_empty() {
         return None;
     }
-    let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
-    let mut args = vec!["config", "-z", "--get-regexp", keys];
+    let mut args = vec!["config", "-z", "--get-regexp", PUSH_CONFIG_KEYS];
     // A Jujutsu workspace can have its Git repository elsewhere.
     let git_dir = super::repo_git_dir(tools, worktree).ok()?;
     let git_dir = git_dir.map(|dir| format!("--git-dir={}", dir.display()));
@@ -1300,31 +1374,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             home = pushed_home(&git, &remotes, branch)?;
         }
     }
-    let target_of = |remote: &str| {
-        let slugs = match remotes.iter().find(|(name, _)| name == remote) {
-            Some((_, slugs)) => slugs.clone(),
-            // `gh pr checkout` gives a fork by its address.
-            None => {
-                parse_github_remote(remote).map(|slug| slug.to_lowercase()).into_iter().collect()
-            }
-        };
-        if slugs.is_empty() && !is_on_another_server(&listed, remote, &ssh_host_name) {
-            return PushTarget::Unknown;
-        }
-        PushTarget::Known(slugs)
-    };
-    Some(match home {
-        BranchHome::Remote(remote) => target_of(&remote),
-        BranchHome::Several(names) => {
-            // Two names of one repository are no reason for doubt.
-            let mut each = names.iter().map(|name| target_of(name));
-            let first = each.next().unwrap_or(PushTarget::Unknown);
-            if each.all(|target| target == first) { first } else { PushTarget::Unknown }
-        }
-        // The only place it can go to.
-        BranchHome::Unknown if remotes.len() == 1 => target_of(&remotes[0].0),
-        BranchHome::PullRequest | BranchHome::Unknown => PushTarget::Unknown,
-    })
+    Some(resolve_push_target(&listed, &remotes, home, &ssh_host_name))
 }
 
 /// Whether `remote`, by its name in `listed` or its address, is plainly on another
@@ -1375,8 +1425,7 @@ fn ssh_host_name(name: &str) -> Option<String> {
 /// Whether the branch checked out in `worktree` is not the one of that name in
 /// `owner_repo`, or nothing says it is: the pull request there is then another's.
 pub fn is_pushed_elsewhere(tools: &Tools, worktree: &Path, branch: &str, owner_repo: &str) -> bool {
-    branch_slugs(tools, worktree, branch)
-        .is_some_and(|slugs| !slugs.contains(&owner_repo.to_lowercase()))
+    push_target(tools, worktree, branch).is_pushed_elsewhere(owner_repo)
 }
 
 /// Where a branch is pushed to, as far as a repository says.

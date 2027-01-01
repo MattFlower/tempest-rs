@@ -565,7 +565,10 @@ impl AppView {
                             || pr::host::current_branch(&runner, &folder),
                             |head| {
                                 let slug = pr::host::origin_slug(&runner, &folder).ok()?;
-                                pr::detail::fetch_in(&tools, &slug, head, &gh_cwd_here())
+                                let found =
+                                    pr::detail::fetch_in(&tools, &slug, head, &gh_cwd_here())?;
+                                let slugs = pr::host::branch_slugs(&runner, &folder, head);
+                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
                             },
                         ),
                         Ok(PrPlace::Here) => for_head_still_there(
@@ -643,8 +646,19 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     if let PrPlace::Host { runner, folder } = place? {
-                        let (url, _) =
-                            pr::host::lookup_pr_url(&tools, &runner, &folder, &gh_cwd_here())?;
+                        let cwd = gh_cwd_here();
+                        let slug = pr::host::origin_slug(&runner, &folder)?;
+                        let head = pr::host::current_branch_checked(&runner, &folder)?
+                            .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
+                        let url = pr::lookup_pr_url_in(&tools, &slug, &head, &cwd)?;
+                        let slugs = pr::host::branch_slugs(&runner, &folder, &head);
+                        if slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase())) {
+                            let found = pr::detail::fetch_in(&tools, &slug, &head, &cwd)
+                                .ok_or("Could not read this branch's pull request from GitHub.")?;
+                            if !is_of_branch(&found, &slug, slugs.as_deref()) {
+                                return Err(PUSHED_ELSEWHERE.to_owned());
+                            }
+                        }
                         return Ok((url, None));
                     }
                     let head = pr::current_head(&tools, &path, vcs)
@@ -3710,6 +3724,133 @@ esac
             assert!(app.dialog.is_none());
             assert!(app.notice.as_deref().unwrap_or("").starts_with("Not available"));
         });
+    }
+
+    /// A host branch pushed to a fork is not matched to a same-named branch's
+    /// pull request in `origin` by either the Session panel or View PR in Browser.
+    #[gpui_kit::test]
+    fn a_host_branch_pushed_to_a_fork_is_not_looked_up_in_origin(cx: &mut TestAppContext) {
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("pr-fork") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far = tempfile::tempdir().unwrap();
+        let work = far.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "topic"]);
+        git(
+            &work,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        for (name, url) in [
+            ("origin", "https://github.com/acme/demo.git"),
+            ("fork", "https://github.com/me/demo.git"),
+        ] {
+            git(&work, &["remote", "add", name, url]);
+        }
+        let there = work.to_string_lossy().into_owned();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let gh = scratch.config.join("gh-host-same-name");
+        let answer = r#"{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": false}"#;
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let machines = host.client.machines().unwrap();
+        let host_wt = view.update_in(cx, |app, window, cx| {
+            let wt = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+                core.host_folders.add(&host.machine, &there).unwrap()
+            });
+            app.select_worktree(&wt, window, cx);
+            wt
+        });
+        let known = |cx: &mut gpui_kit::VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                core.worktree_pr_state(&host_wt).map(|known| known.pr_url.clone())
+            })
+        };
+        let ask = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| core.pr_details.remove(&host_wt));
+            view.update(cx, |app, cx| app.refresh_pr_detail(cx));
+            let noted = |core: &AppCore| core.pr_details.get(&host_wt).map(|(at, _)| *at);
+            let asked = core.read_with(cx, |core, _| noted(core));
+            assert!(asked.is_some());
+            eventually(cx, "the host lookup is done", |cx| {
+                core.read_with(cx, |core, _| noted(core) != asked)
+            });
+        };
+        let forget = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                core.discovered_pr_states.remove(&host_wt);
+                if let Some(session) = &mut core.session {
+                    session.save_pr_state(&host_wt, None);
+                }
+            });
+            assert_eq!(known(cx), None);
+        };
+
+        // Pushed to fork: same-repo PR in `origin` is rejected by both paths.
+        git(&work, &["config", "branch.topic.pushRemote", "fork"]);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it says why there is none", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        ask(cx);
+        assert_eq!(known(cx), None);
+
+        // Pushed to origin: same-repo PR in `origin` is accepted.
+        git(&work, &["config", "branch.topic.pushRemote", "origin"]);
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
+
+        // Pushed to fork: cross-repo PR is accepted only when from our fork.
+        git(&work, &["config", "branch.topic.pushRemote", "fork"]);
+        let from_fork = std::fs::read_to_string(&gh).unwrap().replace(": false}", ": true}");
+        std::fs::write(&gh, from_fork.replace("Me", "Another")).unwrap();
+        forget(cx);
+        ask(cx);
+        assert_eq!(known(cx), None, "from somebody else's fork");
+        std::fs::write(&gh, &from_fork).unwrap();
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
+        forget(cx);
+
+        // GitHub error is surfaced directly instead of misreporting PUSHED_ELSEWHERE.
+        std::fs::write(&gh, "#!/bin/sh\necho 'HTTP 401: Bad credentials' >&2\nexit 1\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it says what went wrong", |cx| {
+            core.read_with(cx, |core, _| {
+                core.notice.as_deref().is_some_and(|text| text.contains("Bad credentials"))
+            })
+        });
+
+        // View PR in Browser accepts the PR from our fork.
+        std::fs::write(&gh, &from_fork).unwrap();
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
     }
 
     #[gpui_kit::test]

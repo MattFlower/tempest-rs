@@ -337,6 +337,15 @@ pub(super) struct PrWork {
     /// The worktrees with a session whose transcript could not be read to its
     /// end, so that it may have opened more: `None` before the first were read.
     transcripts_behind: Option<HashSet<String>>,
+    /// Per-host worktrees whose remote transcripts could not be read to EOF
+    /// during the latest host transcript scan; absent until that host has been scanned.
+    host_transcripts_behind: HashMap<String, HashSet<String>>,
+    /// SSH machines with a host transcript scan currently in flight.
+    host_transcripts_scanning: HashSet<String>,
+    /// Host `(worktree_path, agent_kind, session_id)` triples whose transcript
+    /// has been read to EOF at least once, so a newly started session is not
+    /// cleared by an earlier idle scan before its transcript is checked.
+    scanned_host_sessions: HashSet<(String, InsightsAgentKind, String)>,
     /// Whether a background local agent-transcript PR discovery scan is in flight.
     scanning_transcripts: bool,
     /// Number of background SSH-host agent-transcript PR discovery tasks in flight.
@@ -389,6 +398,10 @@ impl PrWork {
     pub(super) fn forget_worktree(&mut self, path: &str) {
         self.pr_origin_agent.retain(|_, (wt, _)| wt != path);
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != path);
+        self.scanned_host_sessions.retain(|(wt, _, _)| wt != path);
+        for behind in self.host_transcripts_behind.values_mut() {
+            behind.remove(path);
+        }
     }
 
     pub(super) fn rename_worktree(&mut self, old_path: &str, new_path: &str) {
@@ -411,6 +424,7 @@ impl PrWork {
             }
         }
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != old_path);
+        self.scanned_host_sessions.retain(|(wt, _, _)| wt != old_path);
     }
 
     pub(super) fn is_polling(&self, url: &str) -> bool {
@@ -788,6 +802,7 @@ impl AppCore {
         self.discovered_pr_states.remove(path);
         self.discovered_branch_prs.remove(path);
         self.discovered_branch_heads.remove(path);
+        self.pushed_branches.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
     }
@@ -828,12 +843,91 @@ impl AppCore {
         cx.notify();
     }
 
+    /// Whether `worktree_path` (on an SSH host) currently has any live or
+    /// saved agent session whose transcript has not yet been read to EOF.
+    fn has_unscanned_host_session(&self, worktree_path: &str) -> bool {
+        for hosted in self.hosted.values() {
+            if hosted.worktree != worktree_path {
+                continue;
+            }
+            let Some(kind) = background_transcript_agent_kind(&hosted.kind) else {
+                continue;
+            };
+            let Some(session_id) = hosted.session.as_ref() else {
+                return true;
+            };
+            if !self.pr_work.scanned_host_sessions.contains(&(
+                worktree_path.to_owned(),
+                kind,
+                session_id.clone(),
+            )) {
+                return true;
+            }
+        }
+        for (wt, tree) in self.all_trees() {
+            if wt != worktree_path {
+                continue;
+            }
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    let (Some(kind), Some(session_id)) =
+                        (tab_background_transcript_agent_kind(tab.kind), tab.session_id.as_ref())
+                    else {
+                        continue;
+                    };
+                    if !self.pr_work.scanned_host_sessions.contains(&(
+                        worktree_path.to_owned(),
+                        kind,
+                        session_id.clone(),
+                    )) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !self.trees.contains_key(worktree_path)
+            && let Some(state) = self.session.as_ref().and_then(|s| s.pane_state(worktree_path))
+        {
+            for tab in state.tabs() {
+                let (Some(kind), Some(session_id)) =
+                    (background_transcript_agent_kind(&tab.kind), tab.session_id.as_ref())
+                else {
+                    continue;
+                };
+                if !self.pr_work.scanned_host_sessions.contains(&(
+                    worktree_path.to_owned(),
+                    kind,
+                    session_id.clone(),
+                )) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `machine` is a connected bound SSH host with saved folders whose
+    /// first host sidebar probe has not completed yet.
+    fn host_branch_probe_pending(&self, machine: &str) -> bool {
+        self.host_folders.of(machine).next().is_some()
+            && self.machines.iter().any(|m| m.name == machine && m.is_connected())
+            && self.bound_host_runner(machine).is_ok()
+            && self.host_sidebar_applied_gen.get(machine).copied().unwrap_or(0) == 0
+    }
+
     /// Whether a pull request taken for a worktree's own can be: not one from a
     /// branch of the same name in another repository than its branch is pushed to.
     /// One the user chose or a session there opened is, wherever that goes.
     fn pr_standing(&self, worktree_path: &str, key: &str, detail: &Detail) -> PrStanding {
-        if self.live && self.sidebar_info_applied_gen == 0 {
-            return PrStanding::NotYetKnown;
+        if self.live {
+            if self.sidebar_info_applied_gen == 0 {
+                return PrStanding::NotYetKnown;
+            }
+            if let Some((machine, _)) = hosts::parse_host_path(worktree_path)
+                && self.host_branch_probe_pending(machine)
+            {
+                return PrStanding::NotYetKnown;
+            }
         }
         let branch = self.pushed_branches.get(worktree_path);
         let has_its_name = branch
@@ -855,7 +949,18 @@ impl AppCore {
         if !has_its_name || !is_ruled_out || is_chosen || is_opened_there {
             return PrStanding::Its;
         }
-        match &self.pr_work.transcripts_behind {
+        let behind = match hosts::parse_host_path(worktree_path) {
+            Some((machine, _)) => {
+                if self.pr_work.host_transcripts_scanning.contains(machine)
+                    || self.has_unscanned_host_session(worktree_path)
+                {
+                    return PrStanding::NotYetKnown;
+                }
+                self.pr_work.host_transcripts_behind.get(machine)
+            }
+            None => self.pr_work.transcripts_behind.as_ref(),
+        };
+        match behind {
             Some(behind) if !behind.contains(worktree_path) => PrStanding::Anothers,
             _ => PrStanding::NotYetKnown,
         }
@@ -1034,6 +1139,9 @@ impl AppCore {
         }
         if let Some(head) = self.discovered_branch_heads.remove(old_path) {
             self.discovered_branch_heads.insert(new_path.to_owned(), head);
+        }
+        if let Some(branch) = self.pushed_branches.remove(old_path) {
+            self.pushed_branches.insert(new_path.to_owned(), branch);
         }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);
@@ -1428,6 +1536,7 @@ impl AppCore {
             request: InsightsRequest,
         }
         let mut by_machine: HashMap<String, Vec<HostTarget>> = HashMap::new();
+        let mut skipped_behind: HashMap<String, HashSet<String>> = HashMap::new();
         let mut seen: HashSet<(String, InsightsAgentKind, String)> = HashSet::new();
         let mut resumed_live: Vec<(String, InsightsAgentKind, String)> = Vec::new();
         let mut push_target = |this: &Self,
@@ -1449,6 +1558,7 @@ impl AppCore {
                 return;
             }
             let Some(host_session) = this.host_session(&worktree) else {
+                skipped_behind.entry(machine.to_owned()).or_default().insert(worktree);
                 return;
             };
             if !seen.insert(key) {
@@ -1551,26 +1661,60 @@ impl AppCore {
             self.pr_work.scanned_inactive_sessions.remove(&key);
         }
 
-        for (_, targets) in by_machine {
+        let mut idle_machines: Vec<String> = self
+            .host_folders
+            .folders
+            .iter()
+            .map(|folder| folder.machine.as_str())
+            .chain(skipped_behind.keys().map(String::as_str))
+            .filter(|machine| {
+                !by_machine.contains_key(*machine)
+                    && self.machines.iter().any(|m| m.name == *machine && m.is_connected())
+            })
+            .map(str::to_owned)
+            .collect();
+        idle_machines.sort_unstable();
+        idle_machines.dedup();
+        let mut updated_idle = false;
+        for machine in idle_machines {
+            let behind = skipped_behind.remove(&machine).unwrap_or_default();
+            self.pr_work.host_transcripts_behind.insert(machine, behind);
+            updated_idle = true;
+        }
+        if updated_idle {
+            self.let_go_of_others_prs(cx);
+        }
+
+        for (machine, targets) in by_machine {
+            let mut initial_behind = skipped_behind.remove(&machine).unwrap_or_default();
             self.pr_work.scanning_host_transcripts += 1;
+            self.pr_work.host_transcripts_scanning.insert(machine.clone());
             cx.spawn(async move |this, cx| {
-                let (found, completed_inactive) = cx
+                let (found, completed_inactive, caught_up_sessions, behind) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut results: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
                         let mut completed: Vec<(String, InsightsAgentKind, String)> = Vec::new();
+                        let mut scanned: Vec<(String, InsightsAgentKind, String)> = Vec::new();
                         for target in targets {
                             let Ok((prs, caught_up)) =
                                 target.host_session.pull_requests_checked(&target.request)
                             else {
+                                initial_behind.insert(target.worktree);
                                 continue;
                             };
-                            if !target.is_live && caught_up {
-                                completed.push((
+                            if caught_up {
+                                let key = (
                                     target.worktree.clone(),
                                     target.kind,
-                                    target.session_id,
-                                ));
+                                    target.session_id.clone(),
+                                );
+                                scanned.push(key.clone());
+                                if !target.is_live {
+                                    completed.push(key);
+                                }
+                            } else {
+                                initial_behind.insert(target.worktree.clone());
                             }
                             let mut urls: Vec<String> = Vec::new();
                             for pr in prs.iter().rev() {
@@ -1583,14 +1727,18 @@ impl AppCore {
                                 results.push((target.worktree, target.terminal_id, urls));
                             }
                         }
-                        (results, completed)
+                        (results, completed, scanned, initial_behind)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.pr_work.scanning_host_transcripts =
                         this.pr_work.scanning_host_transcripts.saturating_sub(1);
+                    this.pr_work.host_transcripts_scanning.remove(&machine);
                     for key in completed_inactive {
                         this.pr_work.scanned_inactive_sessions.insert(key);
+                    }
+                    for key in caught_up_sessions {
+                        this.pr_work.scanned_host_sessions.insert(key);
                     }
                     let mut changed = false;
                     for (worktree, terminal_id, urls) in found {
@@ -1601,6 +1749,8 @@ impl AppCore {
                             changed = true;
                         }
                     }
+                    this.pr_work.host_transcripts_behind.insert(machine, behind);
+                    this.let_go_of_others_prs(cx);
                     if changed {
                         cx.notify();
                     }
@@ -1977,6 +2127,9 @@ impl AppCore {
                         }
                         let mut scanned: Vec<ScannedHostWorktree> = Vec::new();
                         for (wt_path, runner, folder) in candidates {
+                            if runner.is_lost() {
+                                break;
+                            }
                             let head_before =
                                 match pr_host::current_branch_checked(&runner, &folder) {
                                     Ok(head) => head,
@@ -1996,13 +2149,23 @@ impl AppCore {
                             let Ok(slug) = pr_host::origin_slug(&runner, &folder) else {
                                 continue;
                             };
-                            let open = host_open_cache.entry(slug.clone()).or_insert_with(|| {
+                            let cache_key = slug.to_ascii_lowercase();
+                            let open = host_open_cache.entry(cache_key).or_insert_with(|| {
                                 detail::open_branch_prs_in(&tools, &slug, &gh_cwd_here()).ok()
                             });
                             let Some(open) = open.as_ref() else {
                                 continue;
                             };
-                            let branch_prs = if open.truncated {
+                            // A branch that goes to a fork is not the one of that
+                            // name in the repository asked about.
+                            let branch_prs = if pr_host::is_pushed_elsewhere(
+                                &runner,
+                                &folder,
+                                &head_before,
+                                &open.owner_repo,
+                            ) {
+                                Vec::new()
+                            } else if open.truncated {
                                 match detail::open_branch_prs_for_head(
                                     &tools,
                                     &open.owner_repo,
@@ -3067,35 +3230,44 @@ impl AppCore {
         }
 
         // 2. If GitHub's detail gives a same-repository head branch and a
-        // single known worktree of that repository is checked out on that exact
-        // branch, prefer it ahead of any transcript mention from another
-        // worktree. Another repository can have a branch of the same name, also
-        // one this has as a remote: the original of a fork.
+        // single known worktree (local or on an SSH host) of that repository is
+        // checked out on that exact branch, prefer it ahead of any transcript
+        // mention from another worktree. Another repository can have a branch
+        // of the same name, also one this has as a remote: the original of a
+        // fork. Wait while any connected host has not completed its initial
+        // branch probe so a local worktree is not prematurely chosen as unique.
         if let Some(detail) = detail
             && !detail.is_cross_repository
             && !detail.head_ref_name.is_empty()
         {
-            let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-            let is_of_repository = |path: &str| {
-                self.pushed_branches.get(path).is_some_and(|branch| branch.to.includes(&slug))
-            };
-            let mut branch_matches: Vec<&str> = self
-                .sidebar_info
+            let any_host_probe_pending = self
+                .host_folders
+                .folders
                 .iter()
-                .filter(|(path, info)| {
-                    self.is_known_worktree(path)
-                        && info
-                            .bookmark_name
-                            .as_deref()
-                            .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name))
-                        && is_of_repository(path)
-                })
-                .map(|(path, _)| path.as_str())
-                .collect();
-            branch_matches.sort_unstable();
-            branch_matches.dedup();
-            if branch_matches.len() == 1 {
-                return Some(branch_matches[0].to_owned());
+                .any(|folder| self.host_branch_probe_pending(&folder.machine));
+            if !any_host_probe_pending {
+                let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
+                let branch_matches: Vec<&str> = self
+                    .pushed_branches
+                    .iter()
+                    .filter(|(path, branch)| {
+                        self.is_known_worktree(path)
+                            && branch.to.includes(&slug)
+                            && branch
+                                .name
+                                .as_deref()
+                                .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name))
+                            && self
+                                .sidebar_info
+                                .get(path.as_str())
+                                .and_then(|info| info.bookmark_name.as_deref())
+                                .is_none_or(|shown| is_bookmark_named(shown, &detail.head_ref_name))
+                    })
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                if branch_matches.len() == 1 {
+                    return Some(branch_matches[0].to_owned());
+                }
             }
         }
 
@@ -6068,6 +6240,298 @@ esac
         eventually(cx, "the remotes are forgotten", |cx| {
             core.read_with(cx, |core, _| {
                 core.pushed_branches.values().all(|it| it.to == PushTarget::Unread)
+            })
+        });
+    }
+
+    /// Host worktrees are included in branch lookup and ambiguity counting even
+    /// before `discover_branch_prs` has run (or when it failed).
+    #[gpui_kit::test]
+    fn a_host_worktree_is_matched_and_counted_by_its_branch_without_branch_scan(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::core::PushedBranch;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let branch = "feature/login";
+        let host_a = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app-a").unwrap());
+        let host_b = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app-b").unwrap());
+        let pushed = |slug: &str| PushedBranch {
+            name: Some(branch.into()),
+            to: PushTarget::Known(vec![slug.to_owned()]),
+        };
+        let lookup = |core: &super::AppCore, owner: &str, repo: &str| {
+            let mut detail = pr(11, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = (owner.to_owned(), repo.to_owned());
+            detail.head_ref_name = branch.to_owned();
+            let url = format!("https://github.com/{owner}/{repo}/pull/11");
+            core.pr_worktree_path_for_detail(&url, Some(&detail))
+        };
+
+        core.update(cx, |core, _| {
+            // Host worktree alone on `acme/demo` is matched even with no branch scan.
+            core.pushed_branches.insert(host_a.clone(), pushed("acme/demo"));
+            assert_eq!(lookup(core, "acme", "demo").as_deref(), Some(host_a.as_str()));
+            assert_eq!(lookup(core, "me", "demo"), None);
+
+            // Adding a local worktree on the same branch of the same repository
+            // makes the match ambiguous so the local worktree is not wrongly chosen.
+            core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                Some(branch.into());
+            core.pushed_branches.insert(scratch.worktree.clone(), pushed("acme/demo"));
+            assert_eq!(lookup(core, "acme", "demo"), None);
+
+            // When the host branch is pushed to a fork, each repository has one match.
+            core.pushed_branches.insert(host_a.clone(), pushed("me/demo"));
+            assert_eq!(lookup(core, "acme", "demo").as_deref(), Some(scratch.worktree.as_str()));
+            assert_eq!(lookup(core, "me", "demo").as_deref(), Some(host_a.as_str()));
+
+            // Two host worktrees on the same branch of the same fork are ambiguous.
+            core.pushed_branches.insert(host_b.clone(), pushed("me/demo"));
+            assert_eq!(lookup(core, "me", "demo"), None);
+
+            // Forgetting the removed host worktree clears its pushed-branch state.
+            core.forget_pr_worktree_state(&host_b);
+            assert_eq!(lookup(core, "me", "demo").as_deref(), Some(host_a.as_str()));
+        });
+    }
+
+    /// Wrong pull requests saved for a host worktree wait for that host's
+    /// transcripts (not local transcripts alone) before being let go.
+    #[gpui_kit::test]
+    fn a_host_worktrees_wrong_pull_request_waits_for_host_transcripts_then_is_let_go(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::core::PushedBranch;
+        use tempest_core::session_state::OpenPrState;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let host_wt = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app").unwrap());
+        let url = "https://github.com/acme/demo/pull/42";
+        core.update(cx, |core, cx| {
+            let mut detail = pr(42, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = ("acme".into(), "demo".into());
+            detail.head_ref_name = "topic".into();
+            core.pr_statuses.insert(url.into(), (std::time::Instant::now(), Some(detail)));
+            core.pushed_branches.insert(
+                host_wt.clone(),
+                PushedBranch {
+                    name: Some("topic".into()),
+                    to: PushTarget::Known(vec!["me/demo".into()]),
+                },
+            );
+            core.remember_pr(
+                &host_wt,
+                OpenPrState { bookmark_name: None, pr_url: url.into(), linked: false },
+                cx,
+            );
+            let watch = core.pr_watch.entry(url);
+            watch.auto_fix = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(host_wt.clone());
+
+            // Local transcripts caught up, but host transcripts not read yet: keep it.
+            core.pr_work.transcripts_behind = Some(Default::default());
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_some());
+            assert!(core.pr_watch.get(url).auto_fix);
+
+            // Host transcript scan still behind on this worktree: still keep it.
+            core.pr_work.host_transcripts_behind.insert("box".into(), [host_wt.clone()].into());
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_some());
+            assert!(core.pr_watch.get(url).auto_fix);
+
+            // An earlier idle scan must not clear the PR once a new unscanned
+            // host session is running in that worktree.
+            core.pr_work.host_transcripts_behind.insert("box".into(), Default::default());
+            core.hosted.insert(
+                "box/t1".into(),
+                crate::app_view::agents::Hosted {
+                    address: "box/t1".into(),
+                    kind: "claude".into(),
+                    worktree: host_wt.clone(),
+                    pid: None,
+                    state: None,
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: Some("sess-new".into()),
+                    instance: None,
+                    created_ms: 0,
+                    notify_on_complete: false,
+                },
+            );
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_some());
+            assert!(core.pr_watch.get(url).auto_fix);
+
+            // Once that host session's transcript has been read to EOF without
+            // opening the PR, let go of the other repository's PR.
+            core.pr_work.scanned_host_sessions.insert((
+                host_wt.clone(),
+                super::InsightsAgentKind::Claude,
+                "sess-new".into(),
+            ));
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_none());
+            assert!(!core.pr_watch.get(url).auto_fix);
+            assert!(!core.pr_watch.get(url).merge_when_ready);
+        });
+    }
+
+    /// End-to-end host branch reading, counting, and fork-aware `discover_branch_prs`
+    /// over a real `ScratchHost`.
+    #[gpui_kit::test]
+    fn host_worktree_branch_matching_and_fork_scan_over_scratch_host(cx: &mut TestAppContext) {
+        use super::super::test_support::git;
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("pr-watch") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // Local worktree on `topic` pushed to `acme/demo`.
+        git(&scratch.repo, &["checkout", "-q", "-b", "topic"]);
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+
+        // Host worktree on `topic` initially pushed to `acme/demo`.
+        let far = tempfile::tempdir().unwrap();
+        let host_repo = far.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        git(&host_repo, &["init", "-q", "-b", "topic"]);
+        git(
+            &host_repo,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(&host_repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        let host_dir = host_repo.to_string_lossy().into_owned();
+
+        let gh = scratch.config.join("fake-gh-host-branch-scan");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  *"pr list"*"--repo acme/demo"*)
+    printf '[{"number":7,"url":"https://github.com/acme/demo/pull/7","title":"Upstream","state":"OPEN","isDraft":false,"headRefName":"topic","isCrossRepository":false}]\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#,
+        );
+
+        let machines = host.client.machines().unwrap();
+        let machine_name = host.machine.clone();
+        let host_wt = core.update(cx, |core, _| {
+            core.host = Some(SessionHost::from_client(host.client.clone()));
+            core.machines = machines;
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.host_folders.add(&host.machine, &host_dir).unwrap()
+        });
+
+        let refresh_and_wait = |cx: &mut gpui_kit::VisualTestContext| {
+            let (local_gen, host_gen) = core.update(cx, |core, cx| {
+                core.refresh_sidebar_info(cx);
+                (
+                    core.sidebar_info_gen,
+                    core.host_sidebar_gen.get(&machine_name).copied().unwrap_or(0),
+                )
+            });
+            eventually(cx, "sidebar refresh reads local and host branches", |cx| {
+                core.read_with(cx, |core, _| {
+                    core.sidebar_info_applied_gen >= local_gen
+                        && core.host_sidebar_applied_gen.get(&machine_name).copied().unwrap_or(0)
+                            >= host_gen
+                })
+            });
+        };
+        let lookup = |core: &super::AppCore, owner: &str| {
+            let mut detail = pr(7, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = (owner.to_owned(), "demo".to_owned());
+            detail.head_ref_name = "topic".to_owned();
+            let url = format!("https://github.com/{owner}/demo/pull/7");
+            core.pr_worktree_path_for_detail(&url, Some(&detail))
+        };
+
+        // Before the connected host's first probe has applied, even if the local
+        // worktree's branch is already populated, lookup must not claim the local
+        // worktree as unique.
+        core.update(cx, |core, _| {
+            core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                Some("topic".into());
+            core.pushed_branches.insert(
+                scratch.worktree.clone(),
+                crate::app_view::core::PushedBranch {
+                    name: Some("topic".into()),
+                    to: PushTarget::Known(vec!["acme/demo".into()]),
+                },
+            );
+            assert_eq!(lookup(core, "acme"), None);
+        });
+
+        // Both local and host are on `topic` of `acme/demo`: ambiguous without branch scan.
+        refresh_and_wait(cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(lookup(core, "acme"), None);
+        });
+
+        // Switch local off `topic`: host worktree is matched alone without `discover_branch_prs`.
+        git(&scratch.repo, &["checkout", "-q", "-b", "other"]);
+        refresh_and_wait(cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(lookup(core, "acme").as_deref(), Some(host_wt.as_str()));
+        });
+
+        // Push host branch to a fork: no longer matches `acme/demo`, matches `me/demo`,
+        // and `discover_branch_prs` does not pick up `acme/demo`'s PR #7.
+        git(&host_repo, &["remote", "add", "fork", "https://github.com/me/demo.git"]);
+        git(&host_repo, &["config", "branch.topic.pushRemote", "fork"]);
+        refresh_and_wait(cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(lookup(core, "acme"), None);
+            assert_eq!(lookup(core, "me").as_deref(), Some(host_wt.as_str()));
+        });
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "host branch scan settles on fork", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.scanning_branches == 0
+                    && core.discovered_branch_heads.get(&host_wt) == Some(&Some("topic".into()))
+            })
+        });
+        core.read_with(cx, |core, _| {
+            assert!(core.sidebar_open_prs(&host_wt).is_empty());
+        });
+
+        // Point the host branch back to `origin`: `discover_branch_prs` now matches PR #7.
+        git(&host_repo, &["config", "branch.topic.pushRemote", "origin"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "host branch scan matches origin PR", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&host_wt).iter().any(|pr| pr.number == 7)
             })
         });
     }

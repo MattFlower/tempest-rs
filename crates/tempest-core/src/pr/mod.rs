@@ -4,6 +4,7 @@
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
 pub(crate) use crate::time::{now_ms as pr_now_ms, parse_iso8601 as pr_parse_iso8601};
+pub use host::{HostBranchState, read_branch_and_push_target as read_host_branch_and_push_target};
 pub(crate) use review::{
     CheckState, ChecksRollup, Detail, DetailState, DiffSide, ListScope, ListedPr, LocalRepo,
     Mergeable, PendingReviewComment, ReviewEvent, ReviewerState, critique_comment_line,

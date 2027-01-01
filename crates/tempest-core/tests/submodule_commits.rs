@@ -214,6 +214,18 @@ fn submodule_commits_basic_and_worktrees() {
                 false,
             ),
             (
+                "an initial commit whose subject ends like a log entry, pushed",
+                "git init -q -b main ../init-remote-$$
+                 git -C ../init-remote-$$ config receive.denyCurrentBranch ignore
+                 echo vendor/ > .gitignore && git add .gitignore && new ignore
+                 git init -q -b main vendor/init-sub
+                 cd vendor/init-sub
+                 git remote add origin \"file://$PWD/../../../init-remote-$$\"
+                 new 'Parse Jo <jo@e.test> 1700000000 +0000'
+                 git push -q origin HEAD:refs/heads/main",
+                false,
+            ),
+            (
                 "in a worktree of the submodule",
                 "cd tagged; git worktree add -q --detach ../../linked; cd ../../linked; new own",
                 true,
@@ -594,6 +606,17 @@ fn submodule_commits_with_tagged_commit_on_remote_branch() {
                  git push -q origin HEAD:refs/heads/inner",
                 true,
             ),
+            (
+                "an author name ending in a hex suffix followed by a Unicode space before <email>",
+                "cd tagged
+                 a=$(git rev-parse v1); b=$(git rev-parse origin/main)
+                 git checkout -q origin/main
+                 log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"
+                 nbsp=$(printf '\\302\\240')
+                 printf '%s %s Jo%s %s <j@e.test> 1 +0000\\tcheckout: moving\\n' \"$a\" \"$a\" \"$b\" \"$nbsp\" > \"$log\"
+                 printf '%s %s t <t@e.test> 2 +0000\\tcheckout: moving\\n' \"$b\" \"$b\" >> \"$log\"",
+                false,
+            ),
         ],
     );
 }
@@ -655,6 +678,14 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
                  sed '$s/moving from .*/mov/' \"$log\" | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
                  test -n \"$(tail -c 1 cut)\"; mv cut \"$log\"; git checkout -q origin/main"
             ),
+        ),
+        (
+            "a log whose author name carries another entry's commit id before a mismatch",
+            "a=$(git rev-parse v1); b=$(git rev-parse origin/main)
+             log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"
+             git checkout -q v1
+             printf '%s %s Jo%s K <k@e> 2 +0000\\tcommit: own\\n' \"$a\" \"$b\" \"$a\" > \"$log\""
+                .to_owned(),
         ),
     ] {
         let (_dir, root, provider) = instantiate(template);

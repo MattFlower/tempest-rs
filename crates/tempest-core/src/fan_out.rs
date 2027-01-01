@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
 use crate::redact::{
-    CollectedSecrets, without_secrets_in_output_fields, without_secrets_in_output_fields_with_extra,
+    CollectedSecrets, without_secrets_in_output_fields,
+    without_secrets_in_output_fields_with_extra, without_secrets_in_plain_path,
 };
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
@@ -1132,7 +1133,7 @@ impl FanOutContestant {
 
     /// Like [`Self::redact_secrets`], also masking bare copies of secrets
     /// already collected while scrubbing an earlier field (such as a failed
-    /// prepare script).
+    /// prepare script), plus any credentials embedded in `worktree_path`.
     pub fn redact_secrets_with_extra(&mut self, extra: &CollectedSecrets) -> bool {
         let mut fields: Vec<&mut String> = Vec::with_capacity(2);
         if let Some(err) = self.prepare_error.as_mut() {
@@ -1141,7 +1142,13 @@ impl FanOutContestant {
         if let Some(err) = self.launch_error.as_mut() {
             fields.push(err);
         }
-        without_secrets_in_output_fields_with_extra(&mut fields, extra)
+        let mut changed = without_secrets_in_output_fields_with_extra(&mut fields, extra);
+        let clean_path = without_secrets_in_plain_path(&self.worktree_path);
+        if clean_path != self.worktree_path {
+            self.worktree_path = clean_path;
+            changed = true;
+        }
+        changed
     }
 
     pub fn display_label(&self) -> String {
@@ -1211,10 +1218,23 @@ pub struct ContestantIncludeDiscrepancy {
 }
 
 impl FanOutRun {
-    /// Scrub secrets from every contestant's `prepare_error` and
-    /// `launch_error` in place. Returns `true` if any field changed.
+    /// Scrub secrets from run paths (`repo_path`, `kept_worktree_path`) and
+    /// every contestant's `prepare_error`, `launch_error`, and `worktree_path`
+    /// in place. Returns `true` if any field changed.
     pub fn redact_secrets(&mut self) -> bool {
         let mut changed = false;
+        let clean_repo = without_secrets_in_plain_path(&self.repo_path);
+        if clean_repo != self.repo_path {
+            self.repo_path = clean_repo;
+            changed = true;
+        }
+        if let Some(kept) = self.kept_worktree_path.as_mut() {
+            let clean_kept = without_secrets_in_plain_path(kept);
+            if clean_kept != *kept {
+                *kept = clean_kept;
+                changed = true;
+            }
+        }
         for contestant in &mut self.contestants {
             if contestant.redact_secrets() {
                 changed = true;
@@ -1308,6 +1328,17 @@ fn scrub_store_json(value: &mut serde_json::Value) -> bool {
     };
     let mut changed = false;
     for run in runs {
+        if let Some(run_obj) = run.as_object_mut() {
+            for path_key in ["repoPath", "keptWorktreePath"] {
+                if let Some(serde_json::Value::String(path)) = run_obj.get_mut(path_key) {
+                    let clean = without_secrets_in_plain_path(path);
+                    if clean != *path {
+                        *path = clean;
+                        changed = true;
+                    }
+                }
+            }
+        }
         let Some(contestants) =
             run.get_mut("contestants").and_then(serde_json::Value::as_array_mut)
         else {
@@ -1340,6 +1371,13 @@ fn scrub_store_json(value: &mut serde_json::Value) -> bool {
                     obj.insert("launchError".to_owned(), serde_json::Value::String(s));
                 }
                 changed = true;
+            }
+            if let Some(serde_json::Value::String(path)) = obj.get_mut("worktreePath") {
+                let clean = without_secrets_in_plain_path(path);
+                if clean != *path {
+                    *path = clean;
+                    changed = true;
+                }
             }
         }
     }
@@ -3188,5 +3226,41 @@ mod tests {
             Some("PASSWORD=…\nauthentication rejected for …")
         );
         assert_eq!(contestant.launch_error.as_deref(), Some("PASSWORD=…\nrejected …"));
+
+        // Credential-bearing worktreePath / repoPath in saved fan-out runs are scrubbed too.
+        let path_json = r#"{
+            "runs": [
+                {
+                    "id": "run-paths",
+                    "name": "demo",
+                    "repoId": "repo-1",
+                    "repoPath": "/tmp/https:/alice:repo-pass@forge.test/repo",
+                    "repoName": "repo",
+                    "prompt": "test prompt",
+                    "baseLabel": "main",
+                    "baseCommit": "abcdef123456",
+                    "createdAtMs": 1700000000000,
+                    "contestants": [
+                        {
+                            "id": "c1",
+                            "agent": "claude",
+                            "worktreeId": "w1",
+                            "worktreeName": "demo-claude",
+                            "worktreePath": "/tmp/https:/alice:wt-pass@forge.test/repo",
+                            "branchName": "demo-claude",
+                            "launchError": "fetch https://alice:wt-pass@forge.test/repo"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::write(paths.fan_out_runs_file(), path_json).unwrap();
+        let loaded = FanOutStore::load(&paths);
+        assert_eq!(loaded.runs[0].repo_path, "/tmp/https:/…@forge.test/repo");
+        assert_eq!(loaded.runs[0].contestants[0].worktree_path, "/tmp/https:/…@forge.test/repo");
+        let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+        assert!(!disk.contains("repo-pass") && !disk.contains("wt-pass"), "{disk}");
     }
 }

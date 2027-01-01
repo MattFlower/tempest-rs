@@ -561,9 +561,9 @@ pub(crate) struct AppCore {
     /// By terminal, held while an answer is written there: whether a newer request is
     /// there is asked first, and its answer is not to come in between.
     pub(super) archive_answering: HashMap<String, Arc<Mutex<()>>>,
-    /// By terminal, the last request that was decided on, and what its answer told the
-    /// agent would be interrupted or lost, once that answer is there.
-    pub(super) archives_told: HashMap<String, (u64, Option<ArchiveReport>)>,
+    /// What each of those terminals has been told is in the way of that, as of
+    /// its last answer. If that was read, its next request can confirm this.
+    pub(super) archives_told: HashMap<String, ArchiveReport>,
     /// Worktrees being archived, and what each gets back if it is kept.
     pub(super) set_aside: HashMap<String, SetAside>,
     /// The worktrees whose agent browser has lost its sign-ins for good.

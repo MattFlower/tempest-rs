@@ -1156,7 +1156,8 @@ long), with these differences:
 - **Answers on one terminal are written one at a time** (`archive_answering`), each
   after another look at the request there: a late answer to an older request is dropped.
   What an earlier answer told (`archives_told`) stops counting when the next request is
-  decided on, not when that one's answer is written: the agent can ask again in between.
+  decided on, not when that one's answer is written, and does not count at all if the
+  agent has asked again before it is known to be there: it may not have read it.
 - **The terminals looked at are those of that machine** (`SessionHost::hosted_on`).
   `hosted()` has one for each ID, and the one here if a host has the same ID: a busy
   tab there would not be told of.

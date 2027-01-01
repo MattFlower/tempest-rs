@@ -735,10 +735,7 @@ impl AppCore {
                 // The tool takes an answer off the terminal once it has read
                 // it. While one is there, nobody was told what it says.
                 let told = match asking(labels::ARCHIVE_ANSWER) {
-                    None => {
-                        let told = this.archives_told.get(&terminal_id);
-                        told.and_then(|(_, report)| report.clone()).unwrap_or_default()
-                    }
+                    None => this.archives_told.get(&terminal_id).cloned().unwrap_or_default(),
                     Some(_) => ArchiveReport::default(),
                 };
                 let now = now_ms();
@@ -780,9 +777,9 @@ impl AppCore {
                 let decided = decide(this, cx);
                 // Only the report of the last answer counts, and a refusal has none.
                 // From here on: it can ask again before this answer is known to be
-                // there. An agent that has ended asks nothing more.
-                if decided.is_some() && this.archives_asked.contains_key(&terminal_id) {
-                    this.archives_told.insert(terminal_id.clone(), (request.id, None));
+                // there.
+                if decided.is_some() {
+                    this.archives_told.remove(&terminal_id);
                 }
                 decided
             });
@@ -825,13 +822,13 @@ impl AppCore {
         .detach();
     }
 
-    /// The answer to `request` is on its terminal, with `report`. That counts unless a
-    /// newer request was decided on meanwhile.
+    /// The answer to `request` is on its terminal, with `report`. That does not count
+    /// if it has asked again by now: the terminal may have been looked at for that
+    /// before this answer was there, and so not show that it was never read. An agent
+    /// that has ended asks nothing more.
     fn archive_told(&mut self, terminal_id: &str, request: u64, report: ArchiveReport) {
-        if let Some((last, told)) = self.archives_told.get_mut(terminal_id)
-            && *last == request
-        {
-            *told = Some(report);
+        if self.archives_asked.get(terminal_id) == Some(&request) {
+            self.archives_told.insert(terminal_id.to_owned(), report);
         }
     }
 
@@ -6483,8 +6480,7 @@ mod archive_tests {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
                     core.archives_asked.clear();
-                    let before = (0, Some(ArchiveReport::default()));
-                    core.archives_told.insert("asking".to_owned(), before);
+                    core.archives_told.insert("asking".to_owned(), ArchiveReport::default());
                     let hosted = core.hosted.get_mut("asking").unwrap();
                     let kept = std::mem::replace(&mut hosted.worktree, "/none".to_owned());
                     core.archive_asked("asking", &to_label(&first), cx);
@@ -6503,19 +6499,19 @@ mod archive_tests {
             assert_eq!(answer.id, second.id, "{has_heard}: {:?}", answer.verdict);
             // Once a refusal is decided on, what an earlier answer told is not
             // there to be confirmed, also by a request that comes right after.
-            let told =
-                view.read_with(cx, |app, cx| app.core.read(cx).archives_told["asking"].clone());
-            assert_eq!(told.1.is_some(), has_heard);
-            assert_eq!(told.0, if has_heard { 0 } else { first.id });
+            view.read_with(cx, |app, cx| {
+                let told = &app.core.read(cx).archives_told;
+                assert_eq!(told.contains_key("asking"), has_heard);
+            });
         }
-        // Nor does what an older answer told count once a newer one is decided on.
+        // Nor does what an older answer told count once it has asked again.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.archives_told.insert("asking".to_owned(), (second.id, None));
+                core.archives_asked.insert("asking".to_owned(), second.id);
                 core.archive_told("asking", first.id, ArchiveReport::default());
-                assert!(core.archives_told["asking"].1.is_none());
+                assert!(!core.archives_told.contains_key("asking"));
                 core.archive_told("asking", second.id, ArchiveReport::default());
-                assert!(core.archives_told["asking"].1.is_some());
+                assert!(core.archives_told.contains_key("asking"));
             })
         });
     }

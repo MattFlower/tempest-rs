@@ -817,20 +817,71 @@ pub fn page_without_secrets(url: &str) -> String {
     format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
 }
 
-/// [`without_secrets`], for what a script printed, or a name that can be
-/// anything: also of an address written with `https:\/\/` (or `https:\/`) or
-/// JSON Unicode escapes (`https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`,
-/// `\u0023`, ...), as JSON may have it, which that would not know for one.
-/// One with nothing to hide stays as it was written.
-pub fn without_secrets_in_output(said: &str) -> String {
-    let (outside, extra) = redact_non_address_secrets(said, true, &[]);
+fn without_secrets_in_output_collecting(said: &str) -> (String, Vec<String>) {
+    let (outside, mut extra) = redact_non_address_secrets(said, true, &[]);
     let addresses: String = outside
         .split_inclusive('\n')
         .map(|line| hide_with_unescaped(line, true, without_address_secrets))
         .collect();
     let json_addresses =
         redact_json_escaped_addresses_tracked(Tracked::new(&addresses, 0), false).text;
-    redact_non_address_secrets(&json_addresses, false, &extra).0
+    let (final_text, second_extra) = redact_non_address_secrets(&json_addresses, false, &extra);
+    for val in second_extra {
+        if extra.len() < 64 && !extra.iter().any(|existing| existing == &val) {
+            extra.push(val);
+        }
+    }
+    (final_text, extra)
+}
+
+/// [`without_secrets`], for what a script printed, or a name that can be
+/// anything: also of an address written with `https:\/\/` (or `https:\/`) or
+/// JSON Unicode escapes (`https:\u002f\u002f`, `\u003a`, `\u0040`, `\u003f`,
+/// `\u0023`, ...), as JSON may have it, which that would not know for one.
+/// One with nothing to hide stays as it was written.
+pub fn without_secrets_in_output(said: &str) -> String {
+    without_secrets_in_output_collecting(said).0
+}
+
+/// Apply [`without_secrets_in_output`] across a group of related fields from
+/// one record (such as `prepareError` and `launchError`, or `error` and
+/// `warning`), sharing extracted secret values across sibling fields so a
+/// credential labeled in one field is also masked if repeated bare in another.
+/// Returns `true` if any field changed.
+pub fn without_secrets_in_output_fields(fields: &mut [&mut String]) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    if fields.len() == 1 {
+        let clean = without_secrets_in_output(fields[0]);
+        if clean != *fields[0] {
+            *fields[0] = clean;
+            return true;
+        }
+        return false;
+    }
+    let mut first_pass: Vec<String> = Vec::with_capacity(fields.len());
+    let mut shared_secrets: Vec<String> = Vec::new();
+    for field in fields.iter() {
+        let (clean, extracted) = without_secrets_in_output_collecting(field);
+        first_pass.push(clean);
+        for val in extracted {
+            if shared_secrets.len() < 64 && !shared_secrets.iter().any(|e| e == &val) {
+                shared_secrets.push(val);
+            }
+        }
+    }
+    let mut changed = false;
+    for (field, mut clean) in fields.iter_mut().zip(first_pass) {
+        if !shared_secrets.is_empty() {
+            clean = redact_non_address_secrets(&clean, false, &shared_secrets).0;
+        }
+        if clean != **field {
+            **field = clean;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Like [`without_secrets_in_output`], for plain text carried in labels or

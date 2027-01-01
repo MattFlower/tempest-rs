@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
-use crate::redact::without_secrets_in_output;
+use crate::redact::without_secrets_in_output_fields;
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
 use crate::worktree::is_valid_worktree_name;
@@ -1121,24 +1121,18 @@ pub struct FanOutContestant {
 
 impl FanOutContestant {
     /// Scrub sign-ins, tokens, and other secrets from `prepare_error` and
-    /// `launch_error` in place. Returns `true` if either field changed.
+    /// `launch_error` in place (sharing discovered secret values across both
+    /// fields so bare repetitions in the sibling field are masked too).
+    /// Returns `true` if either field changed.
     pub fn redact_secrets(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(err) = &mut self.prepare_error {
-            let clean = without_secrets_in_output(err);
-            if clean != *err {
-                *err = clean;
-                changed = true;
-            }
+        let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+        if let Some(err) = self.prepare_error.as_mut() {
+            fields.push(err);
         }
-        if let Some(err) = &mut self.launch_error {
-            let clean = without_secrets_in_output(err);
-            if clean != *err {
-                *err = clean;
-                changed = true;
-            }
+        if let Some(err) = self.launch_error.as_mut() {
+            fields.push(err);
         }
-        changed
+        without_secrets_in_output_fields(&mut fields)
     }
 
     pub fn display_label(&self) -> String {
@@ -1314,14 +1308,29 @@ fn scrub_store_json(value: &mut serde_json::Value) -> bool {
             let Some(obj) = contestant.as_object_mut() else {
                 continue;
             };
-            for key in ["prepareError", "launchError"] {
-                if let Some(serde_json::Value::String(text)) = obj.get_mut(key) {
-                    let clean = without_secrets_in_output(text);
-                    if clean != *text {
-                        *text = clean;
-                        changed = true;
-                    }
+            let mut prepare = match obj.get("prepareError") {
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let mut launch = match obj.get("launchError") {
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let mut fields: Vec<&mut String> = Vec::with_capacity(2);
+            if let Some(s) = prepare.as_mut() {
+                fields.push(s);
+            }
+            if let Some(s) = launch.as_mut() {
+                fields.push(s);
+            }
+            if without_secrets_in_output_fields(&mut fields) {
+                if let Some(s) = prepare {
+                    obj.insert("prepareError".to_owned(), serde_json::Value::String(s));
                 }
+                if let Some(s) = launch {
+                    obj.insert("launchError".to_owned(), serde_json::Value::String(s));
+                }
+                changed = true;
             }
         }
     }
@@ -3085,5 +3094,61 @@ mod tests {
                     .contains("demo123")
             );
         }
+    }
+
+    #[test]
+    fn store_redacts_cross_field_bare_secret_repetitions() {
+        let legacy_json = r#"{
+            "runs": [
+                {
+                    "id": "run-cross",
+                    "name": "demo",
+                    "repoId": "repo-1",
+                    "repoPath": "/tmp/repo",
+                    "repoName": "repo",
+                    "prompt": "test prompt",
+                    "baseLabel": "main",
+                    "baseCommit": "abcdef123456",
+                    "createdAtMs": 1700000000000,
+                    "contestants": [
+                        {
+                            "id": "c1",
+                            "agent": "claude",
+                            "worktreeId": "w1",
+                            "worktreeName": "demo-claude",
+                            "worktreePath": "/tmp/w1",
+                            "branchName": "demo-claude",
+                            "prepareError": "PASSWORD=demo-pass-42",
+                            "launchError": "authentication rejected for demo-pass-42"
+                        },
+                        {
+                            "id": "c2",
+                            "agent": "codex",
+                            "worktreeId": "w2",
+                            "worktreeName": "demo-codex",
+                            "worktreePath": "/tmp/w2",
+                            "branchName": "demo-codex",
+                            "prepareError": "failed with bare-token-77",
+                            "launchError": "API_TOKEN=bare-token-77"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::write(paths.fan_out_runs_file(), legacy_json).unwrap();
+
+        let loaded = FanOutStore::load(&paths);
+        let c1 = &loaded.runs[0].contestants[0];
+        let c2 = &loaded.runs[0].contestants[1];
+        assert_eq!(c1.prepare_error.as_deref(), Some("PASSWORD=…"));
+        assert_eq!(c1.launch_error.as_deref(), Some("authentication rejected for …"));
+        assert_eq!(c2.prepare_error.as_deref(), Some("failed with …"));
+        assert_eq!(c2.launch_error.as_deref(), Some("API_TOKEN=…"));
+
+        let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
+        assert!(!disk.contains("demo-pass-42"), "{disk}");
+        assert!(!disk.contains("bare-token-77"), "{disk}");
     }
 }

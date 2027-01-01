@@ -117,9 +117,10 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
 
     let mut dst = Tracked::with_capacity(src.text.len());
     let mut i = 0;
+    let mut cur_start = lines[0].0;
     while i < lines.len() {
-        let (line_start, line_end) = lines[i];
-        let line = &src.text[line_start..line_end];
+        let line_end = lines[i].1;
+        let line = &src.text[cur_start..line_end];
         let body = line.trim_end_matches(['\r', '\n']);
 
         let mut merged: Option<(usize, usize, usize)> = None;
@@ -139,17 +140,25 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
             if !already_closed {
                 let tail_first = tail.split(char::is_whitespace).next().unwrap_or_default();
                 let tail_is_valid_host = starts_with_valid_host(scheme, tail_first);
+                let tail_has_path_or_query = tail.contains(['/', '?', '#']);
                 let tail_plain_userinfo = !tail.is_empty()
-                    && !tail.contains(['/', '?', '#', '@'])
+                    && !tail_has_path_or_query
+                    && !tail.contains('@')
                     && !tail.contains(char::is_whitespace);
 
                 let max_j = lines.len().min(i + 5);
                 for (j, &(next_start, next_end)) in lines[i + 1..max_j].iter().enumerate() {
                     let j = i + 1 + j;
                     let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
+                    let leading_ws =
+                        next_body.len() - next_body.trim_start_matches([' ', '\t']).len();
+                    let auth_end = next_body[leading_ws..]
+                        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+                        .map_or(next_body.len(), |pos| leading_ws + pos);
                     let mut matched_at: Option<usize> = None;
 
-                    for (at_in_next, _) in next_body.rmatch_indices('@') {
+                    for (rel_at, _) in next_body[leading_ws..auth_end].rmatch_indices('@') {
+                        let at_in_next = leading_ws + rel_at;
                         let after_at = &next_body[at_in_next + 1..];
                         let host_token =
                             after_at.split(char::is_whitespace).next().unwrap_or_default();
@@ -160,15 +169,16 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                         if !host_char_ok {
                             continue;
                         }
-                        if at_in_next == 0 {
-                            if !tail_is_valid_host
-                                || (tail_plain_userinfo
-                                    && starts_with_valid_host(scheme, host_token))
+                        if at_in_next == leading_ws {
+                            if !tail_has_path_or_query
+                                && (!tail_is_valid_host
+                                    || (tail_plain_userinfo
+                                        && starts_with_valid_host(scheme, host_token)))
                             {
-                                matched_at = Some(0);
+                                matched_at = Some(at_in_next);
                                 break;
                             }
-                        } else if !next_body[..at_in_next].contains(char::is_whitespace)
+                        } else if !next_body[leading_ws..at_in_next].contains(char::is_whitespace)
                             && tail_plain_userinfo
                             && !tail_is_valid_host
                             && starts_with_valid_host(scheme, host_token)
@@ -179,7 +189,7 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                     }
 
                     if let Some(at_in_next) = matched_at {
-                        merged = Some((line_start + after, j, next_start + at_in_next));
+                        merged = Some((cur_start + after, j, next_start + at_in_next));
                         break;
                     }
                     // Continue lookahead across multi-line password fragments only
@@ -197,13 +207,18 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
         }
 
         if let Some((prefix_end, end_line_idx, at_abs)) = merged {
-            dst.push_slice(&src, line_start..prefix_end);
+            dst.push_slice(&src, cur_start..prefix_end);
             dst.push_ellipsis();
-            dst.push_slice(&src, at_abs..lines[end_line_idx].1);
-            i = end_line_idx + 1;
+            // Resume scanning from `@` on `end_line_idx` so another wrapped URL
+            // starting later on that continuation line is still checked.
+            i = end_line_idx;
+            cur_start = at_abs;
         } else {
-            dst.push_slice(&src, line_start..line_end);
+            dst.push_slice(&src, cur_start..line_end);
             i += 1;
+            if i < lines.len() {
+                cur_start = lines[i].0;
+            }
         }
     }
     dst
@@ -5077,6 +5092,18 @@ mod tests {
                 "clone failed: https://…@forge.test/app.git",
             ),
             (
+                "clone failed: https://build:orchid-417\n  @forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n@forge.test/repo?contact=ops@private.example",
+                "clone failed: https://…@…",
+            ),
+            (
+                "https://one:first\n@a.test failed over to https://two:second\n@b.test",
+                "https://…@b.test",
+            ),
+            (
                 "clone failed: https:\\/\\/build:orchid-417\n@forge.test/app.git",
                 "clone failed: https:\\/\\/…@forge.test/app.git",
             ),
@@ -5086,12 +5113,15 @@ mod tests {
             assert_eq!(without_secrets_in_plain_output(input), expected, "plain: {input:?}");
             assert!(!without_secrets_in_output(input).contains("orchid-417"), "{input:?}");
             assert!(!without_secrets_in_output(input).contains("line1"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("private.example"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("second"), "{input:?}");
         }
 
         // Unrelated multi-line URLs followed by emails or scoped packages stay untouched.
         for safe in [
             "see https://example.com/docs\ncontact support@example.com",
             "see https://example.com\n@team/tool",
+            "see http://intranet/docs\n@team/tool failed",
             "see https://example.com/docs\nsupport@example.com",
             "see https://example.com\nsupport@example.com",
         ] {

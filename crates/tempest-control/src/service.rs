@@ -876,21 +876,32 @@ fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
     ))
 }
 
-fn safe_hc_error_code(kind: &str) -> &str {
+fn safe_hc_error_code<'a>(kind: &'a str, raw_message: &str, cleaned_message: &str) -> &'a str {
     let valid_shape = !kind.is_empty()
         && kind.len() <= 64
         && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    if valid_shape && tempest_core::redact::without_secrets_in_output(kind) == kind {
-        kind
-    } else {
-        "herdr_core_error"
+    if !valid_shape || tempest_core::redact::without_secrets_in_output(kind) != kind {
+        return "herdr_core_error";
     }
+    // Reject a refusal code whose value was redacted out of its own message
+    // (for example `kind = "orchid-417"` alongside `PASSWORD=orchid-417` or a
+    // credential-bearing URL).
+    if raw_message.contains(kind) && !cleaned_message.contains(kind) {
+        return "herdr_core_error";
+    }
+    let paired = format!("{raw_message}\n\n{kind}");
+    if tempest_core::redact::without_secrets_in_output(&paired).rsplit('\n').next() != Some(kind) {
+        return "herdr_core_error";
+    }
+    kind
 }
 
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => {
-            ControlError::new(500, safe_hc_error_code(&kind), clean_message(&message))
+            let cleaned = clean_message(&message);
+            let code = safe_hc_error_code(&kind, &message, &cleaned);
+            ControlError::new(500, code, cleaned)
         }
         other => {
             ControlError::new(503, "herdr_core_unavailable", clean_message(&other.to_string()))
@@ -5550,6 +5561,19 @@ os.fsync = slow
             assert!(!json.contains("ptk_example12345"), "{json}");
             assert!(!json.contains("demo-pass"), "{json}");
         }
+        // A refusal code matching a secret removed from its own message is replaced too.
+        for message in [
+            "PASSWORD=orchid-417",
+            "https://build:orchid-417@forge.test/app.git",
+            r#"{"password":"orchid\u002d417"}"#,
+        ] {
+            let err = hc_error(refused("orchid-417", message));
+            assert_eq!(err.code, "herdr_core_error", "message={message:?}");
+            let json = serde_json::Value::Object(err.to_json()).to_string();
+            assert!(!json.contains("orchid-417"), "{json}");
+        }
+        // A normal error code stays intact even if the message ends with a header prefix.
+        assert_eq!(hc_error(refused("unavailable", "Authorization: Bearer")).code, "unavailable");
     }
 
     #[test]

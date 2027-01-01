@@ -1035,7 +1035,7 @@ impl CollectedSecrets {
         }
     }
 
-    fn as_extra_list(&self) -> Vec<String> {
+    pub(crate) fn as_extra_list(&self) -> Vec<String> {
         self.ordinary.iter().chain(&self.deferred).cloned().collect()
     }
 }
@@ -1208,35 +1208,136 @@ pub fn without_secrets_in_plain_output(said: &str) -> String {
 /// Like [`without_secrets_in_plain_output`], also hiding known configured
 /// secret values (such as forwarded Keychain variables).
 pub fn without_secrets_in_plain_output_with_known(said: &str, known_secrets: &[String]) -> String {
-    let hidden = match TextView::Raw(said).map_with(strip_preserving_cr_next) {
-        None => without_secrets_in_output_with_known(said, known_secrets),
-        Some(TextView::Mapped { text: plain, starts, ends }) => {
-            let raw_tracked = without_secrets_in_output_tracked_with_known(said, known_secrets);
-            let mut raw_surviving = vec![false; said.len()];
-            for orig in raw_tracked.origin.into_iter().flatten() {
-                raw_surviving[orig] = true;
+    without_secrets_in_plain_output_with_known_and_ranges(said, known_secrets, &[], &[])
+}
+
+/// Like [`without_secrets_in_plain_output_with_known`], additionally masking
+/// every byte range in `extra_hidden` (byte offsets into `said`) in parallel
+/// with output redaction so neither pass can remove a label, CLI flag, or URL
+/// delimiter needed by the other. Any `(range, ch)` in `delim_rewrites`
+/// normalizes only those exact surviving bytes (e.g. a matched `%40` -> `@`)
+/// before a final output-redaction pass when any rewrite applied.
+pub(crate) fn without_secrets_in_plain_output_with_known_and_ranges(
+    said: &str,
+    known_secrets: &[String],
+    extra_hidden: &[Range<usize>],
+    delim_rewrites: &[(Range<usize>, char)],
+) -> String {
+    let apply_extra = |surviving: &mut [bool]| {
+        for range in extra_hidden {
+            let start = range.start.min(surviving.len());
+            let end = range.end.min(surviving.len());
+            if start < end {
+                surviving[start..end].fill(false);
             }
-            let plain_tracked = without_secrets_in_output_tracked_with_known(&plain, known_secrets);
-            let mut out = String::with_capacity(plain_tracked.text.len());
+        }
+    };
+    let rewrite_map: Vec<Option<(usize, char)>> = if delim_rewrites.is_empty() {
+        Vec::new()
+    } else {
+        let mut map = vec![None; said.len()];
+        for (range, ch) in delim_rewrites {
+            let start = range.start.min(map.len());
+            let end = range.end.min(map.len());
+            if start < end {
+                for slot in &mut map[start..end] {
+                    if slot.is_none() {
+                        *slot = Some((start, *ch));
+                    }
+                }
+            }
+        }
+        map
+    };
+    let rewrite_at =
+        |orig: usize| -> Option<(usize, char)> { rewrite_map.get(orig).copied().flatten() };
+    let mut any_rewritten = false;
+    let hidden = match TextView::Raw(said).map_with(strip_preserving_cr_next) {
+        None if extra_hidden.is_empty() && delim_rewrites.is_empty() => {
+            without_secrets_in_output_with_known(said, known_secrets)
+        }
+        None => {
+            let raw_tracked = without_secrets_in_output_tracked_with_known(said, known_secrets);
+            let mut extra_mask = vec![true; said.len()];
+            apply_extra(&mut extra_mask);
+            let mut out = String::with_capacity(raw_tracked.text.len());
             let mut in_redacted = false;
-            for (idx, ch) in plain_tracked.text.char_indices() {
-                let redacted = match plain_tracked.origin[idx] {
+            let mut active_rewrite: Option<usize> = None;
+            for (idx, ch) in raw_tracked.text.char_indices() {
+                let redacted = match raw_tracked.origin[idx] {
                     None => true,
-                    Some(j) => !raw_surviving[starts[j]..ends[j]].iter().all(|&s| s),
+                    Some(orig) => !extra_mask[orig],
                 };
                 if redacted {
+                    active_rewrite = None;
                     if !in_redacted {
                         out.push('…');
                         in_redacted = true;
                     }
                 } else {
                     in_redacted = false;
-                    out.push(ch);
+                    if let Some(orig) = raw_tracked.origin[idx]
+                        && let Some((start, repl)) = rewrite_at(orig)
+                    {
+                        if active_rewrite != Some(start) {
+                            out.push(repl);
+                            active_rewrite = Some(start);
+                            any_rewritten = true;
+                        }
+                    } else {
+                        active_rewrite = None;
+                        out.push(ch);
+                    }
+                }
+            }
+            out
+        }
+        Some(TextView::Mapped { text: plain, starts, ends }) => {
+            let raw_tracked = without_secrets_in_output_tracked_with_known(said, known_secrets);
+            let mut raw_surviving = vec![false; said.len()];
+            for orig in raw_tracked.origin.into_iter().flatten() {
+                raw_surviving[orig] = true;
+            }
+            apply_extra(&mut raw_surviving);
+            let plain_tracked = without_secrets_in_output_tracked_with_known(&plain, known_secrets);
+            let mut out = String::with_capacity(plain_tracked.text.len());
+            let mut in_redacted = false;
+            let mut active_rewrite: Option<usize> = None;
+            for (idx, ch) in plain_tracked.text.char_indices() {
+                let redacted = match plain_tracked.origin[idx] {
+                    None => true,
+                    Some(j) => !raw_surviving[starts[j]..ends[j]].iter().all(|&s| s),
+                };
+                if redacted {
+                    active_rewrite = None;
+                    if !in_redacted {
+                        out.push('…');
+                        in_redacted = true;
+                    }
+                } else {
+                    in_redacted = false;
+                    if let Some(j) = plain_tracked.origin[idx]
+                        && let Some((start, repl)) = rewrite_at(starts[j])
+                    {
+                        if active_rewrite != Some(start) {
+                            out.push(repl);
+                            active_rewrite = Some(start);
+                            any_rewritten = true;
+                        }
+                    } else {
+                        active_rewrite = None;
+                        out.push(ch);
+                    }
                 }
             }
             out
         }
         Some(TextView::Raw(_)) => unreachable!(),
+    };
+    let hidden = if any_rewritten {
+        without_secrets_in_output_with_known(&hidden, known_secrets)
+    } else {
+        hidden
     };
     if !hidden.contains('\r') {
         return hidden;

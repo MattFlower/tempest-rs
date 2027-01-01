@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::config::{ChangeReviewBackend, Paths, home_dir, write_atomic_private_under};
 use crate::pr::understanding::{
-    AgentContext, AgentInvocation, CommandRunner, ReviewAgentKind, extract_json_object,
+    AgentContext, AgentInvocation, CommandRunner, RedactKeys, ReviewAgentKind, extract_json_object,
     lenient_enum, lenient_usize, loose_key, strip_nulls,
 };
 pub use crate::review_stats::ReviewSource;
@@ -746,6 +746,42 @@ struct HarmAnswer {
     because: String,
 }
 
+impl RedactKeys for Check {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.quote = redact(&self.quote);
+        self.source = redact(&self.source);
+        self.why = redact(&self.why);
+        self.passage = redact(&self.passage);
+        self.passage_source = redact(&self.passage_source);
+        self.other_reading = redact(&self.other_reading);
+        self.reviewed_quote = redact(&self.reviewed_quote);
+        self.reviewed_source = redact(&self.reviewed_source);
+        self.harm_why = redact(&self.harm_why);
+    }
+}
+
+impl RedactKeys for HashMap<String, Check> {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for check in self.values_mut() {
+            check.redact_keys(redact);
+        }
+    }
+}
+
+impl RedactKeys for HarmAnswer {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.because = redact(&self.because);
+    }
+}
+
+impl RedactKeys for Vec<HarmAnswer> {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for answer in self {
+            answer.redact_keys(redact);
+        }
+    }
+}
+
 fn parse_harms(raw: &str) -> Result<Vec<HarmAnswer>, String> {
     let json = extract_json_object(raw)?;
     let mut value: Value =
@@ -774,6 +810,22 @@ struct ReadingAnswer {
     other_reading: String,
 }
 
+impl RedactKeys for ReadingAnswer {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.quote = redact(&self.quote);
+        self.source = redact(&self.source);
+        self.other_reading = redact(&self.other_reading);
+    }
+}
+
+impl RedactKeys for Vec<ReadingAnswer> {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for answer in self {
+            answer.redact_keys(redact);
+        }
+    }
+}
+
 fn parse_readings(raw: &str) -> Result<Vec<ReadingAnswer>, String> {
     let json = extract_json_object(raw)?;
     let mut value: Value =
@@ -787,9 +839,10 @@ fn parse_readings(raw: &str) -> Result<Vec<ReadingAnswer>, String> {
     serde_json::from_value(answers).map_err(|e| format!("The check does not match the schema: {e}"))
 }
 
-/// Run a reviewer and read its reply. What went wrong is saved in the report
-/// and shown, so it is without the reviewer's keys, whoever words it.
-fn run_reviewer<T>(
+/// Run a reviewer and read its reply. What went wrong and every text field of
+/// the reply are saved in the report and shown, so both are without the
+/// reviewer's keys, whoever words them.
+fn run_reviewer<T: RedactKeys>(
     runner: &dyn CommandRunner,
     invocation: &AgentInvocation,
     worktree: &Path,
@@ -797,12 +850,14 @@ fn run_reviewer<T>(
 ) -> Result<T, String> {
     runner
         .run(invocation, worktree, REVIEW_TIMEOUT)
-        .and_then(|printed| parse(&printed))
         .map_err(|error| invocation.without_keys(&error))
+        .and_then(|printed| invocation.parse_reply(&printed, parse))
 }
 
-/// Run the checker on each prompt at once, and read each reply.
-fn ask_checker<T: Send>(
+/// Run the checker on each prompt at once, and read each reply. Both errors
+/// (including an error inside an exit-0 reply) and parsed text fields are
+/// without the checker's keys.
+fn ask_checker<T: RedactKeys + Send>(
     context: &AgentContext<'_>,
     agent: ReviewAgentKind,
     stage: settings::Stage,
@@ -816,9 +871,15 @@ fn ask_checker<T: Send>(
             .iter()
             .map(|prompt| {
                 threads.spawn(move || {
-                    let result =
-                        settings::run(context, agent, stage, worktree, prompt, CHECK_TIMEOUT)
-                            .and_then(|printed| parse(&printed));
+                    let result = settings::invocation(context, agent, stage, prompt).and_then(
+                        |invocation| {
+                            context
+                                .runner
+                                .run(&invocation, worktree, CHECK_TIMEOUT)
+                                .map_err(|error| invocation.without_keys(&error))
+                                .and_then(|printed| invocation.parse_reply(&printed, parse))
+                        },
+                    );
                     on_batch_done();
                     result
                 })
@@ -1001,6 +1062,25 @@ struct FocusedFinding {
     consequence: String,
 }
 
+impl RedactKeys for RawFinding {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.title = redact(&self.title);
+        self.file = redact(&self.file);
+        self.caused_by_file = redact(&self.caused_by_file);
+        self.failure_scenario = redact(&self.failure_scenario);
+        self.evidence = redact(&self.evidence);
+        self.rule = redact(&self.rule);
+    }
+}
+
+impl RedactKeys for Vec<RawFinding> {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for finding in self {
+            finding.redact_keys(redact);
+        }
+    }
+}
+
 /// What the focused pass printed, as findings a reviewer could have made.
 fn parse_focused(raw: &str) -> Result<Vec<RawFinding>, String> {
     let json = extract_json_object(raw)?;
@@ -1071,6 +1151,13 @@ struct RawReview {
     #[serde(deserialize_with = "lenient_text")]
     summary: String,
     findings: Vec<RawFinding>,
+}
+
+impl RedactKeys for RawReview {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.summary = redact(&self.summary);
+        self.findings.redact_keys(redact);
+    }
 }
 
 /// What a reviewer printed, as a review. A finding with neither a title

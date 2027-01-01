@@ -36,3 +36,14 @@ pub fn used_at() -> Option<u64> {
 pub fn used_at() -> Option<u64> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_last_use_of_the_mac_is_not_in_the_future() {
+        // `None` on a Mac nobody is logged in to, such as a CI runner.
+        let used_at = super::used_at();
+        println!("{used_at:?}");
+        assert!(used_at.is_none_or(|at| at <= tempest_core::time::now_ms()));
+    }
+}

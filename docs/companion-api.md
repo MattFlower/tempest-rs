@@ -1752,6 +1752,10 @@ nothing of it is left in launchd.
     and are not touched.
   - If Tempest is quit in the middle, `register-again` in the daemon's
     folder says to go on when it next starts.
+  - Somebody who had turned the switch off before the update meets the same
+    when they turn it on after it. So Tempest looks 13 seconds after the
+    switch is turned on too, and registers it again if launchd could not
+    start it (tried: it answers after 15).
 - **Its files** are in `<data dir>/companion/`, listed under "What is
   kept where" above. `state.json` is where it says how it started or why
   it could not, and `companion.log` is moved to `companion.log.1` at

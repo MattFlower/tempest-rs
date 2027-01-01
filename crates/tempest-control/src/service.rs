@@ -953,8 +953,7 @@ fn clean_message(text: &str) -> String {
 /// variables forwarded to an agent launch) even if a diagnostic quotes them
 /// without a header, assignment, or token prefix.
 fn clean_message_with_secrets(text: &str, known_secrets: &[String]) -> String {
-    let hidden =
-        tempest_core::redact::without_secrets_in_output_with_known(text, known_secrets);
+    let hidden = tempest_core::redact::without_secrets_in_output_with_known(text, known_secrets);
     let plain = crate::text::strip_escapes_and_controls(&hidden);
     tempest_core::redact::without_secrets_in_output_with_known(&plain, known_secrets)
         .replace('\r', "\n")
@@ -5358,7 +5357,8 @@ os.fsync = slow
         assert!(shown.contains("during the call. The agent may") && shown.contains("for a1 in"));
         // One that is ended, in any of the ways there are, takes nothing with it.
         for title in ["\u{1b}]0;box\u{9c}", "\u{1b}]0;box\u{7}", "\u{9d}0;box\u{9c}"] {
-            let error = run_error(refused("unavailable", &format!("{title}reset")), "a1", None, &[]);
+            let error =
+                run_error(refused("unavailable", &format!("{title}reset")), "a1", None, &[]);
             assert!(error.message.starts_with("reset. The agent may"), "{error}");
         }
 
@@ -5474,7 +5474,12 @@ os.fsync = slow
         env.insert("FLAG".to_owned(), "1".to_owned());
         let known = env_secret_values(&env);
         for error in [
-            run_error(refused("spawn_failed", "invalid credential 'orchid-417'"), "a1", None, &known),
+            run_error(
+                refused("spawn_failed", "invalid credential 'orchid-417'"),
+                "a1",
+                None,
+                &known,
+            ),
             run_error(
                 refused(
                     "unavailable",

@@ -5101,7 +5101,8 @@ mod tests {
 
     #[test]
     fn known_configured_secrets_are_redacted_even_when_quoted_alone() {
-        let secrets = vec!["orchid-417".to_owned(), "p4ss".to_owned(), "1".to_owned(), "true".to_owned()];
+        let secrets =
+            vec!["orchid-417".to_owned(), "p4ss".to_owned(), "1".to_owned(), "true".to_owned()];
         assert_eq!(
             without_secrets_in_output_with_known("invalid credential 'orchid-417'", &secrets),
             "invalid credential '…'"

@@ -120,7 +120,7 @@ pub(crate) struct RedactedOutput {
 pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
     let (outside, mut extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
     let mut url_secrets = CollectedSecrets::default();
-    collect_url_signin_passwords(&outside.text, &mut url_secrets);
+    collect_url_signin_passwords(said, &mut url_secrets);
     for val in url_secrets.as_extra_list() {
         if !extra.iter().any(|existing| existing == &val) {
             extra.push(val);
@@ -199,7 +199,7 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
 fn without_secrets_in_output_tracked(said: &str) -> Tracked {
     let (outside, mut extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
     let mut url_secrets = CollectedSecrets::default();
-    collect_url_signin_passwords(&outside.text, &mut url_secrets);
+    collect_url_signin_passwords(said, &mut url_secrets);
     for val in url_secrets.as_extra_list() {
         if !extra.iter().any(|existing| existing == &val) {
             extra.push(val);
@@ -880,16 +880,13 @@ impl CollectedSecrets {
 }
 
 /// Collect trackable passwords from URL sign-ins (`scheme://user:pass@host`)
-/// in `text` (including slash-unescaped, JSON-decoded, and escape-stripped
-/// views) before address redaction strips them, so bare repeats in the same
-/// field or a sibling field are masked too.
+/// in `text` (including slash-unescaped, multi-level JSON-decoded, and
+/// escape-stripped views) before address redaction strips them, so bare
+/// repeats in the same field or a sibling field are masked too.
 fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
     let mut scan_str = |s: &str| {
         for line in s.split('\n') {
             for start in address_starts(line) {
-                if has_only_a_path(start.scheme) {
-                    continue;
-                }
                 let rest = &line[start.after..];
                 let auth_end = rest
                     .find(|c: char| ends_address(c) || matches!(c, '/' | '?' | '#'))
@@ -916,10 +913,20 @@ fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
     if text.contains("\\/") {
         scan_str(&unescape_addresses(text, true));
     }
-    if text.contains("\\u")
-        && let Some(decoded) = TextView::Raw(text).json_decoded()
-    {
-        scan_str(decoded.text());
+    if text.contains("\\u") {
+        let mut views: Vec<TextView<'_>> = Vec::with_capacity(JSON_DECODE_LEVELS);
+        for _ in 0..JSON_DECODE_LEVELS {
+            let decoded = match views.last() {
+                None => TextView::Raw(text).json_decoded(),
+                Some(prev) => prev.json_decoded(),
+            };
+            let Some(decoded) = decoded else { break };
+            scan_str(decoded.text());
+            if decoded.text().contains("\\/") {
+                scan_str(&unescape_addresses(decoded.text(), true));
+            }
+            views.push(decoded);
+        }
     }
     if has_escapes_or_controls(text)
         && let Some(stripped) = TextView::Raw(text).map_with(sanitize_next)
@@ -933,7 +940,7 @@ fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
 /// bare copies of those secrets too.
 pub fn without_secrets_in_output_collecting(said: &str) -> (String, CollectedSecrets) {
     let (outside, mut collected) = redact_non_address_secrets_split(said, true, &[]);
-    collect_url_signin_passwords(&outside, &mut collected);
+    collect_url_signin_passwords(said, &mut collected);
     let pass1_extra = collected.as_extra_list();
     let addresses: String = outside
         .split_inclusive('\n')
@@ -958,7 +965,7 @@ pub fn without_secrets_in_output_with_extra(
     }
     let extra_in = extra_secrets.as_extra_list();
     let (outside, mut collected) = redact_non_address_secrets_split(said, true, &extra_in);
-    collect_url_signin_passwords(&outside, &mut collected);
+    collect_url_signin_passwords(said, &mut collected);
     let mut pass2_extra = extra_in;
     for val in collected.as_extra_list() {
         if !pass2_extra.iter().any(|existing| existing == &val) {
@@ -4001,26 +4008,44 @@ fn scan_in_quoted_arg(text: &str, val_start: usize, quote: &str) -> (usize, usiz
 
 /// True when `s` is a whole angle-bracket usage placeholder like `<TOKEN>`
 /// or `<USER:PASS>`, and false for a real credential whose username merely
-/// starts with `<` (such as `<build>:demo-pass`).
+/// starts with `<` (such as `<build>:demo-pass` or `<build>:orchid-7391>`).
 fn is_angle_placeholder(s: &str) -> bool {
-    s.starts_with('<') && s.ends_with('>') && !s[1..s.len() - 1].contains('<')
+    s.len() >= 2
+        && s.starts_with('<')
+        && s.ends_with('>')
+        && !s[1..s.len() - 1].contains(['<', '>'])
+}
+
+/// True when `s` is a whole square-bracket usage placeholder like `[FILE]` or
+/// `[USER:PASS]`, and false for a real credential whose username starts with
+/// `[` (such as `[ci]:orchid-7391`).
+fn is_bracket_placeholder(s: &str) -> bool {
+    s.len() >= 2
+        && s.starts_with('[')
+        && s.ends_with(']')
+        && !s[1..s.len() - 1].contains(['[', ']'])
 }
 
 /// True when `arg` can be a separate `curl -u` / `--user` credential argument:
 /// excludes usage placeholders (`<USER:PASS>`, `[FILE]`), ordinary flags
 /// (`-v`, `--verbose`), and curl's short `--next` (`-:`), while accepting
-/// dash-prefixed usernames with a password (`-build:orchid-7391`).
+/// dash-prefixed, angle-prefixed, or bracket-prefixed usernames with a
+/// password (`-build:orchid-7391`, `<build>:demo-pass`, `[ci]:orchid-7391`).
 fn is_curl_user_value_candidate(arg: &str) -> bool {
-    if arg.is_empty() || is_angle_placeholder(arg) || arg.starts_with(['[', '\r', '\n']) {
+    if arg.is_empty()
+        || is_angle_placeholder(arg)
+        || is_bracket_placeholder(arg)
+        || arg.starts_with(['\r', '\n'])
+    {
         return false;
     }
     !arg.starts_with('-') || (arg != "-:" && arg.contains(':'))
 }
 
 /// Scan the end of an unquoted `curl -u` / `--user` credential value starting
-/// at `start`. Unlike [`scan_unquoted_assignment_end`], commas (and `}`, `]`)
-/// are valid characters inside a shell credential argument and do not end the
-/// value prematurely.
+/// at `start`. Unlike [`scan_unquoted_assignment_end`], commas, angle
+/// brackets, and brackets are valid characters inside a shell credential
+/// argument and do not end the value prematurely.
 fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
@@ -4035,7 +4060,7 @@ fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
             continue;
         }
         let ch = text[i..].chars().next().unwrap();
-        if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')' | '`' | '<' | '>') {
+        if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')' | '`') {
             break;
         }
         if matches!(ch, '\'' | '"') {
@@ -4076,7 +4101,7 @@ fn scan_curl_word_end(text: &str, start: usize) -> usize {
             break;
         }
         if b == b'\\' && pos + 1 < bytes.len() {
-            if matches!(bytes[pos + 1], b'n' | b'r' | b'"' | b'\r' | b'\n') {
+            if matches!(bytes[pos + 1], b'\r' | b'\n') {
                 break;
             }
             pos = advance_escaped_char(text, pos);
@@ -4315,7 +4340,7 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
 fn find_curl_user_secrets(text: &str, out: &mut Vec<Range<usize>>) {
     static CURL_CMD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?m)(?:^|[;&|(`]\s*|[+>]+\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s;&|)\r\n]*)|(?:\S*/)?(?:env|command|exec|time|nohup|nice|sudo|timeout|stdbuf|ionice|xargs)(?:[ \t]+(?:-(?:u|C|g|n|k|s|p)[ \t]+[^\s;&|)\r\n]+|-[^\s;&|)\r\n]+|[0-9]+(?:\.[0-9]+)?[smhd]?))*)[ \t]+)*(?:\S*/)?curl\b"#,
+            r#"(?m)(?:^|[;&|(`]\s*|[+>]+\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s;&|)\r\n]*)|(?:\S*/)?(?:env|command|exec|time|nohup|nice|sudo|timeout|stdbuf|ionice|xargs)(?:[ \t]+(?:(?:-(?:u|C|g|n|k|s|p)|--(?:user|group|host|chdir|unset|split-string|signal|kill-after|adjustment|class|classdata|input|output|error|prompt|role|type|other-user|close-from|preserve-env|max-args|max-lines|max-procs|replace|eof|delimiter))[ \t]+[^\s;&|)\r\n]+|-[^\s;&|)\r\n]+|[0-9]+(?:\.[0-9]+)?[smhd]?))*)[ \t]+)*(?:\S*/)?curl\b"#,
         )
         .unwrap()
     });
@@ -5662,16 +5687,50 @@ mod tests {
             ),
             "+ curl -sd '-upload report' -u… https://forge.test"
         );
-        // F7: Literal username starting with `<` is not a `<USER:PASS>` placeholder.
+        // F7/F4/F6/F7(r1): Literal username starting with `<` or `[` is not a whole placeholder.
         assert_eq!(
             without_secrets_in_command("curl", &["-u<build>:demo-pass", "https://forge.test/api"],),
             "curl -u… https://forge.test/api"
         );
         assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["-u<build>:orchid-7391>", "https://forge.test/api"],
+            ),
+            "curl -u… https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -u<build>:demo-pass https://forge.test"),
+            "+ curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -u<build>:orchid-7391> https://forge.test"),
+            "+ curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -u [ci]:orchid-7391 https://forge.test"),
+            "+ curl -u … https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command("curl", &["-u", "[ci]:orchid-7391", "https://forge.test"]),
+            "curl -u … https://forge.test"
+        );
+        assert_eq!(
             without_secrets_in_command("curl", &["-u<USER:PASS>", "https://forge.test/api"]),
             "curl -u<USER:PASS> https://forge.test/api"
         );
-        // F19: Wrapped curl invocations (env, assignments, sudo, timeout, subshell).
+        // F1(r1): JSON-escaped quotes and backslashes before `-u` do not abort the curl scan.
+        assert_eq!(
+            without_secrets_in_output(
+                r#"+ curl -H \"Accept: json\" -u alice:demo-pass https://forge.test"#
+            ),
+            r#"+ curl -H \"Accept: json\" -u … https://forge.test"#
+        );
+        assert_eq!(
+            without_secrets_in_output(r"+ curl -o C:\new\f -u alice:demo-pass https://forge.test"),
+            r"+ curl -o C:\new\f -u … https://forge.test"
+        );
+        // F19/F5(r1): Wrapped curl invocations (env, assignments, sudo --user, timeout --signal).
         assert_eq!(
             without_secrets_in_output("+ env curl -ualice:demo-pass https://forge.test"),
             "+ env curl -u… https://forge.test"
@@ -5685,6 +5744,18 @@ mod tests {
         assert_eq!(
             without_secrets_in_output("+ timeout 30 curl -sualice:demo-pass https://forge.test"),
             "+ timeout 30 curl -su… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ sudo --user build curl -uci:orchid-7391 https://forge.test"
+            ),
+            "+ sudo --user build curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ timeout --signal TERM 30 curl -uci:orchid-7391 https://forge.test"
+            ),
+            "+ timeout --signal TERM 30 curl -u… https://forge.test"
         );
         // F20/F13: Multiple curl -u credentials across --next.
         assert_eq!(
@@ -5758,7 +5829,8 @@ mod tests {
         assert_eq!(error, "PASSWORD=…\nrejected …");
         assert_eq!(warning, "PASSWORD=…");
 
-        // F18/F10: URL sign-in passwords are shared across sibling fields (and same field).
+        // F18/F10/F2/F3/F8: URL sign-in passwords (including ssh://, assignment-wrapped URLs,
+        // and multi-level JSON-escaped URLs) are shared across sibling fields and same-field repeats.
         let mut url_warn = "fetch https://alice:demo-pass-42@forge.test/repo".to_owned();
         let mut url_err = "authentication rejected for demo-pass-42".to_owned();
         let mut fields = [&mut url_warn, &mut url_err];
@@ -5771,6 +5843,22 @@ mod tests {
             ),
             "fetch https://…@forge.test/repo\nrejected …"
         );
+        assert_eq!(
+            without_secrets_in_output("ssh://ci:orchid-7391@forge.test/repo\nretrying orchid-7391"),
+            "ssh://…@forge.test/repo\nretrying …"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "PASSWORD=https://ci:orchid-7391@forge.test\nretrying orchid-7391"
+            ),
+            "PASSWORD=…\nretrying …"
+        );
+        let mut nested_err = r"https\\u003a//alice:orchid-7391@forge.test".to_owned();
+        let mut nested_warn = "retrying orchid-7391".to_owned();
+        let mut fields = [&mut nested_err, &mut nested_warn];
+        assert!(without_secrets_in_output_fields(&mut fields));
+        assert!(!nested_err.contains("orchid-7391"), "{nested_err}");
+        assert_eq!(nested_warn, "retrying …");
 
         // F26 cross-field: curl -u password portion is shared with sibling field.
         let mut curl_prep = "+ curl '-ualice:orchid-7391' https://example.test".to_owned();

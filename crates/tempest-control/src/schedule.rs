@@ -381,12 +381,17 @@ fn reject_ssh_spec(spec: Option<&str>) -> Result<(), ControlError> {
         return Err(ControlError::new(
             400,
             "unsupported_on_host",
-            format!(
+            without_secrets_in_plain_output(&format!(
                 "Scheduled Work does not support SSH hosts ('{value}'); choose a local repository or worktree."
-            ),
+            )),
         ));
     }
     Ok(())
+}
+
+fn redact_control_error(mut err: ControlError) -> ControlError {
+    err.message = without_secrets_in_plain_output(&err.message);
+    err
 }
 
 fn resolve_repo_and_target(
@@ -407,14 +412,16 @@ fn resolve_repo_and_target(
     match target_spec {
         TargetSpec::ExistingWorktree { worktree } => {
             if let Some(wt_spec) = worktree.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let wt = resolve::worktree(&repos, &worktrees, Some(wt_spec), Some(cwd))?;
+                let wt = resolve::worktree(&repos, &worktrees, Some(wt_spec), Some(cwd))
+                    .map_err(redact_control_error)?;
                 if let Some(r_spec) = repo_spec.map(str::trim).filter(|s| !s.is_empty()) {
-                    let repo = resolve::repo(&repos, &worktrees, Some(r_spec), Some(cwd))?;
+                    let repo = resolve::repo(&repos, &worktrees, Some(r_spec), Some(cwd))
+                        .map_err(redact_control_error)?;
                     if wt.repo_path != repo.path {
-                        return Err(ControlError::bad_request(format!(
+                        return Err(redact_control_error(ControlError::bad_request(format!(
                             "Worktree '{}' belongs to '{}', not '{}'.",
                             wt.name, wt.repo_path, repo.name
-                        )));
+                        ))));
                     }
                 }
                 Ok((
@@ -422,16 +429,17 @@ fn resolve_repo_and_target(
                     ScheduleTarget::ExistingWorktree { worktree_path: wt.path.clone() },
                 ))
             } else {
-                let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))?;
+                let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))
+                    .map_err(redact_control_error)?;
                 let wt = worktrees
                     .iter()
                     .find(|w| w.repo_path == repo.path && w.path == repo.path)
                     .or_else(|| worktrees.iter().find(|w| w.repo_path == repo.path))
                     .ok_or_else(|| {
-                        ControlError::not_found(
+                        redact_control_error(ControlError::not_found(
                             "workspace_not_found",
                             format!("No worktree found for repository '{}'.", repo.name),
-                        )
+                        ))
                     })?;
                 Ok((
                     repo.path.clone(),
@@ -440,7 +448,8 @@ fn resolve_repo_and_target(
             }
         }
         TargetSpec::NewWorktree { name_pattern, base_branch } => {
-            let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))?;
+            let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))
+                .map_err(redact_control_error)?;
             Ok((
                 repo.path.clone(),
                 ScheduleTarget::NewWorktree {

@@ -2555,6 +2555,22 @@ fn schedule_run_redacts_lookup_ansi_split_and_notification_secrets() {
         &["schedule", "run", "PASSWORD=lookup-secret-9"][..],
         &["schedule", "remove", "PASSWORD=lookup-secret-9"][..],
         &["schedule", "disable", "PASSWORD=lookup-secret-9"][..],
+        &["schedule", "edit", "Nightly", "--permission-mode", "PASSWORD=lookup-secret-9"][..],
+        &[
+            "schedule",
+            "add",
+            "--name",
+            "BadRepo",
+            "--repo",
+            "https://ci:lookup-secret-9@forge.test/app",
+            "--agent",
+            "claude",
+            "--prompt",
+            "check",
+            "--daily",
+            "09:00",
+        ][..],
+        &["schedule", "edit", "Nightly", "--repo", "ssh://alice:lookup-secret-9@box/repo"][..],
     ] {
         let (lcode, lout, lerr) = run_cli(args, &env, &mut ansi_connect);
         assert_ne!(lcode, 0);
@@ -2562,7 +2578,6 @@ fn schedule_run_redacts_lookup_ansi_split_and_notification_secrets() {
             !lout.contains("lookup-secret-9") && !lerr.contains("lookup-secret-9"),
             "args={args:?} out={lout}\nerr={lerr}"
         );
-        assert!(lerr.contains("PASSWORD=…"), "args={args:?} err={lerr}");
     }
     let bad_add = add_schedule(
         &env,

@@ -153,6 +153,13 @@ impl PrCheckoutStore {
         paths: &Paths,
         f: impl FnOnce(&mut Self) -> bool,
     ) -> Result<bool, String> {
+        Self::update_if_changed_at(paths, f).map(|(changed, _)| changed)
+    }
+
+    pub(crate) fn update_if_changed_at(
+        paths: &Paths,
+        f: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<(bool, Instant), String> {
         let file = paths.pr_checkouts_file();
         let _lock = PrCheckoutFileLock::acquire(&file)
             .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
@@ -163,10 +170,19 @@ impl PrCheckoutStore {
                 .save()
                 .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
         }
-        Ok(changed)
+        // Sample while still holding the file lock so any later writer on this
+        // path starts strictly after this timestamp.
+        Ok((changed, Instant::now()))
     }
 
     pub fn update<R>(paths: &Paths, f: impl FnOnce(&mut Self) -> R) -> Result<R, String> {
+        Self::update_at(paths, f).map(|(out, _)| out)
+    }
+
+    pub(crate) fn update_at<R>(
+        paths: &Paths,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<(R, Instant), String> {
         let file = paths.pr_checkouts_file();
         let _lock = PrCheckoutFileLock::acquire(&file)
             .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
@@ -175,7 +191,9 @@ impl PrCheckoutStore {
         store
             .save()
             .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
-        Ok(out)
+        // Sample while still holding the file lock so any later writer on this
+        // path starts strictly after this timestamp.
+        Ok((out, Instant::now()))
     }
 
     pub fn get(&self, worktree_path: &str) -> Option<&PrCheckoutLink> {
@@ -591,6 +609,12 @@ pub struct CreatedWorktree {
     /// When the issue it was made from was saved in `issue-links.json`; `None`
     /// for one made without, or when that failed.
     pub linked_at: Option<Instant>,
+    /// The pull request checkout link saved in `pr-checkouts.json`, if any.
+    pub pr_checkout: Option<PrCheckoutLink>,
+    /// When `pr-checkouts.json` was updated for this worktree (saving
+    /// `pr_checkout` or clearing any stale link at this path); `None` if that
+    /// failed.
+    pub pr_checkout_at: Option<Instant>,
 }
 
 impl CreatedWorktree {
@@ -630,6 +654,9 @@ pub struct ArchivedWorktree {
     /// When `issue-links.json` had no issue for it any more. One that is there
     /// later is that of a worktree made at the same path since.
     pub unlinked_at: Option<Instant>,
+    /// When `pr-checkouts.json` had no entry for it any more. One that is there
+    /// later is that of a worktree made at the same path since.
+    pub pr_checkout_unlinked_at: Option<Instant>,
     /// Part of its directory could not be deleted. It is no worktree any more.
     pub leftover: Option<String>,
 }
@@ -771,6 +798,11 @@ pub struct RenamedWorktree {
     /// When that was at the new path in `issue-links.json`; `None` if it could
     /// not be moved there.
     pub link_moved_at: Option<Instant>,
+    /// The pull request checkout link moved with it, if any.
+    pub moved_pr_checkout: Option<PrCheckoutLink>,
+    /// When that was at the new path in `pr-checkouts.json`; `None` if it could
+    /// not be moved there.
+    pub pr_checkout_moved_at: Option<Instant>,
     /// The title could not be moved with it. The worktree is renamed all
     /// the same.
     pub title_error: Option<String>,
@@ -1958,10 +1990,16 @@ impl WorktreeManager {
                 branch: (vcs_type == VcsType::Git).then(|| review.branch.clone()),
                 head_oid: review.head_oid.clone(),
             };
-            if let Err(error) = PrCheckoutStore::update(&self.paths, |links| {
-                links.set(&created.worktree.path, link);
+            match PrCheckoutStore::update_at(&self.paths, |links| {
+                links.set(&created.worktree.path, link.clone());
             }) {
-                created.warnings.push(format!("Could not save PR checkout link: {error}"));
+                Ok(((), at)) => {
+                    created.pr_checkout = Some(link);
+                    created.pr_checkout_at = Some(at);
+                }
+                Err(error) => {
+                    created.warnings.push(format!("Could not save PR checkout link: {error}"));
+                }
             }
         }
         drop(reserved_dst);
@@ -1987,7 +2025,10 @@ impl WorktreeManager {
         // A worktree once at this path, removed without Tempest, may have
         // left its title or PR checkout link behind; it is not this one's.
         let _ = worktree_titles::remove(&self.paths, &path);
-        let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| links.remove(&path));
+        let pr_checkout_at =
+            PrCheckoutStore::update_if_changed_at(&self.paths, |links| links.remove(&path))
+                .ok()
+                .map(|(_, at)| at);
         let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
@@ -2118,6 +2159,8 @@ impl WorktreeManager {
             prepare_skipped,
             warnings,
             linked_at: None,
+            pr_checkout: None,
+            pr_checkout_at,
         }
     }
 
@@ -2339,9 +2382,16 @@ impl WorktreeManager {
                 )
             });
         let link_moved_at = issue_link_error.is_none().then(Instant::now);
-        let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| {
+        let mut moved_pr_checkout = None;
+        let pr_checkout_moved_at = PrCheckoutStore::update_if_changed_at(&self.paths, |links| {
+            moved_pr_checkout = links.get(&worktree.path).cloned();
             links.migrate(&worktree.path, &new_path)
-        });
+        })
+        .ok()
+        .map(|(_, at)| at);
+        if pr_checkout_moved_at.is_none() {
+            moved_pr_checkout = None;
+        }
 
         let entry = &mut self.repos[repo_index];
         entry.worktrees[index] = renamed.clone();
@@ -2353,6 +2403,8 @@ impl WorktreeManager {
             issue_link_error,
             moved_issue_link,
             link_moved_at,
+            moved_pr_checkout,
+            pr_checkout_moved_at,
             title_error,
         })
     }
@@ -2765,8 +2817,11 @@ impl WorktreeManager {
         // Should this fail, the entry is cleared when a worktree is next
         // made at this path.
         let _ = worktree_titles::remove(&self.paths, &worktree.path);
-        let _ =
-            PrCheckoutStore::update_if_changed(&self.paths, |links| links.remove(&worktree.path));
+        let pr_checkout_unlinked_at = PrCheckoutStore::update_if_changed_at(&self.paths, |links| {
+            links.remove(&worktree.path)
+        })
+        .ok()
+        .map(|(_, at)| at);
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
@@ -2785,6 +2840,7 @@ impl WorktreeManager {
             issue_link_error,
             removed_issue_link,
             unlinked_at,
+            pr_checkout_unlinked_at,
             leftover,
         })
     }
@@ -3299,6 +3355,7 @@ mod tests {
         std::fs::remove_file(&keep).unwrap();
         let archived = manager.archive_worktree(&renamed.worktree.id, false).unwrap();
         assert!(archived.unlinked_at.is_some());
+        assert!(archived.pr_checkout_unlinked_at.is_some());
         assert_eq!(
             archived,
             ArchivedWorktree {
@@ -3306,6 +3363,7 @@ mod tests {
                 issue_link_error: None,
                 removed_issue_link: None,
                 unlinked_at: archived.unlinked_at,
+                pr_checkout_unlinked_at: archived.pr_checkout_unlinked_at,
                 leftover: None,
             }
         );
@@ -5256,6 +5314,8 @@ mod tests {
         assert_eq!(link.url, "https://github.com/org/upstream/pull/58");
         assert_eq!(link.branch.as_deref(), Some("tempest/pr-upstream-58"));
         assert_eq!(link.head_oid, head_oid);
+        assert_eq!(created.pr_checkout.as_ref(), Some(link));
+        assert!(created.pr_checkout_at.is_some());
 
         let renamed = manager.rename_worktree(&created.worktree.id, "renamed-review").unwrap();
         let store = PrCheckoutStore::load(&fixture.paths);
@@ -5264,12 +5324,25 @@ mod tests {
             store.get(&renamed.worktree.path).map(|l| (l.repo_slug.as_str(), l.number)),
             Some(("org/upstream", 58))
         );
+        assert_eq!(renamed.moved_pr_checkout.as_ref(), Some(link));
+        assert!(renamed.pr_checkout_moved_at > created.pr_checkout_at);
 
-        manager.archive_worktree(&renamed.worktree.id, false).unwrap();
+        // Archiving removes the PR checkout link before branch deletion, which
+        // can take a while.
+        let hook = repo_path.join(".git/hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\n[ \"$1\" != prepared ] || ! grep -q refs/heads/ || sleep 0.2\n";
+        std::fs::write(&hook, script).unwrap();
+        sh(&repo_path, "chmod +x .git/hooks/reference-transaction");
+        let archived = manager.archive_worktree(&renamed.worktree.id, true).unwrap();
+        let since = archived.pr_checkout_unlinked_at.expect("PR checkout link removed").elapsed();
+        assert!(since >= std::time::Duration::from_millis(200), "{since:?}");
+        std::fs::remove_file(&hook).unwrap();
         let store = PrCheckoutStore::load(&fixture.paths);
         assert_eq!(store.get(&renamed.worktree.path), None);
 
-        // Corrupt JSON must fail closed on update instead of overwriting.
+        // Corrupt JSON must fail closed on update instead of overwriting, and
+        // create/rename/archive report no PR checkout timestamp when it fails.
         std::fs::write(fixture.paths.pr_checkouts_file(), "{corrupt").unwrap();
         let err = PrCheckoutStore::update(&fixture.paths, |s| {
             s.set(
@@ -5285,6 +5358,22 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(std::fs::read_to_string(fixture.paths.pr_checkouts_file()).unwrap(), "{corrupt");
+
+        let created2 = manager
+            .create_worktree_from_pr(
+                &repo.id,
+                Some("corrupt-review"),
+                &review,
+                CreateWorktreeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(created2.pr_checkout, None);
+        assert_eq!(created2.pr_checkout_at, None);
+        let renamed2 = manager.rename_worktree(&created2.worktree.id, "corrupt-renamed").unwrap();
+        assert_eq!(renamed2.moved_pr_checkout, None);
+        assert_eq!(renamed2.pr_checkout_moved_at, None);
+        let archived2 = manager.archive_worktree(&renamed2.worktree.id, false).unwrap();
+        assert_eq!(archived2.pr_checkout_unlinked_at, None);
     }
 
     #[test]

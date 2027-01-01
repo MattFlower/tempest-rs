@@ -6049,7 +6049,7 @@ mod tests {
     ) {
         use std::time::Instant;
 
-        use super::super::issue_links::IssueLinksOnDisk;
+        use super::super::worktree_links::IssueLinksOnDisk;
 
         let (_dir, view, cx) = app_on_repo(cx);
         let core = view.read_with(cx, |app, _| app.core.clone());

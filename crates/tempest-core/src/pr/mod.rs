@@ -313,6 +313,64 @@ pub(crate) fn view_by_branch<'a>(
     arguments
 }
 
+/// Metadata returned by a single branch pull-request lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookedUpPr {
+    pub url: String,
+    pub is_cross_repository: bool,
+    pub head_owner: String,
+    pub head_repo: String,
+}
+
+/// Look up the pull request `branch` has in `owner_repo`, together with its
+/// head repository metadata in one `gh` call so callers validate the exact PR
+/// they open.
+pub fn lookup_pr_in(
+    tools: &Tools,
+    owner_repo: &str,
+    branch: &str,
+    cwd: &Path,
+) -> Result<LookedUpPr, String> {
+    let fields = "url,headRepositoryOwner,headRepository,isCrossRepository";
+    let args = view_by_branch(branch, owner_repo, fields);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = tools
+        .gh
+        .output(&arg_refs, cwd)
+        .map_err(|_| "gh CLI not found. Install it with: brew install gh".to_owned())?;
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(if said.is_empty() { "No pull request found for this branch." } else { said }
+            .to_owned());
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&output.stdout)
+        .map_err(|_| "Could not parse PR URL from GitHub CLI output.".to_owned())?;
+    let url = parsed
+        .get("url")
+        .and_then(|url| url.as_str())
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| "Could not parse PR URL from GitHub CLI output.".to_owned())?
+        .to_owned();
+    Ok(LookedUpPr {
+        url,
+        is_cross_repository: parsed["isCrossRepository"].as_bool().unwrap_or(false),
+        head_owner: parsed["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
+        head_repo: parsed["headRepository"]["name"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+/// Look up the pull request `branch` has in `repo_path`'s `origin`, returning
+/// `(origin_slug, pr)` from a single `gh` call.
+pub fn lookup_pr(
+    tools: &Tools,
+    repo_path: &Path,
+    branch: &str,
+) -> Result<(String, LookedUpPr), String> {
+    let owner_repo = origin_slug_result(tools, repo_path)?;
+    let pr = lookup_pr_in(tools, &owner_repo, branch, repo_path)?;
+    Ok((owner_repo, pr))
+}
+
 /// The address of the pull request a branch has, or why there is none
 /// to give, in words for the user.
 pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {

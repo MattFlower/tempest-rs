@@ -895,6 +895,15 @@ esac
         git(&["remote", "set-url", "--delete", "--push", "upstream", "me/app"]);
         git(&["config", "--unset", "remote.pushDefault"]);
 
+        // An unrelated branch's non-UTF-8 config value does not disturb `topic`.
+        config("topic", "pushRemote", "origin");
+        let config_path = root.join(".git/config");
+        let mut raw_config = std::fs::read(&config_path).unwrap();
+        raw_config.extend_from_slice(b"\n[branch \"unrelated\"]\n\tremote = \xff\n");
+        std::fs::write(&config_path, raw_config).unwrap();
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
+        assert!(is_pushed_elsewhere(&host, &folder, "topic", "acme/app"));
+
         // SSH config alias is resolved on the host via `ssh -G`.
         struct SshAliasHost<'a> {
             inner: &'a Scratch,

@@ -43,6 +43,8 @@ pub struct PrDetail {
     pub head_ref_name: String,
     /// Who has the repository its branch is in. Empty when that is gone.
     pub head_owner: String,
+    /// Name of the repository its branch is in. Empty when not reported or deleted.
+    pub head_repo: String,
     pub is_cross_repository: bool,
     /// ISO 8601.
     pub opened_at: String,
@@ -93,6 +95,7 @@ pub fn transform(raw: &Value, comments: CommentCounts) -> PrDetail {
         title: text("title"),
         head_ref_name: text("headRefName"),
         head_owner: raw["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
+        head_repo: raw["headRepository"]["name"].as_str().unwrap_or_default().to_owned(),
         is_cross_repository: raw["isCrossRepository"].as_bool().unwrap_or(false),
         opened_at: text("createdAt"),
         merged_at: raw["mergedAt"].as_str().filter(|at| !at.is_empty()).map(str::to_owned),
@@ -150,7 +153,7 @@ pub fn fetch(tools: &Tools, repo_path: &Path, branch: &str) -> Option<PrDetail> 
 pub fn fetch_in(tools: &Tools, owner_repo: &str, branch: &str, cwd: &Path) -> Option<PrDetail> {
     let repo_path = cwd;
     let (owner, repo) = owner_repo.split_once('/')?;
-    let fields = "number,url,state,title,headRefName,headRepositoryOwner,isCrossRepository,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
+    let fields = "number,url,state,title,headRefName,headRepositoryOwner,headRepository,isCrossRepository,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
     let arguments = super::view_by_branch(branch, owner_repo, fields);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let viewed = run(&tools.gh, &arguments, repo_path).ok()?;

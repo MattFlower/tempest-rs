@@ -48,19 +48,57 @@ use crate::pr_review_view::{
 const PUSHED_ELSEWHERE: &str =
     "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
-/// Whether `found`, a pull request into `origin` from a branch of this one's name,
-/// is from this one, which is pushed to `pushed_to` if that is known. One from
-/// a fork is only when that is where it goes.
-fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
+/// Whether a pull request into `origin` from a branch of this one's name
+/// belongs to this branch, which is pushed to `pushed_to` if that is known.
+/// One from a fork matches only when this branch pushes to that fork (checking
+/// both owner and repository name when GitHub reported the head repository).
+fn is_head_of_branch(
+    is_cross_repository: bool,
+    head_owner: &str,
+    head_repo: &str,
+    origin: &str,
+    pushed_to: Option<&[String]>,
+) -> bool {
     pushed_to.is_none_or(|slugs| {
-        if !found.is_cross_repository {
+        if !is_cross_repository {
             return slugs.contains(&origin.to_lowercase());
+        }
+        if !head_owner.is_empty() && !head_repo.is_empty() {
+            let head_slug = format!("{head_owner}/{head_repo}").to_lowercase();
+            return slugs.contains(&head_slug);
         }
         slugs
             .iter()
             .filter_map(|slug| slug.split_once('/'))
-            .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
+            .any(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
     })
+}
+
+/// Whether `found`, a pull request into `origin` from a branch of this one's name,
+/// is from this one, which is pushed to `pushed_to` if that is known. One from
+/// a fork is only when that is where it goes.
+fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
+    is_head_of_branch(
+        found.is_cross_repository,
+        &found.head_owner,
+        &found.head_repo,
+        origin,
+        pushed_to,
+    )
+}
+
+fn is_looked_up_of_branch(
+    found: &pr::LookedUpPr,
+    origin: &str,
+    pushed_to: Option<&[String]>,
+) -> bool {
+    is_head_of_branch(
+        found.is_cross_repository,
+        &found.head_owner,
+        &found.head_repo,
+        origin,
+        pushed_to,
+    )
 }
 
 /// Where a worktree's own git is asked about its pull request: here, or
@@ -650,31 +688,21 @@ impl AppView {
                         let slug = pr::host::origin_slug(&runner, &folder)?;
                         let head = pr::host::current_branch_checked(&runner, &folder)?
                             .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                        let url = pr::lookup_pr_url_in(&tools, &slug, &head, &cwd)?;
+                        let found = pr::lookup_pr_in(&tools, &slug, &head, &cwd)?;
                         let slugs = pr::host::branch_slugs(&runner, &folder, &head);
-                        if slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase())) {
-                            let found = pr::detail::fetch_in(&tools, &slug, &head, &cwd)
-                                .ok_or("Could not read this branch's pull request from GitHub.")?;
-                            if !is_of_branch(&found, &slug, slugs.as_deref()) {
-                                return Err(PUSHED_ELSEWHERE.to_owned());
-                            }
+                        if !is_looked_up_of_branch(&found, &slug, slugs.as_deref()) {
+                            return Err(PUSHED_ELSEWHERE.to_owned());
                         }
-                        return Ok((url, None));
+                        return Ok((found.url, None));
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                    let url = pr::lookup_pr_url(&tools, &repo, &head)?;
+                    let (slug, found) = pr::lookup_pr(&tools, &repo, &head)?;
                     let slugs = review::branch_slugs(&tools, &path, &head);
-                    if let Some(slug) = pr::origin_slug(&tools, &repo)
-                        && slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase()))
-                    {
-                        let found = pr::detail::fetch_in(&tools, &slug, &head, &repo)
-                            .ok_or("Could not read this branch's pull request from GitHub.")?;
-                        if !is_of_branch(&found, &slug, slugs.as_deref()) {
-                            return Err(PUSHED_ELSEWHERE.to_owned());
-                        }
+                    if !is_looked_up_of_branch(&found, &slug, slugs.as_deref()) {
+                        return Err(PUSHED_ELSEWHERE.to_owned());
                     }
-                    Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
+                    Ok::<_, String>((found.url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match found {
@@ -3459,21 +3487,35 @@ mod tests {
 
     #[test]
     fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
-        let found = |is_cross_repository: bool, owner: &str| {
-            let raw = serde_json::json!({
+        let found = |is_cross_repository: bool, owner: &str, repo: Option<&str>| {
+            let mut raw = serde_json::json!({
                 "headRepositoryOwner": { "login": owner },
                 "isCrossRepository": is_cross_repository,
             });
+            if let Some(repo) = repo {
+                raw["headRepository"] = serde_json::json!({ "name": repo });
+            }
             pr::detail::transform(&raw, Default::default())
         };
         let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
-        assert!(is_its(found(false, "Acme"), "acme/demo"));
-        assert!(!is_its(found(false, "Acme"), "me/demo"));
-        assert!(is_its(found(true, "Me"), "me/demo"));
-        assert!(!is_its(found(true, "Alice"), "me/demo"));
-        assert!(!is_its(found(true, "Alice"), "acme/demo"), "into it, not from it");
-        assert!(!is_of_branch(&found(true, "Me"), "acme/demo", Some(&[])), "not known");
-        assert!(is_of_branch(&found(true, "Me"), "acme/demo", None), "could not be read");
+        assert!(is_its(found(false, "Acme", Some("demo")), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", Some("demo")), "me/demo"));
+        assert!(is_its(found(true, "Me", Some("demo")), "me/demo"));
+        assert!(is_its(found(true, "Me", None), "me/demo"));
+        assert!(
+            !is_its(found(true, "Me", Some("demo-fork")), "me/unrelated"),
+            "same owner but different repository"
+        );
+        assert!(!is_its(found(true, "Alice", Some("demo")), "me/demo"));
+        assert!(!is_its(found(true, "Alice", Some("demo")), "acme/demo"), "into it, not from it");
+        assert!(
+            !is_of_branch(&found(true, "Me", Some("demo")), "acme/demo", Some(&[])),
+            "not known"
+        );
+        assert!(
+            is_of_branch(&found(true, "Me", Some("demo")), "acme/demo", None),
+            "could not be read"
+        );
     }
 
     #[test]
@@ -3851,6 +3893,17 @@ esac
         std::fs::write(&gh, &from_fork).unwrap();
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
+
+        // Even when pushed to `origin`, View PR in Browser rejects another contributor's fork PR.
+        forget(cx);
+        git(&work, &["config", "branch.topic.pushRemote", "origin"]);
+        std::fs::write(&gh, from_fork.replace("Me", "Another")).unwrap();
+        core.update(cx, |core, _| core.notice.clear());
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "origin-pushed branch rejects another contributor's fork PR", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        assert_eq!(known(cx), None);
     }
 
     #[gpui_kit::test]

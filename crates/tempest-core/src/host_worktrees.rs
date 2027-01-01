@@ -4359,7 +4359,8 @@ fn remove_worktree_and_say(
 
 /// Run a repository's prepare script in a new worktree, through the
 /// account's login shell so that its start-up files have set `PATH`.
-/// `Some` is what went wrong, to be shown ([`without_secrets`]).
+/// `Some` is what went wrong, to be shown ([`without_secrets_in_output`]).
+/// Runner errors (`Err`) are also redacted with [`without_secrets_in_output`].
 pub fn run_prepare_script(
     runner: &dyn HostRunner,
     script: &str,
@@ -4367,20 +4368,24 @@ pub fn run_prepare_script(
 ) -> Result<Option<String>, String> {
     run_prepare_script_collecting(runner, script, worktree)
         .map(|opt| opt.map(|(message, _secrets)| message))
+        .map_err(|(error, _secrets)| error)
 }
 
 /// Like [`run_prepare_script`], also returning the extracted secret values from
-/// the script output so a sibling launch error can mask bare copies too.
+/// the script output or runner error so a sibling launch error can mask bare
+/// copies too.
 pub fn run_prepare_script_collecting(
     runner: &dyn HostRunner,
     script: &str,
     worktree: &str,
-) -> Result<Option<(String, CollectedSecrets)>, String> {
+) -> Result<Option<(String, CollectedSecrets)>, (String, CollectedSecrets)> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
     // As one, in the order it was written: an address can be written partly to
     // each, and its sign-in is only found in the whole.
     let line = format!("exec 2>&1; {line}");
-    let out = runner.run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)?;
+    let out = runner
+        .run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)
+        .map_err(|error| without_secrets_in_output_collecting(&error))?;
     if out.succeeded() {
         return Ok(None);
     }
@@ -4408,9 +4413,8 @@ pub fn prepare_worktree(runner: &dyn HostRunner, script: &str, worktree: &str) -
     if script.trim().is_empty() {
         return None;
     }
-    run_prepare_script(runner, script, worktree).unwrap_or_else(|error| {
-        Some(format!("The prepare script could not be run: {}", without_secrets_in_output(&error)))
-    })
+    run_prepare_script(runner, script, worktree)
+        .unwrap_or_else(|error| Some(format!("The prepare script could not be run: {error}")))
 }
 
 /// A worktree to start on a machine, for a repository that may not be
@@ -8084,6 +8088,46 @@ mod tests {
         assert_eq!(
             run_prepare_script(&CutOff, "make", &home).unwrap().unwrap(),
             "Prepare script failed (exit 1):\ninstalling"
+        );
+    }
+
+    #[test]
+    fn a_prepare_script_runner_error_is_redacted_for_direct_callers() {
+        struct TransportErr(&'static str);
+        impl HostRunner for TransportErr {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Err(self.0.to_owned())
+            }
+        }
+
+        let runner = TransportErr(
+            "transport failed: NPM_TOKEN=sample-value-12345\n\
+             Authorization: Bearer demo-bearer-67890\n\
+             https:\\/\\/build:s3cret@forge.test\\/app.git?token=t0k3n",
+        );
+
+        let err = run_prepare_script(&runner, "make", "/tmp").unwrap_err();
+        assert_eq!(
+            err,
+            "transport failed: NPM_TOKEN=…\n\
+             Authorization: Bearer …\n\
+             https://…@forge.test/app.git?…"
+        );
+
+        let (collecting_err, secrets) =
+            run_prepare_script_collecting(&runner, "make", "/tmp").unwrap_err();
+        assert_eq!(collecting_err, err);
+        assert_eq!(
+            crate::redact::without_secrets_in_output_with_extra(
+                "launch failed: sample-value-12345 and demo-bearer-67890",
+                &secrets,
+            ),
+            "launch failed: … and …"
+        );
+
+        assert_eq!(
+            prepare_worktree(&runner, "make", "/tmp"),
+            Some(format!("The prepare script could not be run: {err}"))
         );
     }
 

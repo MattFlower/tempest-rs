@@ -485,9 +485,9 @@ impl<'a> ContestantPlacer<'a> {
                     secrets,
                 ),
                 Ok(None) => (None, tempest_core::redact::CollectedSecrets::default()),
-                Err(err) => (
+                Err((err, secrets)) => (
                     Some(tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &err)),
-                    tempest_core::redact::CollectedSecrets::default(),
+                    secrets,
                 ),
             }
         };

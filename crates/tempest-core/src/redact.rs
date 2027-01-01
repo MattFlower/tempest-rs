@@ -4340,7 +4340,7 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
 fn find_curl_user_secrets(text: &str, out: &mut Vec<Range<usize>>) {
     static CURL_CMD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?m)(?:^|[;&|(`]\s*|[+>]+\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s;&|)\r\n]*)|(?:\S*/)?(?:env|command|exec|time|nohup|nice|sudo|timeout|stdbuf|ionice|xargs)(?:[ \t]+(?:(?:-(?:u|C|g|n|k|s|p)|--(?:user|group|host|chdir|unset|split-string|signal|kill-after|adjustment|class|classdata|input|output|error|prompt|role|type|other-user|close-from|preserve-env|max-args|max-lines|max-procs|replace|eof|delimiter))[ \t]+[^\s;&|)\r\n]+|-[^\s;&|)\r\n]+|[0-9]+(?:\.[0-9]+)?[smhd]?))*)[ \t]+)*(?:\S*/)?curl\b"#,
+            r#"(?m)(?:^|[;&|(`]\s*|[+>]+\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s;&|)\r\n]*)|(?:\S*/)?(?:env|command|exec|time|nohup|nice|sudo|timeout|stdbuf|ionice|xargs)(?:[ \t]+(?:(?:-(?:u|C|g|n|k|s|p)|--(?:user|group|host|chdir|unset|split-string|signal|kill-after|adjustment|class|classdata|input|output|error|prompt|role|type|other-user|close-from|max-args|max-lines|max-procs|delimiter))[ \t]+[^\s;&|)\r\n]+|-[^\s;&|)\r\n]+|[0-9]+(?:\.[0-9]+)?[smhd]?))*)[ \t]+)*(?:\S*/)?curl\b"#,
         )
         .unwrap()
     });
@@ -5756,6 +5756,11 @@ mod tests {
                 "+ timeout --signal TERM 30 curl -uci:orchid-7391 https://forge.test"
             ),
             "+ timeout --signal TERM 30 curl -u… https://forge.test"
+        );
+        // F2(r2): Flag-only `sudo --preserve-env` does not consume `echo` as a value.
+        assert_eq!(
+            without_secrets_in_output("+ sudo --preserve-env echo curl -u build-worker"),
+            "+ sudo --preserve-env echo curl -u build-worker"
         );
         // F20/F13: Multiple curl -u credentials across --next.
         assert_eq!(

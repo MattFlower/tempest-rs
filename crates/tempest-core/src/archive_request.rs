@@ -28,6 +28,12 @@ pub const REQUEST_LIFETIME: Duration = Duration::from_secs(15);
 pub const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const _: () = assert!(ANSWER_WAIT.as_secs() >= REQUEST_LIFETIME.as_secs() + 5);
 
+/// The same for a worktree on an SSH host, whose git is asked over the line to
+/// it. Less than the minute after which some agents give up on a tool.
+pub const HOST_REQUEST_LIFETIME: Duration = Duration::from_secs(40);
+pub const HOST_ANSWER_WAIT: Duration = Duration::from_secs(50);
+const _: () = assert!(HOST_ANSWER_WAIT.as_secs() >= HOST_REQUEST_LIFETIME.as_secs() + 5);
+
 /// How long what an answer told can be confirmed: a few minutes, for the
 /// agent to ask the user.
 pub const REPORT_LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -43,7 +49,8 @@ const ERROR_CHARS: usize = 300;
 pub struct ArchiveRequest {
     /// Its own, for its answer to name.
     pub id: u64,
-    /// When it was made, in milliseconds since the epoch.
+    /// When it was made, in milliseconds since the epoch, by the clock of the
+    /// machine the asking agent runs on.
     pub at: u64,
     /// Archive even though other tabs are busy, those it has been told of.
     #[serde(default)]
@@ -62,7 +69,18 @@ impl ArchiveRequest {
 
     /// Whether it is too old to act on.
     pub fn has_lapsed(&self, now_ms: u64) -> bool {
-        u128::from(now_ms.saturating_sub(self.at)) > REQUEST_LIFETIME.as_millis()
+        self.is_older_than(REQUEST_LIFETIME, now_ms)
+    }
+
+    /// [`Self::has_lapsed`] for one made on an SSH host. `host_now_ms` is what
+    /// time it is there: its clock can be minutes off from the one here, and a
+    /// request would never lapse, or at once.
+    pub fn has_lapsed_on_host(&self, host_now_ms: u64) -> bool {
+        self.is_older_than(HOST_REQUEST_LIFETIME, host_now_ms)
+    }
+
+    fn is_older_than(&self, lifetime: Duration, now_ms: u64) -> bool {
+        u128::from(now_ms.saturating_sub(self.at)) > lifetime.as_millis()
     }
 }
 
@@ -506,5 +524,8 @@ mod tests {
         assert!(request.has_lapsed(16_001));
         // A clock set back does not lapse it.
         assert!(!request.has_lapsed(0));
+        // On a host there is more time, as it is asked over the line to it.
+        assert!(!request.has_lapsed_on_host(41_000));
+        assert!(request.has_lapsed_on_host(41_001));
     }
 }

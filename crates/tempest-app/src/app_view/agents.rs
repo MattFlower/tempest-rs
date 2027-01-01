@@ -358,7 +358,6 @@ impl AppCore {
         for terminal in &terminals {
             let label = |name| terminal.labels.get(name).map(String::as_str);
             if let (Some(id), Some(archive)) = (label(LABEL_TERMINAL), label(labels::ARCHIVE))
-                && !tempest_term::hosted::is_remote(&terminal.address)
                 && self.hosted.get(id).is_some_and(|hosted| hosted.address == terminal.address)
             {
                 self.archive_asked(id, archive, cx);
@@ -628,10 +627,7 @@ impl AppCore {
                     .then(|| event.data["labels"][labels::TITLED].as_str())
                     .flatten()
                     .map(str::to_owned);
-                let archive = (!remote)
-                    .then(|| event.data["labels"][labels::ARCHIVE].as_str())
-                    .flatten()
-                    .map(str::to_owned);
+                let archive = event.data["labels"][labels::ARCHIVE].as_str().map(str::to_owned);
                 if let Some(value) = omlx_label {
                     if value == "1" {
                         self.hosted_omlx.insert(id.clone());

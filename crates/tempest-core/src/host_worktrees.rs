@@ -5072,6 +5072,75 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
     }
 }
 
+/// The other worktrees in a listing that are in the folder of `worktree`, by
+/// name. Git deletes them with it, without a word if they are in a folder that
+/// is ignored, such as `.claude/worktrees`.
+fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
+    let held: Vec<String> = listed
+        .worktrees
+        .iter()
+        .chain(&listed.unsure)
+        .filter(|other| crate::worktree::holds(worktree, &other.path))
+        .map(|other| without_secrets(other.path.rsplit('/').next().unwrap_or_default()))
+        .collect();
+    (!held.is_empty()).then(|| held.join(", "))
+}
+
+/// A worktree that is to be removed, and what would be lost with it
+/// ([`work_to_lose`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkToLose {
+    /// Where git has the worktree: what is to be removed, wherever a link in the
+    /// path it is kept by leads by then.
+    pub at: String,
+    /// Whether it has changes that are not committed, or why that could not be told.
+    pub changes: Result<bool, String>,
+    /// Whether a submodule or another repository in it has commits or stashes
+    /// that are on no remote branch, or may have: also when that could not be told.
+    pub commits: bool,
+}
+
+/// What would be lost with the worktree of `repo` at `path`, for an agent that
+/// asks for it to be archived. `Err` says why it cannot be, whatever is agreed to.
+pub fn work_to_lose(runner: &dyn HostRunner, repo: &str, path: &str) -> Result<WorkToLose, String> {
+    let shown = |said: String| without_sign_ins_of_path(repo, &said);
+    let not_asked =
+        |said: String| format!("its host could not be asked about it ({}).", shown(said));
+    let at = match worktree_at(runner, repo, path).map_err(not_asked)? {
+        FoundAt::Worktree(found) => found.path,
+        FoundAt::Nothing => return Err("the worktree is gone.".to_owned()),
+        FoundAt::Unsure => return Err(format!("{}.", shown(not_told(path)))),
+    };
+    let listed = list_worktrees(runner, repo).map_err(not_asked)?;
+    if at == listed.main_of(repo) {
+        return Err("this is the repository's own folder, not a worktree of it.".to_owned());
+    }
+    if let Some(held) = held_in(&listed, &at) {
+        return Err(format!("it holds other worktrees ({held}). Those have to be archived first."));
+    }
+    // Also without changes: in a folder that is ignored, git deletes a
+    // repository with the rest.
+    let work = submodule_work(runner, &at);
+    let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
+    let changes = match (uncommitted_count(runner, &at), work) {
+        (Ok(1..), _) | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
+        (Ok(0), Ok(_)) => Ok(false),
+        (Err(error), _) | (_, Err(error)) => Err(shown(error)),
+    };
+    Ok(WorkToLose { at, changes, commits })
+}
+
+/// How many milliseconds the clock of a machine is ahead of the one here, which
+/// says `now_ms`. Up to a second too many, as only whole seconds are told
+/// everywhere, and as many as the answer took: what is timed by it looks too old
+/// rather than too new.
+pub fn clock_ahead(runner: &dyn HostRunner, now_ms: u64) -> Result<i64, String> {
+    let out = runner.run(&["date", "+%s"], None, QUICK)?;
+    let seconds = out.stdout.trim().parse::<i64>().ok().filter(|_| out.succeeded());
+    let seconds = seconds.ok_or_else(|| "The host did not say what time it is".to_owned())?;
+    Ok(seconds.saturating_mul(1000).saturating_add(999).saturating_sub_unsigned(now_ms))
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
 /// asked, provided the branch still points where it did when it was looked at.
 /// The main checkout is never removed. What would be lost with it and
@@ -5110,6 +5179,9 @@ fn remove_worktree_and_say(
     ask_whose(runner, repo, &mut listed, worktree)?;
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
+    }
+    if let Some(held) = held_in(&listed, worktree) {
+        return Err(format!("It holds other worktrees ({held}). Those have to be deleted first"));
     }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
@@ -8877,6 +8949,75 @@ mod tests {
         let repo = format!("{root_str}/app");
         let at = format!("{root_str}/wt");
         (dir, runner, repo, at)
+    }
+
+    #[test]
+    fn what_archiving_a_worktree_would_lose_is_told() {
+        let (_dir, runner, repo, at) = submodule_worktree_fixture();
+        let look = |path: &str| work_to_lose(&runner, &repo, path);
+        let clean = WorkToLose { at: at.clone(), changes: Ok(false), commits: false };
+        assert_eq!(look(&at), Ok(clean.clone()));
+        // By a link it is the one that the link leads to.
+        let link = format!("{}/link", runner.home);
+        std::os::unix::fs::symlink(&at, &link).unwrap();
+        assert_eq!(look(&link), Ok(clean.clone()));
+
+        std::fs::write(format!("{at}/new.txt"), "new\n").unwrap();
+        assert_eq!(look(&at), Ok(WorkToLose { changes: Ok(true), ..clean.clone() }));
+        std::fs::remove_file(format!("{at}/new.txt")).unwrap();
+        sh(&runner, &format!("{at}/own"), "git commit -q --allow-empty -m only-here");
+        assert_eq!(look(&at).map(|work| work.commits), Ok(true), "a commit that is nowhere else");
+
+        let refused = look(&repo).unwrap_err();
+        assert!(refused.contains("the repository's own folder"), "{refused}");
+        assert_eq!(look(&format!("{}/none", runner.home)).unwrap_err(), "the worktree is gone.");
+    }
+
+    #[test]
+    fn a_worktree_that_holds_another_is_kept() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        let (repo, at) = (format!("{home}/app"), format!("{home}/wt"));
+        // Where git deletes it without a word.
+        let inner = format!("{at}/.claude/worktrees/inner");
+        let script = format!(
+            "echo .claude/ >> .git/info/exclude && git worktree add -q {at} \
+             && git worktree add -q {inner}"
+        );
+        sh(&runner, &repo, &script);
+        sh(&runner, &inner, "echo work > work.txt");
+
+        let refused = work_to_lose(&runner, &repo, &at).unwrap_err();
+        assert!(refused.contains("holds other worktrees (inner)"), "{refused}");
+        for removal in [HostRemoval::Unforced, HostRemoval::Forced] {
+            let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("holds other worktrees (inner)"), "{kept}");
+        }
+        assert!(Path::new(&inner).join("work.txt").exists());
+        assert_eq!(remove_worktree(&runner, &repo, &inner, HostRemoval::Forced, None), Ok(None));
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Unforced, None), Ok(None));
+    }
+
+    #[test]
+    fn a_hosts_clock_is_compared_with_the_one_here() {
+        struct Says(&'static str, i32);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                let stdout = self.0.to_owned();
+                Ok(RunOutput { code: Some(self.1), stdout, ..Default::default() })
+            }
+        }
+        let now = 1_800_000_000_500;
+        assert_eq!(clock_ahead(&Says("1800000000\n", 0), now), Ok(499));
+        assert_eq!(clock_ahead(&Says("1800000600\n", 0), now), Ok(600_499));
+        assert_eq!(clock_ahead(&Says("1799999400\n", 0), now), Ok(-599_501));
+        for says in [Says("", 0), Says("soon\n", 0), Says("1800000000\n", 1)] {
+            assert!(clock_ahead(&says, now).is_err());
+        }
+        let (_dir, runner, _) = fixture();
+        let ahead = clock_ahead(&runner, crate::time::now_ms()).unwrap();
+        assert!((0..20_000).contains(&ahead), "this machine's own: {ahead}");
     }
 
     #[test]

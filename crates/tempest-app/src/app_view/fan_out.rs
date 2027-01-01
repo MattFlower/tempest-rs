@@ -11,6 +11,7 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
+use parking_lot::Mutex;
 use tempest_control::placement::{ContestantPlacer, ContestantWorktree};
 use tempest_control::service::{Caller, Control, busy_doing, cut_short_message};
 use tempest_control::types::LaunchAgentParams;
@@ -25,16 +26,19 @@ use tempest_core::fan_out::{
     reserve_agent_slots,
 };
 use tempest_core::host_worktrees::{self, HostRemoval};
+use tempest_core::hosts::{HostFolder, parse_host_path};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
 use tempest_core::vcs::{BaseSpec, BranchAt, SubmoduleWork};
-use tempest_core::worktree::{UnsavedWork, Worktree, holds};
+use tempest_core::worktree::{UnsavedWork, Worktree, WorktreeManager, holds};
 use tempest_hc::{HcTerminal, labels};
+use tempest_term::hosted::is_remote;
 
 use super::AppView;
 use super::core::AppCore;
 use super::dialogs::{Dialog, DialogState, FanOutBaseChoice, FanOutContestantRow};
+use super::host_repos::BoundHcRunner;
 use crate::fan_out_view::{ContestantLive, ContestantStatus, FanOutView, FanOutViewEvent};
 use crate::theme;
 
@@ -514,6 +518,86 @@ impl AppCore {
     }
 }
 
+/// A worktree that the agent in it may have archived.
+#[derive(Debug)]
+enum Archivable {
+    Here(Worktree),
+    /// One on an SSH host, kept with its repository there.
+    OnHost(HostFolder),
+}
+
+impl Archivable {
+    fn path(&self) -> String {
+        match self {
+            Archivable::Here(worktree) => worktree.path.clone(),
+            Archivable::OnHost(folder) => folder.worktree_path(),
+        }
+    }
+}
+
+/// What archiving a worktree would lose, as looked at in the background.
+struct Looked {
+    changes: Result<bool, String>,
+    /// A submodule's, also where it could not be told whether there are any.
+    commits: bool,
+    on_host: Option<OnHost>,
+}
+
+/// The rest of what there is to know of one on a host.
+struct OnHost {
+    /// The worktree that was looked at, by the path it is kept by.
+    path: String,
+    /// What it was looked at with, and is to be removed with.
+    runner: BoundHcRunner,
+    /// The path git has for it.
+    at: String,
+    /// How far the clock there is ahead of the one here, in milliseconds.
+    clock_ahead: i64,
+}
+
+impl Looked {
+    fn here(manager: &Mutex<WorktreeManager>, path: &str) -> Result<Looked, String> {
+        // Not while the manager is locked: it can take a while to go through all
+        // that is ignored.
+        let target = manager.lock().sidebar_target(path);
+        let target = target.ok_or_else(|| "the worktree is gone.".to_owned())?;
+        // There may be some where that could not be told.
+        let work = target.submodule_work();
+        let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
+        let changes = match (target.has_uncommitted_changes(), work) {
+            (Ok(true), _) | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
+            (Ok(false), Ok(SubmoduleWork { uncommitted: false, .. })) => Ok(false),
+            // Clean and bound off the UI thread so large stderr cannot stall
+            // paint or dispatch.
+            (Err(err), _) | (_, Err(err)) => Err(clean_changes_error(&err.0)),
+        };
+        Ok(Looked { changes, commits, on_host: None })
+    }
+
+    fn on_host(folder: &HostFolder, runner: BoundHcRunner) -> Result<Looked, String> {
+        let clock_ahead = host_worktrees::clock_ahead(&runner, now_ms()).map_err(|error| {
+            format!("{} could not be asked about it ({error}).", folder.machine)
+        })?;
+        let repo = folder.repo.as_deref().unwrap_or_default();
+        let work = host_worktrees::work_to_lose(&runner, repo, &folder.path)?;
+        Ok(Looked {
+            changes: work.changes.map_err(|error| clean_changes_error(&error)),
+            commits: work.commits,
+            on_host: Some(OnHost {
+                path: folder.worktree_path(),
+                runner,
+                at: work.at,
+                clock_ahead,
+            }),
+        })
+    }
+}
+
+/// The machine a terminal's address is on, if that is not this Mac.
+fn machine_of(address: &str) -> Option<&str> {
+    address.split_once('/').map(|(machine, _)| machine)
+}
+
 /// An agent asking for the worktree it works in to be archived
 /// (`archive_worktree`, `tempest_core::archive_request`). It asks and is
 /// answered through labels on its own terminal; nothing is archived while
@@ -536,34 +620,32 @@ impl AppCore {
         };
         // Every change of a terminal's labels brings all of them again.
         let seen = self.archives_asked.insert(terminal_id.to_owned(), request.id);
-        if seen == Some(request.id) || request.has_lapsed(now_ms()) {
+        // What time a request from a host was made is by the clock there, which
+        // is looked at with the worktree.
+        let has_lapsed = !is_remote(&address) && request.has_lapsed(now_ms());
+        if seen == Some(request.id) || has_lapsed {
             return;
         }
-        let worktree = self.archivable_worktree_of(terminal_id);
+        let asked_from = address.clone();
+        let worktree = self.archivable_worktree_of(terminal_id).and_then(|worktree| {
+            let runner = match &worktree {
+                Archivable::Here(_) => None,
+                Archivable::OnHost(folder) => Some(self.bound_host_runner(&folder.machine)?),
+            };
+            Ok((worktree, runner))
+        });
         let (terminal_id, label) = (terminal_id.to_owned(), label.to_owned());
         cx.spawn(async move |this, cx| {
             let looked = match worktree {
-                Ok(worktree) => {
+                Ok((worktree, runner)) => {
                     let host = host.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            // Not while the manager is locked: it can take a while
-                            // to go through all that is ignored.
-                            let target = manager.lock().sidebar_target(&worktree.path);
-                            let target =
-                                target.ok_or_else(|| "the worktree is gone.".to_owned())?;
-                            // There may be some where that could not be told.
-                            let work = target.submodule_work();
-                            let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
-                            let changes = match (target.has_uncommitted_changes(), work) {
-                                (Ok(true), _)
-                                | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
-                                (Ok(false), Ok(SubmoduleWork { uncommitted: false, .. })) => {
-                                    Ok(false)
+                            let looked = match (worktree, runner) {
+                                (Archivable::OnHost(folder), Some(runner)) => {
+                                    Looked::on_host(&folder, runner)?
                                 }
-                                // Clean and bound off the UI thread so large
-                                // stderr cannot stall paint or dispatch.
-                                (Err(err), _) | (_, Err(err)) => Err(clean_changes_error(&err.0)),
+                                (worktree, _) => Looked::here(&manager, &worktree.path())?,
                             };
                             // Last, so that it is as fresh as can be.
                             let terminals = host.hosted().map_err(|error| {
@@ -575,11 +657,17 @@ impl AppCore {
                                     .trim()
                                 )
                             })?;
-                            Ok((terminals, changes, commits))
+                            Ok((terminals, looked))
                         })
                         .await
                 }
                 Err(reason) => Err(reason),
+            };
+            let on_host = looked.as_ref().ok().and_then(|(_, looked)| looked.on_host.as_ref());
+            let clock_ahead = on_host.map(|there| there.clock_ahead);
+            let has_lapsed = move || match clock_ahead {
+                Some(ahead) => request.has_lapsed_on_host(now_ms().saturating_add_signed(ahead)),
+                None => request.has_lapsed(now_ms()),
             };
             // Decided and begun in one go: a tab that got busy in between
             // would be ended unasked. The answer follows. The asking terminal
@@ -587,15 +675,19 @@ impl AppCore {
             let decided = this.update(cx, |this, cx| {
                 let refused =
                     |reason: String| Some((ArchiveVerdict::refused(reason), None, Vec::new()));
-                let (terminals, changes, commits) = match looked {
+                let (terminals, looked) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
                 };
-                let asking = terminals.get(&terminal_id).map(|terminal| &terminal.labels);
+                // One here can have the same ID as one on a host.
+                let asking = terminals
+                    .get(&terminal_id)
+                    .filter(|terminal| terminal.address == asked_from)
+                    .map(|terminal| &terminal.labels);
                 let asking = |name| asking.and_then(|labels| labels.get(name));
                 // The agent stopped waiting, and was told that nothing came
                 // of it, or has asked again since.
-                if asking(labels::ARCHIVE) != Some(&label) || request.has_lapsed(now_ms()) {
+                if asking(labels::ARCHIVE) != Some(&label) || has_lapsed() {
                     return None;
                 }
                 // Answered before the app was last started: what was in the
@@ -609,7 +701,13 @@ impl AppCore {
                     Ok(worktree) => worktree,
                     Err(reason) => return refused(reason),
                 };
-                let busy = this.busy_tabs(&worktree.path, &terminal_id, &terminals, cx);
+                let path = worktree.path();
+                // What git has there was asked of the one it was in then.
+                let looked_at = looked.on_host.as_ref().map(|there| there.path.as_str());
+                if looked_at.is_some_and(|looked_at| looked_at != path) {
+                    return refused("its tab is in another worktree by now.".to_owned());
+                }
+                let busy = this.busy_tabs(&path, &terminal_id, &terminals, cx);
                 // The tool takes an answer off the terminal once it has read
                 // it. While one is there, nobody was told what it says.
                 let told = match asking(labels::ARCHIVE_ANSWER) {
@@ -618,23 +716,35 @@ impl AppCore {
                 };
                 let now = now_ms();
                 let (verdict, report) =
-                    ArchiveVerdict::on(&request, &told, busy, changes, commits, now);
+                    ArchiveVerdict::on(&request, &told, busy, looked.changes, looked.commits, now);
                 if verdict != ArchiveVerdict::Archiving {
                     return Some((verdict, Some(report), Vec::new()));
                 }
-                let there = this.terminals_in(&worktree.path, &terminals);
-                let there = there.into_iter().map(|(_, _, terminal)| terminal.clone()).collect();
-                this.show_notice(
-                    format!("Archiving {}, as an agent in it asked.", worktree.label()),
-                    cx,
-                );
-                // It is gone by the time its archive script writes something,
-                // so the user is told of that (`kept_notice`).
-                let work = UnsavedWork::Discard {
-                    changes: told.confirms_loss(&request, now),
-                    submodules: told.confirms_submodules(&request, now),
+                let there = this.terminals_in(&path, &terminals);
+                let there: Vec<HcTerminal> =
+                    there.into_iter().map(|(_, _, terminal)| terminal.clone()).collect();
+                let changes = told.confirms_loss(&request, now);
+                let submodules = told.confirms_submodules(&request, now);
+                let (name, there) = match (worktree, looked.on_host) {
+                    (Archivable::Here(worktree), _) => {
+                        let name = worktree.label().to_owned();
+                        // It is gone by the time its archive script writes something,
+                        // so the user is told of that (`kept_notice`).
+                        let work = UnsavedWork::Discard { changes, submodules };
+                        this.archive_worktree_now(worktree, None, work, cx);
+                        (name, there)
+                    }
+                    (Archivable::OnHost(folder), Some(OnHost { runner, at, .. })) => {
+                        let name = format!("{} on {}", folder.name, folder.machine);
+                        let removal = HostRemoval::agreed(Some(changes), Some(submodules));
+                        this.archive_host_worktree(folder, runner, at, removal, there, cx);
+                        (name, Vec::new())
+                    }
+                    (Archivable::OnHost(_), None) => {
+                        return refused("its tab is in another worktree by now.".to_owned());
+                    }
                 };
-                this.archive_worktree_now(worktree, None, work, cx);
+                this.show_notice(format!("Archiving {name}, as an agent in it asked."), cx);
                 Some((verdict, None, there))
             });
             let Ok(Some((verdict, report, there))) = decided else {
@@ -654,7 +764,7 @@ impl AppCore {
                         let _ = host.end(&terminal);
                     }
                     // Later than this the agent may have stopped waiting.
-                    answered && !request.has_lapsed(now_ms())
+                    answered && !has_lapsed()
                 })
                 .await;
             // Only the report of the last answer counts. This answer took the
@@ -674,11 +784,16 @@ impl AppCore {
 
     /// The worktree a terminal is in, if it is one that can be archived;
     /// otherwise why not.
-    fn archivable_worktree_of(&self, terminal_id: &str) -> Result<Worktree, String> {
-        let path = match self.tabs_by_terminal().get(terminal_id) {
+    fn archivable_worktree_of(&self, terminal_id: &str) -> Result<Archivable, String> {
+        let hosted = self.hosted.get(terminal_id);
+        let machine = hosted.and_then(|hosted| machine_of(&hosted.address));
+        let path = match self.tabs_by_terminal(machine).get(terminal_id) {
             Some((path, _)) => (*path).to_owned(),
-            None => self.hosted.get(terminal_id).map(|it| it.worktree.clone()).unwrap_or_default(),
+            None => hosted.map(|hosted| hosted.worktree.clone()).unwrap_or_default(),
         };
+        if let Some(machine) = machine {
+            return self.archivable_on_host(machine, &path);
+        }
         let all = || self.worktrees.values().flatten();
         let Some(worktree) = all().find(|worktree| worktree.path == path) else {
             return Err("this is not a worktree Tempest keeps on this Mac.".to_owned());
@@ -696,15 +811,40 @@ impl AppCore {
                 inside.join(", ")
             ));
         }
-        Ok(worktree.clone())
+        Ok(Archivable::Here(worktree.clone()))
     }
 
-    /// Each terminal on this Mac that has a tab, with the worktree the tab
-    /// is in and what it is called. A worktree not opened since the app
-    /// started has its tabs only in the saved session. A tab in a host's
-    /// folder is left out: its terminal is there, and one here may have the
-    /// same id.
-    fn tabs_by_terminal(&self) -> HashMap<&str, (&str, &str)> {
+    /// [`Self::archivable_worktree_of`] for a terminal on `machine`. Only a folder
+    /// on that machine, whatever its label says. What git says of it is asked
+    /// there ([`host_worktrees::work_to_lose`]).
+    fn archivable_on_host(&self, machine: &str, path: &str) -> Result<Archivable, String> {
+        let folder = self.host_folders.find(path).filter(|folder| folder.machine == machine);
+        let Some(folder) = folder.filter(|folder| folder.repo.is_some()) else {
+            return Err(format!("this is not a worktree Tempest keeps on {machine}."));
+        };
+        if self.host_folders.is_main_checkout(folder) {
+            return Err("this is the repository's own folder, not a worktree of it.".to_owned());
+        }
+        let inside: Vec<String> = self
+            .host_folders
+            .of(machine)
+            .filter(|other| holds(&folder.path, &other.path))
+            .map(|other| tempest_core::redact::without_secrets_in_plain_path(&other.name))
+            .collect();
+        if !inside.is_empty() {
+            return Err(format!(
+                "it holds other folders in Tempest's sidebar ({}). Those have to be removed first.",
+                inside.join(", ")
+            ));
+        }
+        Ok(Archivable::OnHost(folder.clone()))
+    }
+
+    /// Each terminal on this Mac, or on `machine`, that has a tab, with the
+    /// worktree the tab is in and what it is called. A worktree not opened since
+    /// the app started has its tabs only in the saved session. Tabs in folders
+    /// of other machines are left out: a terminal there may have the same id.
+    fn tabs_by_terminal(&self, machine: Option<&str>) -> HashMap<&str, (&str, &str)> {
         let unopened = self.session.iter().flat_map(|session| session.all_pane_states());
         let unopened = unopened.filter(|(path, _)| !self.trees.contains_key(*path)).flat_map(
             |(path, tree)| {
@@ -720,12 +860,12 @@ impl AppCore {
         });
         unopened
             .chain(open)
-            .filter(|(_, (path, _))| !tempest_core::hosts::is_host_path(path))
+            .filter(|(_, (path, _))| parse_host_path(path).map(|(there, _)| there) == machine)
             .collect()
     }
 
-    /// The terminals on this Mac that belong to a worktree, each with its
-    /// id and what its tab is called. Its tab says which worktree that is;
+    /// The terminals that belong to a worktree, on the machine it is on, each
+    /// with its id and what its tab is called. Its tab says which worktree that is;
     /// only one without a tab is taken at its label's word, as a renamed
     /// worktree's terminals keep the old path there, which another worktree
     /// may have by now.
@@ -734,10 +874,11 @@ impl AppCore {
         path: &str,
         terminals: &'a BTreeMap<String, HcTerminal>,
     ) -> Vec<(&'a str, String, &'a HcTerminal)> {
-        let tabs = self.tabs_by_terminal();
+        let machine = parse_host_path(path).map(|(machine, _)| machine);
+        let tabs = self.tabs_by_terminal(machine);
         terminals
             .iter()
-            .filter(|(_, terminal)| !tempest_term::hosted::is_remote(&terminal.address))
+            .filter(|(_, terminal)| machine_of(&terminal.address) == machine)
             .filter_map(|(id, terminal)| {
                 let label = |name| terminal.labels.get(name).map(String::as_str);
                 let (worktree, name) = match tabs.get(id.as_str()) {
@@ -764,10 +905,13 @@ impl AppCore {
         terminals: &BTreeMap<String, HcTerminal>,
         cx: &App,
     ) -> Vec<(String, BusyTab)> {
+        let scripts = self.running_scripts(path, cx);
         let mut busy: Vec<(String, BusyTab)> = self
             .terminals_in(path, terminals)
             .into_iter()
             .filter(|(id, _, _)| *id != asking)
+            // On a host these have a terminal in herdr-core too.
+            .filter(|(id, _, _)| !scripts.iter().any(|(script, _)| script == id))
             .filter_map(|(id, name, terminal)| {
                 let kind = terminal.labels.get(labels::KIND).map(String::as_str);
                 let agent = kind.and_then(AgentKind::parse).map(|_| id.to_owned());
@@ -777,7 +921,7 @@ impl AppCore {
         let named = |doing: &'static str| {
             move |(id, name): (String, String)| (id, BusyTab::new(&name, None, doing))
         };
-        busy.extend(self.running_scripts(path, cx).into_iter().map(named("running a script")));
+        busy.extend(scripts.into_iter().map(named("running a script")));
         let unsaved = self.unsaved_editors_in_worktree(path, cx);
         busy.extend(unsaved.into_iter().map(named("holding unsaved changes")));
         busy
@@ -5781,6 +5925,7 @@ mod archive_tests {
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use serde_json::json;
+    use tempest_control::service::HostContext;
     use tempest_core::pane::PaneTab;
     use tempest_core::types::{PaneTabKind, ScriptOutputBehavior};
     use tempest_hc::{HcClient, HcEvent, RunParams};
@@ -6026,6 +6171,213 @@ mod archive_tests {
         });
         assert!(live(&host, &elsewhere), "another worktree's go on");
         assert!(branch_exists(&scratch, "done-with"), "its branch is kept");
+    }
+
+    /// A repository on the scratch host `box` with the worktrees `names`, kept
+    /// in the app as when its folder is added. Returns the home there.
+    fn far_repo(
+        host: &ScratchHost,
+        scratch: &Scratch,
+        names: &[&str],
+        view: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        let home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let home = home.display().to_string();
+        let clone = format!("{home}/app");
+        git(&scratch.repo, &["clone", "-q", ".", &clone]);
+        for name in names {
+            let at = format!("{home}/{name}");
+            git(Path::new(&clone), &["worktree", "add", "-q", "-b", name, &at]);
+        }
+        let machines = host.client.machines().unwrap();
+        connect(host, view, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.machines = machines;
+                core.machines_answered(cx);
+            });
+            app.submit_add_host_folder("box".into(), clone, window, cx);
+        });
+        eventually(cx, "the worktrees there are listed", |cx| {
+            names.iter().all(|name| kept_on_host(view, &format!("ssh://box{home}/{name}"), cx))
+        });
+        home
+    }
+
+    fn kept_on_host(view: &Entity<AppView>, path: &str, cx: &mut VisualTestContext) -> bool {
+        view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(path).is_some())
+    }
+
+    /// As [`terminal`], on the host.
+    fn far_terminal(client: &HcClient, id: &str, folder: &str, argv: Vec<String>) -> String {
+        let (worktree, label) = (format!("ssh://box{folder}"), format!("The {id}"));
+        let labels = [
+            (labels::OWNER, "1"),
+            (labels::TERMINAL, id),
+            (labels::KIND, "claude"),
+            (labels::WORKTREE, &worktree),
+            (labels::LABEL, &label),
+        ];
+        let labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let started = client.run(RunParams {
+            argv,
+            cwd: Some(folder.to_owned()),
+            labels: labels.into(),
+            cols: 80,
+            rows: 24,
+            on: Some("box".to_owned()),
+            ..Default::default()
+        });
+        started.unwrap().address
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_on_a_host_archives_its_worktree_there(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start_with_isolated_home("archive-far") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let home = far_repo(&host, &scratch, &["done-with", "other"], &view, cx);
+        let (done, other) = (format!("{home}/done-with"), format!("{home}/other"));
+        let path = format!("ssh://box{done}");
+        let client = &host.client;
+        let start = |id: &str, folder: &str, state: &str| {
+            far_terminal(client, id, folder, agent_that_is(state))
+        };
+        let asking = start("asking", &done, "working");
+        let helper = start("helper", &done, "working");
+        let elsewhere = start("elsewhere", &other, "working");
+        let in_main = start("in-main", &format!("{home}/app"), "working");
+        // One here with the same ID as one there is another terminal.
+        let same_id =
+            terminal(client, "helper-here", "claude", &scratch.worktree, agent_that_is("working"));
+        eventually(cx, "each agent has said what it is doing", |_| {
+            [&asking, &helper, &elsewhere, &in_main, &same_id]
+                .iter()
+                .all(|address| client.get(address).unwrap().status.is_some())
+        });
+        list(&host, &view, cx);
+        std::fs::write(format!("{done}/notes.txt"), "not committed\n").unwrap();
+        let issue = json!({ "source": "github", "number": 1, "title": "", "url": "" });
+        let links = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let link = serde_json::from_value(issue.clone()).unwrap();
+                core.issue_links.insert(path.clone(), link);
+                core.paths.issue_links_file()
+            })
+        });
+        std::fs::write(&links, json!({ &path: issue }).to_string()).unwrap();
+
+        // The repository's own folder is not deleted, whatever is confirmed.
+        let refused = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &in_main, refused, &view, cx);
+        let ArchiveVerdict::Refused { reason } = answer(&host, &in_main, refused, cx) else {
+            panic!("it is the main checkout");
+        };
+        assert!(reason.contains("repository's own folder"), "{reason}");
+
+        // Too old by the clock there.
+        let old = ArchiveRequest::new(true, true, now_ms() - 90_000);
+        ask(&host, &elsewhere, old, &view, cx);
+
+        // Asked as the tool does there, of the host's own herdr-core. The app
+        // hears of it from the one here, and answers through that.
+        let ask_there = |cx: &mut VisualTestContext| {
+            let caller = Caller {
+                agent_id: Some("asking".to_owned()),
+                worktree_path: Some(path.clone()),
+                cwd: done.clone(),
+                hc_terminal: asking.split_once('/').map(|(_, there)| there.to_owned()),
+                host: Some(HostContext { machine: "box".to_owned(), folder: done.clone() }),
+            };
+            let there = HcClient::connect_socket(&host.far_socket()).unwrap();
+            let paths = tempest_core::config::Paths::new(Path::new(&home).join("data"));
+            let asked = std::thread::spawn(move || {
+                Control::new(there, paths, caller).archive_worktree(true, true)
+            });
+            eventually(cx, "the tool has its answer", |cx| {
+                list(&host, &view, cx);
+                asked.is_finished()
+            });
+            asked.join().unwrap().unwrap()
+        };
+        let told = ask_there(cx);
+        assert!(!told.archiving && told.uncommitted_changes);
+        let busy_tabs = told.busy_tabs;
+        assert_eq!(busy_tabs, [BusyTab::new("The helper", Some("helper".to_owned()), "working")]);
+        assert!(Path::new(&done).exists() && live(&host, &asking) && live(&host, &helper));
+
+        assert!(ask_there(cx).archiving);
+        eventually(cx, "the worktree is deleted there and leaves the sidebar", |cx| {
+            !Path::new(&done).exists() && !kept_on_host(&view, &path, cx)
+        });
+        eventually(cx, "its terminals end", |_| !live(&host, &asking) && !live(&host, &helper));
+        for address in [&elsewhere, &in_main, &same_id] {
+            assert!(live(&host, address), "{address} goes on");
+        }
+        assert!(
+            Path::new(&other).exists() && kept_on_host(&view, &format!("ssh://box{other}"), cx)
+        );
+        assert!(!client.get(&elsewhere).unwrap().labels.contains_key(labels::ARCHIVE_ANSWER));
+        let links = std::fs::read_to_string(&links).unwrap();
+        assert!(!links.contains("done-with"), "its issue is not that of what is made there next");
+        // Its branch is kept.
+        git(Path::new(&format!("{home}/app")), &["rev-parse", "--verify", "-q", "done-with"]);
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).set_aside.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_on_a_host_that_gets_changes_meanwhile_is_kept_with_its_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start_with_isolated_home("far-late") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let home = far_repo(&host, &scratch, &["kept"], &view, cx);
+        let kept = format!("{home}/kept");
+        let path = format!("ssh://box{kept}");
+        // Writes a file as it is ended, which is after the app has looked.
+        let script = "trap 'echo late > late.txt; exit' HUP TERM; \
+                      printf '\\033]7501;state=working:app=claude\\033\\\\'; \
+                      while :; do sleep 0.05; done";
+        let argv = ["/bin/sh", "-c", script].map(str::to_owned).to_vec();
+        let asking = far_terminal(&host.client, "asking", &kept, argv);
+        eventually(cx, "the agent has said what it is doing", |_| {
+            host.client.get(&asking).unwrap().status.is_some()
+        });
+        list(&host, &view, cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.ensure_worktree_tree(&path, cx);
+                core.save_tree(&path, cx);
+            })
+        });
+        let tabs = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let session = app.core.read(cx).session.as_ref().unwrap();
+                session.pane_state(&path).map_or(0, |tree| tree.tabs().len())
+            })
+        };
+        let had = tabs(cx);
+        assert!(had > 0, "its tabs are saved");
+
+        ask(&host, &asking, ArchiveRequest::new(false, false, now_ms()), &view, cx);
+        let mut notice = String::new();
+        eventually(cx, "the user is told", |cx| {
+            let told = view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text());
+            notice = told.unwrap_or_default();
+            notice.contains("not archived")
+        });
+        assert!(notice.contains("kept on box was not archived after all"), "{notice}");
+        assert!(notice.contains("It has uncommitted changes"), "{notice}");
+        assert!(Path::new(&kept).join("late.txt").exists());
+        assert!(kept_on_host(&view, &path, cx));
+        assert_eq!(tabs(cx), had);
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).set_aside.is_empty()));
     }
 
     #[gpui_kit::test]

@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::Paths;
-use crate::redact::{without_secrets_in_output_fields, without_secrets_in_path};
+use crate::redact::{
+    CollectedSecrets, without_secrets_in_output_fields,
+    without_secrets_in_output_fields_with_extra, without_secrets_in_path,
+};
 use crate::schedule::{validate_schedule_id, write_private_atomic};
 
 /// Maximum number of run records retained in `schedules/history.jsonl`.
@@ -115,6 +118,12 @@ impl RunRecord {
     /// `error` and `warning` so bare repetitions in the sibling field are
     /// masked too). Returns `true` if any field changed.
     pub fn redact_secrets(&mut self) -> bool {
+        self.redact_secrets_with_extra(&CollectedSecrets::default())
+    }
+
+    /// Like [`Self::redact_secrets`], also masking bare copies of secrets
+    /// extracted from an earlier step (such as a failed prepare script).
+    pub fn redact_secrets_with_extra(&mut self, extra_secrets: &CollectedSecrets) -> bool {
         let mut fields: Vec<&mut String> = Vec::with_capacity(2);
         if let Some(error) = self.error.as_mut() {
             fields.push(error);
@@ -122,7 +131,7 @@ impl RunRecord {
         if let Some(warning) = self.warning.as_mut() {
             fields.push(warning);
         }
-        let mut changed = without_secrets_in_output_fields(&mut fields);
+        let mut changed = without_secrets_in_output_fields_with_extra(&mut fields, extra_secrets);
         if let Some(path) = self.worktree_path.as_mut() {
             let clean = without_secrets_in_path(path);
             if clean != *path {

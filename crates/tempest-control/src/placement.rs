@@ -240,6 +240,9 @@ pub struct ContestantWorktree {
     pub worktree_path: String,
     pub identity: Option<tempest_core::fan_out::WorktreeIdentity>,
     pub prepare_error: Option<String>,
+    /// Secret values extracted while redacting `prepare_error` (in-memory only,
+    /// never persisted) so a subsequent launch error can mask bare copies too.
+    pub prepare_secrets: tempest_core::redact::CollectedSecrets,
     pub include_report: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
     /// The host it is on; none for this Mac.
     pub machine: Option<String>,
@@ -267,6 +270,7 @@ impl ContestantWorktree {
             worktree_name: created.worktree.name,
             worktree_path: created.worktree.path,
             prepare_error: created.prepare_error,
+            prepare_secrets: created.prepare_secrets,
             include_report: created.include_report.filter(|report| !report.is_empty()),
             machine: None,
             host_repo: None,
@@ -468,14 +472,24 @@ impl<'a> ContestantPlacer<'a> {
             format!("{machine} made the worktree at {}, which Tempest cannot use", made.path)
         })?;
         reservation.attach(&path);
-        let prepare_error = if prepare_script.trim().is_empty() {
-            None
+        let (prepare_error, prepare_secrets) = if prepare_script.trim().is_empty() {
+            (None, tempest_core::redact::CollectedSecrets::default())
         } else {
-            tempest_core::host_worktrees::run_prepare_script(&runner, prepare_script, &made.path)
-                .unwrap_or_else(Some)
-                .map(|said| {
-                    tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &said)
-                })
+            match tempest_core::host_worktrees::run_prepare_script_collecting(
+                &runner,
+                prepare_script,
+                &made.path,
+            ) {
+                Ok(Some((said, secrets))) => (
+                    Some(tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &said)),
+                    secrets,
+                ),
+                Ok(None) => (None, tempest_core::redact::CollectedSecrets::default()),
+                Err(err) => (
+                    Some(tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &err)),
+                    tempest_core::redact::CollectedSecrets::default(),
+                ),
+            }
         };
         Ok(ContestantWorktree {
             worktree_id: path.clone(),
@@ -483,6 +497,7 @@ impl<'a> ContestantPlacer<'a> {
             worktree_path: path,
             identity: None,
             prepare_error,
+            prepare_secrets,
             include_report: None,
             machine: Some(machine),
             host_repo: Some(repo.path.clone()),

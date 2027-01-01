@@ -2320,6 +2320,72 @@ fn skipped_schedule_run_redacts_late_history_write_warning() {
     let warning = parsed["record"]["warning"].as_str().unwrap();
     assert!(warning.contains("Failed to write run history:"), "{warning}");
     assert!(warning.contains("https:/…@forge.test"), "{warning}");
+
+    // F4: Even when the directory name is only a bare copy of a secret labeled in the
+    // skip reason (e.g. a persisted claim ID), redacting both raw fields together masks
+    // the bare copy in `record.warning` too.
+    let f4_dir = tempfile::tempdir().unwrap();
+    let f4_data = f4_dir.path().join("demo-pass-42").join("data");
+    let f4_agents = f4_dir.path().join("LaunchAgents");
+    std::fs::create_dir_all(&f4_data).unwrap();
+    std::fs::create_dir_all(&f4_agents).unwrap();
+    let f4_paths = Paths::new(&f4_data);
+    let mut f4_mgr = tempest_core::worktree::WorktreeManager::load(
+        f4_paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    f4_mgr.add_repo(&cwd).unwrap();
+    let f4_backend = LaunchdScheduler::custom(&f4_agents, channel_schedule_prefix(), false);
+    let f4_env = ScheduleEnv {
+        paths: &f4_paths,
+        backend: &f4_backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let f4_sched = add_schedule(
+        &f4_env,
+        AddScheduleParams {
+            name: "Claimed".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Hourly { minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap();
+    let now_ms =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let prev_slot = f4_sched.schedule.cadence.prev_run_ms(now_ms).unwrap();
+    HistoryStore::of(&f4_paths)
+        .claim_scheduled_slot(&f4_sched.schedule.id, prev_slot, "PASSWORD=demo-pass-42", now_ms)
+        .unwrap();
+    let f4_sched_dir = f4_paths.schedules_dir();
+    std::fs::set_permissions(&f4_sched_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let (code, f4_json, f4_err) = run_cli(
+        &["schedule", "run", &f4_sched.schedule.id, "--scheduled", "--json"],
+        &f4_env,
+        &mut no_hc,
+    );
+    std::fs::set_permissions(&f4_sched_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code, 0, "{f4_err}");
+    assert!(!f4_json.contains("demo-pass-42"), "bare secret leaked in warning: {f4_json}");
+    let f4_parsed: Value = serde_json::from_str(&f4_json).unwrap();
+    assert!(f4_parsed["record"]["error"].as_str().unwrap().contains("PASSWORD=…"), "{f4_parsed}");
+    assert!(
+        f4_parsed["record"]["warning"].as_str().unwrap().contains("Failed to write run history:"),
+        "{f4_parsed}"
+    );
 }
 
 #[test]

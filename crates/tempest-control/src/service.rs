@@ -2733,10 +2733,14 @@ impl Control {
             let (agent_id, launch_error) = match launched {
                 Ok(result) => (Some(result.id), None),
                 Err(error) => {
+                    let clean_err = tempest_core::redact::without_secrets_in_output_with_extra(
+                        &error.message,
+                        &created.prepare_secrets,
+                    );
                     if error.agent_may_be_running {
-                        unsure.push(format!("{}: {}", created.worktree_name, error.message));
+                        unsure.push(format!("{}: {clean_err}", created.worktree_name));
                     }
-                    (None, Some(error.message))
+                    (None, Some(clean_err))
                 }
             };
 

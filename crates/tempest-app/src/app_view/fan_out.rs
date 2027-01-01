@@ -1256,11 +1256,16 @@ impl AppView {
                                         (Some(launched.id), None, true, None)
                                     }
                                     Err(err) => {
+                                        let clean_err =
+                                        tempest_core::redact::without_secrets_in_output_with_extra(
+                                            &err.message,
+                                            &created.prepare_secrets,
+                                        );
                                         if err.agent_may_be_running {
                                             let name = &created.worktree_name;
-                                            unsure.push(format!("{name}: {}", err.message));
+                                            unsure.push(format!("{name}: {clean_err}"));
                                         }
-                                        (None, Some(err.message), false, None)
+                                        (None, Some(clean_err), false, None)
                                     }
                                 }
                             } else {

@@ -815,11 +815,24 @@ has a space and an accent.) What a new script does on Windows belongs there.
 
 ## What runs there
 
-- A shell tab is the machine's own shell (`argv` empty), with
-  `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`, `TEMPEST_MCP_TOOLS`,
-  `TEMPEST_CHANGE_REVIEW` and `TEMPEST_HOST_AGENT_ARGS` set so `tempest agent
-  launch` from a host shell honours the Mac's effective agent arguments, MCP
-  policy and Change Review setting.
+- A shell tab waits until the host is connected and its helper status is known
+  (an already-live shell tab reattaches immediately without waiting for a helper
+  check or install, and a transient probe error is retried once per new shell
+  tab). When matching Tempest helpers are installed on a POSIX host
+  (`HostHelpersStatus::Ready`), it starts the user's shell through
+  `hosts::host_shell_command` (verifying `tempest` and `tempest-hook` still
+  match the app version; Bash 4+ `--posix --noprofile -l -i` login shell,
+  Bash 3.2 `--rcfile … -i`, zsh `.zshenv` + `precmd_functions` shim restoring
+  `ZDOTDIR` immediately before global configs run, fish `--init-command=…`,
+  POSIX `ENV` shim with `--noprofile -l -i` when `sh` is Bash 4+) so
+  `~/.local/share/tempest/bin` is put first on `PATH` after the shell's
+  start-up files run (keeping `argv` empty when helpers are missing,
+  mismatched, or unsupported, such as on Windows).
+  It always gets `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`,
+  `TEMPEST_MCP_TOOLS`, `TEMPEST_CHANGE_REVIEW` and `TEMPEST_HOST_AGENT_ARGS`
+  so `tempest review` and `tempest agent launch` from a host shell work by name
+  and honour the Mac's effective agent arguments, MCP policy and Change Review
+  setting.
 - An agent tab starts through the user's login shell (`hosts::login_line_with_path`,
   compatible with bash, zsh, fish and sh) so that start-up files set `PATH`.
 - **When matching Tempest helpers (`tempest` and `tempest-hook`) are installed

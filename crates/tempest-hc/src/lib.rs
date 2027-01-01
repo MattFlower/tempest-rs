@@ -2701,6 +2701,15 @@ mod tests {
         assert!(at_prompt("bash", &["bash", "--login", "-i"]));
         // What an option takes is not a script.
         assert!(at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "-i"]));
+        assert!(at_prompt("bash", &["/bin/bash", "--posix", "--noprofile", "-l", "-i"]));
+        assert!(at_prompt("zsh", &["/bin/zsh", "-l", "-i"]));
+        assert!(at_prompt("sh", &["/bin/sh", "-i"]));
+        assert!(at_prompt("sh", &["/bin/sh", "--noprofile", "-l", "-i"]));
+        assert!(at_prompt("sh", &["/bin/sh", "-l", "-i"]));
+        assert!(at_prompt(
+            "fish",
+            &["/usr/bin/fish", "-l", "-i", "--init-command=set -gx PATH /a $PATH"],
+        ));
         assert!(at_prompt("zsh", &["zsh", "-o", "vi"]));
         assert!(!at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "build.sh"]));
         assert!(!at_prompt("fish", &["fish", "--command=make"]));

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -25,7 +26,7 @@ use tempest_core::fan_out::{
     FanOutStore, MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, plan_keep_cleanup, plan_run,
     reserve_agent_slots,
 };
-use tempest_core::host_worktrees::{self, HostRemoval};
+use tempest_core::host_worktrees::{self, HostRemoval, HostRunner};
 use tempest_core::hosts::{HostFolder, parse_host_path};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
@@ -38,7 +39,6 @@ use tempest_term::hosted::is_remote;
 use super::AppView;
 use super::core::AppCore;
 use super::dialogs::{Dialog, DialogState, FanOutBaseChoice, FanOutContestantRow};
-use super::host_repos::BoundHcRunner;
 use crate::fan_out_view::{ContestantLive, ContestantStatus, FanOutView, FanOutViewEvent};
 use crate::theme;
 
@@ -543,12 +543,16 @@ struct Looked {
     on_host: Option<OnHost>,
 }
 
+/// Runs programs on one host only, whatever its name leads to later
+/// ([`AppCore::bound_host_runner`]).
+type HostRunnerOn = Arc<dyn HostRunner + Send + Sync>;
+
 /// The rest of what there is to know of one on a host.
 struct OnHost {
     /// The worktree that was looked at, by the path it is kept by.
     path: String,
     /// What it was looked at with, and is to be removed with.
-    runner: BoundHcRunner,
+    runner: HostRunnerOn,
     /// The path git has for it.
     at: String,
     /// How far the clock there is ahead of the one here, in milliseconds.
@@ -574,12 +578,18 @@ impl Looked {
         Ok(Looked { changes, commits, on_host: None })
     }
 
-    fn on_host(folder: &HostFolder, runner: BoundHcRunner) -> Result<Looked, String> {
-        let clock_ahead = host_worktrees::clock_ahead(&runner, now_ms()).map_err(|error| {
+    /// `kept` are the other folders on that host in the sidebar.
+    fn on_host(
+        folder: &HostFolder,
+        kept: &[String],
+        runner: HostRunnerOn,
+    ) -> Result<Looked, String> {
+        let clock_ahead = host_worktrees::clock_ahead(&*runner, now_ms()).map_err(|error| {
             format!("{} could not be asked about it ({error}).", folder.machine)
         })?;
         let repo = folder.repo.as_deref().unwrap_or_default();
-        let work = host_worktrees::work_to_lose(&runner, repo, &folder.path)?;
+        let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+        let work = host_worktrees::work_to_lose(&*runner, repo, &folder.path, &kept)?;
         Ok(Looked {
             changes: work.changes.map_err(|error| clean_changes_error(&error)),
             commits: work.commits,
@@ -628,22 +638,27 @@ impl AppCore {
         }
         let asked_from = address.clone();
         let worktree = self.archivable_worktree_of(terminal_id).and_then(|worktree| {
-            let runner = match &worktree {
+            let asked = match &worktree {
                 Archivable::Here(_) => None,
-                Archivable::OnHost(folder) => Some(self.bound_host_runner(&folder.machine)?),
+                Archivable::OnHost(folder) => {
+                    let runner: HostRunnerOn = Arc::new(self.bound_host_runner(&folder.machine)?);
+                    let kept = self.host_folders.of(&folder.machine);
+                    let kept = kept.filter(|other| other.path != folder.path);
+                    Some((runner, kept.map(|other| other.path.clone()).collect::<Vec<_>>()))
+                }
             };
-            Ok((worktree, runner))
+            Ok((worktree, asked))
         });
         let (terminal_id, label) = (terminal_id.to_owned(), label.to_owned());
         cx.spawn(async move |this, cx| {
             let looked = match worktree {
-                Ok((worktree, runner)) => {
+                Ok((worktree, asked)) => {
                     let host = host.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let looked = match (worktree, runner) {
-                                (Archivable::OnHost(folder), Some(runner)) => {
-                                    Looked::on_host(&folder, runner)?
+                            let looked = match (worktree, asked) {
+                                (Archivable::OnHost(folder), Some((runner, kept))) => {
+                                    Looked::on_host(&folder, &kept, runner)?
                                 }
                                 (worktree, _) => Looked::here(&manager, &worktree.path())?,
                             };
@@ -735,7 +750,9 @@ impl AppCore {
                         (name, there)
                     }
                     (Archivable::OnHost(folder), Some(OnHost { runner, at, .. })) => {
-                        let name = format!("{} on {}", folder.name, folder.machine);
+                        let name =
+                            tempest_core::redact::without_secrets_in_plain_path(&folder.name);
+                        let name = format!("{name} on {}", folder.machine);
                         let removal = HostRemoval::agreed(Some(changes), Some(submodules));
                         this.archive_host_worktree(folder, runner, at, removal, there, cx);
                         (name, Vec::new())
@@ -825,17 +842,14 @@ impl AppCore {
         if self.host_folders.is_main_checkout(folder) {
             return Err("this is the repository's own folder, not a worktree of it.".to_owned());
         }
-        let inside: Vec<String> = self
-            .host_folders
-            .of(machine)
+        // One that leads there by a link is found when the host is asked.
+        let inside = self.host_folders.of(machine);
+        let inside: Vec<&str> = inside
             .filter(|other| holds(&folder.path, &other.path))
-            .map(|other| tempest_core::redact::without_secrets_in_plain_path(&other.name))
+            .map(|other| other.name.as_str())
             .collect();
         if !inside.is_empty() {
-            return Err(format!(
-                "it holds other folders in Tempest's sidebar ({}). Those have to be removed first.",
-                inside.join(", ")
-            ));
+            return Err(host_worktrees::holds_kept_folders(&inside));
         }
         Ok(Archivable::OnHost(folder.clone()))
     }
@@ -6337,8 +6351,10 @@ mod archive_tests {
             return;
         };
         let (scratch, view, cx) = app_on_repo(cx);
-        let home = far_repo(&host, &scratch, &["kept"], &view, cx);
-        let kept = format!("{home}/kept");
+        // What the user is told does not show a password in its name.
+        let name = "PASSWORD=orchid-4827";
+        let home = far_repo(&host, &scratch, &[name], &view, cx);
+        let kept = format!("{home}/{name}");
         let path = format!("ssh://box{kept}");
         // Writes a file as it is ended, which is after the app has looked.
         let script = "trap 'echo late > late.txt; exit' HUP TERM; \
@@ -6367,12 +6383,19 @@ mod archive_tests {
 
         ask(&host, &asking, ArchiveRequest::new(false, false, now_ms()), &view, cx);
         let mut notice = String::new();
+        eventually(cx, "the user is told that it began", |cx| {
+            let told = view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text());
+            notice = told.unwrap_or_default();
+            !notice.is_empty()
+        });
+        assert!(!notice.contains("4827"), "{notice}");
         eventually(cx, "the user is told", |cx| {
             let told = view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text());
             notice = told.unwrap_or_default();
             notice.contains("not archived")
         });
-        assert!(notice.contains("kept on box was not archived after all"), "{notice}");
+        assert!(notice.contains("on box was not archived after all"), "{notice}");
+        assert!(!notice.contains("4827"), "{notice}");
         assert!(notice.contains("It has uncommitted changes"), "{notice}");
         assert!(Path::new(&kept).join("late.txt").exists());
         assert!(kept_on_host(&view, &path, cx));

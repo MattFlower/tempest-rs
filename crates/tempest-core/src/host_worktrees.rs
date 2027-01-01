@@ -32,9 +32,9 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
-    without_secrets_in_plain_output, without_secrets_in_plain_output_with_known_and_ranges,
-    without_secrets_in_plain_path,
+    names_without_secrets, percent_decode, percent_decode_bytes,
+    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
+    without_secrets_in_plain_output_with_known_and_ranges, without_secrets_in_plain_path,
 };
 use crate::types::VcsType;
 pub use crate::vcs::BranchAt;
@@ -4621,6 +4621,9 @@ fn submodule_work_for(
 pub enum HostRemoval {
     /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
     Unforced,
+    /// Nothing either, but one with submodules goes too: somebody was told that it
+    /// has nothing to lose.
+    Clean,
     /// Its uncommitted changes, but no commits or stashes that only a submodule
     /// or another repository in it has.
     WithChanges,
@@ -4636,7 +4639,7 @@ impl HostRemoval {
     /// that this could not be found out and any would be lost.
     pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
         match (changes, submodules) {
-            (Some(false), Some(false)) => HostRemoval::Unforced,
+            (Some(false), Some(false)) => HostRemoval::Clean,
             (_, Some(false)) => HostRemoval::WithChanges,
             (Some(false), _) => HostRemoval::WithCommits,
             _ => HostRemoval::Forced,
@@ -5076,14 +5079,12 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
 /// name. Git deletes them with it, without a word if they are in a folder that
 /// is ignored, such as `.claude/worktrees`.
 fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
-    let held: Vec<String> = listed
-        .worktrees
-        .iter()
-        .chain(&listed.unsure)
-        .filter(|other| crate::worktree::holds(worktree, &other.path))
-        .map(|other| without_secrets(other.path.rsplit('/').next().unwrap_or_default()))
+    let others = listed.worktrees.iter().chain(&listed.unsure).map(|other| other.path.as_str());
+    let held: Vec<&str> = others
+        .filter(|other| crate::worktree::holds(worktree, other))
+        .map(|other| other.rsplit('/').next().unwrap_or_default())
         .collect();
-    (!held.is_empty()).then(|| held.join(", "))
+    (!held.is_empty()).then(|| names_without_secrets(&held))
 }
 
 /// A worktree that is to be removed, and what would be lost with it
@@ -5101,8 +5102,15 @@ pub struct WorkToLose {
 }
 
 /// What would be lost with the worktree of `repo` at `path`, for an agent that
-/// asks for it to be archived. `Err` says why it cannot be, whatever is agreed to.
-pub fn work_to_lose(runner: &dyn HostRunner, repo: &str, path: &str) -> Result<WorkToLose, String> {
+/// asks for it to be archived. `kept` are the other folders on that machine in the
+/// sidebar: one in the worktree, also by a link, would go with it. `Err` says why it
+/// cannot be archived, whatever is agreed to.
+pub fn work_to_lose(
+    runner: &dyn HostRunner,
+    repo: &str,
+    path: &str,
+    kept: &[&str],
+) -> Result<WorkToLose, String> {
     let shown = |said: String| without_sign_ins_of_path(repo, &said);
     let not_asked =
         |said: String| format!("its host could not be asked about it ({}).", shown(said));
@@ -5118,6 +5126,18 @@ pub fn work_to_lose(runner: &dyn HostRunner, repo: &str, path: &str) -> Result<W
     if let Some(held) = held_in(&listed, &at) {
         return Err(format!("it holds other worktrees ({held}). Those have to be archived first."));
     }
+    let leads = links_of(runner, kept).map_err(not_asked)?;
+    let is_in_it = |folder: &&LinkedFolder| {
+        folder.path.as_deref().is_some_and(|there| crate::worktree::holds(&at, there))
+    };
+    let held: Vec<&str> = leads
+        .iter()
+        .filter(is_in_it)
+        .map(|folder| folder.kept.rsplit('/').next().unwrap_or_default())
+        .collect();
+    if !held.is_empty() {
+        return Err(holds_kept_folders(&held));
+    }
     // Also without changes: in a folder that is ignored, git deletes a
     // repository with the rest.
     let work = submodule_work(runner, &at);
@@ -5128,6 +5148,14 @@ pub fn work_to_lose(runner: &dyn HostRunner, repo: &str, path: &str) -> Result<W
         (Err(error), _) | (_, Err(error)) => Err(shown(error)),
     };
     Ok(WorkToLose { at, changes, commits })
+}
+
+/// Why a worktree is not archived that has other folders in the sidebar in it.
+pub fn holds_kept_folders(names: &[&str]) -> String {
+    format!(
+        "it holds other folders in Tempest's sidebar ({}). Those have to be removed first.",
+        names_without_secrets(names)
+    )
 }
 
 /// How many milliseconds the clock of a machine is ahead of the one here, which
@@ -5185,21 +5213,22 @@ fn remove_worktree_and_say(
     }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
-    let need_changes = matches!(removal, HostRemoval::Unforced | HostRemoval::WithCommits);
-    let need_commits = matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges);
+    let need_changes = !matches!(removal, HostRemoval::WithChanges | HostRemoval::Forced);
+    let need_commits = !matches!(removal, HostRemoval::WithCommits | HostRemoval::Forced);
     let changed =
         || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
+    let stashed = || {
+        "A submodule or other repository in it has commits or stashes that are on no remote \
+         branch. Delete it again to be asked about them"
+            .to_owned()
+    };
     if need_changes || need_commits {
         let work = submodule_work_for(runner, worktree, need_changes, need_commits)?;
         if need_changes && work.uncommitted {
             return Err(changed());
         }
         if need_commits && work.commits {
-            return Err(
-                "A submodule or other repository in it has commits or stashes that are on no \
-                        remote branch. Delete it again to be asked about them"
-                    .to_owned(),
-            );
+            return Err(stashed());
         }
     }
     if need_changes && uncommitted_count(runner, worktree)? > 0 {
@@ -5214,9 +5243,13 @@ fn remove_worktree_and_say(
         HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
         // Git itself refuses if it has changes by now. It also refuses one with
         // submodules, and all that `--force` skips besides is that check.
-        HostRemoval::WithCommits => remove(&[]).or_else(|_| {
-            if submodule_work_for(runner, worktree, true, false)?.uncommitted {
+        HostRemoval::Clean | HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            let work = submodule_work_for(runner, worktree, true, need_commits)?;
+            if work.uncommitted {
                 return Err(changed());
+            }
+            if need_commits && work.commits {
+                return Err(stashed());
             }
             let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
             let argv = ["/bin/sh", "-c", &script, "sh", worktree];
@@ -8954,7 +8987,7 @@ mod tests {
     #[test]
     fn what_archiving_a_worktree_would_lose_is_told() {
         let (_dir, runner, repo, at) = submodule_worktree_fixture();
-        let look = |path: &str| work_to_lose(&runner, &repo, path);
+        let look = |path: &str| work_to_lose(&runner, &repo, path, &[]);
         let clean = WorkToLose { at: at.clone(), changes: Ok(false), commits: false };
         assert_eq!(look(&at), Ok(clean.clone()));
         // By a link it is the one that the link leads to.
@@ -8967,6 +9000,16 @@ mod tests {
         std::fs::remove_file(format!("{at}/new.txt")).unwrap();
         sh(&runner, &format!("{at}/own"), "git commit -q --allow-empty -m only-here");
         assert_eq!(look(&at).map(|work| work.commits), Ok(true), "a commit that is nowhere else");
+
+        // A folder in the sidebar that is in it, if only by a link.
+        let cache = format!("{at}/cache");
+        sh(&runner, &at, "mkdir cache");
+        let kept = [format!("{link}/cache"), format!("{}/none", runner.home), repo.clone()];
+        let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+        let refused = work_to_lose(&runner, &repo, &at, &kept).unwrap_err();
+        assert!(refused.contains("in Tempest's sidebar (cache)"), "{refused}");
+        assert!(work_to_lose(&runner, &repo, &at, &kept[1..]).is_ok());
+        assert!(Path::new(&cache).exists());
 
         let refused = look(&repo).unwrap_err();
         assert!(refused.contains("the repository's own folder"), "{refused}");
@@ -8988,14 +9031,25 @@ mod tests {
         sh(&runner, &repo, &script);
         sh(&runner, &inner, "echo work > work.txt");
 
-        let refused = work_to_lose(&runner, &repo, &at).unwrap_err();
+        let refused = work_to_lose(&runner, &repo, &at, &[]).unwrap_err();
         assert!(refused.contains("holds other worktrees (inner)"), "{refused}");
         for removal in [HostRemoval::Unforced, HostRemoval::Forced] {
             let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
             assert!(kept.contains("holds other worktrees (inner)"), "{kept}");
         }
         assert!(Path::new(&inner).join("work.txt").exists());
-        assert_eq!(remove_worktree(&runner, &repo, &inner, HostRemoval::Forced, None), Ok(None));
+        // A password in one name is not given away by another.
+        for name in ["PASSWORD=orchid-4827", "orchid-4827"] {
+            let script = format!("git worktree add -q --detach {at}/.claude/worktrees/{name}");
+            sh(&runner, &repo, &script);
+        }
+        let refused = work_to_lose(&runner, &repo, &at, &[]).unwrap_err();
+        assert!(refused.contains("inner") && !refused.contains("4827"), "{refused}");
+        for name in ["PASSWORD=orchid-4827", "orchid-4827", "inner"] {
+            let held = format!("{at}/.claude/worktrees/{name}");
+            let removed = remove_worktree(&runner, &repo, &held, HostRemoval::Forced, None);
+            assert_eq!(removed, Ok(None));
+        }
         assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Unforced, None), Ok(None));
     }
 
@@ -9016,7 +9070,8 @@ mod tests {
             assert!(clock_ahead(&says, now).is_err());
         }
         let (_dir, runner, _) = fixture();
-        let ahead = clock_ahead(&runner, crate::time::now_ms()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let ahead = clock_ahead(&runner, now.as_millis() as u64).unwrap();
         assert!((0..20_000).contains(&ahead), "this machine's own: {ahead}");
     }
 
@@ -9063,6 +9118,22 @@ mod tests {
             let (_dir, runner, repo, at) = submodule_worktree_fixture();
             sh(&runner, &format!("{at}/own"), stash);
             let removal = HostRemoval::agreed(Some(false), Some(true));
+            assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+            assert!(!Path::new(&at).exists());
+        }
+
+        // With nothing to lose it goes as well, unless something turns up.
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            let removal = HostRemoval::agreed(Some(false), Some(false));
+            let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+            let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{kept}");
+            sh(&runner, &at, "rm late.txt");
+            sh(&runner, &format!("{at}/own"), stash);
+            let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("commits or stashes"), "{kept}");
+            sh(&runner, &format!("{at}/own"), "git stash drop -q");
             assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
             assert!(!Path::new(&at).exists());
         }

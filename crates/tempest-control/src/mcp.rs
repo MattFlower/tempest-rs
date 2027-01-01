@@ -1301,6 +1301,14 @@ impl Server<'_> {
             "initialize" => {
                 let agent_control =
                     self.config.as_ref().and_then(|config| config.agent_control) != Some(false);
+                // Only where the tool is: with agent control switched off there is
+                // nothing to call.
+                let archive = match agent_control {
+                    true => {
+                        " archive_worktree deletes your worktree on this host, without running its archive script."
+                    }
+                    false => "",
+                };
                 let instructions = match &self.host_machine {
                     // Served for Change Review alone: the other tools are
                     // all off, so nothing is said about them.
@@ -1309,10 +1317,8 @@ impl Server<'_> {
                             .to_owned()
                     }
                     Some(machine) => format!(
-                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards). archive_worktree deletes your worktree on this host, without running its archive script. list_repos, list_worktrees, create_worktree, and set_worktree_title are not available on SSH hosts."
+                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards).{archive} list_repos, list_worktrees, create_worktree, and set_worktree_title are not available on SSH hosts."
                     ),
-                    // Only where the tool is: with agent control switched
-                    // off there is nothing to call.
                     None if agent_control => format!("{INSTRUCTIONS}\n\n{TITLE_INSTRUCTIONS}"),
                     None => INSTRUCTIONS.to_owned(),
                 };
@@ -1866,6 +1872,12 @@ mod tests {
         assert!(instructions.contains("SSH host 'buildbox'"), "{instructions}");
         let unavailable = instructions.split(". ").find(|it| it.contains("are not available"));
         assert!(!unavailable.unwrap().contains("archive_worktree"), "{instructions}");
+        assert!(instructions.contains("archive_worktree deletes your worktree on this host"));
+        server.config = Some(McpToolConfig { agent_control: Some(false), ..Default::default() });
+        let answer = server.handle(&init).unwrap();
+        let instructions = answer["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("SSH host 'buildbox'"), "{instructions}");
+        assert!(!instructions.contains("archive_worktree"), "{instructions}");
         assert_eq!(lines[1]["result"]["isError"], true);
         let body: Value =
             serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap())

@@ -1132,7 +1132,8 @@ long), with these differences:
   runs: a repository's is written for this Mac, and × runs none either.
 - **Which worktree it is comes from this Mac**: the folder of the terminal's tab, or
   without one its label's, and only if it is kept on the machine in the terminal's
-  address. A plain folder, a main checkout and one that holds others are refused.
+  address. A plain folder, a main checkout and one that holds others are refused,
+  also where another folder in the sidebar is in it only by a link.
   What a program on a host can bring about here by asking is that the tabs of a
   folder there close and the ticket linked to it moves to Done.
 - **A request is timed by the host's clock**, which can be minutes off from the one
@@ -1142,7 +1143,8 @@ long), with these differences:
   git is asked over the line; some agents give up on a tool after a minute.
 - **What would be lost is asked with one `BoundHcRunner`** (`work_to_lose`) that the
   deletion then uses too, so both are about the same machine. `HostRemoval` says what
-  was confirmed, and `remove_worktree` looks for the rest once more after the
+  was confirmed (`Clean` for one with nothing to lose, which Git would keep if it has
+  submodules), and `remove_worktree` looks for the rest once more after the
   terminals have ended. A worktree that is kept then gets its tabs back
   (`set_worktree_aside`, `put_worktree_back`) and stays in the sidebar meanwhile,
   unlike with ×, whose tabs are closed for good.

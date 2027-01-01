@@ -1754,6 +1754,21 @@ pub fn without_secrets_in_plain_path(path: &str) -> String {
     redact_slash_separated_headers(&cleaned)
 }
 
+/// Several names shown together, each as [`without_secrets_in_plain_path`] has
+/// it. A secret that one of them gives away is hidden in the others too.
+pub fn names_without_secrets(names: &[&str]) -> String {
+    let mut shared = CollectedSecrets::default();
+    for name in names {
+        shared.merge_from(without_secrets_in_output_collecting(name).1);
+    }
+    let shared = shared.as_extra_list();
+    let shown = names.iter().map(|name| {
+        let name = without_secrets_in_plain_path(name);
+        without_secrets_in_plain_output_with_known(&name, &shared)
+    });
+    shown.collect::<Vec<_>>().join(", ")
+}
+
 /// Like [`without_secrets_in_output`], and also redacts header-form secrets
 /// preceded by `/` in embedded filesystem paths (such as
 /// `docs/Authorization: Basic ... is too large to diff.`).

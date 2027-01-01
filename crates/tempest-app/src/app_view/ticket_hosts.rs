@@ -28,13 +28,13 @@ use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::{ReservationGuard, candidate_hosts, candidates_in, snapshot};
 use tempest_control::service::Control;
 use tempest_control::windows_agent;
-use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths};
+use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths, RepoSettings};
 use tempest_core::host_helpers::HostHelperPaths;
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{
     self, Cloned, HostRemoval, HostRunner, RemoteId, RepoProbe, StartHostWorktree, TakenNames,
 };
-use tempest_core::hosts::{self, HostFolders, HostListing, HostRepo};
+use tempest_core::hosts::{self, HostFolder, HostFolders, HostListing, HostRepo};
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, one_line,
     unique_issue_names,
@@ -280,6 +280,71 @@ struct Checkout {
     /// Whether it had to be cloned; none if it was known of.
     cloned: Option<Cloned>,
     taken: TakenNames,
+}
+
+/// A worktree on a host that is being deleted, with what was known of it here
+/// when that began.
+pub(super) struct HostDeletion {
+    pub folder: HostFolder,
+    /// The main checkout of its repository there.
+    pub repo: String,
+    pub path: String,
+    /// The path git has for it, which is the one that is deleted.
+    pub by_git: String,
+    /// The issue it was for, and the repository here whose it was.
+    pub linked: Option<LinkedIssue>,
+    pub local_repo: Option<String>,
+    pub settings: RepoSettings,
+    pub trackers: tempest_linear::Providers,
+    pub paths: Paths,
+    pub asked_at: Instant,
+}
+
+/// How that went.
+pub(super) struct HostDeleted {
+    /// As [`host_worktrees::remove_worktree`] says.
+    pub removed: Result<Option<String>, String>,
+    /// What its repository has now.
+    pub listed: Result<HostListing, String>,
+    /// It was not deleted, but is gone together with its repository.
+    pub is_gone: bool,
+    pub unlinked_at: Instant,
+    pub ticket_warning: Option<String>,
+    /// A ticket moved to Done.
+    pub done_ticket: Option<LinkedIssue>,
+}
+
+impl HostDeletion {
+    /// Delete it there, and see to its issue here. Not on the main thread.
+    pub(super) fn run(
+        &self,
+        runner: &dyn HostRunner,
+        removal: HostRemoval,
+        delete_branch: Option<&BranchAt>,
+    ) -> HostDeleted {
+        let (repo, there) = (&self.repo, &self.by_git);
+        let removed = host_worktrees::remove_worktree(runner, repo, there, removal, delete_branch);
+        // If another issue is there by now, only what was known before goes.
+        let mut unlinked_at = self.asked_at;
+        let (ticket_warning, done_ticket) = if removed.is_ok() {
+            placement::release_worktree(&self.paths, &self.path);
+            if let Some(linked) = &self.linked
+                && !forget_links(&self.paths, &[(self.path.clone(), linked.clone())]).is_empty()
+            {
+                unlinked_at = Instant::now();
+            }
+            let (linked, name) = (self.linked.clone(), &self.folder.name);
+            tempest_linear::finish_issue(&self.trackers, &self.settings, linked, name)
+        } else {
+            (None, None)
+        };
+        let listed = host_worktrees::list_worktrees(runner, repo);
+        // Its repository can be gone too, and then lists nothing.
+        let is_gone = removed.is_err()
+            && listed.is_err()
+            && host_worktrees::is_gone_with_repo(runner, repo, there);
+        HostDeleted { removed, listed, is_gone, unlinked_at, ticket_warning, done_ticket }
+    }
 }
 
 /// A repository on a host and its working copies there, for the sidebar.

@@ -2616,7 +2616,7 @@ impl Control {
                 let wanted = match &self.caller.host {
                     Some(host) => format!(
                         "has to be open on the user's Mac and connected to {} for this: ask the user to see to that.",
-                        host.machine
+                        clean_message(&host.machine)
                     ),
                     None => "has to be open for this: ask the user to open it.".to_owned(),
                 };

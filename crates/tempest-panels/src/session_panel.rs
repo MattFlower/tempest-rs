@@ -211,7 +211,7 @@ fn display_path(path: &str, cwd: &str, home: &str) -> String {
 
 /// A search query as Sources shows it, without secrets (also decoding
 /// percent-encoded credentials and masking bare copies of secrets collected
-/// from sibling search rows in the same session).
+/// from sibling Sources rows in the same session).
 fn search_label_with_extra(query: &str, extra: &tempest_core::redact::CollectedSecrets) -> String {
     tempest_core::redact::without_secrets_in_search_query(query, extra)
 }
@@ -1680,13 +1680,19 @@ impl SessionPanel {
         }
         let mut shared_search_secrets = tempest_core::redact::CollectedSecrets::default();
         if !folded("Sources") {
-            for source in &insights.sources {
-                if source.kind == SourceKind::Search {
-                    tempest_core::redact::collect_search_query_secrets(
-                        &source.target,
-                        &mut shared_search_secrets,
-                    );
-                }
+            // Collect from Search rows first so earlier Fetch rows cannot
+            // displace Search credentials from the bounded shared budget.
+            for source in insights.sources.iter().filter(|s| s.kind == SourceKind::Search) {
+                tempest_core::redact::collect_search_query_secrets(
+                    &source.target,
+                    &mut shared_search_secrets,
+                );
+            }
+            for source in insights.sources.iter().filter(|s| s.kind != SourceKind::Search) {
+                tempest_core::redact::collect_search_query_secrets(
+                    &source.target,
+                    &mut shared_search_secrets,
+                );
             }
         }
         let sources = insights.sources.iter().enumerate().filter(|_| !folded("Sources"));
@@ -1983,6 +1989,18 @@ mod tests {
                     count: 1,
                     last_at: None,
                 },
+                Source {
+                    target: "https://user:fetched-pass@example.test/docs".into(),
+                    kind: SourceKind::Fetch,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "why was fetched-pass rejected".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
             ];
             insights.pull_requests = vec![
                 PullRequest { url: linked.clone(), repo: "o/r".into(), number: 12 },
@@ -2062,6 +2080,7 @@ mod tests {
             ("source-1", "demo-token-12345"),
             ("source-3", "orchid-pass"),
             ("source-4", "percent-pass"),
+            ("source-6", "fetched-pass"),
         ] {
             let bounds = cx.debug_bounds(row).unwrap_or_else(|| panic!("{row} is drawn")).center();
             cx.simulate_click(bounds, Modifiers::default());

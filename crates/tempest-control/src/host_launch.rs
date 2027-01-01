@@ -79,7 +79,7 @@ fn helper_stderr_detail(out: &ExecOutput) -> String {
     } else {
         raw.as_ref()
     };
-    hosts::shown_reason(kept).trim().to_owned()
+    tempest_core::redact::without_secrets_in_output_with_path_headers(kept).trim().to_owned()
 }
 
 fn hc_error(machine: &str, error: HcError) -> String {
@@ -88,7 +88,7 @@ fn hc_error(machine: &str, error: HcError) -> String {
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => hosts::shown_reason(&error.to_string()),
+        _ => tempest_core::redact::without_secrets_in_output_with_path_headers(&error.to_string()),
     }
 }
 
@@ -1188,5 +1188,17 @@ mod tests {
             truncated: false,
         };
         assert_eq!(helper_stderr_detail(&with_secret), "Authorization: Bearer …");
+
+        let with_path_secret = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"mkdir: /srv/Authorization=Basic dXNlcjpwYXNz: Permission denied\n".to_vec(),
+            timed_out: false,
+            truncated: false,
+        };
+        assert_eq!(
+            helper_stderr_detail(&with_path_secret),
+            "mkdir: /srv/Authorization=Basic … Permission denied"
+        );
     }
 }

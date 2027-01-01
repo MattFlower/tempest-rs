@@ -3683,6 +3683,18 @@ const GITLINK_HISTORY_SCRIPT: &str = r#"
 { git "$@" 2>/dev/null || echo '!'; } | LC_ALL=C sed -n \
   -e 's/^::*[0-7 ]*160000 \([0-9a-f]\{40,\} \)*[A-Z].*/\1/p' -e '/^!$/p' | LC_ALL=C sort -u"#;
 
+/// Run `git config --type=expiry-date --get-regexp` on the host with stderr
+/// discarded and config key names stripped so neither invalid-value diagnostics
+/// nor per-ref `[gc "<ref>"]` patterns leave the host.
+const HOST_EXPIRY_CONFIG_SCRIPT: &str = r#"
+out=$(git "$@" 2>/dev/null) || exit $?
+[ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C awk 'NF && $NF ~ /^[0-9]+$/ { print $NF }'
+"#;
+
+/// Run a follow-up read-only `git` query on the host with stderr discarded so
+/// raw Git diagnostics never cross SSH.
+const HOST_QUIET_GIT_SCRIPT: &str = r#"exec git "$@" 2>/dev/null"#;
+
 /// The commits of submodules that any commit of a repository on a host points to.
 fn recorded_ever(
     runner: &dyn HostRunner,
@@ -3805,9 +3817,20 @@ fn submodule_work_for(
     }
     for ((git_dir, heads), around) in &around {
         // Its own work tree can be gone, which is an error. Any other will do.
+        // Run through a quiet host wrapper so neither raw Git stderr nor
+        // per-ref `gc.<ref>.reflogExpireUnreachable` keys leave the host.
         let run = |args: &[&str]| {
-            let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
-            git_ok_allow_lossy(runner, worktree, &args, SLOW).map(|out| out.stdout)
+            let script =
+                if matches!(args, ["-c", _, "config", ..]) || args.first() == Some(&"config") {
+                    HOST_EXPIRY_CONFIG_SCRIPT
+                } else {
+                    HOST_QUIET_GIT_SCRIPT
+                };
+            let argv =
+                [&["/bin/sh", "-c", script, "sh", "--git-dir", git_dir, "--work-tree", "."], args]
+                    .concat();
+            let out = runner.run(&argv, Some(worktree), SLOW)?;
+            if out.succeeded() && out.is_complete_utf8() { Ok(out.stdout) } else { Err(unsure()) }
         };
         let ever = || {
             let mut ever = BTreeSet::new();
@@ -7663,9 +7686,8 @@ mod tests {
                 within: Duration,
             ) -> Result<RunOutput, String> {
                 let out = self.inner.run(argv, cwd, within)?;
-                if argv.first() == Some(&"/bin/sh") {
-                    self.captured.lock().unwrap().push_str(&out.stdout);
-                }
+                self.captured.lock().unwrap().push_str(&out.stdout);
+                self.captured.lock().unwrap().push_str(&out.stderr);
                 Ok(out)
             }
         }
@@ -7725,10 +7747,8 @@ mod tests {
                 within: Duration,
             ) -> Result<RunOutput, String> {
                 let out = self.inner.run(argv, cwd, within)?;
-                if argv.first() == Some(&"/bin/sh") {
-                    self.stdout.lock().unwrap().push_str(&out.stdout);
-                    self.stderr.lock().unwrap().push_str(&out.stderr);
-                }
+                self.stdout.lock().unwrap().push_str(&out.stdout);
+                self.stderr.lock().unwrap().push_str(&out.stderr);
                 Ok(out)
             }
         }
@@ -7801,14 +7821,17 @@ mod tests {
         assert!(!err_stderr.contains(secret), "secret leaked over host stderr: {err_stderr}");
         assert!(err_stderr.is_empty(), "expected suppressed host stderr, got: {err_stderr}");
 
-        // 3. Reftable repositories scrub commit subjects, pull entries, and
-        //    64-hex branch names without leaking over stdout or stderr.
+        // 3. Reftable repositories scrub commit subjects, pull entries,
+        //    64-hex branch names, per-ref `gc.<ref>.reflogExpireUnreachable`
+        //    config keys, and invalid expiry-date diagnostics without leaking
+        //    anything over stdout or stderr.
         let git_help = std::process::Command::new("git").args(["init", "-h"]).output().unwrap();
         let help_text =
             String::from_utf8_lossy(&[git_help.stdout, git_help.stderr].concat()).into_owned();
         if help_text.contains("--ref-format") {
             let at_ref = format!("{home}/task-reftable");
             let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let private_ref = "refs/heads/private-acquisition";
             sh(&runner, &home, &format!("git -C app worktree add -q {at_ref}"));
             sh(
                 &runner,
@@ -7816,6 +7839,7 @@ mod tests {
                 &format!(
                     "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
                      && git clone -q --ref-format=reftable {remote} vendor/rt \
+                     && git -C vendor/rt config 'gc.{private_ref}.reflogExpireUnreachable' 7.days \
                      && git -C vendor/rt checkout -q -b {hex64} \
                      && git -C vendor/rt commit -q --allow-empty -m 'push https://alice:{secret}@git.example/repo' \
                      && git -C vendor/rt checkout -q main"
@@ -7837,8 +7861,69 @@ mod tests {
                 assert!(!text.contains(secret), "reftable secret leaked on {stream}: {text}");
                 assert!(!text.contains("alice:"), "reftable user leaked on {stream}: {text}");
                 assert!(!text.contains(hex64), "reftable 64-hex branch leaked on {stream}: {text}");
+                assert!(
+                    !text.contains("private-acquisition"),
+                    "reftable per-ref config key leaked on {stream}: {text}"
+                );
             }
+            assert!(rec_ref.stderr.lock().unwrap().is_empty());
+
+            // An invalid `gc.reflogExpireUnreachable` containing credentials
+            // does not leak over SSH stderr (and still falls back safely).
+            let at_bad_exp = format!("{home}/task-reftable-bad-expiry");
+            sh(&runner, &home, &format!("git -C app worktree add -q {at_bad_exp}"));
+            sh(
+                &runner,
+                &at_bad_exp,
+                &format!(
+                    "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+                     && git clone -q --ref-format=reftable {remote} vendor/rt \
+                     && git -C vendor/rt config gc.reflogExpireUnreachable 'https://alice:{secret}@git.example/repo'"
+                ),
+            );
+            let rec_bad_exp = Recording {
+                inner: &runner,
+                stdout: Mutex::new(String::new()),
+                stderr: Mutex::new(String::new()),
+            };
+            assert_eq!(
+                submodule_work(&rec_bad_exp, &at_bad_exp).unwrap(),
+                SubmoduleWork { commits: false, uncommitted: false }
+            );
+            let bad_exp_stdout = rec_bad_exp.stdout.lock().unwrap();
+            let bad_exp_stderr = rec_bad_exp.stderr.lock().unwrap();
+            assert!(!bad_exp_stdout.contains(secret), "secret leaked on stdout: {bad_exp_stdout}");
+            assert!(!bad_exp_stderr.contains(secret), "secret leaked on stderr: {bad_exp_stderr}");
+            assert!(bad_exp_stderr.is_empty(), "expected suppressed stderr, got: {bad_exp_stderr}");
         }
+
+        // 3b. Follow-up `git rev-list` failures suppress raw host stderr too.
+        let at_revlist = format!("{home}/task-revlist-err");
+        sh(&runner, &home, &format!("git -C app worktree add -q {at_revlist}"));
+        sh(
+            &runner,
+            &at_revlist,
+            &format!(
+                "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+                 && git clone -q {remote} vendor/lib \
+                 && git -C vendor/lib checkout -q -b broken \
+                 && git -C vendor/lib commit -q --allow-empty -m lost \
+                 && lost=$(git -C vendor/lib rev-parse HEAD) \
+                 && git -C vendor/lib checkout -q main \
+                 && rm -f \"vendor/lib/.git/objects/$(echo $lost | sed 's|^..|&/|')\""
+            ),
+        );
+        let rec_revlist = Recording {
+            inner: &runner,
+            stdout: Mutex::new(String::new()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert!(submodule_work(&rec_revlist, &at_revlist).is_err());
+        assert!(
+            rec_revlist.stderr.lock().unwrap().is_empty(),
+            "expected suppressed rev-list stderr, got: {}",
+            rec_revlist.stderr.lock().unwrap()
+        );
 
         // 4. `scrub_reflog` rejects non-OID field 1 without leaking it and only
         //    preserves `moving from <oid>` when it matches the immediately
@@ -7953,7 +8038,11 @@ mod tests {
                 _cwd: Option<&str>,
                 _within: Duration,
             ) -> Result<RunOutput, String> {
-                let stdout = if argv[0] == "/bin/sh" { self.0 } else { b"" };
+                let stdout = if argv[0] == "/bin/sh" && argv.get(4) != Some(&"--git-dir") {
+                    self.0
+                } else {
+                    b""
+                };
                 Ok(RunOutput {
                     code: Some(0),
                     stdout: String::from_utf8_lossy(stdout).into_owned(),

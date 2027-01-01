@@ -2496,3 +2496,253 @@ fn missing_worktree_schedule_failure_redacts_path_in_error_and_history() {
     let disk = std::fs::read_to_string(paths.schedule_history_file()).unwrap();
     assert!(!disk.contains("demo-pass"), "{disk}");
 }
+
+#[test]
+fn schedule_run_redacts_lookup_ansi_split_and_notification_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let git = |args: &[&str]| {
+        let done =
+            std::process::Command::new("git").args(args).current_dir(&repo_dir).output().unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let data_dir = dir.path().join("data");
+    let agents_dir = dir.path().join("LaunchAgents");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    let fake_bin = dir.path().join("tempest");
+    let paths = Paths::new(&data_dir);
+    let cwd = repo_dir.to_string_lossy().into_owned();
+
+    let mut mgr = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    mgr.add_repo(&cwd).unwrap();
+
+    let backend = LaunchdScheduler::custom(&agents_dir, channel_schedule_prefix(), false);
+    let (notifier, notified) = RecordingNotifier::new();
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    // F28: Nonexistent schedule lookup error redacts credentials in the requested name.
+    let mut ansi_connect = || -> Result<Control, ControlError> {
+        Err(ControlError::new(
+            503,
+            "connect_failed",
+            "dial https:\x1b[0m//alice:ansi-pass-9@forge.test/repo failed",
+        ))
+    };
+    let (lcode, lout, lerr) =
+        run_cli(&["schedule", "run", "PASSWORD=lookup-secret-9"], &env, &mut ansi_connect);
+    assert_ne!(lcode, 0);
+    assert!(
+        !lout.contains("lookup-secret-9") && !lerr.contains("lookup-secret-9"),
+        "out={lout}\nerr={lerr}"
+    );
+    assert!(lerr.contains("PASSWORD=…"), "{lerr}");
+
+    // F9 + F22: ANSI-split URL in connection error and credential in schedule name are both
+    // redacted in stderr, failure notification title, and history.jsonl.
+    let created = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Nightly PASSWORD=name-secret-7".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap();
+    let (fcode, fout, ferr) =
+        run_cli(&["schedule", "run", &created.schedule.id], &env, &mut ansi_connect);
+    assert_ne!(fcode, 0);
+    assert!(!fout.contains("ansi-pass-9") && !ferr.contains("ansi-pass-9"), "{ferr}");
+    assert!(ferr.contains("https://…@forge.test/repo"), "{ferr}");
+
+    let told = notified.lock().unwrap();
+    assert!(!told.is_empty());
+    assert!(
+        told.iter().all(|(title, body)| {
+            !title.contains("name-secret-7")
+                && title.contains("PASSWORD=…")
+                && !body.contains("ansi-pass-9")
+        }),
+        "{told:?}"
+    );
+    drop(told);
+
+    let disk = std::fs::read_to_string(paths.schedule_history_file()).unwrap();
+    assert!(!disk.contains("ansi-pass-9") && !disk.contains("name-secret-7"), "{disk}");
+}
+
+#[test]
+fn schedule_run_redacts_agent_worktree_path_and_reconciled_prepare_script_error() {
+    let Some(scratch) = Scratch::start() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let secret_repo = dir.path().join("https:").join("alice:agent-pass@forge.test").join("repo");
+    std::fs::create_dir_all(&secret_repo).unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&secret_repo)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(
+        secret_repo.join("tempest.json"),
+        serde_json::json!({
+            "scripts": { "setup": "echo 'retrying orchid-7391' >&2; exit 1" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&["add", "tempest.json"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let paths = scratch.paths();
+    let cwd = secret_repo.to_string_lossy().into_owned();
+    let mut mgr = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    mgr.add_repo(&cwd).unwrap();
+
+    let backend = scratch.backend();
+    let fake_bin = scratch.dir.path().join("tempest");
+    let (notifier, _notified) = RecordingNotifier::new();
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    // F27: Successful schedule run in a credential-bearing directory redacts both
+    // `record.worktreePath` and `agent.worktreePath` in JSON output.
+    let existing_sched = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Existing Secret Path".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap();
+    let (code, json_out, err_out) =
+        run_cli(&["schedule", "run", &existing_sched.schedule.id, "--json"], &env, &mut || {
+            Ok(scratch.control())
+        });
+    assert_eq!(code, 0, "{err_out}");
+    assert!(!json_out.contains("agent-pass"), "leaked in schedule run JSON: {json_out}");
+    let parsed: Value = serde_json::from_str(&json_out).unwrap();
+    assert!(
+        parsed["agent"]["worktreePath"].as_str().unwrap().ends_with("/https:/…@forge.test/repo"),
+        "{parsed}"
+    );
+
+    // F23: When prepare output repeats a secret bare and launch fails with the labeled
+    // secret before reconciling, `prepareScriptError` is scrubbed alongside `record.warning`.
+    let prep_repo = dir.path().join("prep-repo");
+    std::fs::create_dir_all(&prep_repo).unwrap();
+    let git_prep = |args: &[&str]| {
+        let done =
+            std::process::Command::new("git").args(args).current_dir(&prep_repo).output().unwrap();
+        assert!(done.status.success(), "git {args:?}");
+    };
+    git_prep(&["init", "-q", "-b", "main"]);
+    git_prep(&["config", "user.email", "test@example.com"]);
+    git_prep(&["config", "user.name", "Test"]);
+    std::fs::write(prep_repo.join("README.md"), "hi\n").unwrap();
+    git_prep(&["add", "README.md"]);
+    git_prep(&["commit", "-q", "-m", "init"]);
+    let prep_cwd = prep_repo.to_string_lossy().into_owned();
+    let _ = mgr.add_repo(&prep_cwd).unwrap();
+    let settings = tempest_core::config::RepoSettings {
+        prepare_script: "echo 'retrying orchid-7391' >&2; exit 1".into(),
+        ..Default::default()
+    };
+    mgr.save_repo_settings(&prep_cwd, &settings).unwrap();
+
+    let new_wt_sched = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Reconciled Prepare".into(),
+            repo: Some(prep_cwd),
+            target: TargetSpec::NewWorktree {
+                name_pattern: "reconcile-{{timestamp}}".into(),
+                base_branch: None,
+            },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap();
+    let hooks = RunHooks {
+        simulate_ambiguous_launch_err: Some(&|_| {
+            Some(ControlError::new(500, "ambig", "PASSWORD=orchid-7391"))
+        }),
+        ..Default::default()
+    };
+    let reconciled = run_schedule_with_hooks(
+        &env,
+        &new_wt_sched.schedule.id,
+        RunScheduleOptions::default(),
+        &mut || Ok(scratch.control()),
+        &hooks,
+    )
+    .unwrap();
+    let serialized = serde_json::to_string(&reconciled).unwrap();
+    assert!(!serialized.contains("orchid-7391"), "{serialized}");
+    assert!(
+        reconciled.prepare_script_error.as_deref().is_some_and(|s| s.contains("retrying …")),
+        "{:?}",
+        reconciled.prepare_script_error
+    );
+}

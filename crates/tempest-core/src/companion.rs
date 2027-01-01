@@ -214,6 +214,9 @@ pub struct DaemonState {
     /// When each paired phone last did something, in ms since 1970.
     #[serde(default)]
     pub seen: store::Seen,
+    /// How the phone's notifications are doing, in a few words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<String>,
 }
 
 /// What `GET /v1/hello` said.
@@ -553,6 +556,9 @@ impl Report {
             }
             if let Some(fingerprint) = &state.fingerprint {
                 out.push_str(&format!("cert:     sha256 {fingerprint}\n"));
+            }
+            if let Some(notifications) = &state.notifications {
+                out.push_str(&format!("notifies: {notifications}\n"));
             }
         }
         match self.phones {

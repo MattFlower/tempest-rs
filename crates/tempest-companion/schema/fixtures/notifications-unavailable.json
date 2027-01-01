@@ -1,0 +1,16 @@
+{
+  "on": false,
+  "needsInput": true,
+  "finished": true,
+  "exited": false,
+  "quietHours": {
+    "on": false,
+    "start": "22:00",
+    "end": "07:00",
+    "timeZone": null
+  },
+  "unavailable": "noAccount",
+  "message": "This Mac is not signed in to iCloud",
+  "keyId": null,
+  "marker": null
+}

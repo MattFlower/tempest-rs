@@ -372,7 +372,7 @@ Request bodies are JSON (`Content-Type: application/json`), at most
   "apiVersions": ["v1"],
   "features": ["worktrees", "agents", "events", "pairing", "terminals",
                "read", "input", "seen", "terminal-stream", "terminal-input",
-               "launch", "create-worktree"],
+               "launch", "create-worktree", "notifications"],
   "shellInput": false }
 ```
 
@@ -923,7 +923,7 @@ trap in the shell):
 | `input` | `refused` | Whether typing would be refused now, and with which error kind (`shell_input_off`, `agent_not_running`); null when it would be taken. Sent after the first `screen`, and again when the answer is seen to change: within half a second of the switch, within about two of an agent becoming a shell, and after anything is refused. A hint only: every frame typed is checked whatever was last said |
 | `refused` | `kind`, `message` | Something the phone sent was not typed, or not all of it. `kind` is an error kind from "Errors" |
 | `ended` | `reason`, `exitCode` | The stream is over, and the daemon closes it (code 1000). `exited`: the program ended, with `exitCode` if known. `unavailable`: the terminal could not be reached for a minute |
-| `heartbeat` | | Sent after 15 s with nothing else |
+| `heartbeat` | | Sent after 15 s with nothing else. The daemon also sends a WebSocket ping every 5 s, which a client library answers by itself: that is how it knows the terminal is still in front of somebody ("Notifications") |
 
 Rules:
 
@@ -1413,6 +1413,8 @@ What it cannot tell:
 - that a prompt is on screen when the agent's hook had no terminal to
   report it through (some sandboxes), or came while the agent was idle:
   herdr-core counts no turn for those, so they are always sent;
+- that an agent's end was seen on the desktop: there is no turn to mark,
+  so it is taken back when its tab is closed or a phone has looked;
 - what is looked at in a window that is not Tempest's (`tempest attach`,
   another terminal).
 
@@ -1449,7 +1451,9 @@ counts as their end.
 The first is sent at once. What follows within 10 seconds is gathered
 until those are over, and then sent as **one notification that replaces
 the first** on the phone, about all of it: same `thread`, a new record, and
-the first record is deleted. So five agents stopping together are one
+the first record is deleted once the new one is there. (A phone that takes
+a notification away when its record is deleted must therefore go by the
+record's name, not by `thread`.) So five agents stopping together are one
 banner that changes once. The second carries `"update": true`, so that the
 extension can leave out the sound.
 
@@ -1469,6 +1473,8 @@ the same for all.
 - **Tried again** after 2 seconds, then twice as long each time up to 5
   minutes, or after what CloudKit asks (`CKRetryAfter`). One saved twice is
   the same record, so a reply that was lost makes no second notification.
+- **What piles up while iCloud cannot be reached is sent as one** when it
+  can be again.
 - **Given up** when it no longer matters: `finished` and `exited` an hour
   after it could first be sent, `needsInput` after twelve. Quiet hours do
   not count against it. Taking one back is tried for a day.
@@ -1825,7 +1831,8 @@ scratch herdr-core. `tests/answering.rs` reads and answers stand-in agents
 on one, on this Mac and through a second core standing in for an SSH
 host. `tests/coloring.rs` checks the colours against programs that print
 known ones. `tests/starting.rs` starts stand-in agents and makes worktrees in a
-scratch repository. One test is left out of the usual run because it
+scratch repository. `tests/notifying.rs` follows notifications from a
+stand-in agent's prompt to a stand-in for iCloud, and back. One test is left out of the usual run because it
 listens on the local network for a moment:
 
 ```sh

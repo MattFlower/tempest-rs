@@ -5191,6 +5191,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
@@ -7793,10 +7794,18 @@ version = "0.63.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "block2 0.6.2",
  "futures-util",
  "hyper",
  "hyper-util",
+ "jiff",
  "libc",
+ "objc2 0.6.5",
+ "objc2-cloud-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-security",
  "parking_lot 0.13.0",
  "rcgen",
  "ring",

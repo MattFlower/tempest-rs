@@ -23,12 +23,14 @@ use crate::agents::{Agents, HISTORY_LINES};
 use crate::api::{
     API_VERSIONS, AgentHistory, AgentList, AgentScreen, ApiError, ChallengeReply,
     CreateWorktreeRequest, ErrorReply, Event, FEATURES, Hello, InputReply, InterruptRequest,
-    KeyRequest, LaunchOptions, LaunchRequest, PairReply, PairRequest, SeenReply, SeenRequest,
-    SendRequest, SessionReply, SessionRequest, StartReply, StartState, TerminalList, WorktreeList,
+    KeyRequest, LaunchOptions, LaunchRequest, NotificationKey, NotificationLog, Notifications,
+    NotificationsRequest, PairReply, PairRequest, SeenReply, SeenRequest, SendRequest,
+    SessionReply, SessionRequest, StartReply, StartState, TerminalList, WorktreeList,
 };
 use crate::auth::{Auth, Granted};
 use crate::hub::Hub;
 use crate::listen::Conn;
+use crate::notify::Notifier;
 use crate::once::{Once, Refusal, is_id};
 use crate::screen::exact;
 use crate::start::Starts;
@@ -36,6 +38,9 @@ use crate::stream::{self, Streams};
 
 /// How often a quiet event stream says it is still there.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
+/// A phone that asked for an agent's screen, or did something to it, is
+/// taken to have it in front of the user for this long.
+pub const LOOKING_FOR: Duration = Duration::from_secs(5);
 /// The most a request's body may hold.
 pub const MAX_BODY: usize = 16 * 1024;
 /// The WebSocket close code for "the session this was opened under has
@@ -52,6 +57,8 @@ pub struct Companion {
     pub asked: Once<Outcome>,
     /// Agents started and worktrees made for phones, each once.
     pub starts: Arc<Starts>,
+    /// What tells phones that are not open.
+    pub notifier: Arc<Notifier>,
     pub heartbeat: Duration,
 }
 
@@ -109,6 +116,9 @@ pub fn router(companion: Arc<Companion>) -> Router {
         .route("/v1/agents/{id}/keys", post(press_key))
         .route("/v1/agents/{id}/interrupt", post(interrupt))
         .route("/v1/agents/{id}/seen", post(mark_seen))
+        .route("/v1/notifications", get(notifications).post(change_notifications))
+        .route("/v1/notifications/key", get(notification_key))
+        .route("/v1/notifications/log", get(notification_log))
         .fallback(|| async {
             Failure(StatusCode::NOT_FOUND, "not_found", "No such endpoint".into())
         })
@@ -245,7 +255,14 @@ async fn agent_screen(
 ) -> Result<Json<AgentScreen>, Failure> {
     let id = agent_id(id)?;
     let Query(query) = query.map_err(|rejection| bad_request(rejection.body_text()))?;
-    ask(&companion, move |agents| agents.screen(&id, query.since.as_deref())).await
+    let hub = companion.hub.clone();
+    ask(&companion, move |agents| {
+        let screen = agents.screen(&id, query.since.as_deref())?;
+        // It asks again every second or so while it shows it.
+        hub.looked_at(&id, LOOKING_FOR);
+        Ok(screen)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -271,7 +288,13 @@ async fn mark_seen(
 ) -> Result<Json<SeenReply>, Failure> {
     let id = agent_id(id)?;
     let Json(request) = body.map_err(bad_body)?;
-    ask(&companion, move |agents| agents.seen(&id, request.turn)).await
+    let hub = companion.hub.clone();
+    ask(&companion, move |agents| {
+        let seen = agents.seen(&id, request.turn)?;
+        hub.looked_at(&id, LOOKING_FOR);
+        Ok(seen)
+    })
+    .await
 }
 
 /// Type something, once: whatever of this phone's has `request_id` and
@@ -285,8 +308,9 @@ async fn type_once(
     work: impl FnOnce(&Agents) -> Outcome + Send + 'static,
 ) -> Result<Json<InputReply>, Failure> {
     check_request(companion, &request_id, epoch, "typed")?;
-    let agents = companion.agents.clone();
+    let (agents, hub, id) = (companion.agents.clone(), companion.hub.clone(), asked[0].to_owned());
     let typing = async move {
+        hub.looked_at(&id, LOOKING_FOR);
         tokio::task::spawn_blocking(move || work(&agents))
             .await
             .unwrap_or_else(|_| Err(unknown_outcome()))
@@ -394,6 +418,56 @@ async fn create_worktree(
     let (id, ended) = (request.request_id.clone(), granted.ended.clone());
     let work = move |starts: &Starts| starts.create(&request, &ended);
     companion.starts.run(&granted.phone_id, id, asked, work).await.map(started)
+}
+
+/// Ask the notifier, which reads files and may wait a moment.
+async fn ask_notifier<T: Send + 'static>(
+    companion: &Companion,
+    question: impl FnOnce(&Notifier) -> Result<T, Failure> + Send + 'static,
+) -> Result<Json<T>, Failure> {
+    let notifier = companion.notifier.clone();
+    match tokio::task::spawn_blocking(move || question(&notifier)).await {
+        Ok(answer) => answer.map(Json),
+        Err(_) => Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Something went wrong in the daemon".into(),
+        )),
+    }
+}
+
+async fn notifications(
+    State(companion): State<Arc<Companion>>,
+) -> Result<Json<Notifications>, Failure> {
+    ask_notifier(&companion, |notifier| Ok(notifier.settings())).await
+}
+
+async fn change_notifications(
+    State(companion): State<Arc<Companion>>,
+    body: Result<Json<NotificationsRequest>, JsonRejection>,
+) -> Result<Json<Notifications>, Failure> {
+    let Json(request) = body.map_err(bad_body)?;
+    ask_notifier(&companion, move |notifier| {
+        notifier.change(&request)?;
+        Ok(notifier.settings())
+    })
+    .await
+}
+
+/// The key goes to the phone that asks, by the session it asks in, and
+/// into nothing that keeps answers.
+async fn notification_key(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], Json<NotificationKey>), Failure> {
+    let key = ask_notifier(&companion, move |notifier| notifier.key(&granted.phone_id)).await?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], key))
+}
+
+async fn notification_log(
+    State(companion): State<Arc<Companion>>,
+) -> Result<Json<NotificationLog>, Failure> {
+    ask_notifier(&companion, |notifier| Ok(notifier.history())).await
 }
 
 fn unknown_outcome() -> Failure {

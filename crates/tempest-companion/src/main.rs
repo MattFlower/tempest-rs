@@ -18,6 +18,7 @@ use tempest_companion::agents::Agents;
 use tempest_companion::auth::{Auth, Limits};
 use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_companion::listen::{Listeners, Serving};
+use tempest_companion::notify::{self, Notifier};
 use tempest_companion::once::Once;
 use tempest_companion::server::{Companion, HEARTBEAT};
 use tempest_companion::start::{self, Programs, Starts};
@@ -124,6 +125,12 @@ fn main() {
         session.clone(),
         start::WAIT,
     );
+    let notifier = Notifier::new(
+        hub.clone(),
+        paths.clone(),
+        notify::deliverer(),
+        Box::new(notify::presence::used_at),
+    );
     let companion = Arc::new(Companion {
         hub: hub.clone(),
         auth: auth.clone(),
@@ -131,6 +138,7 @@ fn main() {
         agents,
         asked: Once::default(),
         starts: starts.clone(),
+        notifier: notifier.clone(),
         heartbeat: HEARTBEAT,
     });
     let serving = Serving::new(companion, identity.config, runtime.handle().clone());
@@ -143,11 +151,15 @@ fn main() {
     }
     state.listening = report.listening;
     state.listen_errors = report.errors;
+    state.notifications = Some(notifier.status());
 
     hub::follow_core(hub.clone(), core);
     hub::follow_worktrees(hub.clone(), paths.clone(), Duration::from_secs(10));
     hub::follow_saved(hub.clone(), paths.clone(), Duration::from_millis(250));
     watch_core(hub, files.clone(), session.clone());
+    if let Err(error) = notifier.start() {
+        log(&files, &format!("cannot start notifications: {error}"));
+    }
     if let Err(error) = files.write_state(&state) {
         log(&files, &format!("cannot write {}: {error}", files.state().display()));
     }
@@ -205,11 +217,14 @@ fn main() {
                 {
                     log(&files, &format!("pairing code {}: {outcome}", is.id));
                 }
-                let before = (state.pairing.clone(), state.seen.clone());
+                let notifications = Some(notifier.status());
+                let before =
+                    (state.pairing.clone(), state.seen.clone(), state.notifications.clone());
                 state.pairing = pairing;
                 state.seen = seen;
-                let unchanged = before == (state.pairing.clone(), state.seen.clone())
-                    && files.read_state().as_ref() == Some(&state);
+                state.notifications = notifications;
+                let now = (state.pairing.clone(), state.seen.clone(), state.notifications.clone());
+                let unchanged = before == now && files.read_state().as_ref() == Some(&state);
                 if !unchanged {
                     let _ = files.write_state(&state);
                 }

@@ -100,7 +100,7 @@ fn server_config(key: &[u8], certificate: &[u8]) -> Result<Arc<ServerConfig>, ru
 
 /// Ask Time Machine to leave the key out. A backup is the likeliest way
 /// for the file to leave this Mac. Best effort: the key works either way.
-fn keep_out_of_backups(path: &std::path::Path) {
+pub(crate) fn keep_out_of_backups(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;

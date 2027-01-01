@@ -13,10 +13,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tempest_companion::api::{
     AgentHistory, AgentList, AgentScreen, ChallengeReply, CreateWorktreeRequest, ErrorReply, Event,
-    Hello, InputReply, InterruptRequest, KeyRequest, LaunchOptions, LaunchRequest, PairReply,
-    PairRequest, PairingCode, SeenReply, SeenRequest, SendRequest, SessionReply, SessionRequest,
-    StartReply, StreamMessage, TerminalList, WorktreeList,
+    Hello, InputReply, InterruptRequest, KeyRequest, LaunchOptions, LaunchRequest, Notice,
+    NotificationKey, NotificationLog, Notifications, NotificationsRequest, PairReply, PairRequest,
+    PairingCode, SeenReply, SeenRequest, SendRequest, SessionReply, SessionRequest, StartReply,
+    StreamMessage, TerminalList, WorktreeList,
 };
+use tempest_companion::notify::seal;
 use tempest_companion::schema;
 use tempest_core::companion::store::{
     auth_message, base64_decode, check_digits, pair_message, phone_id,
@@ -101,6 +103,14 @@ fn every_fixture_decodes() {
             "launch-options.json" => round_trip::<LaunchOptions>(&name, &fixture),
             "launch-request.json" => round_trip::<LaunchRequest>(&name, &fixture),
             "create-worktree-request.json" => round_trip::<CreateWorktreeRequest>(&name, &fixture),
+            "notifications.json" | "notifications-unavailable.json" => {
+                round_trip::<Notifications>(&name, &fixture)
+            }
+            "notifications-request.json" => round_trip::<NotificationsRequest>(&name, &fixture),
+            "notification-key.json" => round_trip::<NotificationKey>(&name, &fixture),
+            "notification-log.json" => round_trip::<NotificationLog>(&name, &fixture),
+            "notice.json" => round_trip::<Notice>(&name, &fixture),
+            "vector-notice.json" => notice_vector_holds(&fixture),
             "vector-pair.json" | "vector-auth.json" => vector_holds(&name, &fixture),
             name if name.starts_with("start-reply-") => round_trip::<StartReply>(name, &fixture),
             name if name.starts_with("stream-") => round_trip::<StreamMessage>(name, &fixture),
@@ -130,6 +140,20 @@ fn vector_holds(name: &str, vector: &Value) {
     ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &key)
         .verify(message.as_bytes(), &signature)
         .unwrap_or_else(|_| panic!("{name}: the signature does not verify"));
+}
+
+/// The vector a phone's extension is tested with. It was made by another
+/// implementation, so that two agree on it.
+fn notice_vector_holds(vector: &Value) {
+    let text = |field: &str| vector[field].as_str().unwrap_or_else(|| panic!("{field}"));
+    let bytes = |field: &str| base64_decode(text(field)).unwrap();
+    let key = bytes("key").try_into().unwrap();
+    assert_eq!(seal::key_id(&key), text("keyId"));
+    assert_eq!(seal::additional_data(text("keyId"), text("record")), text("additionalData"));
+    let notice: Notice = serde_json::from_value(vector["notice"].clone()).unwrap();
+    assert_eq!(seal::open(text("sealed"), text("record"), &key), Some(notice.clone()));
+    let sealed = seal::seal_with(&notice, &key, bytes("nonce").try_into().unwrap());
+    assert_eq!(sealed, text("sealed"));
 }
 
 #[test]

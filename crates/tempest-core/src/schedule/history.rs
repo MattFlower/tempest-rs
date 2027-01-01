@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use crate::config::Paths;
 use crate::redact::{
     CollectedSecrets, without_secrets_in_output_fields,
-    without_secrets_in_output_fields_with_extra, without_secrets_in_path,
+    without_secrets_in_output_fields_with_extra, without_secrets_in_plain_path,
 };
 use crate::schedule::{validate_schedule_id, write_private_atomic};
 
@@ -132,8 +132,13 @@ impl RunRecord {
             fields.push(warning);
         }
         let mut changed = without_secrets_in_output_fields_with_extra(&mut fields, extra_secrets);
+        let clean_name = without_secrets_in_plain_path(&self.schedule_name);
+        if clean_name != self.schedule_name {
+            self.schedule_name = clean_name;
+            changed = true;
+        }
         if let Some(path) = self.worktree_path.as_mut() {
-            let clean = without_secrets_in_path(path);
+            let clean = without_secrets_in_plain_path(path);
             if clean != *path {
                 *path = clean;
                 changed = true;
@@ -143,10 +148,10 @@ impl RunRecord {
     }
 }
 
-/// Redact secrets in `"error"`, `"warning"`, and `"worktreePath"` string
-/// fields of one JSONL history line. Returns `Some(cleaned_bytes)` only when
-/// the line is a JSON object and at least one field changed; otherwise `None`
-/// so callers keep the original bytes verbatim.
+/// Redact secrets in `"error"`, `"warning"`, `"scheduleName"`, and
+/// `"worktreePath"` string fields of one JSONL history line. Returns
+/// `Some(cleaned_bytes)` only when the line is a JSON object and at least one
+/// field changed; otherwise `None` so callers keep the original bytes verbatim.
 fn scrub_history_line(raw: &[u8]) -> Option<Vec<u8>> {
     let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(raw) else {
         return None;
@@ -175,8 +180,15 @@ fn scrub_history_line(raw: &[u8]) -> Option<Vec<u8>> {
             obj.insert("warning".to_owned(), Value::String(s));
         }
     }
+    if let Some(Value::String(name)) = obj.get_mut("scheduleName") {
+        let clean = without_secrets_in_plain_path(name);
+        if clean != *name {
+            *name = clean;
+            changed = true;
+        }
+    }
     if let Some(Value::String(path)) = obj.get_mut("worktreePath") {
-        let clean = without_secrets_in_path(path);
+        let clean = without_secrets_in_plain_path(path);
         if clean != *path {
             *path = clean;
             changed = true;
@@ -537,9 +549,9 @@ impl HistoryStore {
 
     /// Read parseable run records, newest first. Unknown fields are tolerated,
     /// corrupted / invalid-UTF-8 lines are skipped bytewise without discarding
-    /// intact records, and secrets in `error` and `warning` of the returned
-    /// records are redacted (with a best-effort atomic rewrite on disk when any
-    /// returned record still held them).
+    /// intact records, secrets in returned records are redacted, and a
+    /// best-effort atomic rewrite on disk runs whenever any line in the file
+    /// still held unredacted secrets.
     pub fn list(&self, schedule_id: Option<&str>, limit: Option<usize>) -> Vec<RunRecord> {
         if limit == Some(0) {
             return Vec::new();
@@ -549,7 +561,8 @@ impl HistoryStore {
         };
         let mut any_dirty = false;
         let mut records = Vec::new();
-        for raw in bytes.split(|&b| b == b'\n').rev() {
+        let mut iter = bytes.split(|&b| b == b'\n').rev();
+        for raw in iter.by_ref() {
             if raw.is_empty() {
                 continue;
             }
@@ -563,6 +576,9 @@ impl HistoryStore {
                 }
             };
             if !schedule_id.is_none_or(|id| record.schedule_id == id) {
+                if !any_dirty && record.redact_secrets() {
+                    any_dirty = true;
+                }
                 continue;
             }
             if record.redact_secrets() {
@@ -571,6 +587,14 @@ impl HistoryStore {
             records.push(record);
             if limit.is_some_and(|max| records.len() >= max) {
                 break;
+            }
+        }
+        if !any_dirty {
+            for raw in iter {
+                if !raw.is_empty() && scrub_history_line(raw).is_some() {
+                    any_dirty = true;
+                    break;
+                }
             }
         }
         if any_dirty {
@@ -947,17 +971,35 @@ mod tests {
             assert!(fdisk.contains("rejected …"), "{fdisk}");
         }
 
-        // Credentials embedded in `worktreePath` are redacted on load and scrubbed on disk.
+        // Credentials embedded in `worktreePath` (URLs, provider tokens, assignments)
+        // and `scheduleName` are redacted on load and scrubbed on disk, even when
+        // sitting behind newer clean runs on a limited `list(..., Some(1))` read.
         let pdir = tempfile::tempdir().unwrap();
         let ppaths = Paths::new(pdir.path());
         let pstore = HistoryStore::of(&ppaths);
         std::fs::create_dir_all(pstore.path().parent().unwrap()).unwrap();
-        let path_line = r#"{"id":"run-p","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","worktreePath":"/tmp/https:/alice:demo-pass@forge.test/repo","error":"Worktree directory no longer exists: /tmp/https:/alice:demo-pass@forge.test/repo"}"#;
-        std::fs::write(pstore.path(), format!("{path_line}\n")).unwrap();
-        let plisted = pstore.list(None, None);
-        assert_eq!(plisted.len(), 1);
-        assert_eq!(plisted[0].worktree_path.as_deref(), Some("/tmp/https:/…@forge.test/repo"));
+        let older_future = r#"{"id":"run-old","scheduleId":"s1","scheduleName":"Nightly PASSWORD=old-pass-1","startedAt":"2026-12-03T08:00:00.000Z","trigger":"manual","outcome":"cancelled","worktreePath":"/tmp/ghp_0123456789abcdef0123456789abcdef01234567/repo","warning":"PASSWORD=demo-pass-88"}"#;
+        let path_line = r#"{"id":"run-p","scheduleId":"s1","scheduleName":"Nightly PASSWORD=name-pass-2","startedAt":"2026-12-03T09:00:00.000Z","trigger":"manual","outcome":"failed","worktreePath":"/tmp/https:/alice:demo-pass@forge.test/repo","error":"Worktree directory no longer exists: /tmp/https:/alice:demo-pass@forge.test/repo"}"#;
+        let clean_newest = r#"{"id":"run-clean","scheduleId":"s1","scheduleName":"Nightly","startedAt":"2026-12-03T10:00:00.000Z","trigger":"manual","outcome":"launched","worktreePath":"/tmp/PASSWORD=path-assign-3"}"#;
+        std::fs::write(pstore.path(), format!("{older_future}\n{path_line}\n{clean_newest}\n"))
+            .unwrap();
+        let limited = pstore.list(None, Some(1));
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].worktree_path.as_deref(), Some("/tmp/PASSWORD=…"));
         let pdisk = std::fs::read_to_string(pstore.path()).unwrap();
-        assert!(!pdisk.contains("demo-pass"), "{pdisk}");
+        for leaked in [
+            "old-pass-1",
+            "ghp_0123456789abcdef0123456789abcdef01234567",
+            "demo-pass-88",
+            "name-pass-2",
+            "demo-pass",
+            "path-assign-3",
+        ] {
+            assert!(!pdisk.contains(leaked), "leaked {leaked:?} on disk: {pdisk}");
+        }
+        let all = pstore.list(None, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].schedule_name, "Nightly PASSWORD=…");
+        assert_eq!(all[1].worktree_path.as_deref(), Some("/tmp/https:/…@forge.test/repo"));
     }
 }

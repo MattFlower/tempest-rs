@@ -34,12 +34,12 @@ use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::SessionHost;
 use tempest_term::osc::ProgressState;
 
-use super::issue_links::IssueLinksOnDisk;
 #[cfg(test)]
 use super::load;
 use super::ticket_hosts::{
     AdoptedClone, KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
 };
+use super::worktree_links::{IssueLinksOnDisk, PrCheckoutsOnDisk};
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
@@ -616,6 +616,7 @@ pub(crate) struct AppCore {
     pub(super) host_worktrees_in_doubt: HashSet<String>,
     pub(super) prepared_epochs: HashMap<(String, String), (String, u64)>,
     pub(super) host_reattach_ready: HashSet<(String, String)>,
+    pub(super) shell_probe_retried: HashSet<(String, String)>,
     pub(super) browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     pub(super) browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
     pub(super) browser_server: Option<crate::browser_server::BrowserServer>,
@@ -664,8 +665,8 @@ pub(crate) struct AppCore {
     pub(super) keep_phase2_gate:
         Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
-    pub(super) issue_links: super::issue_links::IssueLinks,
-    pub(super) pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
+    pub(super) issue_links: super::worktree_links::IssueLinks,
+    pub(super) pr_checkouts: super::worktree_links::PrCheckouts,
     /// Ask Linear and ptrack about issues for New Worktree's From Linear and
     /// From ptrack; tests give stand-ins.
     pub(super) trackers: tempest_linear::Providers,
@@ -1415,6 +1416,7 @@ impl AppCore {
             host_worktrees_in_doubt: HashSet::new(),
             prepared_epochs: HashMap::new(),
             host_reattach_ready: HashSet::new(),
+            shell_probe_retried: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             browser_server: None,
@@ -1452,7 +1454,7 @@ impl AppCore {
             keep_phase2_gate: None,
             repo_settings: HashMap::new(),
             issue_links: Default::default(),
-            pr_checkouts: BTreeMap::new(),
+            pr_checkouts: Default::default(),
             trackers,
             linear_settings: Default::default(),
             ptrack_settings: Default::default(),
@@ -3529,7 +3531,7 @@ impl AppCore {
         self.computer.available = computer_included;
         self.issue_links.show(issue_links);
         self.show_launches_on_record(launches_on_record, cx);
-        self.pr_checkouts = pr_checkouts;
+        self.pr_checkouts.show(pr_checkouts);
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
         if let Some(warning) = diff_comments_warning {
@@ -3781,8 +3783,7 @@ impl AppCore {
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                             let issue_links = IssueLinksOnDisk::read(&paths);
-                            let pr_checkouts =
-                                tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
+                            let pr_checkouts = PrCheckoutsOnDisk::read(&paths);
                             (changes, repos, infos, on_record, issue_links, pr_checkouts)
                         })
                     })
@@ -3799,8 +3800,7 @@ impl AppCore {
                     this.refresh_gardening(cx);
                     this.show_launches_on_record(on_record, cx);
                     this.issue_links.show(issue_links);
-                    if this.pr_checkouts != pr_checkouts {
-                        this.pr_checkouts = pr_checkouts;
+                    if this.pr_checkouts.show(pr_checkouts) {
                         this.nudge_branch_pr_discovery();
                     }
                     cx.notify();
@@ -4150,8 +4150,7 @@ impl AppCore {
                     };
                     let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                     let links = IssueLinksOnDisk::read(&paths);
-                    let pr_checkouts =
-                        tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
+                    let pr_checkouts = PrCheckoutsOnDisk::read(&paths);
                     (changes, repos, on_record, links, pr_checkouts)
                 })
                 .await;
@@ -4176,12 +4175,8 @@ impl AppCore {
                 }
                 this.reload_fan_out_runs(cx);
                 changed |= this.issue_links.show(issue_links);
-                let mut pr_checkouts_changed = false;
-                if this.pr_checkouts != pr_checkouts {
-                    this.pr_checkouts = pr_checkouts;
-                    pr_checkouts_changed = true;
-                    changed = true;
-                }
+                let pr_checkouts_changed = this.pr_checkouts.show(pr_checkouts);
+                changed |= pr_checkouts_changed;
                 if had_changes {
                     this.refresh_sidebar_info(cx);
                 }

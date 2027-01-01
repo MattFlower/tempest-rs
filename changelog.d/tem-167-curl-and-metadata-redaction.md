@@ -1,0 +1,3 @@
+### Fixed
+
+- Extended secret and terminal-control redaction for Scheduled Work runs, saved fan-out runs, and `curl` traces: URL sign-in passwords and `curl -u` password portions are now shared across sibling fields, limited Scheduled Work history reads still scrub older dirty lines on disk, schedule lookup errors, ANSI-split failure URLs, schedule names, failure notifications, reconciled `prepareScriptError` output, and returned/saved schedule and fan-out worktree paths are redacted and escaped, and wrapped (`env`/`sudo`/`timeout`), multi-transfer (`--next`), dash-prefixed, angle-bracket-prefixed, and comma-containing `curl -u` credentials are redacted in traces and commands.

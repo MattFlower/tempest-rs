@@ -1808,34 +1808,238 @@ pub fn parse_guide_json(raw: &str) -> Result<ReviewGuideV1, String> {
 
 // --- Running agents ---
 
+/// Whether `value` is substantial enough to redact as a secret without
+/// replacing ordinary words or short flags (`1`, `on`, `true`, `false`).
+fn is_redactable_key_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if crate::redact::is_benign_value(trimmed) {
+        return false;
+    }
+    // Count normalized printable characters (matching `redact::redact`), so a
+    // short value padded with spaces or control characters is left alone.
+    let mut count = 0usize;
+    let mut prev_ws = false;
+    for c in trimmed.trim_matches(|c: char| c.is_whitespace() || c.is_control()).chars() {
+        if c.is_whitespace() {
+            if !prev_ws {
+                count += 1;
+                prev_ws = true;
+            }
+        } else if !c.is_control() {
+            count += 1;
+            prev_ws = false;
+        }
+        if count >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Clean secret values from every text field of a parsed agent reply, after
+/// typed enum/numeric decoding so configured environment values cannot alter
+/// enum verdicts and leniently stringified numbers/objects are still cleaned.
+pub(crate) trait RedactKeys {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String);
+}
+
+fn redact_opt(value: &mut Option<String>, redact: &dyn Fn(&str) -> String) {
+    if let Some(text) = value {
+        *text = redact(text);
+    }
+}
+
+fn redact_vec(values: &mut [String], redact: &dyn Fn(&str) -> String) {
+    for text in values {
+        *text = redact(text);
+    }
+}
+
+impl RedactKeys for OrientationBrief {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.one_liner = redact(&self.one_liner);
+        self.narrow_background = redact(&self.narrow_background);
+        self.deep_background = redact(&self.deep_background);
+        redact_opt(&mut self.feedback_wanted, redact);
+        redact_vec(&mut self.non_goals, redact);
+        if let Some(breaks) = &mut self.if_this_breaks {
+            redact_vec(&mut breaks.recovery_steps, redact);
+            breaks.observability = redact(&breaks.observability);
+        }
+        redact_opt(&mut self.split_recommendation, redact);
+    }
+}
+
+impl RedactKeys for IntentMap {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for claim in &mut self.claims {
+            claim.quote = redact(&claim.quote);
+            redact_vec(&mut claim.files, redact);
+        }
+        redact_vec(&mut self.unexplained_files, redact);
+    }
+}
+
+impl RedactKeys for GuideChapter {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.id = redact(&self.id);
+        self.title = redact(&self.title);
+        self.summary = redact(&self.summary);
+        for file in &mut self.files {
+            file.path = redact(&file.path);
+            file.why_here = redact(&file.why_here);
+        }
+        redact_vec(&mut self.unproven, redact);
+        for note in &mut self.notes {
+            note.path = redact(&note.path);
+            note.body = redact(&note.body);
+        }
+        if let Some(example) = &mut self.traced_example {
+            example.input = redact(&example.input);
+            for step in &mut example.steps {
+                step.path = redact(&step.path);
+                step.detail = redact(&step.detail);
+            }
+            example.before_output = redact(&example.before_output);
+            example.after_output = redact(&example.after_output);
+        }
+    }
+}
+
+impl RedactKeys for ChapterDiagram {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.mermaid = redact(&self.mermaid);
+        self.caption = redact(&self.caption);
+        for link in &mut self.node_links {
+            link.node_id = redact(&link.node_id);
+            link.chapter_id = redact(&link.chapter_id);
+            link.path = redact(&link.path);
+        }
+    }
+}
+
+impl RedactKeys for CritiqueFinding {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.title = redact(&self.title);
+        self.path = redact(&self.path);
+        self.explanation = redact(&self.explanation);
+    }
+}
+
+impl RedactKeys for QuizQuestion {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.id = redact(&self.id);
+        self.question = redact(&self.question);
+        redact_vec(&mut self.options, redact);
+        redact_vec(&mut self.explanations, redact);
+        self.cite_path = redact(&self.cite_path);
+        redact_opt(&mut self.hunk_hash, redact);
+    }
+}
+
+impl RedactKeys for PostPass {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for finding in &mut self.critique {
+            finding.redact_keys(redact);
+        }
+        for question in &mut self.quiz {
+            question.redact_keys(redact);
+        }
+    }
+}
+
+impl RedactKeys for RawBriefReply {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.orientation.redact_keys(redact);
+        self.intent_map.redact_keys(redact);
+    }
+}
+
+impl RedactKeys for RawChaptersReply {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for chapter in &mut self.chapters {
+            chapter.redact_keys(redact);
+        }
+        if let Some(diagram) = &mut self.diagram {
+            diagram.redact_keys(redact);
+        }
+    }
+}
+
+impl RedactKeys for RawInterdiffReply {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.headline = redact(&self.headline);
+        redact_vec(&mut self.what_changed, redact);
+        redact_vec(&mut self.follow_ups, redact);
+        for chapter in &mut self.updated_chapters {
+            chapter.redact_keys(redact);
+        }
+        for finding in &mut self.updated_critique {
+            finding.redact_keys(redact);
+        }
+        for question in &mut self.updated_quiz {
+            question.redact_keys(redact);
+        }
+    }
+}
+
+impl RedactKeys for AskAnswer {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.answer_markdown = redact(&self.answer_markdown);
+        for citation in &mut self.citations {
+            citation.path = redact(&citation.path);
+            citation.label = redact(&citation.label);
+        }
+    }
+}
+
 /// One headless agent run: what to start, its whole environment, and its input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentInvocation {
     pub agent: ReviewAgentKind,
     pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
-    /// Which of `env` are the user's Keychain variables.
+    /// Which of `env` are the user's Keychain variables (always redacted
+    /// regardless of variable name).
     pub given: Vec<String>,
     pub stdin: Option<String>,
 }
 
 impl AgentInvocation {
-    /// `said` without what the Keychain variables this run was given hold: an
-    /// agent whose key is refused may print it, and what went wrong is shown
-    /// and saved. To be asked before `said` is shortened, which could leave
-    /// part of a key.
+    /// `said` without what the Keychain variables (`given`) or secret-named
+    /// inherited variables in `env` hold, whole, broken up by escape sequences
+    /// or lines, or written as JSON. An agent may print a key when it fails or
+    /// quote one in its reply, and what it says is shown and saved. To be asked
+    /// before `said` is shortened, which could leave part of a key.
     pub fn without_keys(&self, said: &str) -> String {
-        let mut keys: Vec<&str> = self
-            .given
+        let keys: Vec<&str> = self
+            .env
             .iter()
-            .filter_map(|name| self.env.get(name))
-            .map(|value| value.trim())
+            .filter(|(name, _)| {
+                self.given.iter().any(|g| g == *name) || crate::redact::is_secret_key_name(name)
+            })
+            .map(|(_, value)| value.trim())
             // `1` or `on` is a setting, and is in much that is said.
-            .filter(|value| value.len() >= 4)
+            .filter(|value| is_redactable_key_value(value))
             .collect();
-        // One key can begin with another.
-        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
-        keys.into_iter().fold(said.to_owned(), |said, key| said.replace(key, "[REDACTED]"))
+        if keys.is_empty() {
+            return said.to_owned();
+        }
+        crate::redact::redact(said, keys)
+    }
+
+    /// Parse `raw` with `parse`, then clean keys from every text field of the
+    /// parsed reply. Running after deserialization ensures configured values
+    /// cannot alter enum verdicts, and leniently stringified numbers/objects
+    /// are cleaned too. Any error from `parse` is cleaned of keys as well.
+    pub(crate) fn parse_reply<T: RedactKeys>(
+        &self,
+        raw: &str,
+        parse: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut parsed = parse(raw).map_err(|err| self.without_keys(&err))?;
+        parsed.redact_keys(&|s| self.without_keys(s));
+        Ok(parsed)
     }
 }
 
@@ -2192,6 +2396,31 @@ pub struct AgentContext<'a> {
 }
 
 #[cfg(test)]
+pub(crate) struct StaticSecretMap(HashMap<&'static str, String>);
+
+#[cfg(test)]
+impl StaticSecretMap {
+    pub(crate) fn new(entries: impl IntoIterator<Item = (&'static str, &'static str)>) -> Self {
+        Self(entries.into_iter().map(|(k, v)| (k, v.to_owned())).collect())
+    }
+}
+
+#[cfg(test)]
+impl SecretStore for StaticSecretMap {
+    fn set(&self, _: &str, _: &str) -> Result<(), crate::secrets::SecretError> {
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+        Ok(self.0.get(name).cloned())
+    }
+
+    fn delete(&self, _: &str) -> Result<(), crate::secrets::SecretError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct StaticSecretStore {
     name: &'static str,
     value: std::sync::Mutex<Option<String>>,
@@ -2336,6 +2565,21 @@ impl AgentContext<'_> {
         }
     }
 
+    pub(crate) fn run_with_invocation(
+        &self,
+        agent: ReviewAgentKind,
+        cwd: &Path,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<(String, AgentInvocation), String> {
+        let invocation = agent_invocation(agent, self.config, self.resolver, self.secrets, prompt)?;
+        let out = self
+            .runner
+            .run(&invocation, cwd, timeout)
+            .map_err(|err| invocation.without_keys(&err))?;
+        Ok((out, invocation))
+    }
+
     pub(crate) fn run(
         &self,
         agent: ReviewAgentKind,
@@ -2343,8 +2587,26 @@ impl AgentContext<'_> {
         prompt: &str,
         timeout: Duration,
     ) -> Result<String, String> {
-        let invocation = agent_invocation(agent, self.config, self.resolver, self.secrets, prompt)?;
-        self.runner.run(&invocation, cwd, timeout)
+        self.run_with_invocation(agent, cwd, prompt, timeout).map(|(out, _)| out)
+    }
+
+    pub(crate) fn run_for_guide_with_invocation(
+        &self,
+        agent: ReviewAgentKind,
+        cwd: &Path,
+        prompt: &str,
+        timeout: Duration,
+        mode: GuideRunMode,
+    ) -> Result<(String, AgentInvocation), String> {
+        let invocation =
+            guide_agent_invocation(agent, self.config, self.resolver, self.secrets, prompt, mode)?;
+        match self.runner.run(&invocation, cwd, timeout) {
+            Ok(out) => Ok((out, invocation)),
+            Err(err) if is_unsupported_cli_flag_error(&err) => {
+                self.run_with_invocation(agent, cwd, prompt, timeout)
+            }
+            Err(err) => Err(invocation.without_keys(&err)),
+        }
     }
 
     pub(crate) fn run_for_guide(
@@ -2355,15 +2617,7 @@ impl AgentContext<'_> {
         timeout: Duration,
         mode: GuideRunMode,
     ) -> Result<String, String> {
-        let invocation =
-            guide_agent_invocation(agent, self.config, self.resolver, self.secrets, prompt, mode)?;
-        match self.runner.run(&invocation, cwd, timeout) {
-            Ok(out) => Ok(out),
-            Err(err) if is_unsupported_cli_flag_error(&err) => {
-                self.run(agent, cwd, prompt, timeout)
-            }
-            Err(err) => Err(err),
-        }
+        self.run_for_guide_with_invocation(agent, cwd, prompt, timeout, mode).map(|(out, _)| out)
     }
 }
 
@@ -2493,8 +2747,9 @@ enum PassOutput {
 }
 
 /// Run one guide pass and parse its JSON, retrying once if only JSON parsing
-/// failed (never retrying process/auth/timeout errors).
-fn run_guide_pass<T>(
+/// failed (never retrying process/auth/timeout errors). Both errors and parsed
+/// text fields are cleaned of keys the agent was given or inherited.
+fn run_guide_pass<T: RedactKeys>(
     context: &AgentContext<'_>,
     agent: ReviewAgentKind,
     cwd: &Path,
@@ -2502,12 +2757,14 @@ fn run_guide_pass<T>(
     mode: GuideRunMode,
     parse: fn(&str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let raw = context.run_for_guide(agent, cwd, prompt, GUIDE_TIMEOUT, mode)?;
-    match parse(&raw) {
+    let (raw, invocation) =
+        context.run_for_guide_with_invocation(agent, cwd, prompt, GUIDE_TIMEOUT, mode)?;
+    match invocation.parse_reply(&raw, parse) {
         Ok(parsed) => Ok(parsed),
         Err(_first_parse_err) => {
-            let retry_raw = context.run_for_guide(agent, cwd, prompt, GUIDE_TIMEOUT, mode)?;
-            parse(&retry_raw)
+            let (retry_raw, retry_invocation) =
+                context.run_for_guide_with_invocation(agent, cwd, prompt, GUIDE_TIMEOUT, mode)?;
+            retry_invocation.parse_reply(&retry_raw, parse)
         }
     }
 }
@@ -2808,24 +3065,22 @@ fn build_interdiff_prompt_with_truncation(
     (prompt, truncated)
 }
 
-/// Merge an incremental interdiff reply into `previous`, preserving untouched
-/// chapters/critique/quiz while replacing anything touching `changed_paths`,
-/// then re-verifying against the full current diff.
-pub fn merge_interdiff_guide(
-    previous: &ReviewGuideV1,
-    raw_reply: &str,
-    request: &GuideRequest<'_>,
-    changed_paths: &HashSet<String>,
-    agent_used: &str,
-) -> Result<ReviewGuideV1, String> {
-    let detail = request.detail;
+fn parse_interdiff_json(raw_reply: &str) -> Result<RawInterdiffReply, String> {
     let json = extract_json_object(raw_reply)?;
     let mut value: serde_json::Value = serde_json::from_str(&json)
         .map_err(|e| format!("Could not parse interdiff guide JSON: {e}"))?;
     strip_nulls(&mut value);
-    let reply: RawInterdiffReply = serde_json::from_value(value)
-        .map_err(|e| format!("Could not decode interdiff guide JSON: {e}"))?;
+    serde_json::from_value(value).map_err(|e| format!("Could not decode interdiff guide JSON: {e}"))
+}
 
+fn merge_interdiff_reply(
+    previous: &ReviewGuideV1,
+    reply: RawInterdiffReply,
+    request: &GuideRequest<'_>,
+    changed_paths: &HashSet<String>,
+    agent_used: &str,
+) -> ReviewGuideV1 {
+    let detail = request.detail;
     let mut merged = previous.clone();
     merged.schema_version = GUIDE_SCHEMA_VERSION;
     merged.owner = detail.owner.clone();
@@ -2869,7 +3124,21 @@ pub fn merge_interdiff_guide(
     });
 
     let corpus = AuthorCorpus::from_detail(detail, request.commit_messages);
-    Ok(verify_guide(merged, request.files, request.digests, request.signals, &corpus))
+    verify_guide(merged, request.files, request.digests, request.signals, &corpus)
+}
+
+/// Merge an incremental interdiff reply into `previous`, preserving untouched
+/// chapters/critique/quiz while replacing anything touching `changed_paths`,
+/// then re-verifying against the full current diff.
+pub fn merge_interdiff_guide(
+    previous: &ReviewGuideV1,
+    raw_reply: &str,
+    request: &GuideRequest<'_>,
+    changed_paths: &HashSet<String>,
+    agent_used: &str,
+) -> Result<ReviewGuideV1, String> {
+    let reply = parse_interdiff_json(raw_reply)?;
+    Ok(merge_interdiff_reply(previous, reply, request, changed_paths, agent_used))
 }
 
 /// Incrementally update a stale guide for `changed_paths` (or all non-mechanical
@@ -2902,8 +3171,10 @@ pub fn generate_interdiff_guide(
         request.commit_messages,
     );
     let mode = if truncated { GuideRunMode::ReadOnlyFast } else { GuideRunMode::SingleTurn };
-    let raw = context.run_for_guide(agent, cwd, &prompt, GUIDE_TIMEOUT, mode)?;
-    let guide = merge_interdiff_guide(previous, &raw, request, &effective_changed, agent.as_str())?;
+    let (raw, invocation) =
+        context.run_for_guide_with_invocation(agent, cwd, &prompt, GUIDE_TIMEOUT, mode)?;
+    let reply = invocation.parse_reply(&raw, parse_interdiff_json)?;
+    let guide = merge_interdiff_reply(previous, reply, request, &effective_changed, agent.as_str());
     save_cached_guide(paths, &guide)?;
     Ok(guide)
 }
@@ -3069,8 +3340,9 @@ pub fn ask_about_selection(
     if request.question.trim().is_empty() {
         return Err("Ask a question first.".to_owned());
     }
-    let raw = context.run(agent, cwd, &build_ask_prompt(request), ASK_TIMEOUT)?;
-    parse_ask_answer(&raw, agent)
+    let (raw, invocation) =
+        context.run_with_invocation(agent, cwd, &build_ask_prompt(request), ASK_TIMEOUT)?;
+    invocation.parse_reply(&raw, |text| parse_ask_answer(text, agent))
 }
 
 #[cfg(test)]
@@ -4865,5 +5137,297 @@ diff --git a/src/b.rs b/src/b.rs
             )
             .unwrap();
         assert_eq!(raw, reply);
+    }
+
+    #[test]
+    fn without_keys_redacts_inherited_shell_keys_and_leaves_ordinary_vars() {
+        let mut env = BTreeMap::new();
+        // Inherited shell keys (not in `given`).
+        env.insert("OPENAI_API_KEY".into(), "sk-shell-openai".into());
+        env.insert("ANTHROPIC_API_KEY".into(), "sk-ant-shell".into());
+        env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "oauth-tok-9999".into());
+        env.insert("GH_TOKEN".into(), "ghp_shelltoken".into());
+        env.insert("DATABASE_PASSWORD".into(), "db-pass-4321".into());
+        env.insert("MY_SERVICE_SECRET".into(), "svc-sec-8765".into());
+        env.insert("GEMINI_KEY".into(), "gem-key-1111".into());
+        env.insert("AWS_BEARER_TOKEN_BEDROCK".into(), "bedrock-tok-5555".into());
+        // Short (< 4 chars) and benign boolean/null values must stay untouched.
+        env.insert("SHORT_TOKEN".into(), "on".into());
+        env.insert("TINY_SECRET".into(), "abc".into());
+        env.insert("PADDED_TOKEN".into(), "a\x00\x00\x00".into());
+        env.insert("REQUIRE_PASSWORD".into(), "false".into());
+        env.insert("USE_TOKEN".into(), "true".into());
+        env.insert("EMPTY_API_KEY".into(), "none".into());
+        // Ordinary non-secret inherited variables must stay untouched.
+        env.insert("PATH".into(), "/usr/local/bin:/usr/bin".into());
+        env.insert("HOME".into(), "/Users/tester".into());
+        env.insert("PUBLIC_KEY".into(), "ssh-ed25519-public".into());
+        env.insert("CACHE_KEY".into(), "cache-v1-linux".into());
+        env.insert("SSH_AUTH_SOCK".into(), "/tmp/ssh-agent.sock".into());
+        // Custom-named Keychain variable (in `given`) is redacted regardless of name.
+        env.insert("CUSTOM_SETTING".into(), "custom-keychain-val".into());
+        env.insert("CLAUDE_CODE_USE_BEDROCK".into(), "true".into());
+
+        let invocation = AgentInvocation {
+            agent: ReviewAgentKind::Claude,
+            command: vec!["claude".into()],
+            env,
+            given: vec!["CUSTOM_SETTING".into(), "CLAUDE_CODE_USE_BEDROCK".into()],
+            stdin: None,
+        };
+
+        let text = concat!(
+            "openai=sk-shell-openai anthropic=sk-ant-shell oauth=oauth-tok-9999 ",
+            "gh=ghp_shelltoken db=db-pass-4321 svc=svc-sec-8765 gem=gem-key-1111 ",
+            "bedrock=bedrock-tok-5555 custom=custom-keychain-val ",
+            "keep: on abc a false true none /usr/local/bin:/usr/bin /Users/tester ",
+            "ssh-ed25519-public cache-v1-linux /tmp/ssh-agent.sock"
+        );
+        let cleaned = invocation.without_keys(text);
+        assert_eq!(
+            cleaned,
+            concat!(
+                "openai=[REDACTED] anthropic=[REDACTED] oauth=[REDACTED] ",
+                "gh=[REDACTED] db=[REDACTED] svc=[REDACTED] gem=[REDACTED] ",
+                "bedrock=[REDACTED] custom=[REDACTED] ",
+                "keep: on abc a false true none /usr/local/bin:/usr/bin /Users/tester ",
+                "ssh-ed25519-public cache-v1-linux /tmp/ssh-agent.sock"
+            )
+        );
+    }
+
+    #[test]
+    fn without_keys_redacts_ansi_broken_multiline_and_json_escaped_keys() {
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), r#"sk-"q\b"#.into());
+        env.insert("ANTHROPIC_API_KEY".into(), "sk-multiline-secret-9876".into());
+        let invocation = AgentInvocation {
+            agent: ReviewAgentKind::Codex,
+            command: vec!["codex".into()],
+            env,
+            given: Vec::new(),
+            stdin: None,
+        };
+
+        // ANSI color code inside the key.
+        assert_eq!(
+            invocation.without_keys("bad sk-\x1b[31m\"q\\b\x1b[0m here"),
+            "bad [REDACTED]\x1b[0m here"
+        );
+        // Key with quote and backslash written as JSON and double-encoded JSON.
+        assert_eq!(
+            invocation.without_keys(r#"{"error":"bad sk-\"q\\b"}"#),
+            r#"{"error":"bad [REDACTED]"}"#
+        );
+        assert_eq!(
+            invocation.without_keys(r#""{\"error\":\"bad sk-\\\"q\\\\b\"}""#),
+            r#""{\"error\":\"bad [REDACTED]\"}""#
+        );
+        // Long key split across lines.
+        assert_eq!(
+            invocation.without_keys("leaked sk-multiline-\nsecret-9876."),
+            "leaked [REDACTED]."
+        );
+    }
+
+    #[test]
+    fn guide_and_ask_redact_keys_from_exit_zero_errors_and_replies() {
+        struct MultiSecrets;
+        impl SecretStore for MultiSecrets {
+            fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+                Ok(())
+            }
+            fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+                Ok(match name {
+                    "ANTHROPIC_API_KEY" => Some("sk-guide-secret-42".to_owned()),
+                    "QUOTED_KEY" => Some(r#"sk-"q\b"#.to_owned()),
+                    _ => None,
+                })
+            }
+            fn delete(&self, _: &str) -> Result<(), SecretError> {
+                Ok(())
+            }
+        }
+
+        let f = fixture();
+        let commits = vec!["evict only stale entries".to_owned()];
+        let detail = detail();
+        let request = GuideRequest {
+            detail: &detail,
+            diff_text: DIFF,
+            files: &f.files,
+            digests: &f.digests,
+            signals: &f.signals,
+            commit_messages: &commits,
+            blast_radius: None,
+        };
+
+        let mut bin = Bin::new();
+        bin.config.claude_env_var_names =
+            Some(vec!["ANTHROPIC_API_KEY".into(), "QUOTED_KEY".into()]);
+        let data = tempfile::tempdir().unwrap();
+        let paths = Paths::new(data.path());
+
+        // Exit 0 with Claude error envelope containing ANSI-colored and JSON-escaped keys.
+        let exit_zero_err = serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "result": "Refused sk-guide-\x1b[31msecret-42 and {\"k\":\"sk-\\\"q\\\\b\"}"
+        })
+        .to_string();
+        bin.script("claude", &exit_zero_err, 0);
+        let err = generate_guide(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            &paths,
+            bin.dir.path(),
+            &request,
+        )
+        .unwrap_err();
+        assert!(!err.contains("sk-guide"), "{err}");
+        assert!(!err.contains("secret-42"), "{err}");
+        assert!(!err.contains(r#"sk-"q\b"#), "{err}");
+        assert!(!err.contains(r#"sk-\"q\\b"#), "{err}");
+        assert!(err.contains("[REDACTED]"), "{err}");
+
+        // Exit 0 successful guide quoting keys in brief, chapters, and post-pass.
+        let leaking_guide = serde_json::json!({
+            "orientation": {"one_liner": "Saw sk-guide-\x1b[31msecret-42 in env."},
+            "intent_map": {"claims": []},
+            "chapters": [{
+                "id": "core",
+                "title": "Eviction",
+                "summary": "Quoted {\"k\":\"sk-\\\"q\\\\b\"}",
+                "attention": "scrutinize",
+                "risk": "high",
+                "files": [{"path": "src/core.rs"}],
+                "notes": [{"path": "src/core.rs", "line": 42, "side": "RIGHT", "body": "sk-guide-secret-42"}]
+            }],
+            "post_pass": {
+                "critique": [{
+                    "severity": "high",
+                    "title": "Key",
+                    "path": "src/core.rs",
+                    "line": 42,
+                    "explanation": "Leaks sk-\"q\\b"
+                }],
+                "quiz": []
+            }
+        })
+        .to_string();
+        bin.script("claude", &leaking_guide, 0);
+        let guide = generate_guide(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            &paths,
+            bin.dir.path(),
+            &request,
+        )
+        .unwrap();
+        let saved = serde_json::to_string(&guide).unwrap();
+        assert!(!saved.contains("sk-guide"), "{saved}");
+        assert!(!saved.contains("secret-42"), "{saved}");
+        assert!(!saved.contains(r#"sk-\"q\\b"#), "{saved}");
+        assert!(guide.orientation.one_liner.contains("[REDACTED]"));
+        assert!(guide.chapters[0].summary.contains("[REDACTED]"));
+        assert!(guide.post_pass.critique[0].explanation.contains("[REDACTED]"));
+
+        // Interdiff guide: exit-0 error envelope and successful reply.
+        let previous = ReviewGuideV1 { head_oid: "old".into(), ..Default::default() };
+        let changed: HashSet<String> = ["src/core.rs".to_owned()].into();
+        bin.script("claude", &exit_zero_err, 0);
+        let interdiff_err = generate_interdiff_guide(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            &paths,
+            bin.dir.path(),
+            &request,
+            &previous,
+            &changed,
+        )
+        .unwrap_err();
+        assert!(!interdiff_err.contains("sk-guide") && interdiff_err.contains("[REDACTED]"));
+
+        let interdiff_ok = serde_json::json!({
+            "headline": "Updated with sk-guide-secret-42",
+            "what_changed": ["Checked sk-\"q\\b"],
+            "updated_chapters": []
+        })
+        .to_string();
+        bin.script("claude", &interdiff_ok, 0);
+        let updated = generate_interdiff_guide(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            &paths,
+            bin.dir.path(),
+            &request,
+            &previous,
+            &changed,
+        )
+        .unwrap();
+        let interdiff = updated.interdiff_update.unwrap();
+        assert_eq!(interdiff.headline, "Updated with [REDACTED]");
+        assert_eq!(interdiff.what_changed, ["Checked [REDACTED]"]);
+
+        // Ask about selection: exit-0 error envelope and successful reply.
+        let ask_req = AskRequest {
+            detail: detail.clone(),
+            file_path: "src/core.rs".into(),
+            start_line: Some(41),
+            end_line: Some(42),
+            snippet: "evict_stale();".into(),
+            question: "Why?".into(),
+        };
+        bin.script("claude", &exit_zero_err, 0);
+        let ask_err = ask_about_selection(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            bin.dir.path(),
+            &ask_req,
+        )
+        .unwrap_err();
+        assert!(!ask_err.contains("sk-guide") && ask_err.contains("[REDACTED]"), "{ask_err}");
+
+        let ask_ok = serde_json::json!({
+            "answer_markdown": "Found sk-guide-secret-42",
+            "citations": [{"path": "src/core.rs", "line": 42, "label": "sk-\"q\\b"}]
+        })
+        .to_string();
+        bin.script("claude", &ask_ok, 0);
+        let answered = ask_about_selection(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            bin.dir.path(),
+            &ask_req,
+        )
+        .unwrap();
+        assert_eq!(answered.answer_markdown, "Found [REDACTED]");
+        assert_eq!(answered.citations[0].label, "[REDACTED]");
+
+        // Schema mismatch error where serde formats ESC as Rust debug `\u{1b}`
+        // inside an ANSI-colored key must still redact the key whole.
+        let bad_schema = serde_json::json!({
+            "orientation": {"one_liner": "ok"},
+            "intent_map": {"claims": []},
+            "post_pass": {"critique": [], "quiz": []},
+            "chapters": [{
+                "id": "core",
+                "title": "Eviction",
+                "on_critical_path": "sk-guide-\x1b[31msecret-42"
+            }]
+        })
+        .to_string();
+        bin.script("claude", &bad_schema, 0);
+        let schema_err = generate_guide(
+            &bin.context(Some(&MultiSecrets)),
+            ReviewAgentKind::Claude,
+            &paths,
+            bin.dir.path(),
+            &request,
+        )
+        .unwrap_err();
+        assert!(!schema_err.contains("sk-guide"), "{schema_err}");
+        assert!(!schema_err.contains("secret-42"), "{schema_err}");
+        assert!(schema_err.contains("[REDACTED]"), "{schema_err}");
     }
 }

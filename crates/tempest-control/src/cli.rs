@@ -1660,7 +1660,14 @@ pub fn run_with_all(
                 &cloud_client,
             ),
         ),
-        Err(error) => (error.json, Err(ControlError::new(400, "invalid_args", error.message))),
+        Err(error) => (
+            error.json,
+            Err(ControlError::new(
+                400,
+                "invalid_args",
+                tempest_core::redact::without_secrets_in_plain_output(&error.message),
+            )),
+        ),
     };
     match outcome {
         Ok(code) => code as i32,

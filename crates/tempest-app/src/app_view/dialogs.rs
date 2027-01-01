@@ -1334,6 +1334,9 @@ impl AppView {
                                 this.core.update(cx, |core, cx| {
                                     core.worktrees.insert(repo_id, worktrees);
                                     core.refresh_sidebar_info(cx);
+                                    if let Some(at) = created.pr_checkout_at {
+                                        core.pr_checkouts.remove_as_of(&created.worktree.path, at);
+                                    }
                                     cx.notify();
                                 });
                                 this.dialog = None;
@@ -1522,6 +1525,9 @@ impl AppView {
                                             at,
                                         );
                                     }
+                                    if let Some(at) = created.pr_checkout_at {
+                                        core.pr_checkouts.remove_as_of(&created.worktree.path, at);
+                                    }
                                     if start_agent {
                                         let tab = tempest_core::pane::default_worktree_tab(Some(
                                             agent_kind,
@@ -1655,6 +1661,18 @@ impl AppView {
                                 if let Some(at) = renamed.link_moved_at {
                                     let issue = renamed.moved_issue_link;
                                     core.issue_links.move_as_of(old, new, issue, at);
+                                }
+                                if let Some(at) = renamed.pr_checkout_moved_at {
+                                    let prev_at_old = core.pr_checkouts.get(old).cloned();
+                                    let prev_at_new = core.pr_checkouts.get(new).cloned();
+                                    let pr = renamed.moved_pr_checkout;
+                                    core.pr_checkouts.move_as_of(old, new, pr, at);
+                                    if let Some(moved) = core.pr_checkouts.get(new)
+                                        && prev_at_new.as_ref() != Some(moved)
+                                        && prev_at_old.as_ref() != Some(moved)
+                                    {
+                                        core.nudge_branch_pr_discovery();
+                                    }
                                 }
                             });
                             let mut notices = Vec::new();
@@ -6517,7 +6535,8 @@ impl AppCore {
     }
 
     /// Carry a renamed worktree's layout, selection and saved state to its new
-    /// path. Its issue is not among them: what was moved on disk counts.
+    /// path. Its issue and PR checkout links are not among them: what was moved
+    /// on disk counts.
     pub(super) fn worktree_moved(
         &mut self,
         old_path: &str,
@@ -7164,6 +7183,9 @@ impl AppCore {
                         if let Some(at) = archived.unlinked_at {
                             this.issue_links.remove_as_of(&worktree.path, at);
                         }
+                        if let Some(at) = archived.pr_checkout_unlinked_at {
+                            this.pr_checkouts.remove_as_of(&worktree.path, at);
+                        }
                         let (preserved_detached, preserved_any_dirty) =
                             if let Some(baseline_editor_epochs) = &keep_commit {
                                 this.forget_worktree_preserving_dirty(
@@ -7674,6 +7696,7 @@ impl AppCore {
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
+        self.pr_checkouts.remove(path);
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);

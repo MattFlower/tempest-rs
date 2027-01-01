@@ -1491,17 +1491,8 @@ impl AppView {
                         // the wrong remote/branch.
                         let checkout_head =
                             (vcs_type == VcsType::Git).then(|| review.branch.clone());
-                        if !review.repo_slug.is_empty() && review.number > 0 {
-                            core.pr_checkouts.insert(
-                                path.clone(),
-                                tempest_core::worktree::PrCheckoutLink {
-                                    repo_slug: review.repo_slug,
-                                    number: review.number,
-                                    url: review.url.clone(),
-                                    branch: checkout_head.clone(),
-                                    head_oid: review.head_oid,
-                                },
-                            );
+                        if let Some(at) = created.pr_checkout_at {
+                            core.pr_checkouts.set_as_of(path.clone(), created.pr_checkout, at);
                         }
                         let initial_state = match review.state {
                             Some(pr::review::DetailState::Open) => Some(pr::detail::PrState::Open),
@@ -6184,5 +6175,233 @@ esac
             core.cancel_all_pr_auto_reviews(false, cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_that_comes_in_late_undoes_no_pr_checkout(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::app_view::worktree_links::PrCheckoutsOnDisk;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch._dir.path().to_path_buf();
+        let wt_root = root.join("worktrees");
+        let bare = root.join("origin.git");
+
+        crate::app_view::test_support::git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["push", "-q", "-u", "origin", "main"]);
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "-b", "pr-12"]);
+        std::fs::write(scratch.repo.join("pr12.txt"), "pr12\n").unwrap();
+        crate::app_view::test_support::git(&scratch.repo, &["add", "pr12.txt"]);
+        crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "pr 12"]);
+        let pr_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&scratch.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["push", "-q", "origin", "HEAD:refs/pull/12/head"],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "main"]);
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "set-url", "origin", "https://github.com/owner/repo.git"],
+        );
+
+        let sh_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let real_git = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+        let real_git_q = sh_quote(&real_git.to_string_lossy());
+        let instead_of_q = sh_quote(&format!(
+            "url.{}.insteadOf=https://github.com/owner/repo.git",
+            bare.display()
+        ));
+        let git_shim = root.join("git-shim");
+        std::fs::write(
+            &git_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec {real_git_q} -c {instead_of_q} \"$@\"\nelse\n  exec {real_git_q} \"$@\"\nfi\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gh = root.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho '{{\"title\":\"PR Twelve\",\"headRefName\":\"pr-12\",\"headRefOid\":\"{pr_oid}\",\"url\":\"https://github.com/owner/repo/pull/12\",\"state\":\"OPEN\",\"isCrossRepository\":false}}'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.git_path = Some(git_shim.to_string_lossy().into_owned());
+                    c.gh_path = Some(gh.to_string_lossy().into_owned());
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
+
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let (repo, paths) =
+            core.read_with(cx, |core, _| (core.repos[0].clone(), core.paths.clone()));
+
+        // 1. A refresh that began before checking out a PR leaves the new link in place.
+        let before_checkout = PrCheckoutsOnDisk::read(&paths);
+        view.update_in(cx, |app, window, cx| {
+            app.check_out_pr(repo.id.clone(), None, 12, window, cx);
+        });
+        eventually(cx, "PR #12 worktree checked out", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).checking_out.is_empty()
+                    && app.selected.as_deref().is_some_and(|p| p.ends_with("pr-12-pr-twelve"))
+            })
+        });
+        let checked_out_path = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        core.update(cx, |core, _| {
+            assert_eq!(core.pr_checkouts.get(&checked_out_path).map(|l| l.number), Some(12));
+            assert!(!core.pr_checkouts.show(before_checkout));
+            assert_eq!(core.pr_checkouts.get(&checked_out_path).map(|l| l.number), Some(12));
+        });
+
+        // 2. A refresh that began before renaming does not bring the old path back
+        //    or drop the new path.
+        let before_rename = PrCheckoutsOnDisk::read(&paths);
+        let worktree = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id].iter().find(|wt| wt.path == checked_out_path).unwrap().clone()
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.open_rename_worktree(worktree, window, cx);
+            if let Some(state) = &app.dialog
+                && let Dialog::Rename { name, .. } = &state.dialog
+            {
+                name.update(cx, |input, cx| input.set_value("pr-12-renamed", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "PR worktree renamed", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktrees[&repo.id].iter().any(|wt| wt.name == "pr-12-renamed")
+            })
+        });
+        let renamed_path = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| wt.name == "pr-12-renamed")
+                .unwrap()
+                .path
+                .clone()
+        });
+        core.update(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&checked_out_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_path).map(|l| l.number), Some(12));
+            assert!(!core.pr_checkouts.show(before_rename));
+            assert!(!core.pr_checkouts.contains_key(&checked_out_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_path).map(|l| l.number), Some(12));
+        });
+
+        // 3. Renaming a worktree whose PR checkout was written on disk by another
+        //    process (not yet in memory) shows the moved link at the new path.
+        let disk_only_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id].iter().find(|wt| wt.path == renamed_path).unwrap().clone()
+        });
+        core.update(cx, |core, _| {
+            core.pr_checkouts = Default::default();
+            core.pr_work.clear_discovery_nudge_for_test();
+        });
+        let before_disk_rename = PrCheckoutsOnDisk::read(&paths);
+        view.update_in(cx, |app, window, cx| {
+            app.open_rename_worktree(disk_only_wt, window, cx);
+            if let Some(state) = &app.dialog
+                && let Dialog::Rename { name, .. } = &state.dialog
+            {
+                name.update(cx, |input, cx| input.set_value("pr-12-renamed-again", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "PR worktree renamed second time", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktrees[&repo.id].iter().any(|wt| wt.name == "pr-12-renamed-again")
+            })
+        });
+        let renamed_again_path = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| wt.name == "pr-12-renamed-again")
+                .unwrap()
+                .path
+                .clone()
+        });
+        core.update(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&renamed_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_again_path).map(|l| l.number), Some(12));
+            assert!(
+                core.pr_work.discovery_nudged(),
+                "renaming a worktree with a previously unseen disk PR checkout must nudge discovery"
+            );
+            assert!(!core.pr_checkouts.show(before_disk_rename));
+            assert!(!core.pr_checkouts.contains_key(&renamed_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_again_path).map(|l| l.number), Some(12));
+        });
+
+        // 4. A refresh that began while archiving does not bring the link back.
+        let (between_archive, archive_wt) = core.update(cx, |core, cx| {
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| wt.path == renamed_again_path)
+                .unwrap()
+                .clone();
+            core.archive_worktree_now(wt.clone(), None, Default::default(), cx);
+            (PrCheckoutsOnDisk::read(&core.paths), wt)
+        });
+        eventually(cx, "PR worktree archived", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktrees[&repo.id].iter().all(|wt| wt.path != archive_wt.path)
+            })
+        });
+        core.update(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&renamed_again_path));
+            assert!(!core.pr_checkouts.show(between_archive));
+            assert!(!core.pr_checkouts.contains_key(&renamed_again_path));
+        });
+
+        // 5. When saving to `pr-checkouts.json` fails, memory does not claim it was saved.
+        std::fs::write(paths.pr_checkouts_file(), "{corrupt").unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.check_out_pr(repo.id.clone(), None, 12, window, cx);
+        });
+        eventually(cx, "corrupt PR #12 checkout completes", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).checking_out.is_empty()
+                    && app.core.read(cx).worktrees[&repo.id]
+                        .iter()
+                        .any(|wt| wt.name == "pr-12-pr-twelve")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&checked_out_path));
+        });
+        std::fs::remove_file(paths.pr_checkouts_file()).unwrap();
     }
 }

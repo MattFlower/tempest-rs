@@ -56,7 +56,7 @@ pub fn probe_host_helpers(
         return Err(format!("Checking Tempest helpers on {machine} timed out."));
     }
     if !out.succeeded() {
-        let reason = stderr_reason(&out.stderr);
+        let reason = helper_stderr_detail(&out);
         return Err(if reason.is_empty() {
             format!("Could not check Tempest helpers on {machine}.")
         } else {
@@ -69,6 +69,19 @@ pub fn probe_host_helpers(
     )
 }
 
+fn helper_stderr_detail(out: &ExecOutput) -> String {
+    let raw = String::from_utf8_lossy(&out.stderr);
+    let kept = if out.truncated {
+        match raw.rsplit_once('\n') {
+            Some((whole, _)) => whole,
+            None => "",
+        }
+    } else {
+        raw.as_ref()
+    };
+    hosts::shown_reason(kept).trim().to_owned()
+}
+
 fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
         Some("unavailable") => format!("{machine} is out of reach."),
@@ -77,10 +90,6 @@ fn hc_error(machine: &str, error: HcError) -> String {
         Some("not_text") => "This file is not text.".to_owned(),
         _ => hosts::shown_reason(&error.to_string()),
     }
-}
-
-fn stderr_reason(stderr: &[u8]) -> String {
-    hosts::shown_reason(&String::from_utf8_lossy(stderr)).trim().to_owned()
 }
 
 static CODEX_HOST_TRUST_CACHE: std::sync::OnceLock<
@@ -152,7 +161,7 @@ fn write_remote_private_file(
         )
         .map_err(|error| hc_error(machine, error))?;
     if !out.succeeded() {
-        let reason = stderr_reason(&out.stderr);
+        let reason = helper_stderr_detail(&out);
         return Err(if reason.is_empty() {
             format!("Could not write {name} on {machine}")
         } else {
@@ -262,7 +271,7 @@ sys.exit(0)
         } else if !out.timed_out && out.code == Some(1) {
             Ok(false)
         } else {
-            let detail = stderr_reason(&out.stderr);
+            let detail = helper_stderr_detail(&out);
             Err(if out.timed_out {
                 format!("Session check timed out on {machine}")
             } else if detail.is_empty() {
@@ -296,7 +305,7 @@ sys.exit(0)
     } else if !out.timed_out && out.code == Some(1) {
         Ok(false)
     } else {
-        let detail = stderr_reason(&out.stderr);
+        let detail = helper_stderr_detail(&out);
         Err(if out.timed_out {
             format!("Session check timed out on {machine}")
         } else if detail.is_empty() {
@@ -449,8 +458,12 @@ impl<'a> PromptToSave<'a> {
         // Until this has made the folder, there is none of its own to take away.
         let made = self.run(windows_agent::MAKE_PROMPT_FOLDER_SCRIPT)?;
         if !made.succeeded() {
-            let said = stderr_reason(&made.stderr);
-            return Err(format!("The prompt could not be saved on {machine}: {said}"));
+            let said = helper_stderr_detail(&made);
+            return Err(if said.is_empty() {
+                format!("The prompt could not be saved on {machine}.")
+            } else {
+                format!("The prompt could not be saved on {machine}: {said}")
+            });
         }
         let path = format!("{}/{}", self.folder, windows_agent::saved_prompt_path(&self.name));
         let written = HostImageFolder { client: self.client, machine, worktree: self.folder }
@@ -1136,5 +1149,44 @@ mod tests {
         assert_eq!(vibe_mcp_env.get("TEMPEST_TERMINAL_ID").map(String::as_str), Some("term-1"));
         assert_eq!(vibe_mcp_env.get(HOST_MACHINE_ENV).map(String::as_str), Some("box"));
         assert_eq!(vibe_mcp_env.get(HOST_FOLDER_ENV).map(String::as_str), Some("/srv/app"));
+    }
+
+    #[test]
+    fn truncated_helper_stderr_drops_incomplete_trailing_line() {
+        let single_truncated = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"invalid credential 'orchid-41".to_vec(),
+            timed_out: false,
+            truncated: true,
+        };
+        assert_eq!(helper_stderr_detail(&single_truncated), "");
+
+        let multi_truncated = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"helper failed\ninvalid credential 'orchid-41".to_vec(),
+            timed_out: false,
+            truncated: true,
+        };
+        assert_eq!(helper_stderr_detail(&multi_truncated), "helper failed");
+
+        let complete = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"permission denied\n".to_vec(),
+            timed_out: false,
+            truncated: false,
+        };
+        assert_eq!(helper_stderr_detail(&complete), "permission denied");
+
+        let with_secret = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"Authorization: Bearer demo-token-12345\n".to_vec(),
+            timed_out: false,
+            truncated: false,
+        };
+        assert_eq!(helper_stderr_detail(&with_secret), "Authorization: Bearer …");
     }
 }

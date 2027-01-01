@@ -671,16 +671,16 @@ pub fn schedule_run(result: &RunScheduleResult) -> String {
     r.redact_secrets();
     let mut lines = vec![format!(
         "Schedule '{}' ({}) — {} [{}]",
-        r.schedule_name,
-        r.schedule_id,
+        sanitize_terminal_text(&r.schedule_name),
+        sanitize_terminal_text(&r.schedule_id),
         r.outcome.label(),
         r.trigger.label()
     )];
     if let Some(wt) = &r.worktree_path {
-        lines.push(format!("  worktree: {wt}"));
+        lines.push(format!("  worktree: {}", sanitize_terminal_text(wt)));
     }
     if let Some(agent_id) = &r.agent_id {
-        lines.push(format!("  agent:    {agent_id}"));
+        lines.push(format!("  agent:    {}", sanitize_terminal_text(agent_id)));
     }
     if let Some(warning) = &r.warning {
         lines.push(format!("  warning:  {}", sanitize_terminal_lines(warning)));
@@ -702,12 +702,15 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
             r.redact_secrets();
             let detail = r.error.as_deref().or(r.warning.as_deref()).unwrap_or("-");
             vec![
-                r.started_at,
-                r.schedule_name,
+                sanitize_terminal_text(&r.started_at),
+                sanitize_terminal_text(&r.schedule_name),
                 r.trigger.label().to_owned(),
                 r.outcome.label().to_owned(),
-                r.agent_id.unwrap_or_else(|| "-".to_owned()),
-                r.worktree_path.unwrap_or_else(|| "-".to_owned()),
+                r.agent_id.as_deref().map(sanitize_terminal_text).unwrap_or_else(|| "-".to_owned()),
+                r.worktree_path
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "-".to_owned()),
                 sanitize_terminal_lines(detail),
             ]
         })
@@ -1267,5 +1270,31 @@ mod tests {
         assert!(shown.contains("  worktree: /tmp/https:/…@forge.test/repo"), "{shown}");
         assert!(shown.contains("https://…@forge.test/app.git"), "{shown}");
         assert!(shown.contains("https://example.com/file?…"), "{shown}");
+
+        // F22/F33: Schedule name credentials and embedded newlines in timestamps/paths are redacted and escaped.
+        let forged: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "scheduleId": "s2",
+            "scheduleName": "Nightly PASSWORD=demo-pass-42",
+            "startedAt": "09:00\nFORGED",
+            "trigger": "manual",
+            "outcome": "launched",
+            "worktreePath": "/tmp/repo\n  agent: forged",
+            "agentId": "a2",
+        }))
+        .unwrap();
+        let forged_history = schedule_history(std::slice::from_ref(&forged));
+        assert!(!forged_history.contains("demo-pass-42"), "{forged_history}");
+        assert!(forged_history.contains("Nightly PASSWORD=…"), "{forged_history}");
+        assert!(!forged_history.lines().any(|l| l.trim_start().starts_with("FORGED")));
+        assert!(!forged_history.lines().any(|l| l.trim_start().starts_with("agent: forged")));
+        let forged_run = schedule_run(&RunScheduleResult {
+            record: forged,
+            agent: None,
+            prepare_script_error: None,
+        });
+        assert!(!forged_run.contains("demo-pass-42"), "{forged_run}");
+        assert!(forged_run.contains("Nightly PASSWORD=…"), "{forged_run}");
+        assert!(!forged_run.lines().any(|l| l.trim_start().starts_with("agent: forged")));
     }
 }

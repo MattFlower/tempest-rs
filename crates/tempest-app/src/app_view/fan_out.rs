@@ -650,7 +650,7 @@ impl AppCore {
             Ok((worktree, asked))
         });
         let (terminal_id, label) = (terminal_id.to_owned(), label.to_owned());
-        let answering = self.archive_answering.clone();
+        let answering = self.archive_answering.entry(terminal_id.clone()).or_default().clone();
         cx.spawn(async move |this, cx| {
             let looked = match worktree {
                 Ok((worktree, asked)) => {
@@ -691,7 +691,7 @@ impl AppCore {
             // Decided and begun in one go: a tab that got busy in between
             // would be ended unasked. The answer follows. The asking terminal
             // may end before it is there, which says the same.
-            let decided = this.update(cx, |this, cx| {
+            let decide = |this: &mut AppCore, cx: &mut Context<AppCore>| {
                 // It has asked again since, and this answer would take the place of
                 // that one's. Also when this is that it could not be looked at, which
                 // can take a while to turn out on a host.
@@ -735,7 +735,10 @@ impl AppCore {
                 // The tool takes an answer off the terminal once it has read
                 // it. While one is there, nobody was told what it says.
                 let told = match asking(labels::ARCHIVE_ANSWER) {
-                    None => this.archives_told.get(&terminal_id).cloned().unwrap_or_default(),
+                    None => {
+                        let told = this.archives_told.get(&terminal_id);
+                        told.and_then(|(_, report)| report.clone()).unwrap_or_default()
+                    }
                     Some(_) => ArchiveReport::default(),
                 };
                 let now = now_ms();
@@ -772,6 +775,16 @@ impl AppCore {
                 };
                 this.show_notice(format!("Archiving {name}, as an agent in it asked."), cx);
                 Some((verdict, None, there))
+            };
+            let decided = this.update(cx, |this, cx| {
+                let decided = decide(this, cx);
+                // Only the report of the last answer counts, and a refusal has none.
+                // From here on: it can ask again before this answer is known to be
+                // there. An agent that has ended asks nothing more.
+                if decided.is_some() && this.archives_asked.contains_key(&terminal_id) {
+                    this.archives_told.insert(terminal_id.clone(), (request.id, None));
+                }
+                decided
             });
             let Ok(Some((verdict, report, there))) = decided else {
                 return;
@@ -780,19 +793,18 @@ impl AppCore {
                 .background_executor()
                 .spawn(async move {
                     // Once more: it can have asked again, and been answered, since
-                    // this was decided. Every answer is written under this lock, so
-                    // that of a newer request comes after this one or is seen here.
+                    // this was decided. Every answer to it is written under this
+                    // lock, so that of a newer request comes after this one or is
+                    // seen here.
                     let writing = answering.lock();
-                    let asked_again = host.client().get(&address).map(|now| {
+                    let still_asks = host.client().get(&address).is_ok_and(|now| {
                         let now = now.labels.get(labels::ARCHIVE);
                         let now = now.and_then(|label| from_label::<ArchiveRequest>(label));
-                        now.is_some_and(|now| now.id != request.id)
+                        now.is_none_or(|now| now.id == request.id)
                     });
                     let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
                     let answer = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), answer)]);
-                    let answered = matches!(asked_again, Ok(false))
-                        && host.client().label(&address, &answer).is_ok();
-                    let asked_again = asked_again.unwrap_or_default();
+                    let answered = still_asks && host.client().label(&address, &answer).is_ok();
                     drop(writing);
                     // Archiving ends the terminals of open tabs. One whose
                     // worktree has not been shown since the app started has no
@@ -802,29 +814,25 @@ impl AppCore {
                         let _ = host.end(&terminal);
                     }
                     // Later than this the agent may have stopped waiting.
-                    (!asked_again).then(|| answered && !has_lapsed())
+                    answered && !has_lapsed()
                 })
                 .await;
-            // Not answered, so what it was told last is what it was told before, or
-            // by now in the answer to the newer request.
-            let Some(answered) = answered else {
-                return;
-            };
-            // Only the report of the last answer counts. This answer took the
-            // place of the one before, read or not, and a refusal has no
-            // report. An agent that has ended asks nothing more.
-            let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
-                // Asked again just now, so the report may be of that answer.
-                _ if this.archives_asked.get(&terminal_id).is_some_and(|id| *id != request.id) => {}
-                Some(report) if this.archives_asked.contains_key(&terminal_id) => {
-                    this.archives_told.insert(terminal_id, report);
-                }
-                _ => {
-                    this.archives_told.remove(&terminal_id);
-                }
-            });
+            if let Some(report) = report.filter(|_| answered) {
+                let _ =
+                    this.update(cx, |this, _| this.archive_told(&terminal_id, request.id, report));
+            }
         })
         .detach();
+    }
+
+    /// The answer to `request` is on its terminal, with `report`. That counts unless a
+    /// newer request was decided on meanwhile.
+    fn archive_told(&mut self, terminal_id: &str, request: u64, report: ArchiveReport) {
+        if let Some((last, told)) = self.archives_told.get_mut(terminal_id)
+            && *last == request
+        {
+            *told = Some(report);
+        }
     }
 
     /// The worktree a terminal is in, if it is one that can be archived;
@@ -6475,7 +6483,8 @@ mod archive_tests {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
                     core.archives_asked.clear();
-                    core.archives_told.insert("asking".to_owned(), ArchiveReport::default());
+                    let before = (0, Some(ArchiveReport::default()));
+                    core.archives_told.insert("asking".to_owned(), before);
                     let hosted = core.hosted.get_mut("asking").unwrap();
                     let kept = std::mem::replace(&mut hosted.worktree, "/none".to_owned());
                     core.archive_asked("asking", &to_label(&first), cx);
@@ -6492,11 +6501,23 @@ mod archive_tests {
             let labels = host.client.get(&asking).unwrap().labels;
             let answer = from_label::<ArchiveAnswer>(&labels[labels::ARCHIVE_ANSWER]).unwrap();
             assert_eq!(answer.id, second.id, "{has_heard}: {:?}", answer.verdict);
-            view.read_with(cx, |app, cx| {
-                let told = &app.core.read(cx).archives_told;
-                assert!(told.contains_key("asking"), "{has_heard}: what it was told counts");
-            });
+            // Once a refusal is decided on, what an earlier answer told is not
+            // there to be confirmed, also by a request that comes right after.
+            let told =
+                view.read_with(cx, |app, cx| app.core.read(cx).archives_told["asking"].clone());
+            assert_eq!(told.1.is_some(), has_heard);
+            assert_eq!(told.0, if has_heard { 0 } else { first.id });
         }
+        // Nor does what an older answer told count once a newer one is decided on.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.archives_told.insert("asking".to_owned(), (second.id, None));
+                core.archive_told("asking", first.id, ArchiveReport::default());
+                assert!(core.archives_told["asking"].1.is_none());
+                core.archive_told("asking", second.id, ArchiveReport::default());
+                assert!(core.archives_told["asking"].1.is_some());
+            })
+        });
     }
 
     #[gpui_kit::test]

@@ -4644,8 +4644,9 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
 
-        //    One that is gone together with its repository leaves the sidebar,
-        //    one that is still there does not.
+        //    One that is gone together with its repository leaves the sidebar. One
+        //    that is still there does not, and is not asked about: its tabs would be
+        //    closed for nothing.
         git(
             std::path::Path::new(&clone),
             &["worktree", "add", "-q", "-b", "lost", &format!("{far_home}/lost")],
@@ -4671,9 +4672,12 @@ mod tests {
                 app.notice.set(String::new());
                 app.remove_host_folder(&lost, window, cx);
             });
-            eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-            cx.simulate_prompt_answer("Delete Worktree");
+            if !is_there {
+                eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+                cx.simulate_prompt_answer("Delete Worktree");
+            }
             eventually(cx, "it says that it was not deleted", |cx| {
+                assert!(!cx.has_pending_prompt());
                 view.read_with(cx, |app, _| {
                     let said = app.notice.clone_text().unwrap_or_default();
                     said.contains("could not be deleted")

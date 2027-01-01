@@ -5123,8 +5123,8 @@ fn holds_others(held: &str) -> String {
 
 /// `Err` when the worktree of `repo` that git has at `worktree` would be kept by
 /// [`remove_worktree`] for the others in it. To be asked before the user is, and
-/// before anything is closed for its removal. Also when that cannot be told, unless
-/// the repository is no longer there: git deletes nothing then.
+/// before anything is closed for its removal. Also when that cannot be told, as it
+/// would not be removed then either, unless it is gone together with its repository.
 pub fn check_holds_no_others(
     runner: &dyn HostRunner,
     repo: &str,
@@ -5132,7 +5132,7 @@ pub fn check_holds_no_others(
 ) -> Result<(), String> {
     let listed = match list_worktrees(runner, repo) {
         Ok(listed) => listed,
-        Err(_) if is_there(runner, repo) == Ok(Some(false)) => return Ok(()),
+        Err(_) if is_gone_with_repo(runner, repo, worktree) => return Ok(()),
         Err(said) => return Err(without_sign_ins_of_path(repo, &said)),
     };
     held_in(&listed, worktree).map_or(Ok(()), |held| Err(holds_others(&held)))

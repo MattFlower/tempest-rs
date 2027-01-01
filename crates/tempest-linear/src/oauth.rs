@@ -23,8 +23,8 @@ use tempest_core::config::IssueTracker::Linear;
 
 use crate::credentials::{Credentials, now_secs};
 use crate::http::{self, Endpoints};
-use crate::redact::redact_sent_in_form;
 use crate::{Error, Result};
+use tempest_core::redact::redact_sent_in_form;
 
 /// Tempest's OAuth application in Linear (public: any workspace can connect).
 pub const CLIENT_ID: &str = "6162318cffe176b2aaded884367cfaee";

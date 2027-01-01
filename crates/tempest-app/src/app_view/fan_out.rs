@@ -654,6 +654,7 @@ impl AppCore {
             let looked = match worktree {
                 Ok((worktree, asked)) => {
                     let host = host.clone();
+                    let machine = machine_of(&asked_from).map(str::to_owned);
                     cx.background_executor()
                         .spawn(async move {
                             let looked = match (worktree, asked) {
@@ -662,16 +663,18 @@ impl AppCore {
                                 }
                                 (worktree, _) => Looked::here(&manager, &worktree.path())?,
                             };
-                            // Last, so that it is as fresh as can be.
-                            let terminals = host.hosted().map_err(|error| {
-                                format!(
-                                    "what its tabs are doing could not be told ({}).",
-                                    tempest_core::redact::without_secrets_in_plain_output(
-                                        &error.to_string()
+                            // Last, so that it is as fresh as can be. Only those on
+                            // its machine: one elsewhere can have the same ID.
+                            let terminals =
+                                host.hosted_on(machine.as_deref()).map_err(|error| {
+                                    format!(
+                                        "what its tabs are doing could not be told ({}).",
+                                        tempest_core::redact::without_secrets_in_plain_output(
+                                            &error.to_string()
+                                        )
+                                        .trim()
                                     )
-                                    .trim()
-                                )
-                            })?;
+                                })?;
                             Ok((terminals, looked))
                         })
                         .await
@@ -688,13 +691,18 @@ impl AppCore {
             // would be ended unasked. The answer follows. The asking terminal
             // may end before it is there, which says the same.
             let decided = this.update(cx, |this, cx| {
+                // It has asked again since, and this answer would take the place of
+                // that one's. Also when this is that it could not be looked at, which
+                // can take a while to turn out on a host.
+                if this.archives_asked.get(&terminal_id).is_some_and(|last| *last != request.id) {
+                    return None;
+                }
                 let refused =
                     |reason: String| Some((ArchiveVerdict::refused(reason), None, Vec::new()));
                 let (terminals, looked) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
                 };
-                // One here can have the same ID as one on a host.
                 let asking = terminals
                     .get(&terminal_id)
                     .filter(|terminal| terminal.address == asked_from)
@@ -6264,9 +6272,10 @@ mod archive_tests {
         let helper = start("helper", &done, "working");
         let elsewhere = start("elsewhere", &other, "working");
         let in_main = start("in-main", &format!("{home}/app"), "working");
-        // One here with the same ID as one there is another terminal.
+        // One here with the same ID as one there is another terminal, and does not
+        // hide that the one there is busy.
         let same_id =
-            terminal(client, "helper-here", "claude", &scratch.worktree, agent_that_is("working"));
+            terminal(client, "helper", "claude", &scratch.worktree, agent_that_is("idle"));
         eventually(cx, "each agent has said what it is doing", |_| {
             [&asking, &helper, &elsewhere, &in_main, &same_id]
                 .iter()
@@ -6340,6 +6349,74 @@ mod archive_tests {
         // Its branch is kept.
         git(Path::new(&format!("{home}/app")), &["rev-parse", "--verify", "-q", "done-with"]);
         view.read_with(cx, |app, cx| assert!(app.core.read(cx).set_aside.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_on_a_host_that_holds_another_is_not_closed_for_nothing(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start_with_isolated_home("far-nested") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let home = far_repo(&host, &scratch, &["outer"], &view, cx);
+        let outer = format!("{home}/outer");
+        let path = format!("ssh://box{outer}");
+        let inner = format!("{outer}/.claude/worktrees/inner");
+        git(Path::new(&outer), &["worktree", "add", "-q", "--detach", &inner]);
+        let agent = far_terminal(&host.client, "agent", &outer, agent_that_is("working"));
+        list(&host, &view, cx);
+
+        // As the sidebar's × does.
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        let mut notice = String::new();
+        eventually(cx, "it is refused or asked about", |cx| {
+            notice = view.read_with(cx, |app, _| app.notice.clone_text()).unwrap_or_default();
+            !notice.is_empty() || cx.has_pending_prompt()
+        });
+        assert!(!cx.has_pending_prompt(), "there is nothing to agree to");
+        assert!(notice.contains("holds other worktrees (inner)"), "{notice}");
+        assert!(live(&host, &agent) && Path::new(&inner).exists());
+        assert!(kept_on_host(&view, &path, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_late_refusal_does_not_take_the_place_of_a_newer_answer(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-late") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "asked-twice", &view, cx);
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        list(&host, &view, cx);
+
+        // The second request has its answer when the first one fails.
+        let first = ArchiveRequest::new(false, false, now_ms());
+        let second = ArchiveRequest::new(false, false, now_ms());
+        let answered = ArchiveAnswer { id: second.id, verdict: ArchiveVerdict::refused("busy") };
+        let now = [
+            (labels::ARCHIVE.to_owned(), to_label(&second)),
+            (labels::ARCHIVE_ANSWER.to_owned(), to_label(&answered)),
+        ];
+        host.client.label(&asking, &now.into()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                let hosted = core.hosted.get_mut("asking").unwrap();
+                let kept = std::mem::replace(&mut hosted.worktree, "/none".to_owned());
+                core.archive_asked("asking", &to_label(&first), cx);
+                core.hosted.get_mut("asking").unwrap().worktree = kept;
+                core.archive_asked("asking", &to_label(&second), cx);
+            });
+        });
+        for _ in 0..5 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let labels = host.client.get(&asking).unwrap().labels;
+        let answer = from_label::<ArchiveAnswer>(&labels[labels::ARCHIVE_ANSWER]).unwrap();
+        assert_eq!(answer.id, second.id, "{:?}", answer.verdict);
     }
 
     #[gpui_kit::test]

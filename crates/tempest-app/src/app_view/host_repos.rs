@@ -2045,9 +2045,15 @@ impl AppView {
                     let found = match host_worktrees::worktree_at(&runner, &main, &kept) {
                         Ok(FoundAt::Worktree(found)) => Some(found),
                         // Nothing is closed for one that would not be deleted then.
-                        Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
+                        Ok(FoundAt::Unsure) => {
+                            let said = host_worktrees::not_told(&kept);
+                            return Err(format!("{said}. Try again in a moment"));
+                        }
                         Ok(FoundAt::Nothing) | Err(_) => None,
                     };
+                    if let Some(found) = &found {
+                        host_worktrees::check_holds_no_others(&runner, &main, &found.path)?;
+                    }
                     let by_git = found.as_ref().map_or(&kept, |found| &found.path).clone();
                     let branch_name = match &found {
                         Some(found) => found.branch.as_deref(),
@@ -2075,8 +2081,7 @@ impl AppView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.notice.set(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}. Try again \
-                             in a moment."
+                            "The worktree could not be deleted on {machine}:\n{error}."
                         ));
                         cx.notify();
                     });

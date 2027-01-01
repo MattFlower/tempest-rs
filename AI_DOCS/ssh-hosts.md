@@ -1150,6 +1150,11 @@ long), with these differences:
   unlike with ×, whose tabs are closed for good.
 - `remove_worktree` refuses one that holds other worktrees of its repository
   (`held_in`), for × as well: Git deletes those in an ignored folder without a word.
+  × looks for them before it asks the user (`check_holds_no_others`), so that no tab
+  is closed for a worktree that stays.
+- **The terminals looked at are those of that machine** (`SessionHost::hosted_on`).
+  `hosted()` has one for each ID, and the one here if a host has the same ID: a busy
+  tab there would not be told of.
 
 ## Port forwarding into browser panes
 

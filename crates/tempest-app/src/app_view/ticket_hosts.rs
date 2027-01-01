@@ -894,9 +894,21 @@ impl TicketHosts {
         if self.folders.borrow().is_another_machine(machine, &place.identity.0, &place.identity.1) {
             return Err(CheckoutError::Host("that name now leads to another machine".to_owned()));
         }
-        let now =
-            self.identity(&self.core().map_err(CheckoutError::Host)?.0, machine).ok().flatten();
-        if now.is_some_and(|now| now != place.identity) {
+        let client = &self.core().map_err(CheckoutError::Host)?.0;
+        let now = match self.identity(client, machine) {
+            Ok(Some(now)) => now,
+            Ok(None) => {
+                return Err(CheckoutError::Host(
+                    "that name leads to no machine any more".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err(CheckoutError::Host(
+                    "could not confirm which machine that name leads to".to_owned(),
+                ));
+            }
+        };
+        if now != place.identity {
             return Err(CheckoutError::Host("that name now leads to another machine".to_owned()));
         }
         let runner = self.runner_pinned(machine, &place.identity).map_err(CheckoutError::Host)?;

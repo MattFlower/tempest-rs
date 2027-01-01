@@ -963,7 +963,7 @@ impl FanOutView {
                     .bg(theme::red().opacity(0.12))
                     .text_size(px(11.))
                     .text_color(theme::red())
-                    .child(format!("Launch failed: {err}"))
+                    .child(format!("Launch failed: {}", display_error_text(err)))
             }))
             .children(contestant.prepare_error.as_ref().map(|err| {
                 div()
@@ -972,7 +972,7 @@ impl FanOutView {
                     .bg(theme::yellow().opacity(0.12))
                     .text_size(px(11.))
                     .text_color(theme::yellow())
-                    .child(err.clone())
+                    .child(display_error_text(err))
             }))
             // .worktreeinclude copied/skipped report & sibling discrepancy callout
             .children(include_block)
@@ -1435,4 +1435,25 @@ fn render_diff_cell(row: Option<&Row>) -> AnyElement {
         .truncate()
         .child(format!("{line_no}{prefix} {}", row.text))
         .into_any_element()
+}
+
+/// Scrub secrets and terminal control characters before rendering a contestant's
+/// `launch_error` or `prepare_error` in the Agent Runs panel.
+fn display_error_text(err: &str) -> String {
+    tempest_core::redact::without_secrets_in_plain_output(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contestant_error_display_redacts_legacy_credentials_and_escapes() {
+        let raw = "lost the line: https://build:demo-pass@forge.test/app.git?token=q-sec\x1b[31m";
+        let shown = display_error_text(raw);
+        assert!(!shown.contains("demo-pass"), "{shown}");
+        assert!(!shown.contains("q-sec"), "{shown}");
+        assert!(!shown.contains('\x1b'), "{shown:?}");
+        assert_eq!(shown, "lost the line: https://…@forge.test/app.git?…");
+    }
 }

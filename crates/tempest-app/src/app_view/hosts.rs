@@ -28,8 +28,8 @@ use tempest_core::agents::{
 };
 use tempest_core::config::{McpToolConfig, PathResolver};
 use tempest_core::host_helpers::{
-    HostHelpersStatus, describe_install_source, helpers_cache_dir, resolve_helper_binaries,
-    validate_remote_session_id,
+    HostHelperPaths, HostHelpersStatus, describe_install_source, helpers_cache_dir,
+    resolve_helper_binaries, validate_remote_session_id,
 };
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees;
@@ -948,9 +948,35 @@ impl AppCore {
         .detach();
     }
 
-    /// The terminal of a tab in a folder on a host. Shells and terminal editors
-    /// start immediately; coding agents prepare hooks, MCP config, session
-    /// resume checks, and opt-in Keychain env vars off the main thread.
+    /// Status message shown while a host shell or agent tab is waiting for its
+    /// SSH host to connect or finish probing helpers.
+    pub(super) fn host_waiting_message(&self, worktree: &str, tab: &PaneTab) -> Option<String> {
+        if tab.kind != PaneTabKind::Shell && !tab.kind.is_agent() {
+            return None;
+        }
+        let (machine, _) = hosts::parse_host_path(worktree)?;
+        if let Some(known) = self.machines.iter().find(|m| m.name == machine) {
+            if !known.is_connected() {
+                let redacted =
+                    Machine { why: known.why.as_deref().map(hosts::shown_reason), ..known.clone() };
+                Some(hosts::shown_reason(&tempest_term::hosted::waiting_line(&redacted)))
+            } else {
+                Some(format!("Starting {}…", tab.label))
+            }
+        } else if self.knows_connections() {
+            Some(hosts::shown_reason(&format!(
+                "{machine} is not one of the hosts any more. Add it again in Settings, SSH Hosts."
+            )))
+        } else {
+            Some(hosts::shown_reason(&format!("Waiting for {machine}…")))
+        }
+    }
+
+    /// The terminal of a tab in a folder on a host. Terminal editors start
+    /// immediately; shells wait for the host connection and helper probe so
+    /// matching helpers are placed on `PATH`, and coding agents prepare hooks,
+    /// MCP config, session resume checks, and opt-in Keychain env vars off the
+    /// main thread.
     pub(super) fn host_terminal_for(
         &mut self,
         tab: &PaneTab,
@@ -983,6 +1009,65 @@ impl AppCore {
         let launch_key = (worktree_path.to_owned(), id.to_owned());
         let (kind, command, mut env, labels) = match tab.kind {
             PaneTabKind::Shell => {
+                let connected = self.machines.iter().any(|m| m.name == machine && m.is_connected());
+                if !connected {
+                    // Wait until the machine connects and its helper status is
+                    // known so matching helpers are placed on `PATH`.
+                    return None;
+                }
+                let live_shell = self
+                    .hosted
+                    .get(id)
+                    .is_some_and(|h| h.worktree == worktree_path && h.kind == "shell");
+                let command = match self.host_helpers.get(machine) {
+                    Some(HostHelperUiState::Status(HostHelpersStatus::Ready { home, .. })) => {
+                        self.shell_probe_retried.remove(&launch_key);
+                        HostHelperPaths::from_home(home)
+                            .and_then(|paths| {
+                                hosts::host_shell_command(&paths, env!("CARGO_PKG_VERSION"))
+                            })
+                            .unwrap_or_default()
+                    }
+                    Some(HostHelperUiState::Checking | HostHelperUiState::Installing) => {
+                        if live_shell {
+                            attach_only = true;
+                            Vec::new()
+                        } else {
+                            return None;
+                        }
+                    }
+                    None => {
+                        if live_shell {
+                            attach_only = true;
+                            Vec::new()
+                        } else {
+                            self.probe_host_helpers(machine, cx);
+                            return None;
+                        }
+                    }
+                    Some(HostHelperUiState::Error(_)) => {
+                        if live_shell {
+                            attach_only = true;
+                            Vec::new()
+                        } else if self.shell_probe_retried.insert(launch_key.clone()) {
+                            // Retry once per shell tab so a transient probe
+                            // failure does not disable helpers for later tabs.
+                            self.probe_host_helpers(machine, cx);
+                            return None;
+                        } else {
+                            self.shell_probe_retried.remove(&launch_key);
+                            Vec::new()
+                        }
+                    }
+                    Some(HostHelperUiState::Status(
+                        HostHelpersStatus::Missing { .. }
+                        | HostHelpersStatus::VersionMismatch { .. }
+                        | HostHelpersStatus::Unsupported { .. },
+                    )) => {
+                        self.shell_probe_retried.remove(&launch_key);
+                        Vec::new()
+                    }
+                };
                 let mut env = BTreeMap::from([
                     ("TERM".to_owned(), "xterm-256color".to_owned()),
                     ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -1001,7 +1086,7 @@ impl AppCore {
                 // For the agents started from this shell with `tempest`.
                 let review = self.config.change_review.unwrap_or_default();
                 env.insert(CHANGE_REVIEW_ENV.to_owned(), review.key().to_owned());
-                ("shell", Vec::new(), env, BTreeMap::new())
+                ("shell", command, env, BTreeMap::new())
             }
             PaneTabKind::Claude
             | PaneTabKind::Codex
@@ -6501,5 +6586,242 @@ mod tests {
         });
 
         registry.stop_all_and_wait();
+    }
+
+    #[gpui_kit::test]
+    fn host_shell_tab_finds_tempest_only_when_matching_helpers_are_installed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_core::host_helpers::HostTarget;
+        use tempest_hc::labels;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("shell-path") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let far_home_str = far_home.to_string_lossy().into_owned();
+        let project = far_home.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let project_str = project.to_string_lossy().into_owned();
+
+        // Simulate shell start-up files that overwrite PATH completely.
+        for rc in
+            [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile"]
+        {
+            std::fs::write(far_home.join(rc), "export PATH=/usr/bin:/bin\n").unwrap();
+        }
+
+        // Install matching stub helpers in `~/.local/share/tempest/bin`.
+        let version = env!("CARGO_PKG_VERSION");
+        let bin_dir = far_home.join(".local/share/tempest/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let stub_tempest = bin_dir.join("tempest");
+        let stub_hook = bin_dir.join("tempest-hook");
+        std::fs::write(&stub_tempest, format!("#!/bin/sh\necho 'tempest {version} (test)'\n"))
+            .unwrap();
+        std::fs::write(&stub_hook, format!("#!/bin/sh\necho 'tempest-hook {version}'\n")).unwrap();
+        std::fs::set_permissions(&stub_tempest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+
+        // 1. Opening a host folder before helpers are probed probes them first
+        //    and then launches the shell with `~/.local/share/tempest/bin` on PATH.
+        let (worktree, first_id) = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.host_folders.add(&host.machine, &project_str).unwrap()
+            });
+            app.select_worktree(&worktree, window, cx);
+            let id = app
+                .current_pane(cx)
+                .and_then(|pane| pane.selected_tab())
+                .and_then(|tab| tab.terminal_id.clone())
+                .expect("default shell tab has a terminal id");
+            (worktree, id)
+        });
+
+        eventually(cx, "host helpers probed as Ready and shell terminal opened", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                matches!(
+                    core.host_helpers.get(&host.machine),
+                    Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
+                ) && core.terminals.contains_key(&(worktree.clone(), first_id.clone()))
+            })
+        });
+
+        let find_terminal = |term_id: &str| {
+            let filter = BTreeMap::from([(labels::TERMINAL.to_owned(), term_id.to_owned())]);
+            host.client.list(&filter).ok().and_then(|mut list| list.pop())
+        };
+        eventually(cx, "first host shell terminal is live in herdr-core", |_| {
+            find_terminal(&first_id).is_some_and(|t| t.is_live())
+        });
+        let first_term = find_terminal(&first_id).unwrap();
+        assert_eq!(first_term.argv.first().map(String::as_str), Some("/bin/sh"));
+
+        // Running `tempest --version` by bare name inside the shell finds the helper,
+        // and the delayed shell took keyboard focus once ready.
+        view.update_in(cx, |app, window, cx| {
+            let tv = app.core.read(cx).terminals[&(worktree.clone(), first_id.clone())].clone();
+            assert!(
+                tv.read(cx).focus_handle().is_focused(window),
+                "delayed host shell tab should take keyboard focus once ready"
+            );
+            tv.read(cx).terminal().write(b"tempest --version\r");
+        });
+        let expected_banner = format!("tempest {version} (test)");
+        eventually(cx, "host shell finds tempest by name", |_| {
+            host.client
+                .read(&first_term.address, 200)
+                .is_ok_and(|screen| screen.contains(&expected_banner))
+        });
+
+        // 2. When helpers have a VersionMismatch, a new shell tab launches the
+        //    machine's plain shell (`argv` empty) without prepending helpers.
+        let target = HostTarget::local().unwrap_or(HostTarget::DarwinAarch64);
+        let mismatch_id = view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_helpers.insert(
+                    host.machine.clone(),
+                    HostHelperUiState::Status(HostHelpersStatus::VersionMismatch {
+                        target,
+                        home: far_home_str.clone(),
+                        installed_tempest: Some("0.1.0".to_owned()),
+                        installed_hook: Some("0.1.0".to_owned()),
+                        expected: version.to_owned(),
+                    }),
+                );
+            });
+            app.run_command("new-shell", window, cx);
+            app.current_pane(cx)
+                .and_then(|pane| pane.selected_tab())
+                .and_then(|tab| tab.terminal_id.clone())
+                .unwrap()
+        });
+        eventually(cx, "mismatch shell terminal is live", |_| {
+            find_terminal(&mismatch_id).is_some_and(|t| t.is_live())
+        });
+        assert!(find_terminal(&mismatch_id).unwrap().argv.is_empty());
+
+        // 3. When helpers are Missing, a new shell tab also launches with empty `argv`.
+        let missing_id = view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_helpers.insert(
+                    host.machine.clone(),
+                    HostHelperUiState::Status(HostHelpersStatus::Missing {
+                        target,
+                        home: far_home_str.clone(),
+                    }),
+                );
+            });
+            app.run_command("new-shell", window, cx);
+            app.current_pane(cx)
+                .and_then(|pane| pane.selected_tab())
+                .and_then(|tab| tab.terminal_id.clone())
+                .unwrap()
+        });
+        eventually(cx, "missing shell terminal is live", |_| {
+            find_terminal(&missing_id).is_some_and(|t| t.is_live())
+        });
+        assert!(find_terminal(&missing_id).unwrap().argv.is_empty());
+
+        // 4. A transient helper probe Error is retried once when opening a new
+        //    shell tab, recovering Ready status and putting helpers on PATH.
+        let retry_id = view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_helpers
+                    .insert(host.machine.clone(), HostHelperUiState::Error("timed out".to_owned()));
+            });
+            app.run_command("new-shell", window, cx);
+            app.current_pane(cx)
+                .and_then(|pane| pane.selected_tab())
+                .and_then(|tab| tab.terminal_id.clone())
+                .unwrap()
+        });
+        eventually(cx, "retry shell recovers Ready helpers and opens", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                matches!(
+                    core.host_helpers.get(&host.machine),
+                    Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
+                ) && core.terminals.contains_key(&(worktree.clone(), retry_id.clone()))
+            })
+        });
+        eventually(cx, "retried shell terminal is live", |_| {
+            find_terminal(&retry_id).is_some_and(|t| t.is_live())
+        });
+        let retry_term = find_terminal(&retry_id).unwrap();
+        assert_eq!(retry_term.argv.first().map(String::as_str), Some("/bin/sh"));
+
+        // 5. Reattaching to an already-live shell does not block while helpers
+        //    are Installing.
+        view.update_in(cx, |app, _window, cx| {
+            let first_tab = app.core.read(cx).trees[&worktree]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.terminal_id.as_deref() == Some(first_id.as_str()))
+                .cloned()
+                .unwrap();
+            app.core.update(cx, |core, cx| {
+                core.terminals.remove(&(worktree.clone(), first_id.clone()));
+                core.hosted.insert(
+                    first_id.clone(),
+                    super::super::agents::Hosted {
+                        address: first_term.address.clone(),
+                        worktree: worktree.clone(),
+                        kind: "shell".to_owned(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: None,
+                        created_ms: first_term.created_ms,
+                        notify_on_complete: true,
+                    },
+                );
+                core.host_helpers.insert(host.machine.clone(), HostHelperUiState::Installing);
+                assert!(
+                    core.terminal_for(&first_tab, &worktree, cx).is_some(),
+                    "live shell should reattach immediately while helpers are Installing"
+                );
+            });
+        });
+
+        // 6. Disconnected waiting message redacts both line-start secrets in `why`
+        //    and token-shaped machine aliases.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                if let Some(m) = core.machines.iter_mut().find(|m| m.name == host.machine) {
+                    m.state = "unreachable".to_owned();
+                    m.why = Some("password: orchard47".to_owned());
+                }
+                let tab = tempest_core::pane::PaneTab::new(PaneTabKind::Shell, "Shell");
+                let msg = core.host_waiting_message(&worktree, &tab).unwrap();
+                assert!(!msg.contains("orchard47"), "{msg}");
+
+                let token_alias = "ghp_0123456789abcdef0123456789abcdef0123";
+                core.machines.push(Machine {
+                    name: token_alias.to_owned(),
+                    state: "connecting".to_owned(),
+                    ..Default::default()
+                });
+                let token_wt = hosts::host_path(token_alias, "/srv/app").unwrap();
+                let tok_msg = core.host_waiting_message(&token_wt, &tab).unwrap();
+                assert!(!tok_msg.contains(token_alias), "{tok_msg}");
+            });
+        });
     }
 }

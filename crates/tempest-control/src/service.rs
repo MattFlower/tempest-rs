@@ -962,12 +962,10 @@ fn clean_message(text: &str) -> String {
 
 /// Like [`clean_message`], also hiding known secret values (such as Keychain
 /// variables forwarded to an agent launch) even if a diagnostic quotes them
-/// without a header, assignment, or token prefix.
+/// without a header, assignment, or token prefix, and catching bare carriage
+/// returns splitting URL schemes or credentials.
 fn clean_message_with_secrets(text: &str, known_secrets: &[String]) -> String {
-    let hidden = tempest_core::redact::without_secrets_in_output_with_known(text, known_secrets);
-    let plain = crate::text::strip_escapes_and_controls(&hidden);
-    tempest_core::redact::without_secrets_in_output_with_known(&plain, known_secrets)
-        .replace('\r', "\n")
+    tempest_core::redact::without_secrets_in_plain_output_with_known(text, known_secrets)
 }
 
 /// Secret values injected from the Keychain into a launch environment, named
@@ -5476,6 +5474,17 @@ os.fsync = slow
             assert!(!error.message.contains('\x1b'), "{:?}", error.message);
             assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
         }
+
+        // Bare carriage return splitting the URL scheme (`https:\r//...`) is redacted too.
+        let cr_scheme = run_error(
+            refused("spawn_failed", "clone failed: https:\r//build:demo-pass@forge.test/app.git"),
+            "a1",
+            None,
+            &[],
+        );
+        assert!(!cr_scheme.agent_may_be_running);
+        assert!(!cr_scheme.message.contains("demo-pass"), "{}", cr_scheme.message);
+        assert!(cr_scheme.message.contains("…@forge.test/app.git"), "{}", cr_scheme.message);
 
         // Configured Keychain secret values forwarded to the launch are hidden even
         // when a diagnostic quotes the bare value alone.

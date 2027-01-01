@@ -271,7 +271,21 @@ pub(crate) struct RedactedOutput {
 /// [`without_secrets_in_output`], alongside surviving-byte masks for raw and
 /// (when used) slash-unescaped lines.
 pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
-    let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+    without_secrets_in_output_with_surviving_known(said, &[])
+}
+
+fn without_secrets_in_output_with_surviving_known(
+    said: &str,
+    known_secrets: &[String],
+) -> RedactedOutput {
+    let known = filter_known_secrets(known_secrets);
+    let (outside, mut extra) =
+        redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &known);
+    for secret in known {
+        if !extra.iter().any(|existing| existing == &secret) {
+            extra.push(secret);
+        }
+    }
     let outside = collapse_multiline_sign_ins_tracked(outside);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut unescaped_buf = String::with_capacity(outside.text.len());
@@ -343,8 +357,15 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
 
 /// [`without_secrets_in_output`], keeping original-byte provenance for every
 /// byte in the returned text (`None` for inserted `…` placeholders).
-fn without_secrets_in_output_tracked(said: &str) -> Tracked {
-    let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+fn without_secrets_in_output_tracked_with_known(said: &str, known_secrets: &[String]) -> Tracked {
+    let known = filter_known_secrets(known_secrets);
+    let (outside, mut extra) =
+        redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &known);
+    for secret in known {
+        if !extra.iter().any(|existing| existing == &secret) {
+            extra.push(secret);
+        }
+    }
     let outside = collapse_multiline_sign_ins_tracked(outside);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut line_start = 0;
@@ -981,12 +1002,7 @@ pub fn without_secrets_in_output(said: &str) -> String {
     without_secrets_in_output_with_known(said, &[])
 }
 
-/// Like [`without_secrets_in_output`], also redacting known configured secret
-/// values (such as forwarded Keychain variables) even when a diagnostic quotes
-/// a value on its own without a recognizable header, assignment, or token
-/// prefix. Very short (`< 4` characters) and benign flag-like values are
-/// skipped so ordinary error text is not corrupted.
-pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]) -> String {
+fn filter_known_secrets(known_secrets: &[String]) -> Vec<String> {
     let mut known: Vec<String> = Vec::new();
     let mut push_known = |val: &str| {
         if val.len() <= 4096
@@ -1005,6 +1021,16 @@ pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]
             push_known(trimmed);
         }
     }
+    known
+}
+
+/// Like [`without_secrets_in_output`], also redacting known configured secret
+/// values (such as forwarded Keychain variables) even when a diagnostic quotes
+/// a value on its own without a recognizable header, assignment, or token
+/// prefix. Very short (`< 4` characters) and benign flag-like values are
+/// skipped so ordinary error text is not corrupted.
+pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]) -> String {
+    let known = filter_known_secrets(known_secrets);
     let (outside, mut extra) = redact_non_address_secrets(said, true, &known);
     for secret in known {
         if !extra.iter().any(|existing| existing == &secret) {
@@ -1030,15 +1056,21 @@ pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]
 /// projections for carriage returns inside sign-ins or schemes, and finally
 /// turns any remaining bare `\r` into `\n`.
 pub fn without_secrets_in_plain_output(said: &str) -> String {
+    without_secrets_in_plain_output_with_known(said, &[])
+}
+
+/// Like [`without_secrets_in_plain_output`], also hiding known configured
+/// secret values (such as forwarded Keychain variables).
+pub fn without_secrets_in_plain_output_with_known(said: &str, known_secrets: &[String]) -> String {
     let hidden = match TextView::Raw(said).map_with(strip_preserving_cr_next) {
-        None => without_secrets_in_output(said),
+        None => without_secrets_in_output_with_known(said, known_secrets),
         Some(TextView::Mapped { text: plain, starts, ends }) => {
-            let raw_tracked = without_secrets_in_output_tracked(said);
+            let raw_tracked = without_secrets_in_output_tracked_with_known(said, known_secrets);
             let mut raw_surviving = vec![false; said.len()];
             for orig in raw_tracked.origin.into_iter().flatten() {
                 raw_surviving[orig] = true;
             }
-            let plain_tracked = without_secrets_in_output_tracked(&plain);
+            let plain_tracked = without_secrets_in_output_tracked_with_known(&plain, known_secrets);
             let mut out = String::with_capacity(plain_tracked.text.len());
             let mut in_redacted = false;
             for (idx, ch) in plain_tracked.text.char_indices() {
@@ -1085,7 +1117,8 @@ pub fn without_secrets_in_plain_output(said: &str) -> String {
         // `collapsed_bytes` is valid UTF-8 with byte-for-byte provenance in
         // `orig_pos`.
         let collapsed = String::from_utf8(collapsed_bytes).unwrap();
-        let redacted_collapsed = without_secrets_in_output_with_surviving(&collapsed);
+        let redacted_collapsed =
+            without_secrets_in_output_with_surviving_known(&collapsed, known_secrets);
         let mut ranges: Vec<(Range<usize>, bool)> = Vec::new();
         let mut at = 0;
         let surv = &redacted_collapsed.raw_surviving;
@@ -1125,7 +1158,10 @@ pub fn without_secrets_in_plain_output(said: &str) -> String {
             buf.push_str(&line[pos..]);
             buf
         };
-        out.push_str(&without_secrets_in_output(&line_redacted.replace('\r', "\n")));
+        out.push_str(&without_secrets_in_output_with_known(
+            &line_redacted.replace('\r', "\n"),
+            known_secrets,
+        ));
     }
     out
 }

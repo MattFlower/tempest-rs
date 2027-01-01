@@ -1848,11 +1848,18 @@ mod tests {
         shown("/srv/https:/alice:s3cret\x1b[@example.test/app");
         shown("/srv/http\x1b[0ms:/alice:s3cret\x1b[@example.test/app");
         shown("/srv/https:\x1b[0m/alice:s3cret\x1b[@example.test/app");
-        // Nor does having its slashes escaped, as in JSON.
+        // Nor does having its slashes or delimiters escaped, as in JSON.
         shown(r"/srv/https:\/\/alice:s3cret@example.test\/app");
         shown(r"/srv/https:\/alice:s3cret@example.test\/app");
+        shown(r"https:\/\/alice:s3cret\u0040example.test/app");
+        shown(r"/srv/https:\u002f\u002falice:s3cret\u0040example.test\u002fapp");
+        shown(r"/srv/https\u003a\u002f\u002falice:s3cret\u0040example.test\u002fapp");
+        shown(r"/srv/https:\u002fexample.test/app\u003ftoken=t0k3n");
+        shown(r"href=\u0022https\u003a\u002falice:s3cret\u0040example.test/app\u0022");
         shown("/srv/https:\\\x1b[0m/\\/alice:s3cret@example.test/app");
         shown("/srv/https:\\\x1b[0m/alice:s3cret\x1b[@example.test/app");
+        shown("/srv/https\\u003a\x1b[0m\\u002f\\u002falice:s3cret\x1b]0;@\x07example.test/app");
+        shown("/srv/https://alice:s3cret\\u00\x1b[0m40example.test/app");
         assert_eq!(shown(r"C:\srv\app"), r"C:\srv\app");
         // Nor do both at once.
         shown("/srv/https:/\x1b[0m/alice:s3cret\x1b[@example.test/app");
@@ -1874,8 +1881,14 @@ mod tests {
         assert!(two.starts_with("box and "), "{two}");
         assert!(two.ends_with(" did not say which operating systems they run"), "{two}");
         let escaped = said(&[r"https:\/\/alice:s3cret@example.test"]);
+        let unicode_escaped = said(&[r"https:\/\/alice:s3cret\u0040example.test"]);
         for hidden in ["alice", "s3cret", "\n"] {
-            assert!(!two.contains(hidden) && !escaped.contains(hidden), "{two} {escaped}");
+            assert!(
+                !two.contains(hidden)
+                    && !escaped.contains(hidden)
+                    && !unicode_escaped.contains(hidden),
+                "{two} {escaped} {unicode_escaped}"
+            );
         }
     }
 

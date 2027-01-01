@@ -19,7 +19,7 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Hsla, SharedString, WeakEntity, div, px};
+use gpui_kit::{AnyElement, App, AsyncApp, Context, Hsla, SharedString, WeakEntity, div, px};
 use tempest_core::companion::store::{self, Decision, Offer, Settings};
 use tempest_core::companion::{
     self, CatchUp, DaemonState, Files, Hello, LaunchdJob, Registration, Status,
@@ -112,25 +112,7 @@ impl AppCore {
     /// (an update replaced the bundle it was started from).
     pub(super) fn watch_phone(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let needed = cx
-                .background_executor()
-                .spawn(async { needed_after_update(&Files::of(&companion::launchd_paths())) })
-                .await;
-            if needed != CatchUp::Nothing {
-                // The switch waits meanwhile.
-                let _ = this.update(cx, |this, _| this.phone.busy = true);
-                let said = cx
-                    .background_executor()
-                    .spawn(async move {
-                        catch_up_after_update(&Files::of(&companion::launchd_paths()), needed)
-                    })
-                    .await;
-                eprintln!("tempest: {said}");
-                let _ = this.update(cx, |this, cx| {
-                    this.phone.busy = false;
-                    cx.notify();
-                });
-            }
+            Self::catch_up_phone(&this, cx).await;
             loop {
                 let Ok(open) = this.update(cx, |this, _| this.settings_window.is_some()) else {
                     return;
@@ -154,6 +136,34 @@ impl AppCore {
             }
         })
         .detach();
+    }
+
+    /// See to a daemon that is turned on and that launchd runs an older
+    /// build of, or cannot start.
+    async fn catch_up_phone(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
+        // The switch waits meanwhile, so that it is not turned on again
+        // right after somebody turned it off.
+        let free = this.update(cx, |this, _| !std::mem::replace(&mut this.phone.busy, true));
+        let Ok(true) = free else {
+            return;
+        };
+        let needed = cx
+            .background_executor()
+            .spawn(async { needed_after_update(&Files::of(&companion::launchd_paths())) })
+            .await;
+        if needed != CatchUp::Nothing {
+            let said = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_up_after_update(&Files::of(&companion::launchd_paths()), needed)
+                })
+                .await;
+            eprintln!("tempest: {said}");
+        }
+        let _ = this.update(cx, |this, cx| {
+            this.phone.busy = false;
+            cx.notify();
+        });
     }
 
     fn phone_seen(&mut self, seen: Seen, cx: &mut Context<Self>) {
@@ -392,9 +402,10 @@ impl AppCore {
                     (done, look(&plist, &files))
                 })
                 .await;
+            let enabled = on && seen.registration == Registration::Enabled;
             let _ = this.update(cx, |this, cx| {
                 this.phone.busy = false;
-                if on && seen.registration == Registration::Enabled {
+                if enabled {
                     // Starting now, whatever was seen before.
                     this.phone.enabled_since = Some(Instant::now());
                 }
@@ -407,6 +418,12 @@ impl AppCore {
                 });
                 this.phone_seen(seen, cx);
             });
+            // macOS may still hold on to what an older Tempest registered,
+            // though it was turned off since (`ANSWERS_WITHIN`).
+            if enabled {
+                cx.background_executor().timer(companion::ANSWERS_WITHIN).await;
+                Self::catch_up_phone(&this, cx).await;
+            }
         })
         .detach();
     }
@@ -511,7 +528,7 @@ fn catch_up_after_update(files: &Files, needed: CatchUp) -> String {
         }
     };
     match done {
-        Ok(()) => format!("{what}ed the phone daemon ({label}) after an update"),
+        Ok(()) => format!("{what}ed the phone daemon ({label}) again"),
         Err(error) => format!("could not {what} the phone daemon ({label}): {error}"),
     }
 }

@@ -270,12 +270,14 @@ only: a worktree someone asks for is made where they asked.
   launches) opens a shell instead of the configured default agent, so it does
   not start an unprompted agent that recovery would count as the ticket's.
 - **A reading of the disk can come in late**, after a link was added or removed.
-  `IssueLinks` (`issue_links.rs`) is the copy in memory of `issue-links.json`. A
-  change is made there as of when it was on disk (`linked_at`, `link_moved_at`,
-  `unlinked_at`), and not at all if it could not be saved. What was read or
-  changed later stays, and `show` leaves the paths changed since a reading was
-  begun as they are. `remove` only hides a link ahead of that, as when a worktree
-  is set aside to be archived.
+  `IssueLinks` and `PrCheckouts` (`WorktreeLinks<T>` in `worktree_links.rs`) are
+  the copies in memory of `issue-links.json` and `pr-checkouts.json`. A change
+  is made there as of when it was on disk (`linked_at`, `link_moved_at`,
+  `unlinked_at`, and `pr_checkout_at`, `pr_checkout_moved_at`,
+  `pr_checkout_unlinked_at`), and not at all if it could not be saved. What was
+  read or changed later stays, and `show` leaves the paths changed since a
+  reading was begun as they are. `remove` only hides a link ahead of that, as
+  when a worktree is set aside to be archived.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

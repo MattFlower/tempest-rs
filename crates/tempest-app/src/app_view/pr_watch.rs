@@ -377,6 +377,16 @@ struct PutOff {
 }
 
 impl PrWork {
+    #[cfg(test)]
+    pub(super) fn clear_discovery_nudge_for_test(&mut self) {
+        self.nudge_discovery = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn discovery_nudged(&self) -> bool {
+        self.nudge_discovery
+    }
+
     pub(super) fn forget_worktree(&mut self, path: &str) {
         self.pr_origin_agent.retain(|_, (wt, _)| wt != path);
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != path);
@@ -767,7 +777,6 @@ impl AppCore {
         self.discovered_pr_states.remove(path);
         self.discovered_branch_prs.remove(path);
         self.discovered_branch_heads.remove(path);
-        self.pr_checkouts.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
     }
@@ -1014,9 +1023,6 @@ impl AppCore {
         }
         if let Some(head) = self.discovered_branch_heads.remove(old_path) {
             self.discovered_branch_heads.insert(new_path.to_owned(), head);
-        }
-        if let Some(link) = self.pr_checkouts.remove(old_path) {
-            self.pr_checkouts.insert(new_path.to_owned(), link);
         }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);

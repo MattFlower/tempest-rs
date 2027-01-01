@@ -248,6 +248,8 @@ pub struct ContestantWorktree {
     pub machine: Option<String>,
     /// The clone there that it was made from.
     pub host_repo: Option<String>,
+    /// When any stale PR checkout link at this path was cleared, unless that failed.
+    pub pr_checkout_cleared_at: Option<std::time::Instant>,
 }
 
 impl ContestantWorktree {
@@ -274,6 +276,7 @@ impl ContestantWorktree {
             include_report: created.include_report.filter(|report| !report.is_empty()),
             machine: None,
             host_repo: None,
+            pr_checkout_cleared_at: created.pr_checkout_at,
         }
     }
 }
@@ -501,6 +504,7 @@ impl<'a> ContestantPlacer<'a> {
             include_report: None,
             machine: Some(machine),
             host_repo: Some(repo.path.clone()),
+            pr_checkout_cleared_at: None,
         })
     }
 }

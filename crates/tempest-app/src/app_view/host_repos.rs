@@ -2985,7 +2985,7 @@ mod tests {
     }
 
     /// The issues of worktrees, from JSON as in `issue-links.json`.
-    fn links_from(json: serde_json::Value) -> super::super::issue_links::IssueLinks {
+    fn links_from(json: serde_json::Value) -> super::super::worktree_links::IssueLinks {
         serde_json::from_value::<BTreeMap<_, _>>(json).unwrap().into()
     }
 

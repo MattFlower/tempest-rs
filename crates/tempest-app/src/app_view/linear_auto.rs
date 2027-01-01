@@ -2172,6 +2172,8 @@ struct PickedUpTicket {
     detail: IssueDetail,
     /// When the ticket was saved as its worktree's, unless that failed.
     linked_at: Option<Instant>,
+    /// When any stale PR checkout link at this path was cleared, unless that failed.
+    pr_checkout_cleared_at: Option<Instant>,
     tab: Option<PaneTab>,
     first_prompt: Option<String>,
     warning: Option<String>,
@@ -4490,6 +4492,10 @@ impl AppCore {
                                 TicketWorktree::Here(made) => made.linked_at,
                                 TicketWorktree::OnHost(made) => made.linked_at,
                             },
+                            pr_checkout_cleared_at: match &created {
+                                TicketWorktree::Here(made) => made.pr_checkout_at,
+                                TicketWorktree::OnHost(_) => None,
+                            },
                             on_host: match created {
                                 TicketWorktree::Here(_) => None,
                                 TicketWorktree::OnHost(made) => Some(made.kept),
@@ -4603,6 +4609,9 @@ impl AppCore {
                         this.issue_links.insert_as_of(path, issue, at);
                     } else if replaced_on_host {
                         this.forget_host_issues(std::slice::from_ref(&item.worktree_path), cx);
+                    }
+                    if let Some(at) = item.pr_checkout_cleared_at {
+                        this.pr_checkouts.remove_as_of(&item.worktree_path, at);
                     }
                     if let Some(tab) = item.tab {
                         this.reconcile_linear_tab(item.worktree_path, tab, item.first_prompt, cx);
@@ -4752,10 +4761,10 @@ mod tests {
     use super::LinearAutoToggleState;
     use crate::app_view::AppView;
     use crate::app_view::dialogs::{Dialog, DialogState};
-    use crate::app_view::issue_links::IssueLinksOnDisk;
     use crate::app_view::test_support::{
         app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
+    use crate::app_view::worktree_links::IssueLinksOnDisk;
     use tempest_core::hosts::HostRepo;
 
     use crate::app_view::ticket_hosts::{

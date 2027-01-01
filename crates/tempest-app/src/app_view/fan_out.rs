@@ -1034,6 +1034,7 @@ impl AppView {
             worktrees: Option<Vec<Worktree>>,
             all_runs: Option<Vec<FanOutRun>>,
             created_tabs: Vec<(String, PaneTab, Option<AgentLaunchOverride>)>,
+            cleared_pr_checkouts: Vec<(String, std::time::Instant)>,
             result: Result<FanOutRun, String>,
         }
 
@@ -1076,6 +1077,7 @@ impl AppView {
                                 worktrees: None,
                                 all_runs: None,
                                 created_tabs: Vec::new(),
+                                cleared_pr_checkouts: Vec::new(),
                                 result: Err(err),
                             };
                         }
@@ -1112,6 +1114,7 @@ impl AppView {
                                 worktrees: None,
                                 all_runs: None,
                                 created_tabs: Vec::new(),
+                                cleared_pr_checkouts: Vec::new(),
                                 result: Err(err.to_string()),
                             };
                         }
@@ -1124,6 +1127,7 @@ impl AppView {
                             worktrees: None,
                             all_runs: None,
                             created_tabs: Vec::new(),
+                            cleared_pr_checkouts: Vec::new(),
                             result: Err(format!("Cannot start fan-out run: {err}")),
                         };
                     }
@@ -1143,6 +1147,7 @@ impl AppView {
                     };
                     let mut created_tabs: Vec<(String, PaneTab, Option<AgentLaunchOverride>)> =
                         Vec::new();
+                    let mut cleared_pr_checkouts: Vec<(String, std::time::Instant)> = Vec::new();
                     let mut latest_runs: Option<Vec<FanOutRun>> = None;
                     // What was said of each contestant that may be running
                     // although its launch failed.
@@ -1211,10 +1216,14 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
+                                    cleared_pr_checkouts,
                                     result: Err(cut_short_message(err, &unsure)),
                                 };
                             }
                         };
+                        if let Some(at) = created.pr_checkout_cleared_at {
+                            cleared_pr_checkouts.push((created.worktree_path.clone(), at));
+                        }
 
                         let (
                             agent_id,
@@ -1327,6 +1336,7 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
+                                    cleared_pr_checkouts,
                                     result: Err(cut_short_message(
                                         format!("Could not save run record: {err}"),
                                         &unsure,
@@ -1343,6 +1353,7 @@ impl AppView {
                         worktrees,
                         all_runs: latest_runs,
                         created_tabs,
+                        cleared_pr_checkouts,
                         result: Ok(run),
                     }
                 })
@@ -1354,6 +1365,7 @@ impl AppView {
                 || outcome.all_runs.is_some()
                 || !outcome.created_tabs.is_empty();
             let created_tabs = outcome.created_tabs;
+            let cleared_pr_checkouts = outcome.cleared_pr_checkouts;
             let worktrees = outcome.worktrees;
             let all_runs = outcome.all_runs;
             let repo_id = outcome.repo_id;
@@ -1363,6 +1375,9 @@ impl AppView {
                 }
                 if let Some(all_runs) = all_runs {
                     core.fan_out_runs = all_runs;
+                }
+                for (wt_path, at) in cleared_pr_checkouts {
+                    core.pr_checkouts.remove_as_of(&wt_path, at);
                 }
                 for (wt_path, tab, launch_override) in created_tabs {
                     core.reconcile_fan_out_tab(wt_path, tab, launch_override, cx);

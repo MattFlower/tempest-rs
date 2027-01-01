@@ -1134,8 +1134,9 @@ impl AppCore {
             self.save_pr_watch(cx);
         }
         // Apply defaults immediately when a branch scan already fetched the PR
-        // detail before transcript discovery confirmed this session opened it;
-        // otherwise poll so defaults take effect without waiting for focus.
+        // detail before transcript discovery confirmed this session opened it.
+        // For open/draft PRs, trigger a fresh poll before acting so Merge when
+        // ready and Auto-fix never act on stale cached checks or reviews.
         let mut to_poll = Vec::new();
         for url in newly_discovered {
             if self.pr_watch.get(&url).dismissed {
@@ -1146,12 +1147,13 @@ impl AppCore {
                     self.pr_work.poll_after_load.insert(url);
                 } else {
                     let newly_enabled_auto_fix = self.apply_pr_defaults(&url, &detail, cx);
-                    if newly_enabled_auto_fix
-                        && matches!(detail.state, DetailState::Open | DetailState::Draft)
-                    {
-                        self.poll_pr(url, cx);
-                    } else if self.pr_watch.prs.get(&url).is_some_and(Watch::is_active) {
-                        self.act_on_pr(&url, &detail, None, cx);
+                    let is_active = self.pr_watch.prs.get(&url).is_some_and(Watch::is_active);
+                    if newly_enabled_auto_fix || is_active {
+                        if matches!(detail.state, DetailState::Open | DetailState::Draft) {
+                            self.poll_pr(url, cx);
+                        } else {
+                            self.act_on_pr(&url, &detail, None, cx);
+                        }
                     }
                 }
             } else if !self.pr_work.is_polling(&url) {
@@ -1239,6 +1241,7 @@ impl AppCore {
                 continue;
             };
             let key = (hosted.worktree.clone(), kind, session_id.clone());
+            self.pr_work.scanned_inactive_sessions.remove(&key);
             if seen.insert(key) {
                 targets.push((
                     hosted.worktree.clone(),
@@ -1285,7 +1288,9 @@ impl AppCore {
         }
         for (worktree, terminal_id, kind, session_id, is_live) in tree_tabs {
             let key = (worktree.clone(), kind, session_id.clone());
-            if !is_live && self.pr_work.scanned_inactive_sessions.contains(&key) {
+            if is_live {
+                self.pr_work.scanned_inactive_sessions.remove(&key);
+            } else if self.pr_work.scanned_inactive_sessions.contains(&key) {
                 continue;
             }
             if seen.insert(key) {
@@ -1424,6 +1429,7 @@ impl AppCore {
         }
         let mut by_machine: HashMap<String, Vec<HostTarget>> = HashMap::new();
         let mut seen: HashSet<(String, InsightsAgentKind, String)> = HashSet::new();
+        let mut resumed_live: Vec<(String, InsightsAgentKind, String)> = Vec::new();
         let mut push_target = |this: &Self,
                                worktree: String,
                                terminal_id: Option<String>,
@@ -1437,7 +1443,9 @@ impl AppCore {
                 return;
             }
             let key = (worktree.clone(), kind, session_id.clone());
-            if !is_live && this.pr_work.scanned_inactive_sessions.contains(&key) {
+            if is_live {
+                resumed_live.push(key.clone());
+            } else if this.pr_work.scanned_inactive_sessions.contains(&key) {
                 return;
             }
             let Some(host_session) = this.host_session(&worktree) else {
@@ -1537,6 +1545,10 @@ impl AppCore {
                     );
                 }
             }
+        }
+
+        for key in resumed_live {
+            self.pr_work.scanned_inactive_sessions.remove(&key);
         }
 
         for (_, targets) in by_machine {

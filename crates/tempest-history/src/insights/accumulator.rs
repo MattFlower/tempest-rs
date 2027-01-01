@@ -285,8 +285,8 @@ impl Accumulator {
         }
         self.record_sources(name, &lower, input, object.as_ref(), timestamp);
         let artifact_key = self.record_artifact(&lower, object.as_ref(), id, timestamp);
-        let creates_prs = if lower.contains("create_pull_request") {
-            usize::MAX
+        let creates_prs = if is_create_pull_request_tool(&lower) {
+            1
         } else if let Some(words) = command_words(input) {
             shell::words_create_prs(&words)
         } else {
@@ -353,10 +353,22 @@ impl Accumulator {
     }
 
     /// Credit PR URLs found in `text` when there are at most `creates_prs`
-    /// distinct URLs.
+    /// distinct URLs. When a single PR creation returns a JSON PR object (or a
+    /// wrapped MCP/Codex envelope containing one), only its primary `html_url`
+    /// or `url` is credited so PR links embedded in `body` are never credited.
     pub(crate) fn credit_opened_prs(&mut self, text: &str, creates_prs: usize) {
         if creates_prs == 0 {
             return;
+        }
+        if creates_prs == 1 {
+            match lookup_json_pr_url(text) {
+                JsonPrLookup::Found(primary) => {
+                    self.scan_pull_requests(&primary);
+                    return;
+                }
+                JsonPrLookup::Reject => return,
+                JsonPrLookup::NotJsonPr => {}
+            }
         }
         let urls: std::collections::HashSet<&str> =
             PR_URL.find_iter(text).map(|url| url.as_str()).collect();
@@ -1192,4 +1204,202 @@ fn is_literal_markdown_target(token: &str) -> bool {
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+/// Whether a lowercased tool name is a pull-request creation MCP tool
+/// (`create_pull_request` or namespaced `...__create_pull_request`), excluding
+/// unrelated tools such as `create_pull_request_review`.
+fn is_create_pull_request_tool(lower: &str) -> bool {
+    lower == "create_pull_request"
+        || lower
+            .strip_suffix("create_pull_request")
+            .is_some_and(|prefix| prefix.ends_with(['_', '/', ':', '.', '-']))
+}
+
+static API_PR_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://api\.github\.com/repos/([^/\s]+/[^/\s]+)/pulls/(\d+)/?$").unwrap()
+});
+
+enum JsonPrLookup {
+    Found(String),
+    /// Parsed as a JSON PR payload without a single unambiguous primary PR URL
+    /// (e.g. body-only object, multiple distinct PRs in an array, or depth
+    /// limit exceeded) — fail closed rather than falling back to scanning raw
+    /// JSON text / `body`.
+    Reject,
+    NotJsonPr,
+}
+
+fn normalize_pr_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(found) = PR_URL.find(trimmed)
+        && found.start() == 0
+    {
+        let rest = &trimmed[found.end()..];
+        if rest.is_empty() || rest == "/" || rest.starts_with(['?', '#']) {
+            return Some(found.as_str().to_owned());
+        }
+    }
+    if let Some(caps) = API_PR_URL.captures(trimmed) {
+        return Some(format!("https://github.com/{}/pull/{}", &caps[1], &caps[2]));
+    }
+    None
+}
+
+fn merge_lookup(acc: JsonPrLookup, next: JsonPrLookup) -> JsonPrLookup {
+    match (acc, next) {
+        (JsonPrLookup::Reject, _) | (_, JsonPrLookup::Reject) => JsonPrLookup::Reject,
+        (JsonPrLookup::Found(a), JsonPrLookup::Found(b)) => {
+            if a == b {
+                JsonPrLookup::Found(a)
+            } else {
+                JsonPrLookup::Reject
+            }
+        }
+        (JsonPrLookup::Found(url), JsonPrLookup::NotJsonPr)
+        | (JsonPrLookup::NotJsonPr, JsonPrLookup::Found(url)) => JsonPrLookup::Found(url),
+        (JsonPrLookup::NotJsonPr, JsonPrLookup::NotJsonPr) => JsonPrLookup::NotJsonPr,
+    }
+}
+
+fn lookup_json_pr_value(value: &Value, depth: usize) -> JsonPrLookup {
+    if depth > 6 {
+        return JsonPrLookup::Reject;
+    }
+    match value {
+        Value::String(inner) => serde_json::from_str::<Value>(inner.trim())
+            .ok()
+            .map_or(JsonPrLookup::NotJsonPr, |parsed| lookup_json_pr_value(&parsed, depth + 1)),
+        Value::Array(items) => {
+            let mut result = JsonPrLookup::NotJsonPr;
+            for item in items {
+                result = merge_lookup(result, lookup_json_pr_value(item, depth + 1));
+                if matches!(result, JsonPrLookup::Reject) {
+                    return JsonPrLookup::Reject;
+                }
+            }
+            result
+        }
+        Value::Object(obj) => {
+            for key in ["html_url", "url", "pr_url"] {
+                if let Some(raw) = obj.get(key).and_then(Value::as_str)
+                    && let Some(url) = normalize_pr_url(raw)
+                {
+                    return JsonPrLookup::Found(url);
+                }
+            }
+            let has_body = obj.contains_key("body");
+            let mut result = JsonPrLookup::NotJsonPr;
+            for key in ["pull_request", "data", "result", "content", "text", "output"] {
+                if let Some(child) = obj.get(key) {
+                    result = merge_lookup(result, lookup_json_pr_value(child, depth + 1));
+                    if matches!(result, JsonPrLookup::Reject) {
+                        return JsonPrLookup::Reject;
+                    }
+                }
+            }
+            match result {
+                JsonPrLookup::Found(url) => JsonPrLookup::Found(url),
+                JsonPrLookup::Reject => JsonPrLookup::Reject,
+                JsonPrLookup::NotJsonPr if has_body => JsonPrLookup::Reject,
+                JsonPrLookup::NotJsonPr => JsonPrLookup::NotJsonPr,
+            }
+        }
+        _ => JsonPrLookup::NotJsonPr,
+    }
+}
+
+/// If `text` is a JSON PR object (directly or wrapped inside an MCP content
+/// array or Codex output envelope), return its primary `html_url`/`url` so PR
+/// links inside `body` are never credited as separately opened PRs.
+fn lookup_json_pr_url(text: &str) -> JsonPrLookup {
+    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
+        return JsonPrLookup::NotJsonPr;
+    };
+    lookup_json_pr_value(&value, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_create_pull_request_credits_only_primary_url_and_excludes_reviews() {
+        let mut acc = Accumulator::default();
+        acc.tool_call(Some("c1"), "mcp__github__create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c1"),
+            r#"{"url":"https://api.github.com/repos/o/r/pulls/12","html_url":"https://github.com/o/r/pull/12","body":"Follow-up to https://github.com/o/r/pull/8"}"#,
+            false,
+        );
+        // `create_pull_request_review` must NOT match `create_pull_request`.
+        acc.tool_call(Some("c2"), "mcp__github__create_pull_request_review", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c2"),
+            r#"{"html_url":"https://github.com/o/r/pull/9"}"#,
+            false,
+        );
+        // API-only URL must normalize to #13 and NOT fall back to crediting #8 in body.
+        acc.tool_call(Some("c3"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c3"),
+            r#"{"url":"https://api.github.com/repos/o/r/pulls/13","body":"Follows https://github.com/o/r/pull/8"}"#,
+            false,
+        );
+        // Wrapped MCP content array with stringified JSON text block.
+        acc.tool_call(Some("c4"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c4"),
+            r#"[{"type":"text","text":"{\"html_url\":\"https://github.com/o/r/pull/14\",\"body\":\"See https://github.com/o/r/pull/8\"}"}]"#,
+            false,
+        );
+        // Stringified Codex output envelope wrapping JSON PR payload.
+        acc.tool_call(Some("c5"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c5"),
+            r#"{"output":"{\"html_url\":\"https://github.com/o/r/pull/15\",\"body\":\"See https://github.com/o/r/pull/8\"}","metadata":{"exit_code":0}}"#,
+            false,
+        );
+        // JSON PR object with no valid primary URL (including body-only objects) must NOT credit body links.
+        acc.tool_call(Some("c6"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c6"),
+            r#"{"id":123,"body":"Follows https://github.com/o/r/pull/8"}"#,
+            false,
+        );
+        // Array containing two distinct PRs is ambiguous and must NOT credit either.
+        acc.tool_call(Some("c7"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c7"),
+            r#"[{"html_url":"https://github.com/o/r/pull/11"},{"html_url":"https://github.com/o/r/pull/24"}]"#,
+            false,
+        );
+        // Review API URL must NOT match as a PR URL; nested `pull_request.html_url` wins.
+        acc.tool_call(Some("c8"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c8"),
+            r#"{"url":"https://api.github.com/repos/o/r/pulls/11/reviews/42","pull_request":{"html_url":"https://github.com/o/r/pull/25"}}"#,
+            false,
+        );
+        // Deeply nested wrapper exceeding depth limit must fail closed (not scan `body`).
+        acc.tool_call(Some("c9"), "create_pull_request", &json!({}), None);
+        acc.tool_result_with_error(
+            Some("c9"),
+            r#"{"result":{"data":{"result":{"data":{"result":{"data":{"pull_request":{"number":26,"body":"Related to https://github.com/o/r/pull/11"}}}}}}}}"#,
+            false,
+        );
+
+        let urls: Vec<&str> = acc.pull_requests.keys().map(String::as_str).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://github.com/o/r/pull/12",
+                "https://github.com/o/r/pull/13",
+                "https://github.com/o/r/pull/14",
+                "https://github.com/o/r/pull/15",
+                "https://github.com/o/r/pull/25",
+            ]
+        );
+    }
 }

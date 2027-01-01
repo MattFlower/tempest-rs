@@ -670,9 +670,29 @@ impl AppView {
         let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        let known_url =
-            self.core.read(cx).worktree_pr_state(&worktree.path).map(|known| known.pr_url.clone());
-        if let Some(url) = known_url {
+        let (trusted_url, unlinked_remembered_key) = {
+            let core = self.core.read(cx);
+            match core.worktree_pr_state(&worktree.path) {
+                Some(known) => {
+                    let key = super::pr_watch::pr_key(&known.pr_url);
+                    let opened_by_session =
+                        core.panel_prs.get(&worktree.path).is_some_and(|urls| {
+                            urls.iter().any(|listed| super::pr_watch::pr_key(listed) == key)
+                        }) || core
+                            .pr_work
+                            .pr_origin_agent
+                            .get(&key)
+                            .is_some_and(|(wt, _)| wt == &worktree.path);
+                    if known.linked || opened_by_session {
+                        (Some(known.pr_url.clone()), None)
+                    } else {
+                        (None, Some(key))
+                    }
+                }
+                None => (None, None),
+            }
+        };
+        if let Some(url) = trusted_url {
             self.open_in_browser_tab(&url, window, cx);
             return;
         }
@@ -722,6 +742,22 @@ impl AppView {
                 }
                 Err(error) => {
                     this.core.update(cx, |core, cx| {
+                        // If an automatically remembered (unlinked) PR fails
+                        // push-target validation, drop it so stale persisted
+                        // associations cannot keep overriding lookups.
+                        if error == PUSHED_ELSEWHERE
+                            && let Some(stale_key) = unlinked_remembered_key.as_deref()
+                            && core.worktree_pr_state(&worktree.path).is_some_and(|saved| {
+                                !saved.linked && super::pr_watch::pr_key(&saved.pr_url) == stale_key
+                            })
+                        {
+                            core.discovered_pr_states.remove(&worktree.path);
+                            if let Some(session) = &mut core.session {
+                                session.save_pr_state(&worktree.path, None);
+                            }
+                            core.pr_details.remove(&worktree.path);
+                            core.schedule_save(cx);
+                        }
                         core.notice.set(error);
                         cx.notify();
                     });
@@ -3567,7 +3603,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
         );
-        std::fs::write(&gh, script).unwrap();
+        std::fs::write(&gh, &script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         core.update(cx, |core, _| {
             core.config.gh_path = Some(gh.to_string_lossy().into_owned());
@@ -3815,7 +3851,7 @@ esac
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
         );
-        std::fs::write(&gh, script).unwrap();
+        std::fs::write(&gh, &script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let machines = host.client.machines().unwrap();
@@ -3904,6 +3940,45 @@ esac
             core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
         });
         assert_eq!(known(cx), None);
+
+        // An automatically remembered (unlinked) PR from an older version must
+        // not bypass validation when multiple remotes leave push target Unknown.
+        git(&work, &["config", "--unset", "branch.topic.pushRemote"]);
+        std::fs::write(&gh, script).unwrap();
+        core.update(cx, |core, cx| {
+            core.notice.clear();
+            core.remember_pr(
+                &host_wt,
+                OpenPrState {
+                    bookmark_name: None,
+                    pr_url: "https://github.com/acme/demo/pull/7".into(),
+                    linked: false,
+                },
+                cx,
+            );
+        });
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "stale unlinked remembered PR is rejected and cleared", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        assert_eq!(known(cx), None);
+
+        // An explicitly linked PR still opens directly without failing validation.
+        core.update(cx, |core, cx| {
+            core.notice.clear();
+            core.remember_pr(
+                &host_wt,
+                OpenPrState {
+                    bookmark_name: None,
+                    pr_url: "https://github.com/acme/demo/pull/7".into(),
+                    linked: true,
+                },
+                cx,
+            );
+        });
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        assert_eq!(core.read_with(cx, |core, _| core.notice.as_deref().map(str::to_owned)), None);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
     }
 
     #[gpui_kit::test]

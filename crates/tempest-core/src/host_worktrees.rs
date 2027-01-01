@@ -3249,6 +3249,9 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// but one can have its repository in its own directory. The folders are written
 /// as git does, for git to find them on Windows too.
 const SUBMODULES_SCRIPT_BODY: &str = r#"
+# Discard stderr on the host: `submodule_work_for` never reads it, and Git
+# diagnostics in ignored repositories can carry credentials.
+exec 2>/dev/null
 mode=${1:-all}
 need_commits=0
 need_uncommitted=0
@@ -3303,6 +3306,12 @@ scrub_file_log() {
       if (len == 64) s = s ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch
       return s
     }
+    function trim_ws_end(s) {
+      # Mirror Rust `str::trim_end` (all Unicode White_Space code points) under
+      # LC_ALL=C without POSIX bracket classes or high-byte char ranges.
+      sub(/([ \t\r\v\f]|\302\205|\302\240|\341\232\200|\342\200\200|\342\200\201|\342\200\202|\342\200\203|\342\200\204|\342\200\205|\342\200\206|\342\200\207|\342\200\210|\342\200\211|\342\200\212|\342\200\250|\342\200\251|\342\200\257|\342\201\237|\343\200\200)+$/, "", s)
+      return s
+    }
     function scrub_msg(m, from,   c, act, rest, cmd, tok) {
       if (m == "") return ""
       c = index(m, ": ")
@@ -3316,7 +3325,7 @@ scrub_file_log() {
       cmd = act
       sub(/ .*/, "", cmd)
       if (cmd == "clone") return c > 0 ? "clone: " : "clone"
-      if (index(m, "commit (initial)") == 1) return "commit (initial)"
+      if (index(m, "commit (initial)") == 1) return c > 0 ? "commit (initial): " : "commit (initial)"
       if (cmd == "reset") return "reset: "
       if (cmd == "checkout") {
         if (c > 0 && index(rest, "moving from ") == 1) {
@@ -3361,8 +3370,7 @@ scrub_file_log() {
       # Mirror LogEntry::has_another and LogEntry::can_have_another.
       has_other = 0
       can_name = 0
-      pre = substr(name, 1, lt - 1)
-      sub(/[ \t]+$/, "", pre)
+      pre = trim_ws_end(substr(name, 1, lt - 1))
       nw = split(pre, wp, "[ ]")
       for (i = 1; i < nw; i++) {
         w = wp[i]
@@ -3394,7 +3402,9 @@ scrub_file_log() {
       }
       if (is_end(last) && !has_subj) has_other = 1
       if (has_other) return 0
-      out_name = can_name ? ("x" dummy_id(to_len, to) " <>") : "<>"
+      # Keep a trailing word before `<>` so `LogEntry::words_before_a_name`
+      # still sees the placeholder ID when `can_name` is set.
+      out_name = can_name ? ("x" dummy_id(to_len, to) " x <>") : "<>"
       scrubbed = from " " to " " out_name " 0 +0000"
       if (t > 0) {
         sm = scrub_msg(msg, from)
@@ -3435,14 +3445,14 @@ scrub_reflog() {
       cmd = act
       sub(/ .*/, "", cmd)
       if (cmd == "clone") return c > 0 ? "clone: " : "clone"
-      if (index(m, "commit (initial)") == 1) return "commit (initial)"
+      if (index(m, "commit (initial)") == 1) return c > 0 ? "commit (initial): " : "commit (initial)"
       if (cmd == "reset") return "reset: "
       if (cmd == "checkout") {
         if (c > 0 && index(rest, "moving from ") == 1) {
           tok = substr(rest, 13)
           sub(/ .*/, "", tok)
-          if (is_id(tok)) {
-            if (tok == prev_to) return "checkout: moving from " prev_to
+          if (length(tok) == to_len && is_id(tok)) {
+            if (tok == prev_to || (tok in seen_to)) return "checkout: moving from " tok
             return "checkout: moving from " repeat_f(to_len)
           }
         }
@@ -3459,6 +3469,7 @@ scrub_reflog() {
       t1 = index($0, "\t")
       if (t1 == 0) { count++; bad[count] = 1; next }
       to = substr($0, 1, t1 - 1)
+      if (!is_id(to)) { count++; bad[count] = 1; next }
       rest = substr($0, t1 + 1)
       t2 = index(rest, "\t")
       if (t2 == 0) { count++; bad[count] = 1; next }
@@ -3468,6 +3479,7 @@ scrub_reflog() {
       tos[count] = to
       ats[count] = at
       msgs[count] = substr(rest, t2 + 1)
+      seen_to[to] = 1
     }
     END {
       for (i = 1; i <= count; i++) {
@@ -3669,7 +3681,7 @@ printf '.\0'"#;
 /// [`GITLINK_HISTORY`] tell of, and `!` if git failed. Those lines can be far too many
 /// to send.
 const GITLINK_HISTORY_SCRIPT: &str = r#"
-{ git "$@" || echo '!'; } | LC_ALL=C sed -n \
+{ git "$@" 2>/dev/null || echo '!'; } | LC_ALL=C sed -n \
   -e 's/^::*[0-7 ]*160000 \([0-9a-f]\{40,\} \)*[A-Z].*/\1/p' -e '/^!$/p' | LC_ALL=C sort -u"#;
 
 /// The commits of submodules that any commit of a repository on a host points to.
@@ -7694,6 +7706,178 @@ mod tests {
         assert!(!stdout.contains("alice:"), "username leaked over host stdout: {stdout}");
         assert!(!stdout.contains("Alice"), "author name leaked over host stdout: {stdout}");
         assert!(!stdout.contains(hex_branch), "hex branch name leaked over host stdout: {stdout}");
+    }
+
+    #[test]
+    fn host_submodule_scan_scrubs_pull_stderr_reftable_and_damaged_entries() {
+        use std::sync::Mutex;
+
+        struct Recording<'a> {
+            inner: &'a Scratch,
+            stdout: Mutex<String>,
+            stderr: Mutex<String>,
+        }
+
+        impl HostRunner for Recording<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                let out = self.inner.run(argv, cwd, within)?;
+                if argv.first() == Some(&"/bin/sh") {
+                    self.stdout.lock().unwrap().push_str(&out.stdout);
+                    self.stderr.lock().unwrap().push_str(&out.stderr);
+                }
+                Ok(out)
+            }
+        }
+
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let secret = "pull-secret-token-54321";
+
+        // 1. Fast-forward `git pull https://alice:secret@...` reflog entry in an
+        //    ignored repo does not leak credentials over stdout/stderr and still
+        //    counts as only moving HEAD (no own commits).
+        let at_pull = format!("{home}/task-pull");
+        sh(
+            &runner,
+            &home,
+            &format!("git clone -q {remote} app && git -C app worktree add -q {at_pull}"),
+        );
+        sh(
+            &runner,
+            &at_pull,
+            &format!(
+                "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+                 && git clone -q {remote} vendor/lib \
+                 && sha=$(git -C vendor/lib rev-parse HEAD) \
+                 && printf '%s %s Alice <alice:{secret}@example.com> 1700000000 +0000\\tpull https://alice:{secret}@git.example/repo main: Fast-forward\\n' \"$sha\" \"$sha\" >> vendor/lib/.git/logs/HEAD"
+            ),
+        );
+        let rec_pull = Recording {
+            inner: &runner,
+            stdout: Mutex::new(String::new()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(
+            submodule_work(&rec_pull, &at_pull).unwrap(),
+            SubmoduleWork { commits: false, uncommitted: false }
+        );
+        for (stream, text) in [
+            ("stdout", rec_pull.stdout.lock().unwrap()),
+            ("stderr", rec_pull.stderr.lock().unwrap()),
+        ] {
+            assert!(!text.contains(secret), "secret leaked over host {stream}: {text}");
+            assert!(!text.contains("alice:"), "username leaked over host {stream}: {text}");
+        }
+
+        // 2. Failing clean filter in an ignored repository does not transmit
+        //    credentials over host stderr.
+        let at_err = format!("{home}/task-err");
+        sh(&runner, &home, &format!("git -C app worktree add -q {at_err}"));
+        sh(
+            &runner,
+            &at_err,
+            &format!(
+                "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+                 && git clone -q {remote} vendor/lib \
+                 && echo '*.txt filter=fail' > vendor/lib/.gitattributes \
+                 && git -C vendor/lib config filter.fail.required true \
+                 && git -C vendor/lib config filter.fail.clean 'echo cannot reach https://alice:{secret}@git.example/repo >&2; exit 1' \
+                 && echo two > vendor/lib/a.txt"
+            ),
+        );
+        let rec_err = Recording {
+            inner: &runner,
+            stdout: Mutex::new(String::new()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert!(submodule_work(&rec_err, &at_err).is_err());
+        let err_stdout = rec_err.stdout.lock().unwrap();
+        let err_stderr = rec_err.stderr.lock().unwrap();
+        assert!(!err_stdout.contains(secret), "secret leaked over host stdout: {err_stdout}");
+        assert!(!err_stderr.contains(secret), "secret leaked over host stderr: {err_stderr}");
+        assert!(err_stderr.is_empty(), "expected suppressed host stderr, got: {err_stderr}");
+
+        // 3. Reftable repositories scrub commit subjects, pull entries, and
+        //    64-hex branch names without leaking over stdout or stderr.
+        let git_help = std::process::Command::new("git").args(["init", "-h"]).output().unwrap();
+        let help_text =
+            String::from_utf8_lossy(&[git_help.stdout, git_help.stderr].concat()).into_owned();
+        if help_text.contains("--ref-format") {
+            let at_ref = format!("{home}/task-reftable");
+            let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            sh(&runner, &home, &format!("git -C app worktree add -q {at_ref}"));
+            sh(
+                &runner,
+                &at_ref,
+                &format!(
+                    "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+                     && git clone -q --ref-format=reftable {remote} vendor/rt \
+                     && git -C vendor/rt checkout -q -b {hex64} \
+                     && git -C vendor/rt commit -q --allow-empty -m 'push https://alice:{secret}@git.example/repo' \
+                     && git -C vendor/rt checkout -q main"
+                ),
+            );
+            let rec_ref = Recording {
+                inner: &runner,
+                stdout: Mutex::new(String::new()),
+                stderr: Mutex::new(String::new()),
+            };
+            assert_eq!(
+                submodule_work(&rec_ref, &at_ref).unwrap(),
+                SubmoduleWork { commits: true, uncommitted: false }
+            );
+            for (stream, text) in [
+                ("stdout", rec_ref.stdout.lock().unwrap()),
+                ("stderr", rec_ref.stderr.lock().unwrap()),
+            ] {
+                assert!(!text.contains(secret), "reftable secret leaked on {stream}: {text}");
+                assert!(!text.contains("alice:"), "reftable user leaked on {stream}: {text}");
+                assert!(!text.contains(hex64), "reftable 64-hex branch leaked on {stream}: {text}");
+            }
+        }
+
+        // 4. `scrub_reflog` rejects non-OID field 1 without leaking it and keeps
+        //    detached-commit IDs seen earlier in the same reflog.
+        let scrub_reflog_only = SUBMODULES_SCRIPT_BODY
+            .split_once("scrub_reflog() {")
+            .and_then(|(_, rest)| rest.split_once("\nhead_log() {"))
+            .map(|(body, _)| format!("scrub_reflog() {{{body}\nscrub_reflog"))
+            .unwrap();
+        let a = "a1".repeat(20);
+        let b = "b2".repeat(20);
+        let c = "c3".repeat(20);
+        let input = format!(
+            "https://alice:{secret}@git.example/repo\tHEAD@{{1700000003}}\tcommit: bad\n\
+             {a}\tHEAD@{{1700000002}}\tcheckout: moving from {b} to main\n\
+             {c}\tHEAD@{{1700000001}}\tcheckout: moving from main to {c}\n\
+             {b}\tHEAD@{{1700000000}}\tcommit: https://alice:{secret}@git.example/repo\n"
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &scrub_reflog_only])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                child.stdin.take().unwrap().write_all(input.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert!(out.status.success());
+        let scrubbed = String::from_utf8(out.stdout).unwrap();
+        assert!(!scrubbed.contains(secret), "secret leaked from scrub_reflog: {scrubbed}");
+        assert!(!scrubbed.contains("alice:"), "user leaked from scrub_reflog: {scrubbed}");
+        let lines: Vec<&str> = scrubbed.lines().collect();
+        assert_eq!(lines[0], "damaged");
+        assert_eq!(lines[1], format!("{a}\tHEAD@{{1700000002}}\tcheckout: moving from {b}"));
+        assert_eq!(lines[2], format!("{c}\tHEAD@{{1700000001}}\tcheckout: "));
+        assert_eq!(lines[3], format!("{b}\tHEAD@{{1700000000}}\tcommit: "));
     }
 
     #[test]

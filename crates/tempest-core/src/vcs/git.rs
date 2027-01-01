@@ -2538,6 +2538,45 @@ mod tests {
     }
 
     #[test]
+    fn checked_out_submodules_errors_redact_credentials() {
+        let (_guard, root) = scratch();
+        let library = git_repo(&root, "library");
+        let repo = git_repo(&root, "app");
+        let path = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("wt", &path, Some("wt"), false).unwrap();
+
+        let broken_dir = root.join("https:").join("alice:example-ls-files-secret@forge.test");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let broken_cfg = broken_dir.join("config");
+        std::fs::write(&broken_cfg, "[broken\nnot valid\n").unwrap();
+
+        let setup = format!(
+            "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+             && git clone -q '{}' vendor/lib",
+            library.display()
+        );
+        sh(&path, &setup);
+
+        let sub_cfg = path.join("vendor/lib/.git/config");
+        let existing = std::fs::read_to_string(&sub_cfg).unwrap();
+        std::fs::write(
+            &sub_cfg,
+            format!("{existing}\n[include]\n\tpath = {}\n", broken_cfg.display()),
+        )
+        .unwrap();
+
+        for err in [
+            git.has_commits_only_in_submodules(&path).unwrap_err(),
+            git.submodule_work(&path).unwrap_err(),
+        ] {
+            assert!(!err.0.contains("example-ls-files-secret"), "secret leaked: {}", err.0);
+            assert!(!err.0.contains("alice:"), "username leaked: {}", err.0);
+            assert!(err.0.contains("…@forge.test/config"), "unexpected error: {}", err.0);
+        }
+    }
+
+    #[test]
     fn what_is_made_while_git_refuses_to_remove_a_worktree_is_not_deleted() {
         use std::os::unix::fs::PermissionsExt;
         let (_guard, root) = scratch();

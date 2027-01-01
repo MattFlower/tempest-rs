@@ -620,11 +620,12 @@ fn list_branch_prs_raw(
         args.push(head);
     }
     let listed = run(&tools.gh, &args, cwd).map_err(|error| error.0)?;
-    let raw_count = serde_json::from_str::<Value>(&listed)
-        .ok()
-        .and_then(|v| v.as_array().map(Vec::len))
-        .unwrap_or(0);
-    Ok((listed, raw_count))
+    let Value::Array(items) = serde_json::from_str::<Value>(&listed)
+        .map_err(|_| "Could not parse PR list from GitHub CLI output.".to_owned())?
+    else {
+        return Err("Could not parse PR list from GitHub CLI output.".to_owned());
+    };
+    Ok((listed, items.len()))
 }
 
 /// Read the answer to the `gh pr list --state open` of [`open_branch_prs`],
@@ -1278,5 +1279,20 @@ esac
         )
         .unwrap();
         assert!(parsed.is_empty(), "must reject PR from another base repository: {parsed:?}");
+
+        // Malformed `gh pr list` stdout must fail rather than returning an empty snapshot.
+        let bad_gh = dir.path().join("fake-gh-malformed");
+        std::fs::write(&bad_gh, "#!/bin/sh\nprintf '['\n").unwrap();
+        std::fs::set_permissions(&bad_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_tools = Tools {
+            git: crate::vcs::Tool::new("git", None, Default::default()),
+            jj: crate::vcs::Tool::new("jj", None, Default::default()),
+            gh: crate::vcs::Tool::new(
+                "gh",
+                Some(bad_gh.to_string_lossy().into_owned()),
+                Default::default(),
+            ),
+        };
+        assert!(open_branch_prs_in(&bad_tools, "acme/demo", &repo).is_err());
     }
 }

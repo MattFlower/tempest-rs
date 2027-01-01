@@ -506,6 +506,31 @@ pub(crate) fn create_on_github(
     run(&tools.gh, &args, cwd)
 }
 
+/// The remote a Git branch is configured to push to: `branch.<name>.pushRemote`,
+/// `remote.pushDefault`, or `branch.<name>.remote` when tracking the same branch
+/// name on that remote.
+fn git_configured_push_remote(tools: &Tools, worktree: &Path) -> Option<String> {
+    let branch = current_head(tools, worktree, VcsType::Git)?;
+    let get = |key: &str| {
+        run(&tools.git, &["config", "--get", key], worktree)
+            .ok()
+            .filter(|v| !v.is_empty() && !v.starts_with('-'))
+    };
+    if let Some(remote) = get(&format!("branch.{branch}.pushRemote")) {
+        return Some(remote);
+    }
+    if let Some(remote) = get("remote.pushDefault") {
+        return Some(remote);
+    }
+    let merge = get(&format!("branch.{branch}.merge"));
+    if merge.as_deref().and_then(|m| m.strip_prefix("refs/heads/")) == Some(branch.as_str())
+        && let Some(remote) = get(&format!("branch.{branch}.remote")).filter(|r| r != ".")
+    {
+        return Some(remote);
+    }
+    None
+}
+
 /// Push more work to the pull request the worktree already has.
 pub fn update_pr(
     tools: &Tools,
@@ -513,6 +538,11 @@ pub fn update_pr(
     vcs: VcsType,
     bookmark_name: Option<&str>,
 ) -> Result<(), VcsError> {
+    if vcs == VcsType::Git
+        && let Some(remote) = git_configured_push_remote(tools, worktree)
+    {
+        return run(&tools.git, &["push", &remote, "HEAD"], worktree).map(|_| ());
+    }
     push(tools, worktree, vcs, bookmark_name.filter(|_| vcs == VcsType::Jj))
 }
 
@@ -669,6 +699,26 @@ mod tests {
         fixture.commit("c.txt", "More");
         update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
         assert_eq!(pushed("feature/login"), fixture.git(&work, &["rev-parse", "HEAD"]));
+
+        // When a branch is configured to push to a fork, update_pr pushes to that
+        // fork rather than origin and preserves the branch's existing upstream.
+        let fork_bare = fixture.dir.path().join("fork.git");
+        fixture.git(
+            fixture.dir.path(),
+            &["init", "-q", "--bare", "-b", "main", &fork_bare.to_string_lossy()],
+        );
+        fixture.git(&work, &["remote", "add", "fork", &fork_bare.to_string_lossy()]);
+        fixture.git(&work, &["config", "branch.feature/login.pushRemote", "fork"]);
+        let origin_before = pushed("feature/login");
+        fixture.commit("d.txt", "Fork commit");
+        update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
+        assert_eq!(
+            fixture.git(&fork_bare, &["rev-parse", "feature/login"]),
+            fixture.git(&work, &["rev-parse", "HEAD"]),
+            "update_pr should push to configured pushRemote"
+        );
+        assert_eq!(pushed("feature/login"), origin_before, "origin must not be updated");
+        fixture.git(&work, &["config", "--unset", "branch.feature/login.pushRemote"]);
 
         // Not a draft: no flag.
         let ready = NewPr { draft: false, ..new };

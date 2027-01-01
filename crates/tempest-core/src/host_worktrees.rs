@@ -24,6 +24,7 @@ use crate::hosts::{
     fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
+use crate::redact::names_without_secrets;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
@@ -32,9 +33,9 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    names_without_secrets, percent_decode, percent_decode_bytes,
-    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
-    without_secrets_in_plain_output_with_known_and_ranges, without_secrets_in_plain_path,
+    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
+    without_secrets_in_plain_output, without_secrets_in_plain_output_with_known_and_ranges,
+    without_secrets_in_plain_path,
 };
 use crate::types::VcsType;
 pub use crate::vcs::BranchAt;

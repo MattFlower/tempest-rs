@@ -84,9 +84,165 @@ pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) 
     (tracked.text, surviving)
 }
 
+/// Collapse address sign-ins split across line breaks (such as
+/// `https://build:pass\n@forge.test/app.git` or
+/// `https://build:line1\nline2@forge.test/app.git`) into a single redacted
+/// `scheme://…@host` span before per-line address redaction runs, while
+/// preserving unrelated multi-line URLs and `@scope/pkg` or email lines.
+fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
+    if !src.text.contains('\n') {
+        return src;
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    for line in src.text.split_inclusive('\n') {
+        lines.push((pos, pos + line.len()));
+        pos += line.len();
+    }
+
+    fn last_address_on(body: &str) -> Option<(&str, usize)> {
+        let mut last = address_starts(body).last().map(|s| (s.scheme, s.after));
+        if body.contains('\\') {
+            let mut scan = 0;
+            while let Some((colon, after)) = find_next_escaped_address(body, scan) {
+                let scheme = scheme_at_end(&body[..colon]);
+                if last.is_none_or(|(_, prev_after)| after > prev_after) {
+                    last = Some((scheme, after));
+                }
+                scan = after;
+            }
+        }
+        last
+    }
+
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut i = 0;
+    let mut cur_start = lines[0].0;
+    while i < lines.len() {
+        let line_end = lines[i].1;
+        let line = &src.text[cur_start..line_end];
+        let body = line.trim_end_matches(['\r', '\n']);
+
+        let mut merged: Option<(usize, usize, usize)> = None;
+        if line.ends_with('\n')
+            && let Some((scheme, after)) = last_address_on(body)
+        {
+            let tail = &body[after..];
+            let already_closed = is_closed_address(scheme, tail)
+                || tail.match_indices('@').any(|(k, _)| {
+                    let after_at = &tail[k + 1..];
+                    is_closed_address(scheme, after_at)
+                        || starts_with_valid_host(
+                            scheme,
+                            after_at.split(char::is_whitespace).next().unwrap_or_default(),
+                        )
+                });
+            if !already_closed {
+                let tail_first = tail.split(char::is_whitespace).next().unwrap_or_default();
+                let tail_is_valid_host = starts_with_valid_host(scheme, tail_first);
+                let tail_has_path_or_query = tail.contains(['/', '?', '#']);
+                let tail_first_seg = tail.split(['/', '?', '#']).next().unwrap_or_default();
+                let tail_has_non_port_colon =
+                    tail_first_seg.split_once(':').is_some_and(|(u, p)| {
+                        !u.is_empty() && !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit())
+                    });
+                let tail_plain_userinfo = !tail.is_empty()
+                    && !tail_has_path_or_query
+                    && !tail.contains('@')
+                    && !tail.contains(char::is_whitespace);
+
+                // Look ahead across bare continuation lines until `@host` or
+                // a line that breaks out of a wrapped password. Because
+                // `can_continue` stops at any line containing `address_starts`,
+                // every bare line between two URLs is visited at most once (O(N)).
+                for (j, &(next_start, next_end)) in lines[i + 1..].iter().enumerate() {
+                    let j = i + 1 + j;
+                    let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
+                    let leading_ws =
+                        next_body.len() - next_body.trim_start_matches([' ', '\t']).len();
+                    let ws_end = next_body[leading_ws..]
+                        .find(char::is_whitespace)
+                        .map_or(next_body.len(), |pos| leading_ws + pos);
+                    let mut matched_at: Option<usize> = None;
+
+                    // Scan left-to-right within the first non-whitespace token so
+                    // `@host` is selected before any `@` inside a trailing query,
+                    // while still allowing password fragments containing `/`, `?`, `#`, or `@`.
+                    for (rel_at, _) in next_body[leading_ws..ws_end].match_indices('@') {
+                        let at_in_next = leading_ws + rel_at;
+                        let after_at = &next_body[at_in_next + 1..];
+                        let host_token =
+                            after_at.split(char::is_whitespace).next().unwrap_or_default();
+                        let host_char_ok = host_token
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[');
+                        if !host_char_ok {
+                            continue;
+                        }
+                        if at_in_next == leading_ws {
+                            let allow_at_start = if tail_has_path_or_query {
+                                tail_has_non_port_colon
+                                    || (tail_first_seg.contains(':')
+                                        && starts_with_valid_host(scheme, host_token))
+                            } else {
+                                !tail_is_valid_host
+                                    || (tail_plain_userinfo
+                                        && starts_with_valid_host(scheme, host_token))
+                            };
+                            if allow_at_start {
+                                matched_at = Some(at_in_next);
+                                break;
+                            }
+                        } else if tail_plain_userinfo
+                            && !tail_is_valid_host
+                            && starts_with_valid_host(scheme, host_token)
+                        {
+                            matched_at = Some(at_in_next);
+                            break;
+                        }
+                    }
+
+                    if let Some(at_in_next) = matched_at {
+                        merged = Some((cur_start + after, j, next_start + at_in_next));
+                        break;
+                    }
+                    // Continue lookahead across multi-line password fragments only
+                    // while lines look like bare continuation tokens.
+                    let can_continue = tail_plain_userinfo
+                        && !tail_is_valid_host
+                        && !next_body.is_empty()
+                        && !next_body.contains(char::is_whitespace)
+                        && address_starts(next_body).next().is_none();
+                    if !can_continue {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((prefix_end, end_line_idx, at_abs)) = merged {
+            dst.push_slice(&src, cur_start..prefix_end);
+            dst.push_ellipsis();
+            // Resume scanning from `@` on `end_line_idx` so another wrapped URL
+            // starting later on that continuation line is still checked.
+            i = end_line_idx;
+            cur_start = at_abs;
+        } else {
+            dst.push_slice(&src, cur_start..line_end);
+            i += 1;
+            if i < lines.len() {
+                cur_start = lines[i].0;
+            }
+        }
+    }
+    dst
+}
+
 /// Address-only secret redaction (sign-ins, queries, fragments, token-like path
 /// segments), preserving original-byte provenance across lines.
 fn without_address_secrets_tracked(src: Tracked) -> Tracked {
+    let src = collapse_multiline_sign_ins_tracked(src);
     let mut dst = Tracked::with_capacity(src.text.len());
     let mut line_start = 0;
     for line in src.text.split_inclusive('\n') {
@@ -118,7 +274,22 @@ pub(crate) struct RedactedOutput {
 /// [`without_secrets_in_output`], alongside surviving-byte masks for raw and
 /// (when used) slash-unescaped lines.
 pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOutput {
-    let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+    without_secrets_in_output_with_surviving_known(said, &[])
+}
+
+fn without_secrets_in_output_with_surviving_known(
+    said: &str,
+    known_secrets: &[String],
+) -> RedactedOutput {
+    let known = filter_known_secrets(known_secrets);
+    let (outside, mut extra) =
+        redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &known);
+    for secret in known {
+        if !extra.iter().any(|existing| existing == &secret) {
+            extra.push(secret);
+        }
+    }
+    let outside = collapse_multiline_sign_ins_tracked(outside);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut unescaped_buf = String::with_capacity(outside.text.len());
     let mut unescaped_stage = Tracked::with_capacity(outside.text.len());
@@ -189,8 +360,16 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
 
 /// [`without_secrets_in_output`], keeping original-byte provenance for every
 /// byte in the returned text (`None` for inserted `…` placeholders).
-fn without_secrets_in_output_tracked(said: &str) -> Tracked {
-    let (outside, extra) = redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &[]);
+fn without_secrets_in_output_tracked_with_known(said: &str, known_secrets: &[String]) -> Tracked {
+    let known = filter_known_secrets(known_secrets);
+    let (outside, mut extra) =
+        redact_non_address_secrets_tracked(Tracked::new(said, 0), true, &known);
+    for secret in known {
+        if !extra.iter().any(|existing| existing == &secret) {
+            extra.push(secret);
+        }
+    }
+    let outside = collapse_multiline_sign_ins_tracked(outside);
     let mut raw_stage = Tracked::with_capacity(outside.text.len());
     let mut line_start = 0;
     let left = |s: &str| (s.chars().filter(|c| *c != '…').count(), s.chars().count());
@@ -861,12 +1040,35 @@ impl CollectedSecrets {
     }
 }
 
+fn filter_known_secrets(known_secrets: &[String]) -> Vec<String> {
+    let mut known: Vec<String> = Vec::new();
+    let mut push_known = |val: &str| {
+        if val.len() <= 4096
+            && val.chars().count() >= 4
+            && !is_benign_value(val)
+            && !is_bare_address_prefix(val)
+            && !known.iter().any(|existing| existing == val)
+        {
+            known.push(val.to_owned());
+        }
+    };
+    for secret in known_secrets {
+        push_known(secret);
+        let trimmed = secret.trim();
+        if trimmed != secret {
+            push_known(trimmed);
+        }
+    }
+    known
+}
+
 /// [`without_secrets_in_output`], also returning the secret values extracted
 /// from `said` so a sibling field (such as a later launch error) can redact
 /// bare copies of those secrets too.
 pub fn without_secrets_in_output_collecting(said: &str) -> (String, CollectedSecrets) {
     let (outside, mut collected) = redact_non_address_secrets_split(said, true, &[]);
     let pass1_extra = collected.as_extra_list();
+    let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
     let addresses: String = outside
         .split_inclusive('\n')
         .map(|line| hide_with_unescaped(line, true, without_address_secrets))
@@ -896,6 +1098,7 @@ pub fn without_secrets_in_output_with_extra(
             pass2_extra.push(val);
         }
     }
+    let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
     let addresses: String = outside
         .split_inclusive('\n')
         .map(|line| hide_with_unescaped(line, true, without_address_secrets))
@@ -906,6 +1109,29 @@ pub fn without_secrets_in_output_with_extra(
         redact_non_address_secrets_split(&json_addresses, false, &pass2_extra);
     collected.merge_from(second);
     final_text
+}
+
+/// Like [`without_secrets_in_output`], also redacting known configured secret
+/// values (such as forwarded Keychain variables) even when a diagnostic quotes
+/// a value on its own without a recognizable header, assignment, or token
+/// prefix. Very short (`< 4` characters) and benign flag-like values are
+/// skipped so ordinary error text is not corrupted.
+pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]) -> String {
+    let known = filter_known_secrets(known_secrets);
+    let (outside, mut extra) = redact_non_address_secrets(said, true, &known);
+    for secret in known {
+        if !extra.iter().any(|existing| existing == &secret) {
+            extra.push(secret);
+        }
+    }
+    let outside = collapse_multiline_sign_ins_tracked(Tracked::new(&outside, 0)).text;
+    let addresses: String = outside
+        .split_inclusive('\n')
+        .map(|line| hide_with_unescaped(line, true, without_address_secrets))
+        .collect();
+    let json_addresses =
+        redact_json_escaped_addresses_tracked(Tracked::new(&addresses, 0), false).text;
+    redact_non_address_secrets(&json_addresses, false, &extra).0
 }
 
 /// [`without_secrets`], for what a script printed, or a name that can be
@@ -976,15 +1202,21 @@ pub fn without_secrets_in_output_fields_with_extra(
 /// projections for carriage returns inside sign-ins or schemes, and finally
 /// turns any remaining bare `\r` into `\n`.
 pub fn without_secrets_in_plain_output(said: &str) -> String {
+    without_secrets_in_plain_output_with_known(said, &[])
+}
+
+/// Like [`without_secrets_in_plain_output`], also hiding known configured
+/// secret values (such as forwarded Keychain variables).
+pub fn without_secrets_in_plain_output_with_known(said: &str, known_secrets: &[String]) -> String {
     let hidden = match TextView::Raw(said).map_with(strip_preserving_cr_next) {
-        None => without_secrets_in_output(said),
+        None => without_secrets_in_output_with_known(said, known_secrets),
         Some(TextView::Mapped { text: plain, starts, ends }) => {
-            let raw_tracked = without_secrets_in_output_tracked(said);
+            let raw_tracked = without_secrets_in_output_tracked_with_known(said, known_secrets);
             let mut raw_surviving = vec![false; said.len()];
             for orig in raw_tracked.origin.into_iter().flatten() {
                 raw_surviving[orig] = true;
             }
-            let plain_tracked = without_secrets_in_output_tracked(&plain);
+            let plain_tracked = without_secrets_in_output_tracked_with_known(&plain, known_secrets);
             let mut out = String::with_capacity(plain_tracked.text.len());
             let mut in_redacted = false;
             for (idx, ch) in plain_tracked.text.char_indices() {
@@ -1031,7 +1263,8 @@ pub fn without_secrets_in_plain_output(said: &str) -> String {
         // `collapsed_bytes` is valid UTF-8 with byte-for-byte provenance in
         // `orig_pos`.
         let collapsed = String::from_utf8(collapsed_bytes).unwrap();
-        let redacted_collapsed = without_secrets_in_output_with_surviving(&collapsed);
+        let redacted_collapsed =
+            without_secrets_in_output_with_surviving_known(&collapsed, known_secrets);
         let mut ranges: Vec<(Range<usize>, bool)> = Vec::new();
         let mut at = 0;
         let surv = &redacted_collapsed.raw_surviving;
@@ -1071,7 +1304,10 @@ pub fn without_secrets_in_plain_output(said: &str) -> String {
             buf.push_str(&line[pos..]);
             buf
         };
-        out.push_str(&without_secrets_in_output(&line_redacted.replace('\r', "\n")));
+        out.push_str(&without_secrets_in_output_with_known(
+            &line_redacted.replace('\r', "\n"),
+            known_secrets,
+        ));
     }
     out
 }
@@ -5519,5 +5755,127 @@ mod tests {
             let _ = unescape_addresses(&text, true);
         }
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn multiline_sign_ins_broken_before_host_are_redacted() {
+        let cases = [
+            (
+                "clone failed: https://build:orchid-417\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\r\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n@forge.test/app.git?token=q-secret#frag",
+                "clone failed: https://…@forge.test/app.git?…",
+            ),
+            (
+                "clone failed: https://build:line1\nline2@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:line1\nline2\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:alpha\nbravo\ncharlie\ndelta\necho\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n@box/app.git",
+                "clone failed: https://…@box/app.git",
+            ),
+            (
+                "clone failed: https://my.user\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n  @forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:orchid-417\n@forge.test/repo?contact=ops@private.example",
+                "clone failed: https://…@…",
+            ),
+            (
+                "https://one:first\n@a.test failed over to https://two:second\n@b.test",
+                "https://…@b.test",
+            ),
+            (
+                "clone failed: https://build:pa/ss\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:pa?ss\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:pa#ss\n@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:line1\nli/ne2@forge.test/app.git",
+                "clone failed: https://…@forge.test/app.git",
+            ),
+            (
+                "clone failed: https://build:line1\nx@y.z@forge.test/repo?contact=ops@private.example",
+                "clone failed: https://…@…",
+            ),
+            (
+                "clone failed: https:\\/\\/build:orchid-417\n@forge.test/app.git",
+                "clone failed: https:\\/\\/…@forge.test/app.git",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(without_secrets_in_output(input), expected, "in_output: {input:?}");
+            assert_eq!(without_secrets_in_plain_output(input), expected, "plain: {input:?}");
+            assert!(!without_secrets_in_output(input).contains("orchid-417"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("line1"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("pa/ss"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("li/ne2"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("private.example"), "{input:?}");
+            assert!(!without_secrets_in_output(input).contains("second"), "{input:?}");
+        }
+
+        // Unrelated multi-line URLs followed by emails or scoped packages stay untouched.
+        for safe in [
+            "see https://example.com/docs\ncontact support@example.com",
+            "see https://example.com\n@team/tool",
+            "see http://intranet/docs\n@team/tool failed",
+            "see http://intranet:8080/docs\n@team/tool failed",
+            "see https://example.com/docs\nsupport@example.com",
+            "see https://example.com\nsupport@example.com",
+        ] {
+            assert_eq!(without_secrets_in_output(safe), safe, "preserved: {safe:?}");
+        }
+    }
+
+    #[test]
+    fn known_configured_secrets_are_redacted_even_when_quoted_alone() {
+        let secrets =
+            vec!["orchid-417".to_owned(), "p4ss".to_owned(), "1".to_owned(), "true".to_owned()];
+        assert_eq!(
+            without_secrets_in_output_with_known("invalid credential 'orchid-417'", &secrets),
+            "invalid credential '…'"
+        );
+        assert_eq!(
+            without_secrets_in_output_with_known(
+                r#"invalid credential "orchid\u002d417""#,
+                &secrets
+            ),
+            r#"invalid credential "…""#
+        );
+        assert_eq!(
+            without_secrets_in_output_with_known("bad token 'p4ss' (code 1, true)", &secrets),
+            "bad token '…' (code 1, true)"
+        );
+        // Short (< 8 chars) secrets respect word boundaries so ordinary words stay intact.
+        assert_eq!(
+            without_secrets_in_output_with_known("bypassed p4ssword check", &secrets),
+            "bypassed p4ssword check"
+        );
     }
 }

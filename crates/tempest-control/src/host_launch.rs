@@ -56,7 +56,7 @@ pub fn probe_host_helpers(
         return Err(format!("Checking Tempest helpers on {machine} timed out."));
     }
     if !out.succeeded() {
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let reason = helper_stderr_detail(&out);
         return Err(if reason.is_empty() {
             format!("Could not check Tempest helpers on {machine}.")
         } else {
@@ -67,6 +67,19 @@ pub fn probe_host_helpers(
         &String::from_utf8_lossy(&out.stdout),
         expected_version,
     )
+}
+
+fn helper_stderr_detail(out: &ExecOutput) -> String {
+    let raw = String::from_utf8_lossy(&out.stderr);
+    let kept = if out.truncated {
+        match raw.rsplit_once('\n') {
+            Some((whole, _)) => whole,
+            None => "",
+        }
+    } else {
+        raw.as_ref()
+    };
+    kept.trim().to_owned()
 }
 
 fn hc_error(machine: &str, error: HcError) -> String {
@@ -148,7 +161,7 @@ fn write_remote_private_file(
         )
         .map_err(|error| hc_error(machine, error))?;
     if !out.succeeded() {
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let reason = helper_stderr_detail(&out);
         return Err(if reason.is_empty() {
             format!("Could not write {name} on {machine}")
         } else {
@@ -258,7 +271,7 @@ sys.exit(0)
         } else if !out.timed_out && out.code == Some(1) {
             Ok(false)
         } else {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let detail = helper_stderr_detail(&out);
             Err(if out.timed_out {
                 format!("Session check timed out on {machine}")
             } else if detail.is_empty() {
@@ -445,8 +458,12 @@ impl<'a> PromptToSave<'a> {
         // Until this has made the folder, there is none of its own to take away.
         let made = self.run(windows_agent::MAKE_PROMPT_FOLDER_SCRIPT)?;
         if !made.succeeded() {
-            let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
-            return Err(format!("The prompt could not be saved on {machine}: {said}"));
+            let said = helper_stderr_detail(&made);
+            return Err(if said.is_empty() {
+                format!("The prompt could not be saved on {machine}.")
+            } else {
+                format!("The prompt could not be saved on {machine}: {said}")
+            });
         }
         let path = format!("{}/{}", self.folder, windows_agent::saved_prompt_path(&self.name));
         let written = HostImageFolder { client: self.client, machine, worktree: self.folder }
@@ -1132,5 +1149,35 @@ mod tests {
         assert_eq!(vibe_mcp_env.get("TEMPEST_TERMINAL_ID").map(String::as_str), Some("term-1"));
         assert_eq!(vibe_mcp_env.get(HOST_MACHINE_ENV).map(String::as_str), Some("box"));
         assert_eq!(vibe_mcp_env.get(HOST_FOLDER_ENV).map(String::as_str), Some("/srv/app"));
+    }
+
+    #[test]
+    fn truncated_helper_stderr_drops_incomplete_trailing_line() {
+        let single_truncated = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"invalid credential 'orchid-41".to_vec(),
+            timed_out: false,
+            truncated: true,
+        };
+        assert_eq!(helper_stderr_detail(&single_truncated), "");
+
+        let multi_truncated = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"helper failed\ninvalid credential 'orchid-41".to_vec(),
+            timed_out: false,
+            truncated: true,
+        };
+        assert_eq!(helper_stderr_detail(&multi_truncated), "helper failed");
+
+        let complete = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"permission denied\n".to_vec(),
+            timed_out: false,
+            truncated: false,
+        };
+        assert_eq!(helper_stderr_detail(&complete), "permission denied");
     }
 }

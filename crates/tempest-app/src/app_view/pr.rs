@@ -5039,6 +5039,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
         let pr_key2 = super::super::pr_watch::pr_key(&detail2.url);
         core.update(cx, |core, cx| {
             core.pr_viewer = Some("me".into());
+            core.panel_prs.insert(scratch.worktree.clone(), vec![pr_key2.clone()]);
             core.config.pr_defaults = Some(tempest_core::config::PrDefaultsConfig {
                 auto_fix: Some(true),
                 merge_when_ready: None,

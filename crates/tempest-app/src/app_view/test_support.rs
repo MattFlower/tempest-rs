@@ -156,9 +156,20 @@ impl Scratch {
     /// own `jj` settings.
     pub(super) fn jj(&self, args: &[&str]) {
         let bin = self.jj_path.as_deref().unwrap_or_else(|| Path::new("jj"));
-        let done =
-            std::process::Command::new(bin).args(args).current_dir(&self.repo).output().unwrap();
-        assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        run_jj(bin, &self.repo, args);
+    }
+}
+
+fn run_jj(bin: &Path, dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new(bin).args(args).current_dir(dir).output().unwrap();
+    if !done.status.success() {
+        panic!(
+            "{}: {}",
+            tempest_core::redact::without_secrets_in_command("jj", args),
+            tempest_core::redact::without_secrets_in_plain_output(&String::from_utf8_lossy(
+                &done.stderr
+            ))
+        );
     }
 }
 
@@ -240,12 +251,7 @@ pub(super) fn app_on_jj_repo_with_config<'a>(
             std::fs::remove_dir_all(repo.join(".git")).unwrap();
         }
         let how = if colocated { "--colocate" } else { "--no-colocate" };
-        let done = std::process::Command::new(jj.expect("isolated jj wrapper"))
-            .args(["--quiet", "git", "init", how, "."])
-            .current_dir(repo)
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        run_jj(jj.expect("isolated jj wrapper"), repo, &["--quiet", "git", "init", how, "."]);
     }))
 }
 
@@ -458,4 +464,39 @@ pub(super) fn terminal_view_with_backend<C: AppContext>(
     let (terminal, feeder, events) = tempest_term::Terminal::with_backend(size, 100, backend);
     let view = cx.new(|cx| crate::terminal_view::TerminalView::new(terminal, events, cx));
     (view, feeder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_jj_redacts_credentials_from_command_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_jj = dir.path().join("fake-jj");
+        std::fs::write(
+            &fake_jj,
+            "#!/bin/sh\necho 'cannot open https://alice:sample-password@git.example/repo' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let panicked = std::panic::catch_unwind(|| {
+            run_jj(
+                &fake_jj,
+                dir.path(),
+                &["git", "clone", "https://bob:arg-secret@git.example/repo"],
+            );
+        })
+        .unwrap_err();
+        let message = panicked
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panicked.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(!message.contains("sample-password"), "stderr secret leaked: {message}");
+        assert!(!message.contains("arg-secret"), "arg secret leaked: {message}");
+        assert!(message.contains("git.example/repo"), "host/path should remain: {message}");
+    }
 }

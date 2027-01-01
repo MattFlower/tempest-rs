@@ -12,7 +12,7 @@
 //! a host that takes work has room.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -40,7 +40,7 @@ use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
 use super::linear_auto::LaunchesOnRecord;
-use super::ticket_hosts::{forget_links, place_to_clone, usable_clone};
+use super::ticket_hosts::{HostDeleted, HostDeletion, place_to_clone, usable_clone};
 use crate::{host_fs, theme};
 
 /// Runs a program on a machine through herdr-core.
@@ -2161,106 +2161,120 @@ impl AppView {
             // Its tabs first, which ends what runs in them.
             let _ =
                 this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
-            // The issue it was for, and the repository here whose it was.
-            let asked_at = Instant::now();
-            let Ok((linked, local_repo, settings, trackers, paths)) =
-                this.update_in(cx, |this, _, cx| {
-                    let core = this.core.read(cx);
-                    let local_repo = core
-                        .host_folders
-                        .repo_at(&machine, &repo)
-                        .and_then(|repo| repo.local_repo.clone());
-                    let settings = local_repo
-                        .as_ref()
-                        .and_then(|local| core.repo_settings.get(local))
-                        .cloned()
-                        .unwrap_or_default();
-                    let linked = core.issue_links.get(&path).cloned();
-                    (linked, local_repo, settings, core.trackers.clone(), core.paths.clone())
-                })
+            let Ok(deletion) =
+                this.update(cx, |this, cx| this.core.read(cx).host_deletion(folder, repo, by_git))
             else {
                 return;
             };
-            let (runner, main, there) = (bound, repo.clone(), by_git.clone());
             let changes = SubmoduleWork::uncommitted_with(work, dirty.ok().map(|count| count > 0));
             let removal = HostRemoval::agreed(changes, submodules);
-            let (gone, name) = (path.clone(), folder.name.clone());
-            let (removed, listed, is_gone, unlinked_at, (ticket_warning, done_ticket)) = cx
+            let (deletion, deleted) = cx
                 .background_executor()
                 .spawn(async move {
-                    let removed = host_worktrees::remove_worktree(
-                        &runner,
-                        &main,
-                        &there,
-                        removal,
-                        delete_branch.as_ref(),
-                    );
-                    // If another issue is there by now, only what was known before goes.
-                    let mut unlinked_at = asked_at;
-                    let finished = if removed.is_ok() {
-                        placement::release_worktree(&paths, &gone);
-                        if let Some(linked) = &linked
-                            && !forget_links(&paths, &[(gone, linked.clone())]).is_empty()
-                        {
-                            unlinked_at = Instant::now();
-                        }
-                        tempest_linear::finish_issue(&trackers, &settings, linked, &name)
-                    } else {
-                        (None, None)
-                    };
-                    let listed = host_worktrees::list_worktrees(&runner, &main);
-                    // Its repository can be gone too, and then lists nothing.
-                    let is_gone = removed.is_err()
-                        && listed.is_err()
-                        && host_worktrees::is_gone_with_repo(&runner, &main, &there);
-                    (removed, listed, is_gone, unlinked_at, finished)
+                    let deleted = deletion.run(&bound, removal, delete_branch.as_ref());
+                    (deletion, deleted)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let mut said = Vec::new();
-                let deleted = removed.is_ok().then(|| path.clone());
-                match removed {
-                    Ok(branch_error) => {
-                        said.extend(branch_error.map(|error| {
-                            format!("The worktree was deleted, but its branch was not:\n{error}")
-                        }));
-                        said.extend(ticket_warning);
-                        this.core.update(cx, |core, cx| {
-                            core.issue_links.remove_as_of(&path, unlinked_at);
-                            if let Some(ticket) = &done_ticket {
-                                core.clear_local_claim(ticket);
-                            }
-                            // Its place may go to the next ticket right away.
-                            if let Some(local) = &local_repo {
-                                core.trigger_linear_pickup_for_repo(local, false, cx);
-                            }
-                        });
-                    }
-                    Err(error) => {
-                        said.push(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}"
-                        ));
-                        // The listing below may fail, or not tell about it. It
-                        // finds out if the worktree is gone after all.
-                        this.core.update(cx, |core, cx| match is_gone {
-                            true => core.forget_host_issues(std::slice::from_ref(&path), cx),
-                            false => core.host_folders.put_back(folder.clone(), &by_git),
-                        });
-                    }
-                }
+                let failed = format!("The worktree could not be deleted on {machine}");
+                let is_gone = deleted.is_gone;
+                let said =
+                    this.host_deletion_ended(deletion, deleted, is_gone, &failed, window, cx);
                 if !said.is_empty() {
                     this.notice.set(said.join("\n"));
                 }
-                // Whatever is still there is shown again.
-                if let Ok(listed) = listed {
-                    let deleted = deleted.as_slice();
-                    this.apply_listed_worktrees(&machine, &repo, &listed, deleted, window, cx);
-                }
-                this.host_folders_changed(cx);
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Show how deleting a worktree on a host ended, and return what the user is
+    /// to be told. `is_gone` says that it is gone although that `failed`.
+    fn host_deletion_ended(
+        &mut self,
+        deletion: HostDeletion,
+        deleted: HostDeleted,
+        is_gone: bool,
+        failed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let HostDeletion { folder, repo, path, by_git, local_repo, .. } = deletion;
+        let HostDeleted { removed, listed, unlinked_at, ticket_warning, done_ticket, .. } = deleted;
+        let mut said = Vec::new();
+        let gone = (removed.is_ok() || is_gone).then(|| path.clone());
+        match removed {
+            Ok(branch_error) => {
+                said.extend(branch_error.map(|error| {
+                    format!("The worktree was deleted, but its branch was not:\n{error}")
+                }));
+                said.extend(ticket_warning);
+                self.core.update(cx, |core, cx| {
+                    core.issue_links.remove_as_of(&path, unlinked_at);
+                    if let Some(ticket) = &done_ticket {
+                        core.clear_local_claim(ticket);
+                    }
+                    // Its place may go to the next ticket right away.
+                    if let Some(local) = &local_repo {
+                        core.trigger_linear_pickup_for_repo(local, false, cx);
+                    }
+                });
+            }
+            Err(error) => {
+                said.push(format!("{failed}:\n{error}"));
+                // The listing below may fail, or not tell about it. It
+                // finds out if the worktree is gone after all.
+                self.core.update(cx, |core, cx| match is_gone {
+                    true => core.forget_host_issues(std::slice::from_ref(&path), cx),
+                    false => core.host_folders.put_back(folder.clone(), &by_git),
+                });
+            }
+        }
+        // Whatever is still there is shown again.
+        if let Ok(listed) = listed {
+            let gone = gone.as_slice();
+            self.apply_listed_worktrees(&folder.machine, &repo, &listed, gone, window, cx);
+        }
+        self.host_folders_changed(cx);
+        cx.notify();
+        said
+    }
+
+    /// The end of [`AppCore::archive_host_worktree`]: the worktree leaves the
+    /// sidebar, or gets its tabs back.
+    pub(super) fn host_worktree_archived(
+        &mut self,
+        deletion: HostDeletion,
+        deleted: HostDeleted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = deletion.path.clone();
+        let name = tempest_core::redact::without_secrets_in_plain_path(&deletion.folder.name);
+        let name = format!("{name} on {}", deletion.folder.machine);
+        // Git drops a worktree also if its folder could not be deleted.
+        let dropped = deleted.listed.as_ref().is_ok_and(|listed| {
+            let mut there = listed.worktrees.iter().chain(&listed.unsure);
+            !there.any(|worktree| worktree.path == deletion.by_git)
+        });
+        let is_gone = deleted.removed.is_ok() || deleted.is_gone || dropped;
+        if is_gone {
+            self.core.update(cx, |core, cx| {
+                core.set_aside.remove(&path);
+                core.forget_for_good(&path, cx);
+            });
+            self.forget_host_folder(&path, window, cx);
+        } else {
+            self.core.update(cx, |core, cx| core.put_worktree_back(&path, cx));
+        }
+        let failed = match is_gone {
+            true => format!("{name} is archived, but not all of it could be deleted"),
+            false => format!("{name} was not archived after all"),
+        };
+        let said = self.host_deletion_ended(deletion, deleted, is_gone, &failed, window, cx);
+        if !said.is_empty() {
+            self.core.update(cx, |core, cx| core.show_notice(said.join("\n"), cx));
+        }
     }
 
     /// Take a repository on a host out of the sidebar, with its

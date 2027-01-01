@@ -409,8 +409,14 @@ pub fn host_search_args(query: &Query) -> [&str; 3] {
 /// never searched, is dropped before matches are counted.
 pub fn parse_host_search(stdout: &[u8], stderr: &[u8], query: &Query) -> SearchResult {
     let stderr = String::from_utf8_lossy(stderr);
-    let first_error =
-        || stderr.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
+    let first_error = || {
+        let clean = crate::redact::without_secrets_in_output(&stderr);
+        clean
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(crate::redact::without_secrets_in_output)
+    };
     let (tool, output) = match stdout.iter().position(|&byte| byte == b'\n') {
         Some(end) => (&stdout[..end], &stdout[end + 1..]),
         None => {
@@ -851,6 +857,17 @@ mod tests {
         // Nothing came back but an error.
         let failed = parse_host_search(b"", b"sh: cannot run\n", &query);
         assert_eq!(failed.error.as_deref(), Some("sh: cannot run"));
+        let secret_err = parse_host_search(
+            b"",
+            b"proxy failed: Authorization: Bearer demo-token-12345\n",
+            &query,
+        );
+        assert_eq!(secret_err.error.as_deref(), Some("proxy failed: Authorization: Bearer …"));
+        let cross_line_err =
+            parse_host_search(b"", b"rejected orchid-pass\nPASSWORD=orchid-pass\n", &query);
+        assert_eq!(cross_line_err.error.as_deref(), Some("rejected …"));
+        let indented_env_err = parse_host_search(b"", b"  PASSWORD=orchid-91 cobalt-42\n", &query);
+        assert_eq!(indented_env_err.error.as_deref(), Some("PASSWORD=…"));
         let many: String = (1..=MAX_RESULTS + 1).map(|n| format!("f{n}\x001:x\n")).collect();
         let cut = parse_host_search(format!("grep\n{many}").as_bytes(), b"", &query);
         assert_eq!((cut.matches.len(), cut.truncated), (MAX_RESULTS, true));

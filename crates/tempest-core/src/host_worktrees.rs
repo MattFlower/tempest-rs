@@ -24,6 +24,7 @@ use crate::hosts::{
     fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
+use crate::redact::names_without_secrets;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
@@ -32,7 +33,9 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
+    percent_decode, percent_decode_bytes, without_secrets_in_output_with_extra,
+    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
+    without_secrets_in_plain_output_with_known_and_ranges, without_secrets_in_plain_path,
 };
 use crate::types::VcsType;
 pub use crate::vcs::BranchAt;
@@ -84,10 +87,19 @@ impl RunOutput {
     /// What it said went wrong, or failing that what it printed, to be shown:
     /// git can name an address from the machine's own settings, whose sign-in,
     /// query and what in its path looks like a token are left out
-    /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
-    /// does not show where its sign-in is.
+    /// ([`without_secrets_in_plain_output`], covering JSON-escaped and
+    /// escape-split addresses as well as non-address secrets). Nothing is
+    /// repeated of what was cut off, as half an address does not show where
+    /// its sign-in is.
     pub fn reason(&self) -> String {
-        self.reason_without(|clean, _| clean.to_owned())
+        if self.truncated {
+            return "what it said was cut off".to_owned();
+        }
+        let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
+        if said.trim().is_empty() {
+            return String::new();
+        }
+        without_secrets_in_plain_output(said.trim_matches(['\n', '\r'])).trim().to_owned()
     }
 
     /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
@@ -1036,7 +1048,7 @@ const PHYSICAL_SCRIPT: &str = "cd -P -- \"$1\" && pwd -P";
 /// when git could not tell: it was too slow, or cannot read the repository.
 pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
     // What kept a command from being run at all can name an address too.
-    read_repo(runner, dir).map_err(|error| without_secrets(&error))
+    read_repo(runner, dir).map_err(|error| redact_host_path_error(dir, &error))
 }
 
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
@@ -1078,7 +1090,7 @@ fn read_top(runner: &dyn HostRunner, dir: &str) -> Result<Option<Top>, String> {
 /// with `core.bare` on, whose worktrees alone are used and which
 /// [`probe_repo`] takes for none. `Err` when git could not tell.
 pub fn remote_of_clone(runner: &dyn HostRunner, main: &str) -> Result<Option<String>, String> {
-    read_remote(runner, main).map_err(|error| without_secrets(&error))
+    read_remote(runner, main).map_err(|error| redact_host_path_error(main, &error))
 }
 
 fn read_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, String> {
@@ -2095,30 +2107,186 @@ pub fn clone_to_use<'a>(
     Ok(None)
 }
 
+/// Whether `path` uses Windows backslash separators (`C:\…`, `C:/…`, or UNC
+/// `\\…`). On Unix hosts, `\` is an ordinary filename character (and can appear
+/// inside a password in an address-named folder), so only Windows paths split
+/// on it.
+fn uses_backslash_separators(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    is_windows_drive || path.starts_with(r"\\")
+}
+
+/// Whether `path` has a Windows/UNC, Cygwin, or Git Bash drive prefix (`//…`,
+/// `/\…`, `\/…`, `/<drive>/…`, or `/cygdrive/<drive>/…`) where backslashes act
+/// as directory separators alongside `/`, unlike ordinary Unix paths (`/srv/…`)
+/// where `\` is a filename character.
+fn is_mixed_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let unc_like =
+        bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\');
+    let msys_drive = bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && matches!(bytes[2], b'/' | b'\\');
+    let cygdrive = path.strip_prefix("/cygdrive/").is_some_and(|rest| {
+        let rb = rest.as_bytes();
+        rb.len() >= 2 && rb[0].is_ascii_alphabetic() && matches!(rb[1], b'/' | b'\\')
+    });
+    unc_like || msys_drive || cygdrive
+}
+
+/// Split a host path into `(segment, separator)` pairs on `/`, JSON-escaped
+/// `/` (`\/`, `\u002f`), and (when `split_backslash` is true, for Windows paths)
+/// literal `\` and `\u005c`, preserving the exact original separators so
+/// rejoining without edits is byte-for-byte identical.
+fn split_path_segments(path: &str, split_backslash: bool) -> Vec<(&str, &str)> {
+    let bytes = path.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = if bytes[i] == b'/' {
+            1
+        } else if bytes[i] == b'\\' {
+            let mut slashes = i;
+            while slashes < bytes.len() && bytes[slashes] == b'\\' {
+                slashes += 1;
+            }
+            if bytes.get(slashes) == Some(&b'/') {
+                (slashes + 1) - i
+            } else if bytes.get(slashes) == Some(&b'u')
+                && let Some(hex) = path.get(slashes + 1..slashes + 5)
+                && hex.len() == 4
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                if hex.eq_ignore_ascii_case("002f")
+                    || (split_backslash && hex.eq_ignore_ascii_case("005c"))
+                {
+                    (slashes + 5) - i
+                } else {
+                    i = slashes + 5;
+                    continue;
+                }
+            } else if split_backslash {
+                slashes - i
+            } else {
+                i = slashes;
+                continue;
+            }
+        } else {
+            let ch = path[i..].chars().next().expect("valid utf-8");
+            i += ch.len_utf8();
+            continue;
+        };
+        parts.push((&path[seg_start..i], &path[i..i + sep_len]));
+        i += sep_len;
+        seg_start = i;
+    }
+    parts.push((&path[seg_start..], ""));
+    parts
+}
+
+/// Find the leftmost occurrence of literal `lit` or JSON escape `\\+u<hex>`
+/// (case-insensitive) in `text`, returning its `(start, end)` byte range.
+fn find_delim(text: &str, lit: char, hex: &str) -> Option<(usize, usize)> {
+    let literal = text.find(lit).map(|at| (at, at + lit.len_utf8()));
+    let bytes = text.as_bytes();
+    let mut escaped: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'u')
+                && let Some(found) = text.get(i + 1..i + 5)
+                && found.eq_ignore_ascii_case(hex)
+            {
+                escaped = Some((start, i + 5));
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match (literal, escaped) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Find the rightmost occurrence of literal `lit` or JSON escape `\\+u<hex>`
+/// (case-insensitive) in `text`, returning its `(start, end)` byte range.
+fn rfind_delim(text: &str, lit: char, hex: &str) -> Option<(usize, usize)> {
+    let literal = text.rfind(lit).map(|at| (at, at + lit.len_utf8()));
+    let bytes = text.as_bytes();
+    let mut escaped: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'u')
+                && let Some(found) = text.get(i + 1..i + 5)
+                && found.eq_ignore_ascii_case(hex)
+            {
+                escaped = Some((start, i + 5));
+                i += 5;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match (literal, escaped) {
+        (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The path of a clone without the sign-in in the name of a folder that is called as
 /// an address is: a worktree's path is shown in more places than its clone's. For
 /// new worktrees on machines only. Here, Jujutsu's are found by the name of the
 /// folder they are in ([`repo_slug`]), so that one has to stay the same.
 fn without_sign_in_parts(repo_path: &str) -> String {
     let mut before = "";
-    let parts = repo_path.split('/').filter_map(|whole| {
+    let mut out = String::with_capacity(repo_path.len());
+    let mut pending_sep = "";
+    let split_backslash = uses_backslash_separators(repo_path);
+    for (whole, sep) in split_path_segments(repo_path, split_backslash) {
         // What is asked for first: it can have an `@` in it.
         let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
         let sign_in = sign_in_of_part(before, part);
         before = if part.is_empty() { before } else { part };
-        (whole.is_empty() || !part.is_empty()).then(|| &part[sign_in.map_or(0, str::len)..])
-    });
-    parts.collect::<Vec<_>>().join("/")
+        if whole.is_empty() || !part.is_empty() {
+            out.push_str(pending_sep);
+            out.push_str(&part[sign_in.map_or(0, str::len)..]);
+            pending_sep = sep;
+        }
+    }
+    out
 }
 
 /// Whether a folder is called as an address starts, unlike the drive in `C:/app@2`.
 fn is_scheme(part: &str) -> bool {
-    part.strip_suffix(':').is_some_and(is_single_slash_scheme)
+    let scheme = part.strip_suffix(':').or_else(|| {
+        rfind_delim(part, ':', "003a")
+            .filter(|&(_, end)| end == part.len())
+            .map(|(s, _)| &part[..s])
+    });
+    scheme.is_some_and(is_single_slash_scheme)
 }
 
 /// What an address asks for (`?access_token=…`), at the end of a folder's name.
 fn query_of_part(part: &str) -> Option<&str> {
-    let at = part.find('?').filter(|at| part[*at..].contains('='))?;
+    let (at, _) = find_delim(part, '?', "003f")?;
+    find_delim(&part[at..], '=', "003d")?;
     Some(&part[at..])
 }
 
@@ -2127,7 +2295,8 @@ fn query_of_part(part: &str) -> Option<&str> {
 /// password, it is one whatever follows. Otherwise not the user everyone has
 /// (`git@`), nor a name with a version (`app@2.0`).
 fn sign_in_of_part<'a>(before: &str, part: &'a str) -> Option<&'a str> {
-    let (user, host) = part.rsplit_once('@')?;
+    let (at_start, at_end) = rfind_delim(part, '@', "0040")?;
+    let (user, host) = (&part[..at_start], &part[at_end..]);
     // What is left has to be a name of a folder.
     if user.is_empty() || host.chars().all(|c| c == '.') {
         return None;
@@ -2137,8 +2306,9 @@ fn sign_in_of_part<'a>(before: &str, part: &'a str) -> Option<&'a str> {
     let is_version = numbers.starts_with(|c: char| c.is_ascii_digit())
         && numbers.chars().all(|c| c.is_ascii_digit() || c == '.')
         && numbers.split('.').count() != 4;
-    let is_one = is_after_scheme || user.contains(':') || !(user == "git" || is_version);
-    is_one.then(|| &part[..=user.len()])
+    let has_colon = find_delim(user, ':', "003a").is_some();
+    let is_one = is_after_scheme || has_colon || !(user == "git" || is_version);
+    is_one.then(|| &part[..at_end])
 }
 
 /// What was said of a clone on a machine, without the sign-ins in its path. Git can
@@ -2194,11 +2364,15 @@ exit 1";
 /// there.
 pub fn is_free(runner: &dyn HostRunner, dest: &str) -> Result<bool, String> {
     let ask = ["/bin/sh", "-c", DEST_STATE_SCRIPT, "_", dest];
-    let out = runner.run(&ask, None, QUICK).map_err(|error| without_secrets(&error))?;
+    let out =
+        runner.run(&ask, None, QUICK).map_err(|error| redact_host_path_error(dest, &error))?;
     match out.code {
         Some(1) => Ok(true),
         Some(0 | 2) => Ok(false),
-        _ => Err(format!("The host could not say whether there is something at {dest}")),
+        _ => Err(format!(
+            "The host could not say whether there is something at {}",
+            shown_host_path(dest)
+        )),
     }
 }
 
@@ -2276,17 +2450,585 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
     }
 }
 
+/// Decode JSON path and URL delimiter escapes (`\/` and `\uXXXX` for `/`, `\`,
+/// `:`, `@`, `?`, `#`, `=`) for secret extraction from a host path.
+fn unescape_path_delimiters(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'/') {
+                out.push('/');
+                i += 1;
+                continue;
+            }
+            if bytes.get(i) == Some(&b'u')
+                && let Some(hex) = text.get(i + 1..i + 5)
+                && hex.len() == 4
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(code) = u16::from_str_radix(hex, 16)
+                && let Some(ch) = match code {
+                    0x0023 => Some('#'),
+                    0x002f => Some('/'),
+                    0x003a => Some(':'),
+                    0x003d => Some('='),
+                    0x003f => Some('?'),
+                    0x0040 => Some('@'),
+                    0x005c => Some('\\'),
+                    _ => None,
+                }
+            {
+                out.push(ch);
+                i += 5;
+                continue;
+            }
+            out.push_str(&text[start..i]);
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// A delimiter-bounded secret span extracted from a host path (`sign_in@`,
+/// `?query`, `#fragment`), matched escape-aware while keeping the boundary
+/// delimiter intact so unrelated URLs and assignments never lose delimiters.
+#[derive(PartialEq, Eq)]
+enum DelimSpan {
+    /// Sign-in ending in `@` (`user:pass@`); hides the prefix before `@`.
+    SignIn(String),
+    /// Query or fragment starting with `?` or `#`; hides the suffix after it.
+    QueryOrFragment(String),
+}
+
+impl DelimSpan {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::SignIn(s) | Self::QueryOrFragment(s) => s,
+        }
+    }
+
+    fn replacement(&self) -> &'static str {
+        match self {
+            Self::SignIn(_) => "…@",
+            Self::QueryOrFragment(s) if s.starts_with('?') => "?…",
+            Self::QueryOrFragment(_) => "#…",
+        }
+    }
+}
+
+/// Secrets carried inside a host path that may be echoed back by Git or the
+/// host runner (verbatim, with links resolved, JSON-escaped, or repeated bare).
+struct PathSecrets {
+    /// Non-address secrets and sign-in/token values to pass into the single
+    /// `without_secrets_in_plain_output_with_known_and_ranges` pass.
+    known_values: Vec<String>,
+    /// Delimiter-bounded `(sign-in, query, fragment)` spans matched in parallel
+    /// with output redaction and re-applied after control-character stripping.
+    delim_spans: Vec<DelimSpan>,
+    /// Per-segment non-address redactions (such as `PASSWORD=pw` under a long
+    /// parent directory) applied after output redaction.
+    seg_spans: Vec<(String, String)>,
+}
+
+fn extract_path_secrets(path: &str) -> PathSecrets {
+    let mut variants: Vec<String> = Vec::new();
+    let mut push_variant = |v: String| {
+        if !v.is_empty() && !variants.iter().any(|existing| existing == &v) {
+            variants.push(v);
+        }
+    };
+    push_variant(path.to_owned());
+    push_variant(unescape_path_delimiters(path));
+    let one = one_line(path);
+    push_variant(one.clone());
+    push_variant(unescape_path_delimiters(&one));
+
+    let mut known_values: Vec<String> = Vec::new();
+    let mut delim_spans: Vec<DelimSpan> = Vec::new();
+    let mut seg_spans: Vec<(String, String)> = Vec::new();
+    let mut bare_values: Vec<String> = Vec::new();
+    let mut push_known = |vals: CollectedSecrets| {
+        for val in vals.as_extra_list() {
+            if !val.is_empty() && !known_values.iter().any(|existing| existing == &val) {
+                known_values.push(val);
+            }
+        }
+    };
+    let mut push_delim = |span: DelimSpan| {
+        if !span.as_str().is_empty() && !delim_spans.iter().any(|existing| existing == &span) {
+            delim_spans.push(span);
+        }
+    };
+    let mut push_seg = |span: String, repl: String| {
+        if !span.is_empty() && !seg_spans.iter().any(|(existing, _)| existing == &span) {
+            seg_spans.push((span, repl));
+        }
+    };
+    let mut push_bare = |val: String| {
+        if !val.is_empty() && !bare_values.iter().any(|existing| existing == &val) {
+            bare_values.push(val);
+        }
+    };
+
+    for variant in &variants {
+        push_known(without_secrets_in_output_collecting(variant).1);
+        let mut before = "";
+        let split_backslash = uses_backslash_separators(variant);
+        let mixed_windows = !split_backslash && is_mixed_windows_path(variant);
+        for (whole, _) in split_path_segments(variant, split_backslash) {
+            let query = query_of_part(whole);
+            if let Some(q) = query {
+                push_delim(DelimSpan::QueryOrFragment(q.to_owned()));
+            }
+            let part = &whole[..whole.len() - query.map_or(0, str::len)];
+            if !whole.is_empty() {
+                push_known(without_secrets_in_output_collecting(whole).1);
+                let redacted_seg = without_secrets_in_plain_path(whole);
+                if redacted_seg != whole {
+                    push_seg(whole.to_owned(), redacted_seg);
+                }
+                if !split_backslash && whole.contains('\\') {
+                    for tail in tails_after_backslashes(whole) {
+                        push_known(without_secrets_in_output_collecting(tail).1);
+                        let redacted_tail = without_secrets_in_plain_path(tail);
+                        if redacted_tail != tail {
+                            push_seg(tail.to_owned(), redacted_tail);
+                        }
+                    }
+                    // For mixed-separator Windows/UNC, Cygwin, or Git Bash paths,
+                    // also collect bare values from individual backslash-separated
+                    // pieces without splitting ordinary Unix filenames whose `\`
+                    // is inside a password.
+                    if mixed_windows {
+                        for (bs_part, _) in split_path_segments(whole, true) {
+                            if !bs_part.is_empty() {
+                                for val in
+                                    without_secrets_in_output_collecting(bs_part).1.as_extra_list()
+                                {
+                                    push_bare(val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(sign_in) = sign_in_of_part(before, part) {
+                push_delim(DelimSpan::SignIn(sign_in.to_owned()));
+                if let Some((at_start, _)) = rfind_delim(sign_in, '@', "0040") {
+                    let userinfo = &sign_in[..at_start];
+                    if let Some((_, colon_end)) = find_delim(userinfo, ':', "003a") {
+                        let pass = &userinfo[colon_end..];
+                        if !pass.is_empty() {
+                            push_bare(pass.to_owned());
+                        }
+                    }
+                }
+            }
+            before = if part.is_empty() { before } else { part };
+        }
+
+        // For any non-path-only URL inside `variant` (such as `https://` or
+        // single-slash `https:/`), extract its query/fragment tail even when
+        // it has no `=` or follows a folder name containing spaces, plus any
+        // token-like path segments.
+        let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+        for (colon, _) in variant.match_indices(':') {
+            let scheme = variant[..colon].rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default();
+            if scheme.is_empty() || has_only_a_path(scheme) {
+                continue;
+            }
+            let rest_after_colon = &variant[colon + 1..];
+            let after = if rest_after_colon.starts_with("//") {
+                colon + 3
+            } else if rest_after_colon.starts_with('/') && is_single_slash_scheme(scheme) {
+                colon + 2
+            } else {
+                continue;
+            };
+            let rest = &variant[after..];
+            let first_slash = rest.find('/');
+            let auth_end = first_slash.unwrap_or(rest.len());
+            let after_auth = match first_slash {
+                Some(slash) => slash,
+                None => rest[..auth_end].rfind('@').map_or(0, |at| at + 1),
+            };
+            let tail = &rest[after_auth..];
+            if let Some(q_at) = tail.find(['?', '#']) {
+                let q = &tail[q_at..];
+                if q.len() > 1 {
+                    push_delim(DelimSpan::QueryOrFragment(q.to_owned()));
+                }
+            }
+            let path_part = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+            let skip = usize::from(after_auth == 0);
+            for seg in path_part.split('/').skip(skip) {
+                if looks_like_token(seg) {
+                    push_bare(seg.to_owned());
+                }
+            }
+        }
+    }
+
+    delim_spans.sort_by_key(|span| std::cmp::Reverse(span.as_str().len()));
+    seg_spans.sort_by_key(|(span, _)| std::cmp::Reverse(span.len()));
+    for val in bare_values {
+        if !known_values.iter().any(|existing| existing == &val) {
+            known_values.push(val);
+        }
+    }
+    PathSecrets { known_values, delim_spans, seg_spans }
+}
+
+fn char_escape_pattern(c: char) -> String {
+    let plain = c.to_string();
+    let pct: String = plain.bytes().map(|b| format!("%{b:02x}")).collect();
+    let mut utf16 = [0u16; 2];
+    let unicode: String =
+        c.encode_utf16(&mut utf16).iter().map(|u| format!(r"\\+u(?i:{u:04x})")).collect();
+    let mut forms = vec![regex::escape(&plain), format!("(?i:{pct})"), unicode];
+    match c {
+        '/' => forms.push(r"\\+/".to_owned()),
+        '"' => forms.push(r#"\\+""#.to_owned()),
+        '\\' => forms.push(r"\\+".to_owned()),
+        '\'' => forms.push(r"\\+'".to_owned()),
+        _ => {}
+    }
+    format!("(?:{})", forms.join("|"))
+}
+
+fn escape_aware_seq(needle: &str, has_noise: bool) -> String {
+    let noise = r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r)*";
+    let mut pattern = String::with_capacity(needle.len() * 16);
+    for (idx, c) in needle.chars().enumerate() {
+        if has_noise && idx > 0 {
+            pattern.push_str(noise);
+        }
+        pattern.push_str(&char_escape_pattern(c));
+    }
+    pattern
+}
+
+/// Find the byte ranges in `text` corresponding to the secret portion of `span`
+/// (before the trailing `@` for sign-ins, or after the leading `?`/`#` for
+/// queries/fragments), matched escape-aware across percent, JSON, and CSI/OSC/`\r`
+/// encodings without modifying `text`. Also records any matched percent-encoded
+/// boundary delimiter (`%40` -> `@`, `%3f` -> `?`, `%23` -> `#`) by exact byte
+/// range in `delim_rewrites` so only that matched delimiter is normalized.
+fn find_delim_secret_ranges(
+    text: &str,
+    span: &DelimSpan,
+    out: &mut Vec<std::ops::Range<usize>>,
+    delim_rewrites: &mut Vec<(std::ops::Range<usize>, char)>,
+) {
+    let raw = span.as_str();
+    if raw.is_empty() || text.is_empty() {
+        return;
+    }
+    let has_noise = text.contains('\x1b') || text.contains('\r');
+    let noise = if has_noise {
+        r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r)*"
+    } else {
+        ""
+    };
+    let (pattern, delim_char) = match span {
+        DelimSpan::SignIn(s) => {
+            let Some((at_start, _)) = rfind_delim(s, '@', "0040") else { return };
+            let secret = &s[..at_start];
+            if secret.is_empty() {
+                return;
+            }
+            (
+                format!(
+                    "({}){}({})",
+                    escape_aware_seq(secret, has_noise),
+                    noise,
+                    char_escape_pattern('@')
+                ),
+                '@',
+            )
+        }
+        DelimSpan::QueryOrFragment(s) => {
+            let (delim, rest) = if let Some(rest) = s.strip_prefix('?') {
+                ('?', rest)
+            } else if let Some(rest) = s.strip_prefix('#') {
+                ('#', rest)
+            } else if let Some((_, end)) = find_delim(s, '?', "003f").filter(|&(st, _)| st == 0) {
+                ('?', &s[end..])
+            } else if let Some((_, end)) = find_delim(s, '#', "0023").filter(|&(st, _)| st == 0) {
+                ('#', &s[end..])
+            } else {
+                return;
+            };
+            if rest.is_empty() {
+                return;
+            }
+            (
+                format!(
+                    "({}){}({})",
+                    char_escape_pattern(delim),
+                    noise,
+                    escape_aware_seq(rest, has_noise)
+                ),
+                delim,
+            )
+        }
+    };
+    let (secret_group, delim_group) = match span {
+        DelimSpan::SignIn(_) => (1, 2),
+        DelimSpan::QueryOrFragment(_) => (2, 1),
+    };
+    if let Ok(re) = Regex::new(&pattern) {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(secret_group) {
+                out.push(m.start()..m.end());
+            }
+            if let Some(d) = cap.get(delim_group)
+                && d.as_str().starts_with('%')
+            {
+                delim_rewrites.push((d.start()..d.end(), delim_char));
+            }
+        }
+    }
+}
+
+/// Replace `needle` in `text` whether its characters appear verbatim,
+/// percent-encoded (`%XX`), JSON-escaped (`\/`, `\"`, `\\`, `\'`, `\uXXXX`),
+/// or split by ANSI CSI/OSC escape sequences or carriage returns.
+fn replace_escape_aware(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let has_noise = text.contains('\x1b') || text.contains('\r');
+    let pattern = escape_aware_seq(needle, has_noise);
+    match Regex::new(&pattern) {
+        Ok(re) => re.replace_all(text, regex::NoExpand(replacement)).into_owned(),
+        Err(_) => text.replace(needle, replacement),
+    }
+}
+
+/// Yield the remainder of `seg` after each literal backslash (or `\u005c`),
+/// skipping JSON escapes (`\/` and other `\uXXXX`).
+fn tails_after_backslashes(seg: &str) -> Vec<&str> {
+    let mut tails = Vec::new();
+    let mut scan = 0;
+    while let Some(rel) = seg[scan..].find('\\') {
+        let bs = scan + rel;
+        let mut after_bs = bs;
+        while after_bs < seg.len() && seg.as_bytes()[after_bs] == b'\\' {
+            after_bs += 1;
+        }
+        if seg.as_bytes().get(after_bs) == Some(&b'/') {
+            scan = after_bs + 1;
+            continue;
+        }
+        if seg.as_bytes().get(after_bs) == Some(&b'u')
+            && let Some(hex) = seg.get(after_bs + 1..after_bs + 5)
+            && hex.len() == 4
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if hex.eq_ignore_ascii_case("005c") {
+                after_bs += 5;
+            } else {
+                scan = after_bs + 5;
+                continue;
+            }
+        }
+        if after_bs < seg.len() {
+            tails.push(&seg[after_bs..]);
+        }
+        scan = after_bs;
+    }
+    tails
+}
+
+/// Redact secret assignments that follow a literal `\` inside a `/`-segment
+/// (such as `/srv/archive\PASSWORD=orchid-7429/app`), keeping the full tail
+/// after `\` together so a later `\` inside a Unix password stays redacted too.
+fn redact_after_backslashes_in_segment(seg: &str) -> String {
+    if !seg.contains('\\') {
+        return seg.to_owned();
+    }
+    let mut cur = seg.to_owned();
+    let mut scan = 0;
+    while let Some(rel) = cur[scan..].find('\\') {
+        let bs = scan + rel;
+        let mut after_bs = bs;
+        while after_bs < cur.len() && cur.as_bytes()[after_bs] == b'\\' {
+            after_bs += 1;
+        }
+        if cur.as_bytes().get(after_bs) == Some(&b'/') {
+            scan = after_bs + 1;
+            continue;
+        }
+        if cur.as_bytes().get(after_bs) == Some(&b'u')
+            && let Some(hex) = cur.get(after_bs + 1..after_bs + 5)
+            && hex.len() == 4
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if hex.eq_ignore_ascii_case("005c") {
+                after_bs += 5;
+            } else {
+                scan = after_bs + 5;
+                continue;
+            }
+        }
+        let tail = &cur[after_bs..];
+        let redacted_tail = without_secrets_in_plain_path(tail);
+        if redacted_tail != tail {
+            cur.replace_range(after_bs.., &redacted_tail);
+        }
+        scan = after_bs;
+    }
+    cur
+}
+
+/// Redact each segment of `path` for both non-address secrets and sign-ins /
+/// queries without letting one pass strip the delimiter needed by the other:
+/// if both a sign-in and a non-address secret match the same segment body
+/// (e.g. `PASSWORD=orchid@private-west` or `alice:orchid-password=west@forge`),
+/// replace the whole segment body with `…`.
+fn redact_host_path_segments(path: &str) -> String {
+    let mut before = "";
+    let mut out = String::with_capacity(path.len());
+    let mut pending_sep = "";
+    let split_backslash = uses_backslash_separators(path);
+    for (whole, sep) in split_path_segments(path, split_backslash) {
+        let query = query_of_part(whole);
+        let part = &whole[..whole.len() - query.map_or(0, str::len)];
+        let sign_in = sign_in_of_part(before, part);
+        before = if part.is_empty() { before } else { part };
+        if whole.is_empty() || !part.is_empty() {
+            out.push_str(pending_sep);
+            if !part.is_empty() {
+                let redacted_part = without_secrets_in_plain_path(part);
+                let has_non_addr = redacted_part != part;
+                let cleaned = match (sign_in, has_non_addr) {
+                    (Some(_), true) => "…".to_owned(),
+                    (Some(si), false) => part[si.len()..].to_owned(),
+                    (None, true) => redacted_part,
+                    (None, false) => part.to_owned(),
+                };
+                if !split_backslash && cleaned.contains('\\') {
+                    out.push_str(&redact_after_backslashes_in_segment(&cleaned));
+                } else {
+                    out.push_str(&cleaned);
+                }
+            }
+            pending_sep = sep;
+        }
+    }
+    out
+}
+
+/// `path` up to its first folder whose name is a sign-in with a non-address
+/// secret in it (`alice:orchid-password=west@forge`), and `…@…` from there on.
+/// Hiding that secret takes the `@` with it, and then nothing tells that the
+/// `alice:orchid-` before it is part of a sign-in, so this is looked for in the
+/// path as it was given. What follows is left out because the secret can go on in
+/// it. The `@` is kept for an address the folder is in the middle of
+/// (`https://user:pa/b:c-password=w@host`). A folder right after an address's
+/// `https:` is that address's sign-in, which is hidden as a whole already.
+fn cut_at_sign_in_with_secret(path: &str) -> Cow<'_, str> {
+    let mut before = "";
+    let mut at = 0;
+    for (whole, sep) in split_path_segments(path, uses_backslash_separators(path)) {
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        if !is_scheme(before)
+            && sign_in_of_part(before, part).is_some()
+            && without_secrets_in_plain_path(part) != part
+        {
+            // The same secret can be in a folder before this one.
+            let secrets = without_secrets_in_output_collecting(part).1;
+            let cut = format!("{}…@…", &path[..at]);
+            return Cow::Owned(without_secrets_in_output_with_extra(&cut, &secrets));
+        }
+        before = if part.is_empty() { before } else { part };
+        at += whole.len() + sep.len();
+    }
+    Cow::Borrowed(path)
+}
+
 /// A folder on a host, to be shown in a notice or timeout error: on one line,
 /// without secrets in any address (including single-slash or escaped forms, and
-/// across escape sequences) and without scheme-less sign-in or query path parts.
+/// across escape sequences), without non-address secrets (even under long
+/// parent directories or after backslashes), and without scheme-less sign-in or
+/// query path parts.
 fn shown_host_path(path: &str) -> String {
-    let hide = |text: &str| without_sign_in_parts(&without_secrets_in_path(text));
+    let hide = |text: &str| {
+        let text = cut_at_sign_in_with_secret(text);
+        redact_host_path_segments(&without_secrets_in_plain_path(&text))
+    };
     let shown = hide(&one_line(&hide(path)));
     let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
     match first_address_prefix_end(&shown) {
         Some(end) if path.contains(starts_sequence) => format!("{}…", &shown[..end]),
         _ => shown,
     }
+}
+
+/// Redact secrets from an error returned while inspecting `path` on a host,
+/// including JSON-escaped or escape-split addresses and any secret carried
+/// inside `path` itself (whether echoed verbatim, with links resolved,
+/// JSON-escaped, repeated bare, or after control-character stripping).
+fn redact_host_path_error(path: &str, error: &str) -> String {
+    let secrets = extract_path_secrets(path);
+    let mut all_known = secrets.known_values;
+    for val in without_secrets_in_output_collecting(error).1.as_extra_list() {
+        if !all_known.iter().any(|existing| existing == &val) {
+            all_known.push(val);
+        }
+    }
+    let shown = shown_host_path(path);
+    let one = one_line(path);
+    let hide_path = |text: &str| {
+        let mut out = if !path.trim().is_empty() && shown != path {
+            text.replace(path, &shown)
+        } else {
+            text.to_owned()
+        };
+        if !one.is_empty() && one != path && one != shown {
+            out = out.replace(&one, &shown);
+        }
+        out
+    };
+    // 1. Find the secret byte ranges of every path sign-in / query / fragment
+    //    on the unmodified `error`, then merge them in parallel with plain
+    //    output redaction (with all path- and error-derived known values) so
+    //    neither pass can erase a label, CLI flag, or URL delimiter needed by
+    //    the other, overlapping values merge in one pass, and `\r`-split bare
+    //    passwords are caught before `\r` becomes `\n`.
+    let mut extra_hidden = Vec::new();
+    let mut delim_rewrites = Vec::new();
+    for span in &secrets.delim_spans {
+        find_delim_secret_ranges(error, span, &mut extra_hidden, &mut delim_rewrites);
+    }
+    let mut clean = without_secrets_in_plain_output_with_known_and_ranges(
+        error,
+        &all_known,
+        &extra_hidden,
+        &delim_rewrites,
+    );
+    // 2. Re-apply path, delimiter, and per-segment redactions after all control
+    //    and escape sequences have been stripped.
+    clean = hide_path(&clean);
+    for span in &secrets.delim_spans {
+        clean = replace_escape_aware(&clean, span.as_str(), span.replacement());
+    }
+    for (span, replacement) in &secrets.seg_spans {
+        clean = replace_escape_aware(&clean, span, replacement);
+    }
+    clean
 }
 
 fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
@@ -3911,6 +4653,9 @@ fn submodule_work_for(
 pub enum HostRemoval {
     /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
     Unforced,
+    /// Nothing either, but one with submodules goes too: somebody was told that it
+    /// has nothing to lose.
+    Clean,
     /// Its uncommitted changes, but no commits or stashes that only a submodule
     /// or another repository in it has.
     WithChanges,
@@ -3926,7 +4671,7 @@ impl HostRemoval {
     /// that this could not be found out and any would be lost.
     pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
         match (changes, submodules) {
-            (Some(false), Some(false)) => HostRemoval::Unforced,
+            (Some(false), Some(false)) => HostRemoval::Clean,
             (_, Some(false)) => HostRemoval::WithChanges,
             (Some(false), _) => HostRemoval::WithCommits,
             _ => HostRemoval::Forced,
@@ -4362,6 +5107,95 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
     }
 }
 
+/// The other worktrees in a listing that are in the folder of `worktree`, by
+/// name. Git deletes them with it, without a word if they are in a folder that
+/// is ignored, such as `.claude/worktrees`.
+fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
+    let others = listed.worktrees.iter().chain(&listed.unsure).map(|other| other.path.as_str());
+    let held: Vec<&str> = others.filter(|other| crate::worktree::holds(worktree, other)).collect();
+    (!held.is_empty()).then(|| names_without_secrets(&held))
+}
+
+/// A worktree that is to be removed, and what would be lost with it
+/// ([`work_to_lose`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkToLose {
+    /// Where git has the worktree: what is to be removed, wherever a link in the
+    /// path it is kept by leads by then.
+    pub at: String,
+    /// Whether it has changes that are not committed, or why that could not be told.
+    pub changes: Result<bool, String>,
+    /// Whether a submodule or another repository in it has commits or stashes
+    /// that are on no remote branch, or may have: also when that could not be told.
+    pub commits: bool,
+}
+
+/// What would be lost with the worktree of `repo` at `path`, for an agent that
+/// asks for it to be archived. `kept` are the other folders on that machine in the
+/// sidebar: one in the worktree, also by a link, would go with it. `Err` says why it
+/// cannot be archived, whatever is agreed to.
+pub fn work_to_lose(
+    runner: &dyn HostRunner,
+    repo: &str,
+    path: &str,
+    kept: &[&str],
+) -> Result<WorkToLose, String> {
+    let shown = |said: String| without_sign_ins_of_path(repo, &said);
+    let not_asked =
+        |said: String| format!("its host could not be asked about it ({}).", shown(said));
+    let at = match worktree_at(runner, repo, path).map_err(not_asked)? {
+        FoundAt::Worktree(found) => found.path,
+        FoundAt::Nothing => return Err("the worktree is gone.".to_owned()),
+        FoundAt::Unsure => return Err(format!("{}.", shown(not_told(path)))),
+    };
+    let listed = list_worktrees(runner, repo).map_err(not_asked)?;
+    if at == listed.main_of(repo) {
+        return Err("this is the repository's own folder, not a worktree of it.".to_owned());
+    }
+    if let Some(held) = held_in(&listed, &at) {
+        return Err(format!("it holds other worktrees ({held}). Those have to be archived first."));
+    }
+    let leads = links_of(runner, kept).map_err(not_asked)?;
+    let is_in_it = |folder: &&LinkedFolder| {
+        folder.path.as_deref().is_some_and(|there| crate::worktree::holds(&at, there))
+    };
+    let held: Vec<&str> =
+        leads.iter().filter(is_in_it).map(|folder| folder.kept.as_str()).collect();
+    if !held.is_empty() {
+        return Err(holds_kept_folders(&held));
+    }
+    // Also without changes: in a folder that is ignored, git deletes a
+    // repository with the rest.
+    let work = submodule_work(runner, &at);
+    let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
+    let changes = match (uncommitted_count(runner, &at), work) {
+        (Ok(1..), _) | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
+        (Ok(0), Ok(_)) => Ok(false),
+        (Err(error), _) | (_, Err(error)) => Err(shown(error)),
+    };
+    Ok(WorkToLose { at, changes, commits })
+}
+
+/// Why a worktree is not archived that has other folders in the sidebar in it,
+/// kept at `paths`.
+pub fn holds_kept_folders(paths: &[&str]) -> String {
+    format!(
+        "it holds other folders in Tempest's sidebar ({}). Those have to be removed first.",
+        names_without_secrets(paths)
+    )
+}
+
+/// How many milliseconds the clock of a machine is ahead of the one here, which
+/// says `now_ms`. Up to a second too many, as only whole seconds are told
+/// everywhere, and as many as the answer took: what is timed by it looks too old
+/// rather than too new.
+pub fn clock_ahead(runner: &dyn HostRunner, now_ms: u64) -> Result<i64, String> {
+    let out = runner.run(&["date", "+%s"], None, QUICK)?;
+    let seconds = out.stdout.trim().parse::<i64>().ok().filter(|_| out.succeeded());
+    let seconds = seconds.ok_or_else(|| "The host did not say what time it is".to_owned())?;
+    Ok(seconds.saturating_mul(1000).saturating_add(999).saturating_sub_unsigned(now_ms))
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
 /// asked, provided the branch still points where it did when it was looked at.
 /// The main checkout is never removed. What would be lost with it and
@@ -4401,23 +5235,27 @@ fn remove_worktree_and_say(
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
+    if let Some(held) = held_in(&listed, worktree) {
+        return Err(format!("It holds other worktrees ({held}). Those have to be deleted first"));
+    }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
-    let need_changes = matches!(removal, HostRemoval::Unforced | HostRemoval::WithCommits);
-    let need_commits = matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges);
+    let need_changes = !matches!(removal, HostRemoval::WithChanges | HostRemoval::Forced);
+    let need_commits = !matches!(removal, HostRemoval::WithCommits | HostRemoval::Forced);
     let changed =
         || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
+    let stashed = || {
+        "A submodule or other repository in it has commits or stashes that are on no remote \
+         branch. Delete it again to be asked about them"
+            .to_owned()
+    };
     if need_changes || need_commits {
         let work = submodule_work_for(runner, worktree, need_changes, need_commits)?;
         if need_changes && work.uncommitted {
             return Err(changed());
         }
         if need_commits && work.commits {
-            return Err(
-                "A submodule or other repository in it has commits or stashes that are on no \
-                        remote branch. Delete it again to be asked about them"
-                    .to_owned(),
-            );
+            return Err(stashed());
         }
     }
     if need_changes && uncommitted_count(runner, worktree)? > 0 {
@@ -4432,9 +5270,13 @@ fn remove_worktree_and_say(
         HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
         // Git itself refuses if it has changes by now. It also refuses one with
         // submodules, and all that `--force` skips besides is that check.
-        HostRemoval::WithCommits => remove(&[]).or_else(|_| {
-            if submodule_work_for(runner, worktree, true, false)?.uncommitted {
+        HostRemoval::Clean | HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            let work = submodule_work_for(runner, worktree, true, need_commits)?;
+            if work.uncommitted {
                 return Err(changed());
+            }
+            if need_commits && work.commits {
+                return Err(stashed());
             }
             let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
             let argv = ["/bin/sh", "-c", &script, "sh", worktree];
@@ -5276,6 +6118,451 @@ mod tests {
         let mut gone = HostFolders::default();
         gone.add_repo(HostRepo { path: format!("{home}/gone"), ..kept });
         assert!(used(&gone, big));
+    }
+
+    #[test]
+    fn errors_checking_a_clone_hide_secrets_from_its_path_and_git_output() {
+        struct Scripted<F>(F);
+        impl<F> HostRunner for Scripted<F>
+        where
+            F: Fn(&[&str]) -> Result<RunOutput, String>,
+        {
+            fn run(
+                &self,
+                argv: &[&str],
+                _cwd: Option<&str>,
+                _within: Duration,
+            ) -> Result<RunOutput, String> {
+                (self.0)(argv)
+            }
+        }
+        fn scripted<F: Fn(&[&str]) -> Result<RunOutput, String>>(f: F) -> Scripted<F> {
+            Scripted(f)
+        }
+
+        let timed_out = scripted(|_| Ok(RunOutput { code: None, ..Default::default() }));
+        assert_eq!(
+            is_free(&timed_out, "/srv/app").unwrap_err(),
+            "The host could not say whether there is something at /srv/app"
+        );
+        for path in [
+            "/srv/archive/https://build:s3cret@forge.test/app",
+            "/srv/archive/https:/build:s3cret@forge.test/app",
+            "/srv/archive/build:s3cret@forge.test/app",
+            "/srv/archive/https://forge.test/my team/app?token=s3cret",
+            r"/srv/archive/https:\/\/build:s3cret@forge.test\/app",
+            r"/srv/archive/https:\u002f\u002fbuild:s3cret\u0040forge.test\u002fapp",
+            "/srv/archive/http\x1b[0ms:/build:s3cret@forge.test/app",
+            "/srv/archive/https:\r//build:s3cret@forge.test/app",
+            "/srv/archive/PASSWORD=s3cret/app",
+        ] {
+            let err = is_free(&timed_out, path).unwrap_err();
+            assert!(
+                err.starts_with("The host could not say whether there is something at "),
+                "{path:?} -> {err:?}"
+            );
+            for secret in ["build", "s3cret", "\n", "\r", "\x1b"] {
+                assert!(!err.contains(secret), "{path:?} leaked {secret:?} in {err:?}");
+            }
+        }
+
+        // Runner errors from `is_free`, `remote_of_clone`, and `probe_repo` also
+        // hide JSON-escaped addresses and secrets carried in the path itself.
+        let json_runner_err = scripted(|_| {
+            Err(r#"transport error: {"url":"https:\/\/alice:s3cret@forge.test/team/App"}"#
+                .to_owned())
+        });
+        for err in [
+            is_free(&json_runner_err, "/srv/app").unwrap_err(),
+            remote_of_clone(&json_runner_err, "/srv/app").unwrap_err(),
+            probe_repo(&json_runner_err, "/srv/app").unwrap_err(),
+        ] {
+            assert_eq!(err, r#"transport error: {"url":"https://…@forge.test/team/App"}"#);
+        }
+
+        let echoed_path_err = scripted(|_| {
+            Err("stat /srv/archive/https://forge.test/my team/app?s3cret: timed out".to_owned())
+        });
+        let err = is_free(&echoed_path_err, "/srv/archive/https://forge.test/my team/app?s3cret")
+            .unwrap_err();
+        assert!(!err.contains("s3cret"), "{err}");
+
+        // End-to-end through `clone_to_use` for a clone saved before capitals counted.
+        let big = "git@forge.test:team/App.git";
+        let old = RemoteId(hex::encode(Sha256::digest(b"forge.test/team/app")));
+        let make_folders = |path: &str| {
+            let mut folders = HostFolders::default();
+            folders.add_repo(HostRepo {
+                machine: "box".into(),
+                path: path.into(),
+                name: "clone".into(),
+                local_repo: None,
+                origin: Some(old.clone()),
+                managed: true,
+            });
+            folders
+        };
+
+        let secret_path = "/srv/archive/https://build:s3cret@forge.test/app";
+        let err = clone_to_use(&timed_out, &make_folders(secret_path), "box", "/here", Some(big))
+            .unwrap_err();
+        assert!(!err.contains("build") && !err.contains("s3cret"), "{err}");
+
+        for stderr in [
+            r#"{"url":"https:\/\/alice:s3cret@forge.test/team/App"}"#,
+            r#"{"url":"https:\u002f\u002falice:s3cret@forge.test/team/App"}"#,
+            "fatal: https:\x1b[31m//alice:s3cret@forge.test/team/App",
+            "fatal: https:\r//alice:s3cret@forge.test/team/App",
+        ] {
+            let git_fails = scripted(move |argv| {
+                if argv.contains(&DEST_STATE_SCRIPT) {
+                    Ok(RunOutput { code: Some(0), ..Default::default() })
+                } else {
+                    Ok(RunOutput {
+                        code: Some(128),
+                        stderr: stderr.to_owned(),
+                        ..Default::default()
+                    })
+                }
+            });
+            let err =
+                clone_to_use(&git_fails, &make_folders("/srv/app"), "box", "/here", Some(big))
+                    .unwrap_err();
+            assert!(!err.contains("alice") && !err.contains("s3cret"), "{stderr:?} -> {err:?}");
+            assert!(err.contains("forge.test/team/App"), "{stderr:?} -> {err:?}");
+        }
+
+        // Scheme-less sign-in in the clone's path echoed by Git stays hidden too.
+        let schemeless_clone = "/srv/archive/build:s3cret@forge.test/app";
+        let git_echoes_path = scripted(|argv| {
+            if argv.contains(&DEST_STATE_SCRIPT) {
+                Ok(RunOutput { code: Some(0), ..Default::default() })
+            } else {
+                Ok(RunOutput {
+                    code: Some(128),
+                    stderr:
+                        "fatal: not a git repository: '/real/archive/build:s3cret@forge.test/app'"
+                            .to_owned(),
+                    ..Default::default()
+                })
+            }
+        });
+        let err = clone_to_use(
+            &git_echoes_path,
+            &make_folders(schemeless_clone),
+            "box",
+            "/here",
+            Some(big),
+        )
+        .unwrap_err();
+        assert!(!err.contains("build") && !err.contains("s3cret"), "{err}");
+
+        // F1 / F6: a query without `=` after a space in the clone path stays
+        // hidden even after `reason()` masks an earlier sign-in or Git resolves a symlink.
+        let spaced_query_clone = "/srv/https://alice:pw@forge.test/my team/app?orchid";
+        let git_echoes_spaced = scripted(|_| {
+            Ok(RunOutput {
+                code: Some(128),
+                stderr: format!("fatal: not a git repository: '{spaced_query_clone}'"),
+                ..Default::default()
+            })
+        });
+        let err = remote_of_clone(&git_echoes_spaced, spaced_query_clone).unwrap_err();
+        for secret in ["alice", "pw", "orchid"] {
+            assert!(!err.contains(secret), "{err}");
+        }
+        let resolved_query_clone = "/srv/link/https:/forge.test/my team/app?orchid-7429";
+        let git_echoes_resolved = scripted(|_| {
+            Ok(RunOutput {
+                code: Some(128),
+                stderr: "fatal: detected dubious ownership in repository at '/real/https:/forge.test/my team/app?orchid-7429'".to_owned(),
+                ..Default::default()
+            })
+        });
+        let err = probe_repo(&git_echoes_resolved, resolved_query_clone).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        // F2 / F5: a password assignment in the path also masks bare repeats in the runner error.
+        let repeated_pw_err =
+            scripted(|_| Err("stat /srv/PASSWORD=orchid-7391\nrejected orchid-7391".to_owned()));
+        let err = is_free(&repeated_pw_err, "/srv/PASSWORD=orchid-7391").unwrap_err();
+        assert!(!err.contains("orchid-7391"), "{err}");
+
+        // F3 / F7: a JSON-escaped scheme-less sign-in in the runner error hides both user and pass.
+        let json_schemeless_err =
+            scripted(
+                |_| Err(r#"{"path":"/srv/build:orchid-7429\u0040forge.test/app"}"#.to_owned()),
+            );
+        let err =
+            is_free(&json_schemeless_err, "/srv/build:orchid-7429@forge.test/app").unwrap_err();
+        assert!(!err.contains("build") && !err.contains("orchid-7429"), "{err}");
+        let err = is_free(&timed_out, r"/srv/build:orchid-7429\u0040forge.test/app").unwrap_err();
+        assert!(!err.contains("build") && !err.contains("orchid-7429"), "{err}");
+
+        // F4: a long parent directory (>120 chars) does not disable secret assignment redaction.
+        let long_parent = format!("/{}/PASSWORD=orchid-7429/app", "a".repeat(120));
+        let err = is_free(&timed_out, &long_parent).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+        let long_parent_win = format!("C:\\{}\\PASSWORD=orchid-7429\\app", "a".repeat(120));
+        let err = is_free(&timed_out, &long_parent_win).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+        let long_parent_err =
+            scripted(|_| Err(format!("stat {long_parent}\nrejected orchid-7429")));
+        let err = is_free(&long_parent_err, &long_parent).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        // A literal backslash inside a Unix password stays part of the sign-in
+        // in both `worktree_dest` and `is_free` timeout errors.
+        let unix_backslash = r"/srv/https:/me:p\ss@host/app";
+        let dest = worktree_dest("/h", unix_backslash, "fix");
+        assert_eq!(dest, "/h/tempest/worktrees/host-app/fix");
+        assert_eq!(
+            is_free(&timed_out, unix_backslash).unwrap_err(),
+            "The host could not say whether there is something at /srv/https:/host/app"
+        );
+        let unix_schemeless_backslash = r"/srv/build:orchid\west@forge.test/app";
+        assert_eq!(
+            worktree_dest("/h", unix_schemeless_backslash, "fix"),
+            "/h/tempest/worktrees/forge.test-app/fix"
+        );
+        assert_eq!(
+            is_free(&timed_out, unix_schemeless_backslash).unwrap_err(),
+            "The host could not say whether there is something at /srv/forge.test/app"
+        );
+
+        // A sign-in whose password also appears in a labeled assignment in the
+        // same path hides the entire sign-in and any bare repeat.
+        let shared_pw_path = "/srv/alice:orchid-7429!west@forge/app/PASSWORD=orchid-7429";
+        let shared_pw_err =
+            scripted(|_| Err(format!("stat {shared_pw_path}\nrejected orchid-7429")));
+        let err = is_free(&shared_pw_err, shared_pw_path).unwrap_err();
+        for secret in ["alice", "orchid-7429", "!west"] {
+            assert!(!err.contains(secret), "{err}");
+        }
+        let shared_pw_ansi_err = scripted(|_| {
+            Err("stat /real/alice:orchid-\x1b[31m7429!west@forge/app/PASSWORD=orchid-7429\nrejected orchid-7429".to_owned())
+        });
+        let err = is_free(&shared_pw_ansi_err, shared_pw_path).unwrap_err();
+        for secret in ["alice", "orchid-7429", "!west"] {
+            assert!(!err.contains(secret), "{err}");
+        }
+
+        // Carriage-return-split bare path password and overlapping shorter/longer passwords.
+        let cr_bare_err = scripted(|_| Err("rejected orchid-\r7429".to_owned()));
+        let err = is_free(&cr_bare_err, "/srv/PASSWORD=orchid-7429").unwrap_err();
+        assert!(!err.contains("orchid") && !err.contains("7429"), "{err}");
+
+        let overlap_pw_err =
+            scripted(|_| Err("PASSWORD=orchid-7429\nrejected orchid-7429-west".to_owned()));
+        let err = is_free(&overlap_pw_err, "/srv/PASSWORD=orchid-7429-west").unwrap_err();
+        assert!(!err.contains("orchid-7429") && !err.contains("west"), "{err}");
+
+        // Backslash directly before `PASSWORD=` on Unix or forward-slash UNC paths,
+        // and `PASSWORD=` inside a Unix backslash sign-in.
+        for path in [
+            r"/srv/archive\PASSWORD=orchid-7429/app",
+            r"//server/share/cache\PASSWORD=orchid-7429/app",
+            r"/srv/build:orchid\PASSWORD=orchid-7429@forge.test/app",
+        ] {
+            let err = is_free(&timed_out, path).unwrap_err();
+            for secret in ["build", "orchid", "7429"] {
+                assert!(!err.contains(secret), "{path:?} -> {err:?}");
+            }
+        }
+
+        // A folder sign-in whose suffix matches an unrelated remote URL sign-in
+        // keeps `@` so the full remote URL credential is still hidden.
+        let dev_url_err =
+            scripted(|_| Err("failed https://alice:private-dev@mirror.test/app".to_owned()));
+        let err = is_free(&dev_url_err, "/srv/dev@forge/app").unwrap_err();
+        assert_eq!(err, "failed https://…@mirror.test/app");
+
+        let robot_url_err =
+            scripted(|_| Err("fetch failed: https://citrusrobot@mirror.test/app".to_owned()));
+        let err = is_free(&robot_url_err, "/srv/robot@forge/app").unwrap_err();
+        assert_eq!(err, "fetch failed: https://…@mirror.test/app");
+
+        // Long parent + backslash inside password, and `@` inside an assigned password.
+        let long_bs_pw = format!("/{}/PASSWORD=orchid\\7429west/app", "a".repeat(120));
+        let err = is_free(&timed_out, &long_bs_pw).unwrap_err();
+        assert!(!err.contains("orchid") && !err.contains("7429west"), "{err}");
+        let long_bs_bare = scripted(|_| Err(r"rejected orchid\7429west".to_owned()));
+        let err = is_free(&long_bs_bare, &long_bs_pw).unwrap_err();
+        assert!(!err.contains("orchid") && !err.contains("7429west"), "{err}");
+
+        let long_at_pw = format!("/{}/PASSWORD=orchid@private-west/app", "a".repeat(121));
+        let err = is_free(&timed_out, &long_at_pw).unwrap_err();
+        assert!(!err.contains("orchid") && !err.contains("private-west"), "{err}");
+
+        // A `PASSWORD=tag@forge` path segment does not strip `PASSWORD=` from a runner error.
+        let pw_at_err =
+            scripted(|_| Err("PASSWORD=dev@marigold-5102\nrejected dev@marigold-5102".to_owned()));
+        let err = is_free(&pw_at_err, "/srv/PASSWORD=dev@forge/app").unwrap_err();
+        assert!(!err.contains("marigold-5102") && !err.contains("dev@"), "{err}");
+
+        // An OSC sequence splitting a path query is still hidden after formatting is stripped.
+        let osc_query_err = scripted(|_| Err("rejected ?q=ma\x1b]0;git\x07ple".to_owned()));
+        let err = is_free(&osc_query_err, "/srv/app?q=maple").unwrap_err();
+        assert!(!err.contains("maple"), "{err}");
+
+        // A token query on the same folder segment does not disable sign-in extraction.
+        let query_and_signin = "/srv/deploy:hunter22@forge?access_token=abc123/app";
+        let signin_only_err =
+            scripted(|_| Err("Permission denied for deploy:hunter22@forge".to_owned()));
+        let err = is_free(&signin_only_err, query_and_signin).unwrap_err();
+        assert!(!err.contains("deploy") && !err.contains("hunter22"), "{err}");
+        let pw_query_and_signin = "/srv/build:orchid-7429@forge?PASSWORD=marigold-5102/app";
+        let bare_signin_pw_err = scripted(|_| Err("rejected orchid-7429".to_owned()));
+        let err = is_free(&bare_signin_pw_err, pw_query_and_signin).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        // A sign-in whose password contains `password=...` hides all of it, however long
+        // the parent is, with the rest of the secret and any other copy of it.
+        let long_parent = format!("/{}", "a".repeat(121));
+        for parent in ["/srv", "/srv/west@forge", &long_parent] {
+            for rest in ["app", "west@forge", "o:rchid/app"] {
+                let path = format!("{parent}/alice:orchid-password=west@forge/{rest}");
+                let err = is_free(&timed_out, &path).unwrap_err();
+                for secret in ["alice", "orchid", "west", "rchid"] {
+                    assert!(!err.contains(secret), "{path:?} -> {err:?}");
+                }
+            }
+            // One that goes on in the next folder, and one in the middle of an address.
+            for name in
+                ["X-Api-Key: alice@orchid/west", "https://alice:orchid/b:c-password=west@forge"]
+            {
+                let path = format!("{parent}/{name}/app");
+                let err = is_free(&timed_out, &path).unwrap_err();
+                for secret in ["alice", "orchid", "west"] {
+                    assert!(!err.contains(secret), "{path:?} -> {err:?}");
+                }
+            }
+        }
+        assert_eq!(
+            is_free(&timed_out, "/srv/alice:orchid-password=west@forge/app").unwrap_err(),
+            "The host could not say whether there is something at /srv/…"
+        );
+
+        // Mixed-separator UNC share collects the bare password without the following folder,
+        // without splitting Unix backslash passwords or evicting later secrets.
+        let mixed_unc = r"//server/share/cache\PASSWORD=orchid-7429\checkout";
+        let mixed_unc_bare = scripted(|_| Err("rejected orchid-7429".to_owned()));
+        let err = is_free(&mixed_unc_bare, mixed_unc).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        let unix_bs_word = r"/srv/PASSWORD=permission\west/app";
+        let perm_denied = scripted(|_| Err("permission denied".to_owned()));
+        assert_eq!(is_free(&perm_denied, unix_bs_word).unwrap_err(), "permission denied");
+
+        let mut many_mixed = String::from("//server/share");
+        for i in 0..32 {
+            many_mixed.push_str(&format!(r"/cache\PASSWORD=k{i:07}\z"));
+        }
+        many_mixed.push_str("/PASSWORD=orchid-7429/app");
+        let err = is_free(&mixed_unc_bare, &many_mixed).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        // Colon-containing assignment keys (`cfg:password=`, `:_authToken=`) stay
+        // classified as secret assignments rather than sign-ins.
+        let cfg_pw_path = "/srv/cfg:password=orchid@private-west/app";
+        let cfg_pw_err = scripted(|_| Err(format!("stat {cfg_pw_path}")));
+        let err = is_free(&cfg_pw_err, cfg_pw_path).unwrap_err();
+        assert!(!err.contains("orchid") && !err.contains("private-west"), "{err}");
+
+        let npm_tok_err = scripted(|_| Err(":_authToken=orchid@violet-8802".to_owned()));
+        let err = is_free(&npm_tok_err, "/srv/:_authToken=orchid@forge/app").unwrap_err();
+        assert!(!err.contains("orchid") && !err.contains("violet-8802"), "{err}");
+
+        // Assignment after the host does not suppress sign-in extraction, and an
+        // assignment inside a sign-in password still collects the full password.
+        let semi_assign_path = "/srv/build:orchid-7429@forge;PASSWORD=marigold-5102/app";
+        let err = is_free(&bare_signin_pw_err, semi_assign_path).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        let pw_in_signin_path = "/srv/alice:orchid-password=west@forge/app";
+        let pw_in_signin_err = scripted(|_| Err("rejected orchid-password=west".to_owned()));
+        let err = is_free(&pw_in_signin_err, pw_in_signin_path).unwrap_err();
+        assert!(!err.contains("orchid-password") && !err.contains("west"), "{err}");
+
+        // Mixed-separator Git Bash (`/c/...`), `//...`, and `/\server/...` paths
+        // collect bare passwords (including in the first backslash piece), while
+        // ordinary Unix paths with literal backslashes do not mask unrelated words.
+        for path in [
+            r"//server/share/PASSWORD=orchid-7429\checkout",
+            r"/c/share/cache\PASSWORD=orchid-7429\checkout",
+            r"/\server/share/cache\PASSWORD=orchid-7429\checkout",
+            r"/cygdrive/c/share/cache\PASSWORD=orchid-7429\checkout",
+        ] {
+            let err = is_free(&mixed_unc_bare, path).unwrap_err();
+            assert!(!err.contains("orchid-7429"), "{path:?} -> {err:?}");
+        }
+        let unix_nested_bs = r"/srv/cache\PASSWORD=release\candidate/app";
+        let release_missing = scripted(|_| Err("release directory missing".to_owned()));
+        assert_eq!(
+            is_free(&release_missing, unix_nested_bs).unwrap_err(),
+            "release directory missing"
+        );
+        let unix_cygdrive_bs = r"/cygdrive\c/cache\PASSWORD=checkout\candidate/app";
+        let checkout_missing = scripted(|_| Err("checkout directory missing".to_owned()));
+        assert_eq!(
+            is_free(&checkout_missing, unix_cygdrive_bs).unwrap_err(),
+            "checkout directory missing"
+        );
+
+        // Over 64 PASSWORD= segments on Unix still keep the final password.
+        let mut many_unix = String::from("/srv");
+        for i in 0..64 {
+            many_unix.push_str(&format!("/PASSWORD=k{i:07}"));
+        }
+        many_unix.push_str(r"/cache\PASSWORD=orchid-7429/app");
+        let err = is_free(&mixed_unc_bare, &many_unix).unwrap_err();
+        assert!(!err.contains("orchid-7429"), "{err}");
+
+        // Percent-encoded URL delimiters matched by path spans still redact the
+        // surrounding remote URL sign-in or query without touching unrelated text.
+        let pct_at_err = scripted(|_| {
+            Err("failed https://alice:private-dev%40mirror.test/app; missing /tmp/report%3F…txt"
+                .to_owned())
+        });
+        let err = is_free(&pct_at_err, "/srv/dev@forge/app").unwrap_err();
+        assert_eq!(err, "failed https://…@mirror.test/app; missing /tmp/report%3F…txt");
+        let pct_q_err = scripted(|_| Err("https://forge/app%3Fq=red&v=orchid".to_owned()));
+        let err = is_free(&pct_q_err, "/srv/app?q=red").unwrap_err();
+        assert_eq!(err, "https://forge/app?…");
+
+        // A path sign-in containing a CLI flag does not break CLI-flag redaction in `error`.
+        let flag_signin_path = "/srv/--password dev@forge;PASSWORD=orchid-7429/app";
+        let flag_trace_err = scripted(|_| Err("helper --password dev@marigold-5102".to_owned()));
+        let err = is_free(&flag_trace_err, flag_signin_path).unwrap_err();
+        assert!(!err.contains("dev") && !err.contains("marigold-5102"), "{err}");
+
+        // `RunOutput::reason` redacts JSON-escaped addresses without hiding ordinary Git output.
+        for (stderr, expected) in [
+            (
+                r#"{"url":"https:\/\/alice:s3cret@forge.test/team/App"}"#,
+                r#"{"url":"https://…@forge.test/team/App"}"#,
+            ),
+            (
+                r#"{"url":"https:\u002f\u002falice:s3cret@forge.test/team/App"}"#,
+                r#"{"url":"https:\u002f\u002f…@forge.test/team/App"}"#,
+            ),
+            (
+                "fatal: not a git repository (or any of the parent directories): .git",
+                "fatal: not a git repository (or any of the parent directories): .git",
+            ),
+            (
+                "fatal: unable to access 'https://forge.test/team/App.git/': Could not resolve host: forge.test",
+                "fatal: unable to access 'https://forge.test/team/App.git/': Could not resolve host: forge.test",
+            ),
+            (
+                r#"{"url":"https:\/\/forge.test/team/App"}"#,
+                r#"{"url":"https:\/\/forge.test/team/App"}"#,
+            ),
+        ] {
+            let out =
+                RunOutput { code: Some(128), stderr: format!("{stderr}\n"), ..Default::default() };
+            assert_eq!(out.reason(), expected, "{stderr}");
+        }
     }
 
     #[test]
@@ -7745,6 +9032,104 @@ mod tests {
     }
 
     #[test]
+    fn what_archiving_a_worktree_would_lose_is_told() {
+        let (_dir, runner, repo, at) = submodule_worktree_fixture();
+        let look = |path: &str| work_to_lose(&runner, &repo, path, &[]);
+        let clean = WorkToLose { at: at.clone(), changes: Ok(false), commits: false };
+        assert_eq!(look(&at), Ok(clean.clone()));
+        // By a link it is the one that the link leads to.
+        let link = format!("{}/link", runner.home);
+        std::os::unix::fs::symlink(&at, &link).unwrap();
+        assert_eq!(look(&link), Ok(clean.clone()));
+
+        std::fs::write(format!("{at}/new.txt"), "new\n").unwrap();
+        assert_eq!(look(&at), Ok(WorkToLose { changes: Ok(true), ..clean.clone() }));
+        std::fs::remove_file(format!("{at}/new.txt")).unwrap();
+        sh(&runner, &format!("{at}/own"), "git commit -q --allow-empty -m only-here");
+        assert_eq!(look(&at).map(|work| work.commits), Ok(true), "a commit that is nowhere else");
+
+        // A folder in the sidebar that is in it, if only by a link.
+        let cache = format!("{at}/cache");
+        sh(&runner, &at, "mkdir cache");
+        let kept = [format!("{link}/cache"), format!("{}/none", runner.home), repo.clone()];
+        let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+        let refused = work_to_lose(&runner, &repo, &at, &kept).unwrap_err();
+        assert!(refused.contains("in Tempest's sidebar (cache)"), "{refused}");
+        assert!(work_to_lose(&runner, &repo, &at, &kept[1..]).is_ok());
+        // Only the folder above says that its name is a key.
+        let key = format!("{}/X-Api-Key: orchid-pass", runner.home);
+        sh(&runner, &runner.home, &format!("mkdir '{key}' && ln -s {cache} '{key}/orchid-pass'"));
+        let by_key = format!("{key}/orchid-pass");
+        let refused = work_to_lose(&runner, &repo, &at, &[&by_key]).unwrap_err();
+        assert!(refused.contains("in Tempest's sidebar"), "{refused}");
+        assert!(!refused.contains("orchid"), "{refused}");
+        assert!(Path::new(&cache).exists());
+
+        let refused = look(&repo).unwrap_err();
+        assert!(refused.contains("the repository's own folder"), "{refused}");
+        assert_eq!(look(&format!("{}/none", runner.home)).unwrap_err(), "the worktree is gone.");
+    }
+
+    #[test]
+    fn a_worktree_that_holds_another_is_kept() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        let (repo, at) = (format!("{home}/app"), format!("{home}/wt"));
+        // Where git deletes it without a word.
+        let inner = format!("{at}/.claude/worktrees/inner");
+        let script = format!(
+            "echo .claude/ >> .git/info/exclude && git worktree add -q {at} \
+             && git worktree add -q {inner}"
+        );
+        sh(&runner, &repo, &script);
+        sh(&runner, &inner, "echo work > work.txt");
+
+        let refused = work_to_lose(&runner, &repo, &at, &[]).unwrap_err();
+        assert!(refused.contains("holds other worktrees (inner)"), "{refused}");
+        for removal in [HostRemoval::Unforced, HostRemoval::Forced] {
+            let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("holds other worktrees (inner)"), "{kept}");
+        }
+        assert!(Path::new(&inner).join("work.txt").exists());
+        // A password in one name is not given away by another.
+        for name in ["PASSWORD=orchid-4827", "orchid-4827"] {
+            let script = format!("git worktree add -q --detach {at}/.claude/worktrees/{name}");
+            sh(&runner, &repo, &script);
+        }
+        let refused = work_to_lose(&runner, &repo, &at, &[]).unwrap_err();
+        assert!(refused.contains("inner") && !refused.contains("4827"), "{refused}");
+        for name in ["PASSWORD=orchid-4827", "orchid-4827", "inner"] {
+            let held = format!("{at}/.claude/worktrees/{name}");
+            let removed = remove_worktree(&runner, &repo, &held, HostRemoval::Forced, None);
+            assert_eq!(removed, Ok(None));
+        }
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Unforced, None), Ok(None));
+    }
+
+    #[test]
+    fn a_hosts_clock_is_compared_with_the_one_here() {
+        struct Says(&'static str, i32);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                let stdout = self.0.to_owned();
+                Ok(RunOutput { code: Some(self.1), stdout, ..Default::default() })
+            }
+        }
+        let now = 1_800_000_000_500;
+        assert_eq!(clock_ahead(&Says("1800000000\n", 0), now), Ok(499));
+        assert_eq!(clock_ahead(&Says("1800000600\n", 0), now), Ok(600_499));
+        assert_eq!(clock_ahead(&Says("1799999400\n", 0), now), Ok(-599_501));
+        for says in [Says("", 0), Says("soon\n", 0), Says("1800000000\n", 1)] {
+            assert!(clock_ahead(&says, now).is_err());
+        }
+        let (_dir, runner, _) = fixture();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let ahead = clock_ahead(&runner, now.as_millis() as u64).unwrap();
+        assert!((0..20_000).contains(&ahead), "this machine's own: {ahead}");
+    }
+
+    #[test]
     fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
         let (_dir, runner, repo, at) = submodule_worktree_fixture();
         let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
@@ -7787,6 +9172,22 @@ mod tests {
             let (_dir, runner, repo, at) = submodule_worktree_fixture();
             sh(&runner, &format!("{at}/own"), stash);
             let removal = HostRemoval::agreed(Some(false), Some(true));
+            assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+            assert!(!Path::new(&at).exists());
+        }
+
+        // With nothing to lose it goes as well, unless something turns up.
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            let removal = HostRemoval::agreed(Some(false), Some(false));
+            let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+            let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{kept}");
+            sh(&runner, &at, "rm late.txt");
+            sh(&runner, &format!("{at}/own"), stash);
+            let kept = remove_worktree(&runner, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("commits or stashes"), "{kept}");
+            sh(&runner, &format!("{at}/own"), "git stash drop -q");
             assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
             assert!(!Path::new(&at).exists());
         }

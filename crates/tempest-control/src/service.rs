@@ -22,7 +22,7 @@ use tempest_core::agents::{
     terminal_context_env,
 };
 use tempest_core::archive_request::{
-    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
+    self, ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{
@@ -1196,6 +1196,10 @@ pub struct Control {
 impl Control {
     pub fn new(hc: HcClient, paths: Paths, caller: Caller) -> Control {
         let trackers = tempest_linear::provider::from_paths(&paths);
+        let app_wait = match caller.host {
+            Some(_) => archive_request::HOST_ANSWER_WAIT,
+            None => archive_request::ANSWER_WAIT,
+        };
         Control {
             hc,
             paths,
@@ -1207,7 +1211,7 @@ impl Control {
             serving_agent: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
-            app_wait: tempest_core::archive_request::ANSWER_WAIT,
+            app_wait,
             mcp_tools_override: None,
             host_agent_args: None,
             host_change_review: ChangeReviewMode::Off,
@@ -2473,7 +2477,10 @@ impl Control {
         confirm_busy: bool,
         discard_changes: bool,
     ) -> Result<ArchiveWorktreeResult, ControlError> {
-        self.ensure_not_on_host("archive_worktree")?;
+        // A folder on a host is archived for an agent that runs there.
+        if self.caller.host.is_none() {
+            self.ensure_not_on_host("archive_worktree")?;
+        }
         let Some(terminal) = self.own_terminal()? else {
             return Err(ControlError::new(
                 400,
@@ -2605,11 +2612,20 @@ impl Control {
                     format!("Nothing was archived: {}", reason.trim()),
                 ))
             }
-            None => Err(ControlError::new(
-                503,
-                "app_not_answering",
-                "Tempest did not answer, so nothing was archived. The app has to be open for this: ask the user to open it.",
-            )),
+            None => {
+                let wanted = match &self.caller.host {
+                    Some(host) => format!(
+                        "has to be open on the user's Mac and connected to {} for this: ask the user to see to that.",
+                        clean_message(&host.machine)
+                    ),
+                    None => "has to be open for this: ask the user to open it.".to_owned(),
+                };
+                Err(ControlError::new(
+                    503,
+                    "app_not_answering",
+                    format!("Tempest did not answer, so nothing was archived. The app {wanted}"),
+                ))
+            }
         }
     }
 

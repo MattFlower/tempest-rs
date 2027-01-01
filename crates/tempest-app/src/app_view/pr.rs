@@ -48,37 +48,51 @@ use crate::pr_review_view::{
 const PUSHED_ELSEWHERE: &str =
     "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
-/// Whether a pull request into `origin` from a branch of this one's name
-/// belongs to this branch, which is pushed to `pushed_to` if that is known.
-/// One from a fork matches only when this branch pushes to that fork (checking
-/// both owner and repository name when GitHub reported the head repository).
+/// Whether a pull request into `origin` belongs to this branch, whose push
+/// destination is `pushed_to`. One from a fork matches only when this branch
+/// pushes to that fork (checking both owner and repository name when GitHub
+/// reported the head repository), and one from a different remote branch name
+/// does not match.
 fn is_head_of_branch(
+    head_ref_name: &str,
     is_cross_repository: bool,
     head_owner: &str,
     head_repo: &str,
     origin: &str,
-    pushed_to: Option<&[String]>,
+    pushed_to: &review::PushTarget,
 ) -> bool {
-    pushed_to.is_none_or(|slugs| {
-        if !is_cross_repository {
-            return slugs.contains(&origin.to_lowercase());
+    match pushed_to {
+        review::PushTarget::Unread => true,
+        review::PushTarget::Unknown => false,
+        review::PushTarget::Known { slugs, branch } => {
+            if !head_ref_name.is_empty() && branch.as_deref() != Some(head_ref_name) {
+                return false;
+            }
+            if !is_cross_repository {
+                return slugs.contains(&origin.to_lowercase());
+            }
+            if !head_owner.is_empty() && !head_repo.is_empty() {
+                let head_slug = format!("{head_owner}/{head_repo}").to_lowercase();
+                return slugs.contains(&head_slug);
+            }
+            slugs
+                .iter()
+                .filter_map(|slug| slug.split_once('/'))
+                .any(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
         }
-        if !head_owner.is_empty() && !head_repo.is_empty() {
-            let head_slug = format!("{head_owner}/{head_repo}").to_lowercase();
-            return slugs.contains(&head_slug);
-        }
-        slugs
-            .iter()
-            .filter_map(|slug| slug.split_once('/'))
-            .any(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
-    })
+    }
 }
 
-/// Whether `found`, a pull request into `origin` from a branch of this one's name,
-/// is from this one, which is pushed to `pushed_to` if that is known. One from
-/// a fork is only when that is where it goes.
-fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
+/// Whether `found`, a pull request into `origin`, belongs to this branch,
+/// whose push destination is `pushed_to`. One from a fork is only when that
+/// is where it goes, and one from a different remote branch name is not.
+fn is_of_branch(
+    found: &pr::detail::PrDetail,
+    origin: &str,
+    pushed_to: &review::PushTarget,
+) -> bool {
     is_head_of_branch(
+        &found.head_ref_name,
         found.is_cross_repository,
         &found.head_owner,
         &found.head_repo,
@@ -90,9 +104,10 @@ fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[
 fn is_looked_up_of_branch(
     found: &pr::LookedUpPr,
     origin: &str,
-    pushed_to: Option<&[String]>,
+    pushed_to: &review::PushTarget,
 ) -> bool {
     is_head_of_branch(
+        &found.head_ref_name,
         found.is_cross_repository,
         &found.head_owner,
         &found.head_repo,
@@ -155,12 +170,8 @@ impl AppCore {
     pub(super) fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
         self.repos
             .iter()
-            .map(|repo| pr::review::LocalRepo {
-                id: repo.id.clone(),
-                name: repo.name.clone(),
-                path: repo.path.clone(),
-                vcs: repo.vcs_type,
-                worktrees: self
+            .map(|repo| {
+                let worktrees: Vec<(String, String, Option<String>)> = self
                     .worktrees
                     .get(&repo.id)
                     .into_iter()
@@ -172,7 +183,36 @@ impl AppCore {
                             .and_then(|info| info.bookmark_name.clone());
                         (worktree.name.clone(), worktree.path.clone(), branch)
                     })
-                    .collect(),
+                    .collect();
+                let pr_checkouts = worktrees
+                    .iter()
+                    .filter_map(|(_, path, _)| {
+                        self.pr_checkouts
+                            .get(path)
+                            .filter(|link| {
+                                link.number > 0 && pr::is_valid_repo_slug(&link.repo_slug)
+                            })
+                            .map(|link| {
+                                (
+                                    path.clone(),
+                                    pr::review::LocalPrCheckout {
+                                        repo_slug: link.repo_slug.clone(),
+                                        number: link.number,
+                                        branch: link.branch.clone(),
+                                        head_oid: link.head_oid.clone(),
+                                    },
+                                )
+                            })
+                    })
+                    .collect();
+                pr::review::LocalRepo {
+                    id: repo.id.clone(),
+                    name: repo.name.clone(),
+                    path: repo.path.clone(),
+                    vcs: repo.vcs_type,
+                    worktrees,
+                    pr_checkouts,
+                }
             })
             .collect()
     }
@@ -603,19 +643,40 @@ impl AppView {
                             || pr::host::current_branch(&runner, &folder),
                             |head| {
                                 let slug = pr::host::origin_slug(&runner, &folder).ok()?;
-                                let found =
-                                    pr::detail::fetch_in(&tools, &slug, head, &gh_cwd_here())?;
-                                let slugs = pr::host::branch_slugs(&runner, &folder, head);
-                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
+                                let target = pr::host::push_target(&runner, &folder, head);
+                                let lookup_head = match &target {
+                                    review::PushTarget::Known { branch: Some(name), .. } => {
+                                        name.as_str()
+                                    }
+                                    review::PushTarget::Known { branch: None, .. }
+                                    | review::PushTarget::Unknown => return None,
+                                    review::PushTarget::Unread => head,
+                                };
+                                let found = pr::detail::fetch_in(
+                                    &tools,
+                                    &slug,
+                                    lookup_head,
+                                    &gh_cwd_here(),
+                                )?;
+                                is_of_branch(&found, &slug, &target).then_some(found)
                             },
                         ),
                         Ok(PrPlace::Here) => for_head_still_there(
                             || pr::current_head(&tools, &path, vcs),
                             |head| {
                                 let slug = pr::origin_slug(&tools, &repo)?;
-                                let found = pr::detail::fetch_in(&tools, &slug, head, &repo)?;
-                                let slugs = review::branch_slugs(&tools, &path, head);
-                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
+                                let target = review::push_target(&tools, &path, head);
+                                let lookup_head = match &target {
+                                    review::PushTarget::Known { branch: Some(name), .. } => {
+                                        name.as_str()
+                                    }
+                                    review::PushTarget::Known { branch: None, .. }
+                                    | review::PushTarget::Unknown => return None,
+                                    review::PushTarget::Unread => head,
+                                };
+                                let found =
+                                    pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)?;
+                                is_of_branch(&found, &slug, &target).then_some(found)
                             },
                         ),
                         Err(_) => Ok(None),
@@ -708,21 +769,43 @@ impl AppView {
                         let slug = pr::host::origin_slug(&runner, &folder)?;
                         let head = pr::host::current_branch_checked(&runner, &folder)?
                             .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                        let found = pr::lookup_pr_in(&tools, &slug, &head, &cwd)?;
-                        let slugs = pr::host::branch_slugs(&runner, &folder, &head);
-                        if !is_looked_up_of_branch(&found, &slug, slugs.as_deref()) {
+                        let target = pr::host::push_target(&runner, &folder, &head);
+                        let lookup_head = match &target {
+                            review::PushTarget::Known { branch: Some(name), .. } => name.as_str(),
+                            review::PushTarget::Known { branch: None, .. } => {
+                                return Err(PUSHED_ELSEWHERE.to_owned());
+                            }
+                            review::PushTarget::Unknown | review::PushTarget::Unread => {
+                                head.as_str()
+                            }
+                        };
+                        let found = pr::lookup_pr_in(&tools, &slug, lookup_head, &cwd)?;
+                        if !is_looked_up_of_branch(&found, &slug, &target) {
                             return Err(PUSHED_ELSEWHERE.to_owned());
                         }
-                        return Ok((found.url, None));
+                        let url = pr::checks::safe_http_url(&found.url)
+                            .map(str::to_owned)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?;
+                        return Ok((url, None));
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                    let (slug, found) = pr::lookup_pr(&tools, &repo, &head)?;
-                    let slugs = review::branch_slugs(&tools, &path, &head);
-                    if !is_looked_up_of_branch(&found, &slug, slugs.as_deref()) {
+                    let target = review::push_target(&tools, &path, &head);
+                    let lookup_head = match &target {
+                        review::PushTarget::Known { branch: Some(name), .. } => name.as_str(),
+                        review::PushTarget::Known { branch: None, .. } => {
+                            return Err(PUSHED_ELSEWHERE.to_owned());
+                        }
+                        review::PushTarget::Unknown | review::PushTarget::Unread => head.as_str(),
+                    };
+                    let (slug, found) = pr::lookup_pr(&tools, &repo, lookup_head)?;
+                    if !is_looked_up_of_branch(&found, &slug, &target) {
                         return Err(PUSHED_ELSEWHERE.to_owned());
                     }
-                    Ok::<_, String>((found.url, (vcs == VcsType::Jj).then_some(head)))
+                    let url = pr::checks::safe_http_url(&found.url)
+                        .map(str::to_owned)
+                        .ok_or("Could not read this branch's pull request from GitHub.")?;
+                    Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match found {
@@ -3523,8 +3606,9 @@ mod tests {
 
     #[test]
     fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
-        let found = |is_cross_repository: bool, owner: &str, repo: Option<&str>| {
+        let found = |is_cross_repository: bool, owner: &str, repo: Option<&str>, head_ref: &str| {
             let mut raw = serde_json::json!({
+                "headRefName": head_ref,
                 "headRepositoryOwner": { "login": owner },
                 "isCrossRepository": is_cross_repository,
             });
@@ -3533,23 +3617,40 @@ mod tests {
             }
             pr::detail::transform(&raw, Default::default())
         };
-        let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
-        assert!(is_its(found(false, "Acme", Some("demo")), "acme/demo"));
-        assert!(!is_its(found(false, "Acme", Some("demo")), "me/demo"));
-        assert!(is_its(found(true, "Me", Some("demo")), "me/demo"));
-        assert!(is_its(found(true, "Me", None), "me/demo"));
+        let to = |slug: &str, branch: &str| review::PushTarget::Known {
+            slugs: vec![slug.to_owned()],
+            branch: Some(branch.to_owned()),
+        };
+        let is_its = |found, slug: &str| is_of_branch(&found, "Acme/Demo", &to(slug, "topic"));
+        assert!(is_its(found(false, "Acme", Some("demo"), "topic"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", Some("demo"), "other"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", Some("demo"), "topic"), "me/demo"));
+        assert!(is_its(found(true, "Me", Some("demo"), "topic"), "me/demo"));
+        assert!(is_its(found(true, "Me", None, "topic"), "me/demo"));
         assert!(
-            !is_its(found(true, "Me", Some("demo-fork")), "me/unrelated"),
+            !is_its(found(true, "Me", Some("demo-fork"), "topic"), "me/unrelated"),
             "same owner but different repository"
         );
-        assert!(!is_its(found(true, "Alice", Some("demo")), "me/demo"));
-        assert!(!is_its(found(true, "Alice", Some("demo")), "acme/demo"), "into it, not from it");
+        assert!(!is_its(found(true, "Me", Some("demo"), "other"), "me/demo"));
+        assert!(!is_its(found(true, "Alice", Some("demo"), "topic"), "me/demo"));
         assert!(
-            !is_of_branch(&found(true, "Me", Some("demo")), "acme/demo", Some(&[])),
+            !is_its(found(true, "Alice", Some("demo"), "topic"), "acme/demo"),
+            "into it, not from it"
+        );
+        assert!(
+            !is_of_branch(
+                &found(true, "Me", Some("demo"), "topic"),
+                "acme/demo",
+                &review::PushTarget::Unknown
+            ),
             "not known"
         );
         assert!(
-            is_of_branch(&found(true, "Me", Some("demo")), "acme/demo", None),
+            is_of_branch(
+                &found(true, "Me", Some("demo"), "topic"),
+                "acme/demo",
+                &review::PushTarget::Unread
+            ),
             "could not be read"
         );
     }
@@ -3668,6 +3769,87 @@ mod tests {
         std::fs::write(&gh, &from_fork).unwrap();
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
+
+        // A branch pushed under another name looks up that remote name, not the local one.
+        let gh_renamed = scratch.config.join("gh-renamed");
+        let renamed_script = r#"#!/bin/sh
+case "$*" in
+'pr view topic '*)
+  echo '{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}'
+  ;;
+'pr view alice-topic '*)
+  echo '{"number": 8, "url": "https://github.com/acme/demo/pull/8", "state": "OPEN", "title": "Mine", "headRefName": "alice-topic", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_renamed, renamed_script).unwrap();
+        std::fs::set_permissions(&gh_renamed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh_renamed.to_string_lossy().into_owned());
+        });
+        forget(cx);
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "origin"]);
+        git(
+            &scratch.repo,
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+        );
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/8"));
+        forget(cx);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "view PR opens the pushed branch name's PR", |cx| {
+            known(cx).as_deref() == Some("https://github.com/acme/demo/pull/8")
+        });
+
+        // Numeric pushed branch name (`123`) uses `gh pr list --head=123`; a fork PR
+        // into `origin` from another user's `123` branch must still be rejected.
+        let gh_numeric = scratch.config.join("gh-numeric-fork");
+        let numeric_script = r#"#!/bin/sh
+case "$*" in
+'pr list --head=123 '*)
+  echo '{"number": 9, "url": "https://github.com/acme/demo/pull/9", "state": "OPEN", "title": "Bob fork", "headRefName": "123", "headRepositoryOwner": {"login": "Bob"}, "isCrossRepository": true}'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_numeric, numeric_script).unwrap();
+        std::fs::set_permissions(&gh_numeric, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh_numeric.to_string_lossy().into_owned());
+            core.notice.clear();
+        });
+        forget(cx);
+        git(&scratch.repo, &["config", "remote.origin.push", "refs/heads/topic:refs/heads/123"]);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "fork PR for numeric pushed branch rejected", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        // An empty or credential-bearing detail URL is refused rather than falling back
+        // to an unvalidated URL or saving credentials into session state.
+        for bad_url_json in ["null", "\"https://user:secret@github.com/acme/demo/pull/8\""] {
+            let bad_script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'pr view alice-topic --repo acme/demo --json url') echo '{{\"url\":\"https://github.com/acme/demo/pull/9\"}}' ;;\n\
+                 'pr view alice-topic '*) echo '{{\"number\":8,\"url\":{bad_url_json},\"state\":\"OPEN\",\"title\":\"Mine\",\"headRefName\":\"alice-topic\",\"headRepositoryOwner\":{{\"login\":\"Acme\"}},\"isCrossRepository\":false}}' ;;\n\
+                 *) exit 1 ;;\nesac\n"
+            );
+            std::fs::write(&gh_numeric, bad_script).unwrap();
+            core.update(cx, |core, _| core.notice.clear());
+            forget(cx);
+            git(
+                &scratch.repo,
+                &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+            );
+            view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+            eventually(cx, "unsafe or missing detail URL refused", |cx| {
+                core.read_with(cx, |core, _| {
+                    core.notice.as_deref()
+                        == Some("Could not read this branch's pull request from GitHub.")
+                })
+            });
+            assert_eq!(known(cx), None);
+        }
     }
 
     #[gpui_kit::test]
@@ -6673,5 +6855,49 @@ esac
             assert!(!core.pr_checkouts.contains_key(&checked_out_path));
         });
         std::fs::remove_file(paths.pr_checkouts_file()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn local_repos_includes_valid_pr_checkouts_for_pr_review(cx: &mut TestAppContext) {
+        use tempest_core::worktree::PrCheckoutLink;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        let valid_link = PrCheckoutLink {
+            repo_slug: "org/upstream".into(),
+            number: 7,
+            url: "https://github.com/org/upstream/pull/7".into(),
+            branch: Some("tempest/pr-upstream-7".into()),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        core.update(cx, |core, _| {
+            core.pr_checkouts.insert(scratch.worktree.clone(), valid_link.clone());
+            core.pr_checkouts.insert(
+                "/some/other/worktree".into(),
+                PrCheckoutLink {
+                    repo_slug: "not a slug".into(),
+                    number: 7,
+                    url: String::new(),
+                    branch: None,
+                    head_oid: String::new(),
+                },
+            );
+        });
+
+        core.read_with(cx, |core, _| {
+            let repos = core.local_repos();
+            assert_eq!(repos.len(), 1);
+            assert_eq!(repos[0].pr_checkouts.len(), 1);
+            assert_eq!(
+                repos[0].pr_checkouts.get(&scratch.worktree),
+                Some(&pr::review::LocalPrCheckout {
+                    repo_slug: valid_link.repo_slug.clone(),
+                    number: valid_link.number,
+                    branch: valid_link.branch.clone(),
+                    head_oid: valid_link.head_oid.clone(),
+                })
+            );
+        });
     }
 }

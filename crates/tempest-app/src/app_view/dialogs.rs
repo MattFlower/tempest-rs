@@ -7650,7 +7650,7 @@ impl AppCore {
     /// The rest of [`Self::forget_worktree`] after `release_worktree`, once the
     /// worktree is gone: what it could not be given back, or not after the app
     /// had been quit while a dialog asked about it.
-    fn forget_for_good(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn forget_for_good(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.moved_worktrees.remove(path) {
             self.save_moved_worktrees(cx);
         }

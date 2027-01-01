@@ -599,7 +599,9 @@ impl RestoreHelperSink {
                 let (code, message) = rest.split_once(':').unwrap_or((rest, ""));
                 let _ = self.tx.send(RestoreHelperEvent::AckErr {
                     code: code.trim().to_owned(),
-                    message: message.trim().to_owned(),
+                    message: tempest_core::redact::without_secrets_in_output_with_path_headers(
+                        message.trim(),
+                    ),
                 });
             }
         }
@@ -964,7 +966,9 @@ impl DiscardHelperSink {
             {
                 self.sent_read = true;
                 let _ = self.tx.send(DiscardHelperEvent::ReadErr {
-                    message: clean[pos + 9..pos + end].trim().to_owned(),
+                    message: tempest_core::redact::without_secrets_in_output_with_path_headers(
+                        clean[pos + 9..pos + end].trim(),
+                    ),
                 });
             }
         }
@@ -977,7 +981,11 @@ impl DiscardHelperSink {
             if body == "OK" {
                 let _ = self.tx.send(DiscardHelperEvent::AckOk);
             } else if let Some(msg) = body.strip_prefix("ERR:") {
-                let _ = self.tx.send(DiscardHelperEvent::AckErr { message: msg.trim().to_owned() });
+                let _ = self.tx.send(DiscardHelperEvent::AckErr {
+                    message: tempest_core::redact::without_secrets_in_output_with_path_headers(
+                        msg.trim(),
+                    ),
+                });
             }
         }
     }
@@ -1090,7 +1098,25 @@ pub fn hc_error(machine: &str, error: HcError) -> String {
 }
 
 fn stderr_reason(stderr: &[u8]) -> String {
-    tempest_core::hosts::shown_reason(&String::from_utf8_lossy(stderr)).trim().to_owned()
+    tempest_core::redact::without_secrets_in_output_with_path_headers(&String::from_utf8_lossy(
+        stderr,
+    ))
+    .trim()
+    .to_owned()
+}
+
+fn shown_path(path: &str) -> String {
+    tempest_core::redact::without_secrets_in_plain_path(path)
+}
+
+fn complete_stderr_bytes(stderr: &[u8], truncated: bool) -> &[u8] {
+    if !truncated {
+        return stderr;
+    }
+    match stderr.iter().rposition(|&b| b == b'\n') {
+        Some(nl) => &stderr[..=nl],
+        None => &[],
+    }
 }
 
 /// Version identity of a remote file: exact POSIX `cksum` (`"<crc> <len>"`)
@@ -1220,13 +1246,15 @@ impl HostFs {
             .map_err(|error| FsError::Other(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(FsError::Other(format!(
-                "Listing {remote_dir} on {} timed out.",
+                "Listing {} on {} timed out.",
+                shown_path(remote_dir),
                 self.machine
             )));
         }
         if out.truncated {
             return Err(FsError::Other(format!(
-                "Directory listing for {remote_dir} was too large to display."
+                "Directory listing for {} was too large to display.",
+                shown_path(remote_dir)
             )));
         }
         match out.code {
@@ -1237,7 +1265,7 @@ impl HostFs {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 return Err(FsError::Other(if reason.is_empty() {
-                    format!("Could not list {remote_dir}")
+                    format!("Could not list {}", shown_path(remote_dir))
                 } else {
                     reason
                 }));
@@ -1461,25 +1489,31 @@ impl HostFs {
             .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
             .map_err(|error| hc_error(&self.machine, error))?;
         if out.timed_out {
-            return Err(format!("Timed out reading {rel_path} on {}.", self.machine));
+            return Err(format!("Timed out reading {} on {}.", shown_path(rel_path), self.machine));
         }
         match out.code {
             Some(0) => {
                 if out.truncated || out.stdout.len() as u64 > max_bytes {
                     return Err(format!(
-                        "{rel_path} is too large to diff (exceeds {} MB).",
+                        "{} is too large to diff (exceeds {} MB).",
+                        shown_path(rel_path),
                         (max_bytes / (1024 * 1024)).max(1)
                     ));
                 }
                 Ok(ContainedFileRead::Contents(String::from_utf8_lossy(&out.stdout).into_owned()))
             }
             Some(2) => Ok(ContainedFileRead::NotFound),
-            Some(13) => Err(format!("Permission denied reading {rel_path} on {}.", self.machine)),
+            Some(13) => Err(format!(
+                "Permission denied reading {} on {}.",
+                shown_path(rel_path),
+                self.machine
+            )),
             Some(18) => Err("Refusing to read through a symbolic link.".to_owned()),
             Some(21) => Err("Cannot diff a non-regular file.".to_owned()),
             Some(22) => Err("Path escapes the worktree.".to_owned()),
             Some(27) => Err(format!(
-                "{rel_path} is too large to diff (exceeds {} MB).",
+                "{} is too large to diff (exceeds {} MB).",
+                shown_path(rel_path),
                 (max_bytes / (1024 * 1024)).max(1)
             )),
             Some(127) => {
@@ -1488,7 +1522,7 @@ impl HostFs {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 Err(if reason.is_empty() {
-                    format!("Could not read {rel_path} on {}.", self.machine)
+                    format!("Could not read {} on {}.", shown_path(rel_path), self.machine)
                 } else {
                     reason
                 })
@@ -1608,7 +1642,8 @@ impl HostFs {
             .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(RemoteWriteError::Other(format!(
-                "Timed out creating {remote_path} on {}.",
+                "Timed out creating {} on {}.",
+                shown_path(remote_path),
                 self.machine
             )));
         }
@@ -1629,7 +1664,7 @@ impl HostFs {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 Err(RemoteWriteError::Other(if reason.is_empty() {
-                    format!("Could not create {remote_path} on {}.", self.machine)
+                    format!("Could not create {} on {}.", shown_path(remote_path), self.machine)
                 } else {
                     reason
                 }))
@@ -2038,7 +2073,11 @@ done";
             .exec_sh(scripts::PRESENT_FILES_SCRIPT, &names, Some(remote_worktree))
             .map_err(|error| hc_error(&self.machine, error))?;
         if out.timed_out || !out.succeeded() {
-            return Err(format!("Could not look in {remote_worktree} on {}.", self.machine));
+            return Err(format!(
+                "Could not look in {} on {}.",
+                shown_path(remote_worktree),
+                self.machine
+            ));
         }
         let listing = String::from_utf8_lossy(&out.stdout);
         // Only what was asked about.
@@ -2117,7 +2156,8 @@ done";
                 };
             }
         };
-        let mut result = find_in_files::parse_host_search(&out.stdout, &out.stderr, query);
+        let stderr = complete_stderr_bytes(&out.stderr, out.truncated);
+        let mut result = find_in_files::parse_host_search(&out.stdout, stderr, query);
         if out.timed_out {
             if result.matches.is_empty() {
                 result.error = Some("The search took too long on the host.".into());
@@ -2417,26 +2457,32 @@ impl PinnedHostIdentity {
             .map_err(|error| hc_error(&self.machine, error))?;
         self.verify()?;
         if out.timed_out {
-            return Err(format!("Timed out reading {rel_path} on {}.", self.machine));
+            return Err(format!("Timed out reading {} on {}.", shown_path(rel_path), self.machine));
         }
         match out.code {
             Some(0) => {
                 if out.truncated || out.stdout.len() > MAX_REMOTE_BYTES {
                     return Err(format!(
-                        "{rel_path} is too large (exceeds {} MB).",
+                        "{} is too large (exceeds {} MB).",
+                        shown_path(rel_path),
                         (MAX_REMOTE_BYTES / (1024 * 1024)).max(1)
                     ));
                 }
                 String::from_utf8(out.stdout)
-                    .map_err(|_| format!("{rel_path} is not valid UTF-8 text."))
+                    .map_err(|_| format!("{} is not valid UTF-8 text.", shown_path(rel_path)))
             }
-            Some(2) => Err(format!("{rel_path} is not there.")),
-            Some(13) => Err(format!("Permission denied reading {rel_path} on {}.", self.machine)),
+            Some(2) => Err(format!("{} is not there.", shown_path(rel_path))),
+            Some(13) => Err(format!(
+                "Permission denied reading {} on {}.",
+                shown_path(rel_path),
+                self.machine
+            )),
             Some(18) => Err("Refusing to read through a symbolic link.".to_owned()),
             Some(21) => Err("Cannot edit a non-regular file.".to_owned()),
             Some(22) => Err("Path escapes the worktree.".to_owned()),
             Some(27) => Err(format!(
-                "{rel_path} is too large (exceeds {} MB).",
+                "{} is too large (exceeds {} MB).",
+                shown_path(rel_path),
                 (MAX_REMOTE_BYTES / (1024 * 1024)).max(1)
             )),
             Some(127) => {
@@ -2445,7 +2491,7 @@ impl PinnedHostIdentity {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 Err(if reason.is_empty() {
-                    format!("Could not read {rel_path} on {}.", self.machine)
+                    format!("Could not read {} on {}.", shown_path(rel_path), self.machine)
                 } else {
                     reason
                 })
@@ -3224,7 +3270,8 @@ impl RemoteGit {
         let top = top.trim_end_matches('/');
         if phys.is_empty() || top.is_empty() || phys != top {
             return Err(VcsError::new(format!(
-                "This folder is inside a Git repository rooted at {top}. Add the repository root folder to use Git here."
+                "This folder is inside a Git repository rooted at {}. Add the repository root folder to use Git here.",
+                shown_path(top)
             )));
         }
         *self.verified_root.lock() = true;
@@ -3254,15 +3301,15 @@ impl RemoteGit {
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(VcsError::new(format!(
-                "git {} timed out on {}",
-                args.join(" "),
+                "{} timed out on {}",
+                tempest_core::redact::without_secrets_in_command("git", args),
                 self.machine
             )));
         }
         if out.truncated {
             return Err(VcsError::new(format!(
-                "git {} output was truncated (over 8 MB) on {}",
-                args.join(" "),
+                "{} output was truncated (over 8 MB) on {}",
+                tempest_core::redact::without_secrets_in_command("git", args),
                 self.machine
             )));
         }
@@ -3943,7 +3990,8 @@ impl GitHost for RemoteGit {
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(VcsError::new(format!(
-                "Timed out reading {relative} on {}.",
+                "Timed out reading {} on {}.",
+                shown_path(relative),
                 self.machine
             )));
         }
@@ -3954,7 +4002,8 @@ impl GitHost for RemoteGit {
                     || (out.stdout.len() - 4) as u64 > max_bytes
                 {
                     return Err(VcsError::new(format!(
-                        "{relative} is too large to diff (exceeds {} MB).",
+                        "{} is too large to diff (exceeds {} MB).",
+                        shown_path(relative),
                         (max_bytes / (1024 * 1024)).max(1)
                     )));
                 }
@@ -3973,14 +4022,16 @@ impl GitHost for RemoteGit {
             }
             Some(2) => Ok(ContainedFileBytes::NotFound),
             Some(13) => Err(VcsError::new(format!(
-                "Permission denied reading {relative} on {}.",
+                "Permission denied reading {} on {}.",
+                shown_path(relative),
                 self.machine
             ))),
             Some(18) => Err(VcsError::new("Refusing to read through a symbolic link.")),
             Some(21) => Err(VcsError::new("Cannot diff a non-regular file.")),
             Some(22) => Err(VcsError::new("Path escapes the worktree.")),
             Some(27) => Err(VcsError::new(format!(
-                "{relative} is too large to diff (exceeds {} MB).",
+                "{} is too large to diff (exceeds {} MB).",
+                shown_path(relative),
                 (max_bytes / (1024 * 1024)).max(1)
             ))),
             Some(127) => Err(VcsError::new(format!(
@@ -3990,7 +4041,7 @@ impl GitHost for RemoteGit {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 Err(VcsError::new(if reason.is_empty() {
-                    format!("Could not read {relative} on {}.", self.machine)
+                    format!("Could not read {} on {}.", shown_path(relative), self.machine)
                 } else {
                     reason
                 }))
@@ -4018,7 +4069,8 @@ impl GitHost for RemoteGit {
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(VcsError::new(format!(
-                "Timed out removing {relative} on {}",
+                "Timed out removing {} on {}",
+                shown_path(relative),
                 self.machine
             )));
         }
@@ -4028,7 +4080,7 @@ impl GitHost for RemoteGit {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 Err(VcsError::new(if reason.is_empty() {
-                    format!("Could not remove {relative}")
+                    format!("Could not remove {}", shown_path(relative))
                 } else {
                     reason
                 }))
@@ -4049,7 +4101,8 @@ impl GitHost for RemoteGit {
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
         if out.timed_out {
             return Err(VcsError::new(format!(
-                "Timed out restoring permissions on {relative} on {}.",
+                "Timed out restoring permissions on {} on {}.",
+                shown_path(relative),
                 self.machine
             )));
         }
@@ -4065,7 +4118,11 @@ impl GitHost for RemoteGit {
             _ => {
                 let reason = stderr_reason(&out.stderr);
                 Err(VcsError::new(if reason.is_empty() {
-                    format!("Could not restore permissions on {relative} on {}.", self.machine)
+                    format!(
+                        "Could not restore permissions on {} on {}.",
+                        shown_path(relative),
+                        self.machine
+                    )
                 } else {
                     reason
                 }))
@@ -4148,13 +4205,14 @@ impl GitHost for RemoteGit {
         let Some(relative) = self.safe_relative(spec.file_path) else {
             return Err(RestoreDiscardError::InvalidBackup(format!(
                 "Path escapes the worktree: {}",
-                spec.file_path
+                shown_path(spec.file_path)
             )));
         };
         if spec.exclusive_new_file.is_some() && relative.split('/').any(is_protected_vcs_component)
         {
             return Err(RestoreDiscardError::InvalidBackup(format!(
-                "Refusing to restore into protected VCS metadata path: {relative}"
+                "Refusing to restore into protected VCS metadata path: {}",
+                shown_path(relative)
             )));
         }
         let (body_bytes, exclusive_mode, exclusive_gid) = match spec.exclusive_new_file {
@@ -4303,7 +4361,7 @@ impl GitHost for RemoteGit {
                     let err = match code.as_str() {
                         "target_changed" => RestoreDiscardError::MachineMismatch,
                         "does_not_apply" => RestoreDiscardError::DoesNotApply {
-                            file_path: spec.file_path.to_owned(),
+                            file_path: shown_path(spec.file_path),
                             detail: message,
                         },
                         _ => RestoreDiscardError::Vcs(VcsError::new(if message.is_empty() {
@@ -4887,6 +4945,66 @@ mod tests {
             let from_stderr = stderr_reason(message.as_bytes());
             assert!(!from_stderr.contains(secret) && from_stderr.contains('…'), "{from_stderr}");
         }
+        assert_eq!(
+            shown_path("/srv/Authorization: Basic dXNlcjpwYXNz"),
+            "/srv/Authorization: Basic …"
+        );
+        assert_eq!(
+            shown_path("/srv/Authorization: Basic dXNlcjp/wYXNz"),
+            "/srv/Authorization: Basic …"
+        );
+        assert_eq!(shown_path("/srv/X-Api-Key: orchid-pass/orchid-pass"), "/srv/X-Api-Key: …");
+        assert_eq!(
+            shown_path("/srv/Authorization=Basic dXNlcjpwYXNz"),
+            "/srv/Authorization=Basic …"
+        );
+        assert_eq!(
+            stderr_reason(b"cd: /srv/Authorization=Basic dXNlcjpwYXNz: No such file or directory"),
+            "cd: /srv/Authorization=Basic … No such file or directory"
+        );
+        assert_eq!(
+            tempest_core::redact::without_secrets_in_command(
+                "git",
+                &[
+                    "diff",
+                    "--",
+                    "apikey=orchid-pass",
+                    "/srv/Authorization: Basic dXNlcjpwYXNz",
+                    "dXNlcjpwYXNz",
+                ],
+            ),
+            "git diff -- apikey=… /srv/Authorization: Basic … …"
+        );
+        let (mut sink, rx) = DiscardHelperSink::new();
+        sink.data(
+            b"READ_ERR:docs/Authorization: Basic dXNlcjpwYXNz is too large to diff.;ACK:ERR:error: docs/Authorization: Basic dXNlcjp/wYXNz: patch does not apply;",
+        );
+        assert!(matches!(
+            rx.recv().unwrap(),
+            DiscardHelperEvent::ReadErr { message } if message == "docs/Authorization: Basic …"
+        ));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            DiscardHelperEvent::AckErr { message } if message == "error: docs/Authorization: Basic …"
+        ));
+        let (mut restore_sink, restore_rx) = RestoreHelperSink::new();
+        restore_sink.data(
+            b"ACK:ERR:does_not_apply:error: docs/Authorization: Basic dXNlcjpwYXNz: patch does not apply;",
+        );
+        assert!(matches!(
+            restore_rx.recv().unwrap(),
+            RestoreHelperEvent::AckErr { code, message }
+                if code == "does_not_apply" && message == "error: docs/Authorization: Basic …"
+        ));
+        assert_eq!(complete_stderr_bytes(b"invalid credential 'orchid-41", true), b"");
+        assert_eq!(
+            complete_stderr_bytes(b"rg: failed\ninvalid credential 'orchid-41", true),
+            b"rg: failed\n"
+        );
+        assert_eq!(
+            complete_stderr_bytes(b"invalid credential 'orchid-41", false),
+            b"invalid credential 'orchid-41"
+        );
     }
 
     #[test]

@@ -186,7 +186,8 @@ pub fn is_pushed_elsewhere(
     branch: &str,
     owner_repo: &str,
 ) -> bool {
-    push_target(runner, folder, branch).is_pushed_elsewhere(owner_repo)
+    let local = branch.trim_end_matches(['*', '?']);
+    push_target(runner, folder, branch).branch_in(owner_repo, local) != Some(local)
 }
 
 /// Read both the checked-out branch and where it is pushed to for `folder`
@@ -858,7 +859,10 @@ esac
             read_branch_and_push_target(&host, &folder),
             HostBranchState::OnBranch {
                 name: "topic".into(),
-                to: PushTarget::Known(vec!["me/app".into()]),
+                to: PushTarget::Known {
+                    slugs: vec!["me/app".into()],
+                    branch: Some("topic".into())
+                },
             }
         );
 
@@ -885,7 +889,10 @@ esac
         config("topic", "pushRemote", "origin");
         assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
         config("topic", "pushRemote", "backup");
-        assert_eq!(push_target(&host, &folder, "topic"), PushTarget::Known(Vec::new()));
+        assert_eq!(
+            push_target(&host, &folder, "topic"),
+            PushTarget::Known { slugs: Vec::new(), branch: None }
+        );
         assert!(is_pushed_elsewhere(&host, &folder, "topic", "me/app"));
 
         // Push URL pointing to a fork overrides fetch URL.
@@ -931,7 +938,10 @@ esac
         let github_alias = SshAliasHost { inner: &host, resolved: "github.com" };
         assert_eq!(push_target(&github_alias, &folder, "topic"), PushTarget::Unknown);
         let other_alias = SshAliasHost { inner: &host, resolved: "git.example.com" };
-        assert_eq!(push_target(&other_alias, &folder, "topic"), PushTarget::Known(Vec::new()));
+        assert_eq!(
+            push_target(&other_alias, &folder, "topic"),
+            PushTarget::Known { slugs: Vec::new(), branch: None }
+        );
 
         // Detached HEAD and non-git directories report Unread; unreachable reports Unreachable.
         let head =

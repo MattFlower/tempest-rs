@@ -317,6 +317,7 @@ pub(crate) fn view_by_branch<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookedUpPr {
     pub url: String,
+    pub head_ref_name: String,
     pub is_cross_repository: bool,
     pub head_owner: String,
     pub head_repo: String,
@@ -331,7 +332,7 @@ pub fn lookup_pr_in(
     branch: &str,
     cwd: &Path,
 ) -> Result<LookedUpPr, String> {
-    let fields = "url,headRepositoryOwner,headRepository,isCrossRepository";
+    let fields = "url,headRefName,headRepositoryOwner,headRepository,isCrossRepository";
     let args = view_by_branch(branch, owner_repo, fields);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = tools
@@ -343,16 +344,20 @@ pub fn lookup_pr_in(
         return Err(if said.is_empty() { "No pull request found for this branch." } else { said }
             .to_owned());
     }
+    if output.stdout.trim().is_empty() {
+        return Err("No pull request found for this branch.".to_owned());
+    }
     let parsed = serde_json::from_str::<serde_json::Value>(&output.stdout)
-        .map_err(|_| "Could not parse PR URL from GitHub CLI output.".to_owned())?;
+        .map_err(|_| "Could not read this branch's pull request from GitHub.".to_owned())?;
     let url = parsed
         .get("url")
         .and_then(|url| url.as_str())
-        .filter(|url| !url.is_empty())
-        .ok_or_else(|| "Could not parse PR URL from GitHub CLI output.".to_owned())?
+        .and_then(checks::safe_http_url)
+        .ok_or_else(|| "Could not read this branch's pull request from GitHub.".to_owned())?
         .to_owned();
     Ok(LookedUpPr {
         url,
+        head_ref_name: parsed["headRefName"].as_str().unwrap_or_default().to_owned(),
         is_cross_repository: parsed["isCrossRepository"].as_bool().unwrap_or(false),
         head_owner: parsed["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
         head_repo: parsed["headRepository"]["name"].as_str().unwrap_or_default().to_owned(),

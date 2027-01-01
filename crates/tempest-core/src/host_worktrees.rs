@@ -32,9 +32,9 @@ pub use crate::redact::{
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
-    percent_decode, percent_decode_bytes, without_secrets_in_output_with_surviving,
-    without_secrets_in_plain_output, without_secrets_in_plain_output_with_known_and_ranges,
-    without_secrets_in_plain_path,
+    percent_decode, percent_decode_bytes, without_secrets_in_output_with_extra,
+    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
+    without_secrets_in_plain_output_with_known_and_ranges, without_secrets_in_plain_path,
 };
 use crate::types::VcsType;
 pub use crate::vcs::BranchAt;
@@ -2930,13 +2930,44 @@ fn redact_host_path_segments(path: &str) -> String {
     out
 }
 
+/// `path` up to its first folder whose name is a sign-in with a non-address
+/// secret in it (`alice:orchid-password=west@forge`), and `…@…` from there on.
+/// Hiding that secret takes the `@` with it, and then nothing tells that the
+/// `alice:orchid-` before it is part of a sign-in, so this is looked for in the
+/// path as it was given. What follows is left out because the secret can go on in
+/// it. The `@` is kept for an address the folder is in the middle of
+/// (`https://user:pa/b:c-password=w@host`). A folder right after an address's
+/// `https:` is that address's sign-in, which is hidden as a whole already.
+fn cut_at_sign_in_with_secret(path: &str) -> Cow<'_, str> {
+    let mut before = "";
+    let mut at = 0;
+    for (whole, sep) in split_path_segments(path, uses_backslash_separators(path)) {
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        if !is_scheme(before)
+            && sign_in_of_part(before, part).is_some()
+            && without_secrets_in_plain_path(part) != part
+        {
+            // The same secret can be in a folder before this one.
+            let secrets = without_secrets_in_output_collecting(part).1;
+            let cut = format!("{}…@…", &path[..at]);
+            return Cow::Owned(without_secrets_in_output_with_extra(&cut, &secrets));
+        }
+        before = if part.is_empty() { before } else { part };
+        at += whole.len() + sep.len();
+    }
+    Cow::Borrowed(path)
+}
+
 /// A folder on a host, to be shown in a notice or timeout error: on one line,
 /// without secrets in any address (including single-slash or escaped forms, and
 /// across escape sequences), without non-address secrets (even under long
 /// parent directories or after backslashes), and without scheme-less sign-in or
 /// query path parts.
 fn shown_host_path(path: &str) -> String {
-    let hide = |text: &str| redact_host_path_segments(&without_secrets_in_plain_path(text));
+    let hide = |text: &str| {
+        let text = cut_at_sign_in_with_secret(text);
+        redact_host_path_segments(&without_secrets_in_plain_path(&text))
+    };
     let shown = hide(&one_line(&hide(path)));
     let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
     match first_address_prefix_end(&shown) {
@@ -6284,12 +6315,32 @@ mod tests {
         let err = is_free(&bare_signin_pw_err, pw_query_and_signin).unwrap_err();
         assert!(!err.contains("orchid-7429"), "{err}");
 
-        // A sign-in whose password contains `password=...` under a long parent hides all of it.
-        let long_pw_signin = format!("/{}/alice:orchid-password=west@forge/app", "a".repeat(121));
-        let err = is_free(&timed_out, &long_pw_signin).unwrap_err();
-        for secret in ["alice", "orchid", "west"] {
-            assert!(!err.contains(secret), "{err}");
+        // A sign-in whose password contains `password=...` hides all of it, however long
+        // the parent is, with the rest of the secret and any other copy of it.
+        let long_parent = format!("/{}", "a".repeat(121));
+        for parent in ["/srv", "/srv/west@forge", &long_parent] {
+            for rest in ["app", "west@forge", "o:rchid/app"] {
+                let path = format!("{parent}/alice:orchid-password=west@forge/{rest}");
+                let err = is_free(&timed_out, &path).unwrap_err();
+                for secret in ["alice", "orchid", "west", "rchid"] {
+                    assert!(!err.contains(secret), "{path:?} -> {err:?}");
+                }
+            }
+            // One that goes on in the next folder, and one in the middle of an address.
+            for name in
+                ["X-Api-Key: alice@orchid/west", "https://alice:orchid/b:c-password=west@forge"]
+            {
+                let path = format!("{parent}/{name}/app");
+                let err = is_free(&timed_out, &path).unwrap_err();
+                for secret in ["alice", "orchid", "west"] {
+                    assert!(!err.contains(secret), "{path:?} -> {err:?}");
+                }
+            }
         }
+        assert_eq!(
+            is_free(&timed_out, "/srv/alice:orchid-password=west@forge/app").unwrap_err(),
+            "The host could not say whether there is something at /srv/…"
+        );
 
         // Mixed-separator UNC share collects the bare password without the following folder,
         // without splitting Unix backslash passwords or evicting later secrets.

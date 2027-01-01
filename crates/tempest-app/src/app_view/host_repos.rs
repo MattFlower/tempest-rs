@@ -2053,14 +2053,8 @@ impl AppView {
                     };
                     let by_git = found.as_ref().map_or(&kept, |found| &found.path).clone();
                     // Also when it was not found, as it is looked for again once it
-                    // is to be deleted. One that is gone with its repository is only
-                    // taken out of the sidebar then.
-                    if let Err(error) =
-                        host_worktrees::check_holds_no_others(&runner, &main, &by_git)
-                        && !host_worktrees::is_gone_with_repo(&runner, &main, &by_git)
-                    {
-                        return Err(error);
-                    }
+                    // is to be deleted.
+                    host_worktrees::check_holds_no_others(&runner, &main, &by_git)?;
                     let branch_name = match &found {
                         Some(found) => found.branch.as_deref(),
                         None => folder_branch.as_deref(),

@@ -1151,7 +1151,10 @@ long), with these differences:
 - `remove_worktree` refuses one that holds other worktrees of its repository
   (`held_in`), for × as well: Git deletes those in an ignored folder without a word.
   × looks for them before it asks the user (`check_holds_no_others`), so that no tab
-  is closed for a worktree that stays.
+  is closed for a worktree that stays. It also refuses when it cannot tell, unless the
+  repository itself is gone: then only the sidebar's entry is at stake.
+- **Answers are written one at a time** (`archive_answering`), each after another look
+  at the request on the terminal: a late answer to an older request is dropped.
 - **The terminals looked at are those of that machine** (`SessionHost::hosted_on`).
   `hosted()` has one for each ID, and the one here if a host has the same ID: a busy
   tab there would not be told of.

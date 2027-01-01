@@ -650,6 +650,7 @@ impl AppCore {
             Ok((worktree, asked))
         });
         let (terminal_id, label) = (terminal_id.to_owned(), label.to_owned());
+        let answering = self.archive_answering.clone();
         cx.spawn(async move |this, cx| {
             let looked = match worktree {
                 Ok((worktree, asked)) => {
@@ -779,14 +780,20 @@ impl AppCore {
                 .background_executor()
                 .spawn(async move {
                     // Once more: it can have asked again, and been answered, since
-                    // this was decided.
-                    let now = host.client().get(&address).ok();
-                    let now = now.as_ref().and_then(|now| now.labels.get(labels::ARCHIVE));
-                    let now = now.and_then(|label| from_label::<ArchiveRequest>(label));
-                    let asked_again = now.is_some_and(|now| now.id != request.id);
+                    // this was decided. Every answer is written under this lock, so
+                    // that of a newer request comes after this one or is seen here.
+                    let writing = answering.lock();
+                    let asked_again = host.client().get(&address).map(|now| {
+                        let now = now.labels.get(labels::ARCHIVE);
+                        let now = now.and_then(|label| from_label::<ArchiveRequest>(label));
+                        now.is_some_and(|now| now.id != request.id)
+                    });
                     let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
                     let answer = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), answer)]);
-                    let answered = !asked_again && host.client().label(&address, &answer).is_ok();
+                    let answered = matches!(asked_again, Ok(false))
+                        && host.client().label(&address, &answer).is_ok();
+                    let asked_again = asked_again.unwrap_or_default();
+                    drop(writing);
                     // Archiving ends the terminals of open tabs. One whose
                     // worktree has not been shown since the app started has no
                     // tab yet, and one from before a rename is not found by the
@@ -807,6 +814,8 @@ impl AppCore {
             // place of the one before, read or not, and a refusal has no
             // report. An agent that has ended asks nothing more.
             let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
+                // Asked again just now, so the report may be of that answer.
+                _ if this.archives_asked.get(&terminal_id).is_some_and(|id| *id != request.id) => {}
                 Some(report) if this.archives_asked.contains_key(&terminal_id) => {
                     this.archives_told.insert(terminal_id, report);
                 }

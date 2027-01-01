@@ -186,7 +186,7 @@ pub fn jj_show_bounded(
             tempest_core::redact::without_secrets_in_path(revision)
         )
     } else {
-        stderr.to_owned()
+        tempest_core::redact::without_secrets_in_output(&out.stderr).trim().to_owned()
     })
 }
 

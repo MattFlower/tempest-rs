@@ -249,6 +249,11 @@ impl Agents {
         })
     }
 
+    /// A phone has this terminal in front of its user.
+    pub(crate) fn looked_at(&self, id: &str, lasting: Duration) {
+        self.hub.looked_at(id, lasting);
+    }
+
     /// Whether the Mac's user has turned on "Allow typing into shells", as
     /// `settings.json` says this moment. It is read every time something
     /// is to be typed, so that turning it off holds at once.

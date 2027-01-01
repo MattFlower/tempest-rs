@@ -145,6 +145,75 @@ pub(crate) struct Scratch {
     pub repo: PathBuf,
     /// The path of the repository's own worktree.
     pub worktree: String,
+    /// Wrapper script that runs `jj` with an isolated `JJ_CONFIG` when set up
+    /// for a Jujutsu repository.
+    pub jj_path: Option<PathBuf>,
+}
+
+impl Scratch {
+    /// Run `jj` in `self.repo` through the scratch repository's isolated
+    /// wrapper (empty or test-specified `JJ_CONFIG`), never reading the user's
+    /// own `jj` settings.
+    pub(super) fn jj(&self, args: &[&str]) {
+        let bin = self.jj_path.as_deref().unwrap_or_else(|| Path::new("jj"));
+        run_jj(bin, &self.repo, args);
+    }
+}
+
+fn run_jj(bin: &Path, dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new(bin).args(args).current_dir(dir).output().unwrap();
+    if !done.status.success() {
+        panic!(
+            "{}: {}",
+            tempest_core::redact::without_secrets_in_command("jj", args),
+            tempest_core::redact::without_secrets_in_plain_output(&String::from_utf8_lossy(
+                &done.stderr
+            ))
+        );
+    }
+}
+
+fn sh_quote_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::new();
+    out.push(b'\'');
+    for &byte in path.as_os_str().as_bytes() {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Write a `jj` wrapper script in `dir` that runs `real_jj` with
+/// `JJ_CONFIG=/dev/null` and `XDG_CONFIG_HOME` inside `dir` (plus
+/// `--config-file` when `jj_config` is non-empty, avoiding `JJ_CONFIG`'s `:`
+/// path-list separator), so neither test setup nor the app it starts reads the
+/// user's own `jj` settings.
+fn isolated_jj_wrapper(dir: &Path, real_jj: &Path, jj_config: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real_jj = std::path::absolute(real_jj).unwrap();
+    let xdg_dir = dir.join("xdg");
+    std::fs::create_dir_all(&xdg_dir).unwrap();
+    let mut script = Vec::new();
+    script.extend_from_slice(b"#!/bin/sh\nexec env JJ_CONFIG=/dev/null XDG_CONFIG_HOME=");
+    script.extend_from_slice(&sh_quote_bytes(&xdg_dir));
+    script.extend_from_slice(b" JJ_USER=Tester JJ_EMAIL=t@example.com ");
+    script.extend_from_slice(&sh_quote_bytes(&real_jj));
+    if !jj_config.is_empty() {
+        let config_file = dir.join("jj.toml");
+        std::fs::write(&config_file, jj_config).unwrap();
+        script.extend_from_slice(b" --config-file ");
+        script.extend_from_slice(&sh_quote_bytes(&config_file));
+    }
+    script.extend_from_slice(b" \"$@\"\n");
+    let wrapper = dir.join("jj-isolated");
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
 }
 
 /// The app, keeping to itself, on a new git repository with one commit
@@ -153,30 +222,36 @@ pub(crate) struct Scratch {
 pub(super) fn app_on_repo(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
-    app_on_repo_with_root(cx, false, |_| {})
+    app_on_repo_with_root(cx, false, None, |_, _| {})
 }
 
 /// Same as [`app_on_repo`], on a Jujutsu repository: one with a `.git` folder
-/// beside `.jj` if `colocated`. None without `jj`.
+/// beside `.jj` if `colocated`. Both setup and the app run `jj` with an empty
+/// `JJ_CONFIG`, never reading the user's own `jj` settings. None without `jj`.
 pub(super) fn app_on_jj_repo(
     cx: &mut TestAppContext,
     colocated: bool,
 ) -> Option<(Scratch, Entity<AppView>, &mut VisualTestContext)> {
-    if tempest_core::config::PathResolver::default().resolve("jj", None).is_err() {
+    app_on_jj_repo_with_config(cx, colocated, "")
+}
+
+/// Same as [`app_on_jj_repo`], with `jj_config` as the contents of the
+/// isolated `JJ_CONFIG` file used by setup and by the app.
+pub(super) fn app_on_jj_repo_with_config<'a>(
+    cx: &'a mut TestAppContext,
+    colocated: bool,
+    jj_config: &str,
+) -> Option<(Scratch, Entity<AppView>, &'a mut VisualTestContext)> {
+    let Ok(real_jj) = tempest_core::config::PathResolver::default().resolve("jj", None) else {
         eprintln!("skipped: jj is not installed");
         return None;
-    }
-    Some(app_on_repo_with_root(cx, false, |repo| {
+    };
+    Some(app_on_repo_with_root(cx, false, Some((&real_jj, jj_config)), |repo, jj| {
         if !colocated {
             std::fs::remove_dir_all(repo.join(".git")).unwrap();
         }
         let how = if colocated { "--colocate" } else { "--no-colocate" };
-        let done = std::process::Command::new("jj")
-            .args(["--quiet", "git", "init", how, "."])
-            .current_dir(repo)
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        run_jj(jj.expect("isolated jj wrapper"), repo, &["--quiet", "git", "init", how, "."]);
     }))
 }
 
@@ -185,14 +260,15 @@ pub(super) fn app_on_jj_repo(
 pub(crate) fn app_on_repo_in_root(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
-    app_on_repo_with_root(cx, true, |_| {})
+    app_on_repo_with_root(cx, true, None, |_, _| {})
 }
 
-fn app_on_repo_with_root(
-    cx: &mut TestAppContext,
+fn app_on_repo_with_root<'a>(
+    cx: &'a mut TestAppContext,
     in_root: bool,
-    set_up: impl FnOnce(&Path),
-) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
+    jj: Option<(&Path, &str)>,
+    set_up: impl FnOnce(&Path, Option<&Path>),
+) -> (Scratch, Entity<AppView>, &'a mut VisualTestContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.bind_keys(crate::browser_view::key_bindings()));
     cx.update(|cx| cx.bind_keys(crate::terminal_view::key_bindings()));
@@ -203,13 +279,18 @@ fn app_on_repo_with_root(
     let root = dir.path().canonicalize().unwrap();
     let (config, repo) = (root.join("config"), root.join("repo"));
     std::fs::create_dir_all(&config).unwrap();
+    let jj_path = jj.map(|(real_jj, jj_config)| isolated_jj_wrapper(&config, real_jj, jj_config));
     copy_dir_all(template_repo(), &repo);
-    set_up(&repo);
-    std::fs::write(
-        config.join("config.json"),
-        r#"{"worktreeRoot":"/tmp","defaultPaneKind":"shell","editor":"monaco"}"#,
-    )
-    .unwrap();
+    set_up(&repo, jj_path.as_deref());
+    let mut app_config = serde_json::json!({
+        "worktreeRoot": "/tmp",
+        "defaultPaneKind": "shell",
+        "editor": "monaco",
+    });
+    if let Some(jj_path) = &jj_path {
+        app_config["jjPath"] = serde_json::json!(jj_path);
+    }
+    std::fs::write(config.join("config.json"), app_config.to_string()).unwrap();
     let paths = Paths::new(&config);
     let worktree = repo.to_string_lossy().into_owned();
     save_repo_paths(&paths, std::slice::from_ref(&worktree)).unwrap();
@@ -237,7 +318,7 @@ fn app_on_repo_with_root(
     view.update_in(cx, |app, window, cx| app.select_worktree(&worktree, window, cx));
     cx.run_until_parked();
     let _windows = ClosesWindows::new(cx);
-    (Scratch { _windows, _dir: dir, config, repo, worktree }, view, cx)
+    (Scratch { _windows, _dir: dir, config, repo, worktree, jj_path }, view, cx)
 }
 
 /// Add a second git worktree (`branch_name`) to `scratch.repo`, reload the app's
@@ -383,4 +464,39 @@ pub(super) fn terminal_view_with_backend<C: AppContext>(
     let (terminal, feeder, events) = tempest_term::Terminal::with_backend(size, 100, backend);
     let view = cx.new(|cx| crate::terminal_view::TerminalView::new(terminal, events, cx));
     (view, feeder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_jj_redacts_credentials_from_command_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_jj = dir.path().join("fake-jj");
+        std::fs::write(
+            &fake_jj,
+            "#!/bin/sh\necho 'cannot open https://alice:sample-password@git.example/repo' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let panicked = std::panic::catch_unwind(|| {
+            run_jj(
+                &fake_jj,
+                dir.path(),
+                &["git", "clone", "https://bob:arg-secret@git.example/repo"],
+            );
+        })
+        .unwrap_err();
+        let message = panicked
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panicked.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(!message.contains("sample-password"), "stderr secret leaked: {message}");
+        assert!(!message.contains("arg-secret"), "arg secret leaked: {message}");
+        assert!(message.contains("git.example/repo"), "host/path should remain: {message}");
+    }
 }

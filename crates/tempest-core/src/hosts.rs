@@ -20,7 +20,7 @@ use crate::agents::{
 };
 use crate::config::{Paths, write_atomic};
 use crate::file_tree::{self, DEFAULT_IGNORED_DIRS, DirEntry};
-use crate::host_helpers::validate_remote_session_id;
+use crate::host_helpers::{HostHelperPaths, normalize_version, validate_remote_session_id};
 use crate::host_worktrees::RemoteId;
 
 const PREFIX: &str = "ssh://";
@@ -234,7 +234,8 @@ pub fn found_folder(path: &str, printed: &str) -> String {
 }
 
 /// What a host, or herdr-core about one, gave as the reason something failed, to
-/// be shown: it can have an address in it, and so a password.
+/// be shown: hides credentials in addresses as well as non-address secrets such
+/// as `Authorization:` headers, tokens, and secret assignments.
 pub fn shown_reason(said: &str) -> String {
     crate::redact::without_secrets_in_output(said)
 }
@@ -2520,6 +2521,377 @@ pub fn login_line_with_path(
     )
 }
 
+/// POSIX `/bin/sh` launcher (`$1` = `data_dir`, `$2` = `runtime_dir`,
+/// `$3` = `bin_dir`, `$4` = `expected_version`) that starts the host user's
+/// interactive shell and puts `$3` (`~/.local/share/tempest/bin`) first on
+/// `PATH`.
+///
+/// For `bash`, `zsh`, `fish`, and POSIX shells (`sh`, `dash`, `ash`, `ksh`,
+/// `mksh`, `yash`), `$3` is placed first on `PATH` *after* the shell's
+/// start-up files run (since `/etc/profile`, `path_helper`, `~/.bash_profile`,
+/// `~/.zshrc`, `config.fish`, etc. can overwrite `PATH`). For Bash 4+ (and
+/// Bash 4+ invoked as `sh`), this runs a true login shell via `--noprofile -l
+/// -i` and `ENV` (clearing POSIX mode for `bash` before sourcing login
+/// profiles so `shopt -q login_shell`, `logout`, and `~/.bash_logout` all
+/// work); older Bash (such as Apple's 3.2) falls back to `--rcfile ... -i`.
+/// For `zsh`, a `.zshenv`-only shim immediately restores `ZDOTDIR` before
+/// `/etc/zprofile`, `/etc/zshrc`, and `/etc/zlogin` run (so `HISTFILE`,
+/// `.zcompdump`, and global configs use the real `ZDOTDIR`) and prepends
+/// `$3` via a one-shot `precmd_functions` hook. Other shells prepend `$3` to
+/// `PATH` before `exec`.
+///
+/// Verifies both `$3/tempest` and `$3/tempest-hook` still exist and report
+/// `$4` (matching `Version::parse` normalization) before modifying `PATH`,
+/// refuses colons in `$3`, and falls back cleanly if writing a private `0600`
+/// start-up shim under `$2` fails (e.g. symlink, directory, or read-only
+/// filesystem).
+pub const HOST_SHELL_SCRIPT: &str = r#"data_dir=$1
+runtime_dir=$2
+bin_dir=$3
+expected_ver=$4
+shell=${SHELL:-/bin/sh}
+name=${shell##*/}
+
+has_version() {
+  bin_path=$1
+  want_prog=$2
+  want_ver=$3
+  [ -n "$want_ver" ] && [ -f "$bin_path" ] && [ -x "$bin_path" ] || return 1
+  ver_line=$("$bin_path" --version 2>/dev/null | head -n 1 | tr '\r' ' ' || true)
+  (
+    set -f
+    # shellcheck disable=SC2086
+    set -- $ver_line
+    got=${2:-}
+    got=${got#v}
+    got=${got%%+*}
+    [ "${1:-}" = "$want_prog" ] && [ "$got" = "$want_ver" ]
+  )
+}
+
+prepend_path() {
+  case "$bin_dir" in ''|*:*) return 0 ;; esac
+  if [ "${PATH:+set}" != set ] || [ "${PATH%%:*}" != "$bin_dir" ]; then
+    PATH="$bin_dir${PATH:+:$PATH}"
+    export PATH
+  fi
+}
+
+case "$bin_dir" in
+  ''|*:*)
+    case "$name" in
+      bash|zsh|fish|sh|dash|ash|ksh|mksh|yash) exec "$shell" -l ;;
+      *) exec "$shell" ;;
+    esac
+    ;;
+esac
+
+if ! has_version "$bin_dir/tempest" tempest "$expected_ver" \
+  || ! has_version "$bin_dir/tempest-hook" tempest-hook "$expected_ver"; then
+  case "$name" in
+    bash|zsh|fish|sh|dash|ash|ksh|mksh|yash) exec "$shell" -l ;;
+    *) exec "$shell" ;;
+  esac
+fi
+
+write_private() {
+  target_dir=$1
+  file_name=$2
+  [ ! -L "$data_dir" ] && [ ! -L "$runtime_dir" ] && [ ! -L "$target_dir" ] || return 1
+  (umask 077 && mkdir -p -- "$data_dir" "$runtime_dir" "$target_dir") || return 1
+  [ ! -L "$data_dir" ] && [ ! -L "$runtime_dir" ] && [ ! -L "$target_dir" ] || return 1
+  chmod -- 700 "$data_dir" "$runtime_dir" "$target_dir" || return 1
+  [ ! -L "$target_dir/$file_name" ] || return 1
+  if [ -e "$target_dir/$file_name" ] && [ ! -f "$target_dir/$file_name" ]; then
+    return 1
+  fi
+  tmp="$target_dir/.tmp-$file_name-$$"
+  [ ! -L "$tmp" ] || return 1
+  rm -f -- "$tmp" 2>/dev/null || true
+  if (umask 077 && set -C && cat > "$tmp"); then
+    if chmod -- 600 "$tmp" && mv -f -- "$tmp" "$target_dir/$file_name" \
+      && [ -f "$target_dir/$file_name" ] && [ ! -L "$target_dir/$file_name" ]; then
+      return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+  fi
+  return 1
+}
+
+case "$name" in
+  fish)
+    TEMPEST_SHELL_BIN=$bin_dir
+    export TEMPEST_SHELL_BIN
+    exec "$shell" -l -i '--init-command=if test -n "$TEMPEST_SHELL_BIN"; if test (count $PATH) -eq 0; or test "$PATH[1]" != "$TEMPEST_SHELL_BIN"; set -gx PATH "$TEMPEST_SHELL_BIN" $PATH; end; end; set -e TEMPEST_SHELL_BIN'
+    ;;
+  bash)
+    shim_dir="$runtime_dir/shell"
+    bash_major=$("$shell" -c 'printf %s "${BASH_VERSINFO[0]:-0}"' 2>/dev/null || true)
+    case "$bash_major" in
+      [4-9]|[1-9][0-9]*)
+        if write_private "$shim_dir" bash-login <<'__TEMPEST_BASH_LOGIN__'
+builtin set +o posix
+__tempest_bin=${TEMPEST_SHELL_BIN:-}
+__tempest_orig_env=${TEMPEST_ORIG_ENV:-}
+__tempest_had_env=${TEMPEST_HAD_ENV:-0}
+builtin unset TEMPEST_SHELL_BIN TEMPEST_SH_ENV TEMPEST_ORIG_ENV TEMPEST_HAD_ENV
+if [ "$__tempest_had_env" = 1 ]; then
+  ENV=$__tempest_orig_env
+  builtin export ENV
+else
+  builtin unset ENV
+fi
+[ -r /etc/profile ] && builtin . /etc/profile
+if [ -n "${HOME:-}" ]; then
+  if [ -r "$HOME/.bash_profile" ]; then
+    builtin . "$HOME/.bash_profile"
+  elif [ -r "$HOME/.bash_login" ]; then
+    builtin . "$HOME/.bash_login"
+  elif [ -r "$HOME/.profile" ]; then
+    builtin . "$HOME/.profile"
+  fi
+fi
+if [ -n "$__tempest_bin" ]; then
+  if [ "${PATH:+set}" != set ] || [ "${PATH%%:*}" != "$__tempest_bin" ]; then
+    PATH="$__tempest_bin${PATH:+:$PATH}"
+    builtin export PATH
+  fi
+fi
+builtin unset __tempest_bin __tempest_orig_env __tempest_had_env
+__TEMPEST_BASH_LOGIN__
+        then
+          if [ -n "${ENV+x}" ]; then
+            TEMPEST_ORIG_ENV=$ENV
+            TEMPEST_HAD_ENV=1
+            export TEMPEST_ORIG_ENV TEMPEST_HAD_ENV
+          else
+            unset TEMPEST_ORIG_ENV
+            TEMPEST_HAD_ENV=0
+            export TEMPEST_HAD_ENV
+          fi
+          TEMPEST_SHELL_BIN=$bin_dir
+          TEMPEST_SH_ENV="$shim_dir/bash-login"
+          ENV='${TEMPEST_SH_ENV}'
+          export TEMPEST_SHELL_BIN TEMPEST_SH_ENV ENV
+          exec "$shell" --posix --noprofile -l -i
+        fi
+        ;;
+      *)
+        if write_private "$shim_dir" bashrc <<'__TEMPEST_BASHRC__'
+__tempest_bin=${TEMPEST_SHELL_BIN:-}
+builtin unset TEMPEST_SHELL_BIN
+[ -r /etc/profile ] && builtin . /etc/profile
+if [ -n "${HOME:-}" ]; then
+  if [ -r "$HOME/.bash_profile" ]; then
+    builtin . "$HOME/.bash_profile"
+  elif [ -r "$HOME/.bash_login" ]; then
+    builtin . "$HOME/.bash_login"
+  elif [ -r "$HOME/.profile" ]; then
+    builtin . "$HOME/.profile"
+  fi
+fi
+if [ -n "$__tempest_bin" ]; then
+  if [ "${PATH:+set}" != set ] || [ "${PATH%%:*}" != "$__tempest_bin" ]; then
+    PATH="$__tempest_bin${PATH:+:$PATH}"
+    builtin export PATH
+  fi
+fi
+builtin unset __tempest_bin
+__TEMPEST_BASHRC__
+        then
+          TEMPEST_SHELL_BIN=$bin_dir
+          export TEMPEST_SHELL_BIN
+          exec "$shell" --rcfile "$shim_dir/bashrc" -i
+        fi
+        ;;
+    esac
+    prepend_path
+    exec "$shell" -l
+    ;;
+  zsh)
+    shim_dir="$runtime_dir/shell-zsh"
+    unset TEMPEST_ZDOT_PROBE
+    if write_private "$shim_dir" .zshenv <<'__TEMPEST_ZSHENV__'
+if [[ -n "${TEMPEST_ZDOT_PROBE:-}" ]]; then
+  builtin exit 79
+fi
+__tempest_zself=${TEMPEST_ZDOTDIR:-}
+__tempest_bin=${TEMPEST_SHELL_BIN:-}
+__tempest_pid=${TEMPEST_ZSH_PID:-}
+if [[ "${TEMPEST_HAD_ZDOTDIR:-0}" = 1 ]]; then
+  ZDOTDIR=$TEMPEST_ORIG_ZDOTDIR
+  builtin export ZDOTDIR
+else
+  builtin unset ZDOTDIR
+fi
+builtin unset TEMPEST_ZDOTDIR TEMPEST_ORIG_ZDOTDIR TEMPEST_HAD_ZDOTDIR TEMPEST_SHELL_BIN TEMPEST_ZSH_PID TEMPEST_ZDOT_PROBE
+__tempest_zfile="${ZDOTDIR:-$HOME}/.zshenv"
+if [[ -r "$__tempest_zfile" && "$__tempest_zfile" != "$__tempest_zself/.zshenv" ]]; then
+  builtin source "$__tempest_zfile"
+fi
+builtin unset __tempest_zfile __tempest_zself
+if [[ "$$" = "$__tempest_pid" && -n "$__tempest_bin" ]]; then
+  __tempest_apply_path() {
+    builtin emulate -L zsh
+    if [[ -n "${__tempest_bin:-}" ]]; then
+      if [ "${PATH:+set}" != set ] || [ "${PATH%%:*}" != "$__tempest_bin" ]; then
+        PATH="$__tempest_bin${PATH:+:$PATH}"
+        builtin export PATH
+      fi
+    fi
+  }
+  __tempest_init_path() {
+    builtin emulate -L zsh
+    __tempest_apply_path
+    precmd_functions=(${precmd_functions:#__tempest_init_path})
+    builtin unfunction __tempest_init_path __tempest_apply_path __tempest_sched_path 2>/dev/null || true
+    builtin unset __tempest_bin
+  }
+  __tempest_sched_path() {
+    builtin emulate -L zsh
+    if (( $+functions[__tempest_init_path] )); then
+      if (( ${precmd_functions[(Ie)__tempest_init_path]} )); then
+        __tempest_apply_path
+      else
+        __tempest_init_path
+      fi
+    fi
+  }
+  precmd_functions+=(__tempest_init_path)
+  if builtin zmodload -i zsh/sched 2>/dev/null; then
+    builtin sched +0 '(( $+functions[__tempest_sched_path] )) && __tempest_sched_path' 2>/dev/null
+  fi
+else
+  builtin unset __tempest_bin
+fi
+builtin unset __tempest_pid
+__TEMPEST_ZSHENV__
+    then
+      probe_rc=0
+      TEMPEST_ZDOT_PROBE=1 ZDOTDIR="$shim_dir" "$shell" -c '' >/dev/null 2>&1 || probe_rc=$?
+      if [ "$probe_rc" = 79 ]; then
+        if [ -n "${ZDOTDIR+x}" ]; then
+          TEMPEST_ORIG_ZDOTDIR=$ZDOTDIR
+          TEMPEST_HAD_ZDOTDIR=1
+          export TEMPEST_ORIG_ZDOTDIR TEMPEST_HAD_ZDOTDIR
+        else
+          unset TEMPEST_ORIG_ZDOTDIR
+          TEMPEST_HAD_ZDOTDIR=0
+          export TEMPEST_HAD_ZDOTDIR
+        fi
+        TEMPEST_ZDOTDIR=$shim_dir
+        TEMPEST_SHELL_BIN=$bin_dir
+        TEMPEST_ZSH_PID=$$
+        ZDOTDIR=$shim_dir
+        export TEMPEST_ZDOTDIR TEMPEST_SHELL_BIN TEMPEST_ZSH_PID ZDOTDIR
+        exec "$shell" -l -i
+      fi
+    fi
+    prepend_path
+    exec "$shell" -l -i
+    ;;
+  sh|dash|ash|ksh|mksh|yash)
+    shim_dir="$runtime_dir/shell"
+    if write_private "$shim_dir" env <<'__TEMPEST_SH_ENV__'
+if [ "${__tempest_sh_guard:-0}" = 1 ]; then
+  return 0 2>/dev/null || exit 0
+fi
+__tempest_sh_guard=1
+__tempest_bin=${TEMPEST_SHELL_BIN:-}
+__tempest_orig_env=${TEMPEST_ORIG_ENV:-}
+__tempest_had_env=${TEMPEST_HAD_ENV:-0}
+__tempest_self=${TEMPEST_SH_ENV:-}
+unset TEMPEST_SHELL_BIN TEMPEST_ORIG_ENV TEMPEST_HAD_ENV TEMPEST_SH_ENV
+if [ "$__tempest_had_env" = 1 ]; then
+  ENV=$__tempest_orig_env
+  export ENV
+else
+  unset ENV
+fi
+[ -r /etc/profile ] && . /etc/profile
+if [ -n "${HOME:-}" ] && [ -r "$HOME/.profile" ]; then
+  . "$HOME/.profile"
+fi
+if [ -n "${ENV:-}" ]; then
+  __tempest_env_file=
+  if [ -r "$ENV" ]; then
+    __tempest_env_file=$ENV
+  else
+    case "$ENV" in
+      *[\"\`\\]*) ;;
+      *\$*)
+        __tempest_env_file=$(eval "printf '%s' \"$ENV\"" 2>/dev/null || true)
+        ;;
+    esac
+  fi
+  if [ -n "$__tempest_env_file" ] && [ -r "$__tempest_env_file" ] \
+    && [ "$__tempest_env_file" != "$__tempest_self" ] \
+    && [ "$__tempest_env_file" != '${TEMPEST_SH_ENV}' ]; then
+    . "$__tempest_env_file"
+  fi
+  unset __tempest_env_file
+fi
+if [ -n "$__tempest_bin" ]; then
+  if [ "${PATH:+set}" != set ] || [ "${PATH%%:*}" != "$__tempest_bin" ]; then
+    PATH="$__tempest_bin${PATH:+:$PATH}"
+    export PATH
+  fi
+fi
+unset __tempest_bin __tempest_orig_env __tempest_had_env __tempest_self __tempest_sh_guard
+__TEMPEST_SH_ENV__
+    then
+      if [ -n "${ENV+x}" ]; then
+        TEMPEST_ORIG_ENV=$ENV
+        TEMPEST_HAD_ENV=1
+        export TEMPEST_ORIG_ENV TEMPEST_HAD_ENV
+      else
+        unset TEMPEST_ORIG_ENV
+        TEMPEST_HAD_ENV=0
+        export TEMPEST_HAD_ENV
+      fi
+      unset __tempest_sh_guard
+      TEMPEST_SHELL_BIN=$bin_dir
+      TEMPEST_SH_ENV="$shim_dir/env"
+      ENV='${TEMPEST_SH_ENV}'
+      export TEMPEST_SHELL_BIN TEMPEST_SH_ENV ENV
+      sh_bash_major=$("$shell" -c 'printf %s "${BASH_VERSINFO[0]:-0}"' 2>/dev/null || true)
+      case "$sh_bash_major" in
+        [4-9]|[1-9][0-9]*) exec "$shell" --noprofile -l -i ;;
+        *) exec "$shell" -i ;;
+      esac
+    fi
+    prepend_path
+    exec "$shell" -l
+    ;;
+  *)
+    prepend_path
+    exec "$shell"
+    ;;
+esac"#;
+
+/// Build the `/bin/sh -c` argv for an interactive shell tab on a POSIX SSH host
+/// with matching Tempest helpers installed, ensuring `paths.bin_dir()` is first
+/// on `PATH` after start-up files run (for bash, zsh, fish, and POSIX shells).
+/// Returns `None` when `paths.bin_dir()` contains `:` (which cannot be placed
+/// intact on colon-delimited `PATH`) or `expected_version` is empty.
+pub fn host_shell_command(paths: &HostHelperPaths, expected_version: &str) -> Option<Vec<String>> {
+    let bin_dir = paths.bin_dir();
+    if bin_dir.contains(':') || expected_version.is_empty() {
+        return None;
+    }
+    let normalized = normalize_version(expected_version);
+    Some(vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        HOST_SHELL_SCRIPT.to_owned(),
+        "_".to_owned(),
+        paths.data_dir(),
+        paths.runtime_dir(),
+        bin_dir,
+        normalized,
+    ])
+}
+
 /// Hook and MCP configuration prepared on a remote host for one agent launch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostAgentInjection {
@@ -3676,6 +4048,351 @@ mod tests {
         let session = folders.remote_session();
         assert!(session.starts_with("tempest-") && session.len() == 20, "{session}");
         assert_eq!(folders.remote_session(), session);
+    }
+
+    #[test]
+    fn host_shell_command_prepends_helpers_after_startup_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const TEST_VER: &str = "0.63.0";
+
+        let make_home = |root: &Path, name: &str, version: Option<&str>| {
+            let home = root.join(name);
+            let paths = HostHelperPaths::from_home(&home.to_string_lossy()).unwrap();
+            let bin_dir = PathBuf::from(paths.bin_dir());
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            if let Some(ver) = version {
+                let tempest = bin_dir.join("tempest");
+                let hook = bin_dir.join("tempest-hook");
+                std::fs::write(&tempest, format!("#!/bin/sh\necho 'tempest {ver} (test)'\n"))
+                    .unwrap();
+                std::fs::write(&hook, format!("#!/bin/sh\necho 'tempest-hook {ver}'\n")).unwrap();
+                std::fs::set_permissions(&tempest, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            (home, paths)
+        };
+
+        fn run_shell(
+            paths: &HostHelperPaths,
+            home: &Path,
+            shell: &str,
+            extra_env: &[(&str, &str)],
+            script: &str,
+        ) -> String {
+            use std::io::Write as _;
+            use std::process::{Command, Stdio};
+
+            let argv = host_shell_command(paths, TEST_VER).unwrap();
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .env_clear()
+                .env("HOME", home)
+                .env("SHELL", shell)
+                .env("TERM", "xterm-256color")
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{shell} failed ({:?}):\nstdout: {}\nstderr: {stderr}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+            );
+            assert!(!stderr.contains("__tempest_"), "{shell} shim error:\n{stderr}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        // Colon in home or empty expected version is refused so PATH is never split.
+        let colon_paths = HostHelperPaths::from_home("/srv/users/alex:dev").unwrap();
+        assert_eq!(host_shell_command(&colon_paths, TEST_VER), None);
+        let ok_paths = HostHelperPaths::from_home("/home/alex").unwrap();
+        assert_eq!(host_shell_command(&ok_paths, ""), None);
+
+        // 1. bash: awkward home path, both .bash_profile and .bashrc reset PATH,
+        //    shopt -s nocasematch does not confuse a different-case path, helper
+        //    precedes an older `tempest`, functions/exports survive, and Bash 4+
+        //    keeps `shopt -q login_shell` and runs `.bash_logout`.
+        if let Some(bash) = ["/bin/bash", "/usr/bin/bash"].iter().find(|p| Path::new(p).exists()) {
+            let dir = tempfile::tempdir().unwrap();
+            let old_bin = dir.path().join("old-bin");
+            std::fs::create_dir_all(&old_bin).unwrap();
+            let old_tempest = old_bin.join("tempest");
+            std::fs::write(&old_tempest, "#!/bin/sh\necho old-tempest\n").unwrap();
+            std::fs::set_permissions(&old_tempest, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let (home, paths) = make_home(dir.path(), "it's $home [1]", Some(TEST_VER));
+            let upper_bin = paths.bin_dir().to_uppercase();
+            let old_bin_str = old_bin.to_string_lossy().into_owned();
+            std::fs::write(
+                home.join(".bash_profile"),
+                format!(
+                    "shopt -s nocasematch\nexport PATH={}:/usr/bin:/bin\nexport FROM_PROF=1\n[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
+                    shell_quote(&old_bin_str)
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                home.join(".bashrc"),
+                format!(
+                    "export PATH={}:{}:{}:/usr/bin:/bin\nexport FROM_RC=1\nmy_fn() {{ echo fn-ok; }}\n",
+                    shell_quote(&upper_bin),
+                    shell_quote(&old_bin_str),
+                    shell_quote(&paths.bin_dir())
+                ),
+            )
+            .unwrap();
+            std::fs::write(home.join(".bash_logout"), "echo LOGOUT_RAN\n").unwrap();
+
+            let out = run_shell(
+                &paths,
+                &home,
+                bash,
+                &[],
+                "echo FIRST=${PATH%%:*}\ntempest --version\necho VARS=$FROM_PROF:$FROM_RC:${TEMPEST_SHELL_BIN-unset}\nmy_fn\nif shopt -q login_shell; then echo LOGIN=yes; logout; else echo LOGIN=no; exit; fi\n",
+            );
+            assert!(out.contains(&format!("FIRST={}", paths.bin_dir())), "{out}");
+            assert!(out.contains(&format!("tempest {TEST_VER} (test)")), "{out}");
+            assert!(!out.contains("old-tempest"), "{out}");
+            assert!(out.contains("VARS=1:1:unset"), "{out}");
+            assert!(out.contains("fn-ok"), "{out}");
+            let bash_major: u32 = std::process::Command::new(bash)
+                .args(["-c", "printf %s \"${BASH_VERSINFO[0]:-0}\""])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).parse().ok())
+                .unwrap_or(0);
+            if bash_major >= 4 {
+                assert!(out.contains("LOGIN=yes"), "{out}");
+                assert!(out.contains("LOGOUT_RAN"), "{out}");
+            }
+
+            // Private permissions on runtime/shell and shim file.
+            let runtime = PathBuf::from(paths.runtime_dir());
+            assert_eq!(std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::metadata(runtime.join("shell")).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let shim_name = if bash_major >= 4 { "bash-login" } else { "bashrc" };
+            assert_eq!(
+                std::fs::metadata(runtime.join("shell").join(shim_name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+
+            // Already first on PATH: no duplicate prefix added.
+            let (home2, paths2) = make_home(dir.path(), "nodup", Some(TEST_VER));
+            std::fs::write(
+                home2.join(".bash_profile"),
+                "export PATH=\"$HOME/.local/share/tempest/bin:/usr/bin:/bin\"\n",
+            )
+            .unwrap();
+            let out2 = run_shell(&paths2, &home2, bash, &[], "echo PATH=$PATH\nexit\n");
+            assert!(out2.contains(&format!("PATH={}:/usr/bin:/bin", paths2.bin_dir())), "{out2}");
+
+            // Missing or downgraded tempest binary on disk: does not prepend bin_dir.
+            let (home3, paths3) = make_home(dir.path(), "missing", None);
+            std::fs::write(home3.join(".bash_profile"), "export PATH=/usr/bin:/bin\n").unwrap();
+            let out3 = run_shell(&paths3, &home3, bash, &[], "echo PATH=$PATH\nexit\n");
+            assert!(!out3.contains(&paths3.bin_dir()), "{out3}");
+
+            let (home4, paths4) = make_home(dir.path(), "downgraded", Some("0.1.0"));
+            std::fs::write(home4.join(".bash_profile"), "export PATH=/usr/bin:/bin\n").unwrap();
+            let out4 = run_shell(&paths4, &home4, bash, &[], "echo PATH=$PATH\nexit\n");
+            assert!(!out4.contains(&paths4.bin_dir()), "{out4}");
+
+            // Version banners with leading `v`, `+build` metadata, and CRLF match
+            // `Version::parse` normalization just as `parse_probe_output` does.
+            let (home_meta, paths_meta) = make_home(dir.path(), "meta-crlf", None);
+            let meta_bin = PathBuf::from(paths_meta.bin_dir());
+            std::fs::write(
+                meta_bin.join("tempest"),
+                format!("#!/bin/sh\nprintf 'tempest v{TEST_VER}+build.1 (dev)\\r\\n'\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                meta_bin.join("tempest-hook"),
+                format!("#!/bin/sh\nprintf 'tempest-hook {TEST_VER}+build.1\\r\\n'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                meta_bin.join("tempest"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                meta_bin.join("tempest-hook"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(home_meta.join(".bash_profile"), "export PATH=/usr/bin:/bin\n").unwrap();
+            let out_meta =
+                run_shell(&paths_meta, &home_meta, bash, &[], "echo FIRST=${PATH%%:*}\nexit\n");
+            assert!(out_meta.contains(&format!("FIRST={}", paths_meta.bin_dir())), "{out_meta}");
+
+            // An interior carriage return splits the version token just as
+            // `parse_binary_version` does, so `0.6\r3.0` is rejected.
+            std::fs::write(
+                meta_bin.join("tempest"),
+                "#!/bin/sh\nprintf 'tempest 0.6\\r3.0 (dev)\\n'\n",
+            )
+            .unwrap();
+            let out_cr = run_shell(&paths_meta, &home_meta, bash, &[], "echo PATH=$PATH\nexit\n");
+            assert!(!out_cr.contains(&paths_meta.bin_dir()), "{out_cr}");
+
+            // Pre-existing directory at shim path is rejected without moving tmp into it.
+            let (home5, paths5) = make_home(dir.path(), "dir-at-shim", Some(TEST_VER));
+            let blocker = PathBuf::from(paths5.runtime_dir()).join("shell").join(shim_name);
+            std::fs::create_dir_all(&blocker).unwrap();
+            std::fs::write(home5.join(".bash_profile"), "export OK=1\n").unwrap();
+            let out5 = run_shell(&paths5, &home5, bash, &[], "echo OK=$OK\nexit\n");
+            assert!(out5.contains("OK=1"), "{out5}");
+            assert_eq!(std::fs::read_dir(&blocker).unwrap().count(), 0);
+        }
+
+        // 2. zsh: resets PATH across .zshenv, .zprofile, .zshrc, and .zlogin;
+        //    restores both unset and custom ZDOTDIR, keeps HISTFILE out of the
+        //    shim directory, and cleans shim env vars.
+        if let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].iter().find(|p| Path::new(p).exists()) {
+            let dir = tempfile::tempdir().unwrap();
+            let (home, paths) = make_home(dir.path(), "zsh user [1]", Some(TEST_VER));
+            std::fs::write(home.join(".zshenv"), "export PATH=/usr/bin:/bin\nexport S_ENV=1\n")
+                .unwrap();
+            std::fs::write(home.join(".zprofile"), "export PATH=/usr/bin:/bin\nexport S_PROF=1\n")
+                .unwrap();
+            std::fs::write(
+                home.join(".zshrc"),
+                "export PATH=/usr/bin:/bin\nexport S_RC=1\nmy_zfn() { echo zfn-ok; }\nmy_prompt() { :; }\nprecmd_functions=(my_prompt)\n",
+            )
+            .unwrap();
+            std::fs::write(home.join(".zlogin"), "export PATH=/usr/bin:/bin\nexport S_LOG=1\n")
+                .unwrap();
+
+            let out = run_shell(
+                &paths,
+                &home,
+                zsh,
+                &[("TEMPEST_ZDOT_PROBE", "1")],
+                "echo FIRST=${PATH%%:*}\ntempest --version\necho Z=$S_ENV:$S_PROF:$S_RC:$S_LOG:${ZDOTDIR-unset}:${TEMPEST_ZDOTDIR-unset}:${TEMPEST_SHELL_BIN-unset}:${TEMPEST_ZSH_PID-unset}:${TEMPEST_ZDOT_PROBE-unset}\necho HIST=${HISTFILE-unset}\nmy_zfn\nexit\n",
+            );
+            assert!(out.contains(&format!("FIRST={}", paths.bin_dir())), "{out}");
+            assert!(out.contains(&format!("tempest {TEST_VER} (test)")), "{out}");
+            assert!(out.contains("Z=1:1:1:1:unset:unset:unset:unset:unset"), "{out}");
+            assert!(!out.contains("shell-zsh/.zsh_history"), "{out}");
+            assert!(out.contains("zfn-ok"), "{out}");
+
+            // Custom ZDOTDIR is sourced and preserved.
+            let custom_zdot = dir.path().join("custom-zdot");
+            std::fs::create_dir_all(&custom_zdot).unwrap();
+            std::fs::write(
+                custom_zdot.join(".zshrc"),
+                "export PATH=/usr/bin:/bin\nexport FROM_CUSTOM_ZDOT=yes\n",
+            )
+            .unwrap();
+            let custom_str = custom_zdot.to_string_lossy().into_owned();
+            let out_custom = run_shell(
+                &paths,
+                &home,
+                zsh,
+                &[("ZDOTDIR", &custom_str)],
+                "echo FIRST=${PATH%%:*}\ntempest --version\necho CZ=$FROM_CUSTOM_ZDOT:$ZDOTDIR\nexit\n",
+            );
+            assert!(out_custom.contains(&format!("FIRST={}", paths.bin_dir())), "{out_custom}");
+            assert!(out_custom.contains(&format!("tempest {TEST_VER} (test)")), "{out_custom}");
+            assert!(out_custom.contains(&format!("CZ=yes:{custom_str}")), "{out_custom}");
+        }
+
+        // 3. POSIX /bin/sh: .profile resets both PATH and ENV (using `$HOME/.shrc`
+        //    which needs parameter expansion); awkward HOME is safe; custom ENV is
+        //    expanded, sourced, and preserved, and helpers still land first on PATH.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (home, paths) = make_home(dir.path(), "sh's $home [1]", Some(TEST_VER));
+            std::fs::write(home.join(".shrc"), "export FROM_SHRC=yes\n").unwrap();
+            std::fs::write(
+                home.join(".profile"),
+                "export PATH=/usr/bin:/bin\nexport ENV='$HOME/.shrc'\nexport P=1\n",
+            )
+            .unwrap();
+            let out = run_shell(
+                &paths,
+                &home,
+                "/bin/sh",
+                &[],
+                "echo FIRST=${PATH%%:*}\ntempest --version\necho SH=$P:$FROM_SHRC:$ENV:${TEMPEST_SHELL_BIN-unset}:${TEMPEST_SH_ENV-unset}\nexit\n",
+            );
+            assert!(out.contains(&format!("FIRST={}", paths.bin_dir())), "{out}");
+            assert!(out.contains(&format!("tempest {TEST_VER} (test)")), "{out}");
+            assert!(out.contains("SH=1:yes:$HOME/.shrc:unset:unset"), "{out}");
+
+            // Inherited ENV with `$HOME` parameter expansion also runs when .profile
+            // does not overwrite ENV.
+            let (home2, paths2) = make_home(dir.path(), "sh-inherited-env", Some(TEST_VER));
+            std::fs::write(home2.join(".myenv"), "export FROM_INHERITED=yes\n").unwrap();
+            std::fs::write(home2.join(".profile"), "export PATH=/usr/bin:/bin\n").unwrap();
+            let out2 = run_shell(
+                &paths2,
+                &home2,
+                "/bin/sh",
+                &[("ENV", "$HOME/.myenv")],
+                "echo FIRST=${PATH%%:*}\ntempest --version\necho INH=$FROM_INHERITED:$ENV\nexit\n",
+            );
+            assert!(out2.contains(&format!("FIRST={}", paths2.bin_dir())), "{out2}");
+            assert!(out2.contains("INH=yes:$HOME/.myenv"), "{out2}");
+
+            // A .profile pointing ENV back at the shim through an equivalent path
+            // (`shell/./env`) must not recurse infinitely.
+            let (home3, paths3) = make_home(dir.path(), "sh-self-env", Some(TEST_VER));
+            let self_alias = format!("{}/shell/./env", paths3.runtime_dir());
+            std::fs::write(
+                home3.join(".profile"),
+                format!("export PATH=/usr/bin:/bin\nexport ENV=\"{self_alias}\"\n"),
+            )
+            .unwrap();
+            let out3 = run_shell(
+                &paths3,
+                &home3,
+                "/bin/sh",
+                &[("__tempest_sh_guard", "1")],
+                "echo FIRST=${PATH%%:*}\ntempest --version\nexit\n",
+            );
+            assert!(out3.contains(&format!("FIRST={}", paths3.bin_dir())), "{out3}");
+            assert!(out3.contains(&format!("tempest {TEST_VER} (test)")), "{out3}");
+        }
+
+        // 4. fish: config.fish resets PATH; --init-command puts helpers first.
+        if let Some(fish) = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]
+            .iter()
+            .find(|p| Path::new(p).exists())
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (home, paths) = make_home(dir.path(), "fish user", Some(TEST_VER));
+            let fish_cfg = home.join(".config/fish");
+            std::fs::create_dir_all(&fish_cfg).unwrap();
+            std::fs::write(fish_cfg.join("config.fish"), "set -gx PATH /usr/bin /bin\n").unwrap();
+            let out = run_shell(
+                &paths,
+                &home,
+                fish,
+                &[],
+                "echo FIRST=$PATH[1]\ntempest --version\necho CLEAN=(set -q TEMPEST_SHELL_BIN; and echo set; or echo unset)\nexit\n",
+            );
+            assert!(out.contains(&format!("FIRST={}", paths.bin_dir())), "{out}");
+            assert!(out.contains(&format!("tempest {TEST_VER} (test)")), "{out}");
+            assert!(out.contains("CLEAN=unset"), "{out}");
+        }
     }
 
     #[test]
@@ -5837,6 +6554,30 @@ mod tests {
         }
         for printed in ["", "/home/me", "C:/Users/Me/", "//box/s/App/"] {
             assert_eq!(found_folder("/srv/app", printed), "/srv/app");
+        }
+    }
+
+    #[test]
+    fn shown_reason_hides_address_and_header_secrets() {
+        for (said, shown) in [
+            (
+                "proxy rejected Authorization: Bearer demo-token-12345",
+                "proxy rejected Authorization: Bearer …",
+            ),
+            (
+                "proxy rejected Authorization: Basic dXNlcjpwYXNz",
+                "proxy rejected Authorization: Basic …",
+            ),
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz failed", "Proxy-Authorization: Basic …"),
+            ("Authorization=Basic dXNlcjpwYXNz failed", "Authorization=Basic … failed"),
+            ("header X-Api-Key: secret-key-12345", "header X-Api-Key: …"),
+            ("https://sam:demo-pass@proxy.test/api?token=abc", "https://…@proxy.test/api?…"),
+            (
+                "ssh: connect to host vps port 22: Connection refused",
+                "ssh: connect to host vps port 22: Connection refused",
+            ),
+        ] {
+            assert_eq!(shown_reason(said), shown, "{said}");
         }
     }
 }

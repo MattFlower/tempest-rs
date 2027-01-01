@@ -1,0 +1,3 @@
+### Fixed
+
+- **Tightened key redaction in Change Review reports and PR understanding guides.** Previously, only exact copies of variables from Settings → Environment were replaced with `[REDACTED]` in failed reviewer errors; keys exported in the shell (such as `OPENAI_API_KEY` on an SSH host), keys quoted in a successful reviewer or checker reply, keys in errors reported inside a normal exit during PR guide generation or Ask, and keys broken up by terminal escape codes, line breaks, or JSON escaping could still be saved or shown. Tempest now strips both Keychain variables and secret-named shell environment variables—even when broken up or JSON-escaped—from Change Review replies, checker results, PR guide and Ask answers, and errors returned from normal exits.

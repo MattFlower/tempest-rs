@@ -26,6 +26,38 @@ struct Scratch {
     dir: tempfile::TempDir,
     far_home: PathBuf,
     _far_state: tempfile::TempDir,
+    jj_path: Option<PathBuf>,
+}
+
+fn sh_quote_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::new();
+    out.push(b'\'');
+    for &byte in path.as_os_str().as_bytes() {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+fn isolated_jj_wrapper(dir: &Path, real_jj: &Path) -> PathBuf {
+    let real_jj = std::path::absolute(real_jj).unwrap();
+    let xdg_dir = dir.join("xdg");
+    std::fs::create_dir_all(&xdg_dir).unwrap();
+    let mut script = Vec::new();
+    script.extend_from_slice(b"#!/bin/sh\nexec env JJ_CONFIG=/dev/null XDG_CONFIG_HOME=");
+    script.extend_from_slice(&sh_quote_bytes(&xdg_dir));
+    script.extend_from_slice(b" JJ_USER=t JJ_EMAIL=t@example.com ");
+    script.extend_from_slice(&sh_quote_bytes(&real_jj));
+    script.extend_from_slice(b" \"$@\"\n");
+    let wrapper = dir.join("jj-isolated");
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -45,6 +77,21 @@ impl Scratch {
 
     /// [`Self::start`], with the repository here changed by `set_up` first.
     fn start_on(set_up: impl FnOnce(&Path)) -> Option<Scratch> {
+        Scratch::start_with(None, |repo, _| set_up(repo))
+    }
+
+    /// [`Self::start`], with an isolated `jj` (empty `JJ_CONFIG`) configured
+    /// for both `set_up` and `Control`.
+    fn start_on_jj(real_jj: &Path, set_up: impl FnOnce(&Path, &Path)) -> Option<Scratch> {
+        Scratch::start_with(Some(real_jj), |repo, jj| {
+            set_up(repo, jj.expect("isolated jj wrapper"))
+        })
+    }
+
+    fn start_with(
+        real_jj: Option<&Path>,
+        set_up: impl FnOnce(&Path, Option<&Path>),
+    ) -> Option<Scratch> {
         let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
         let dir = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
         let session = format!("tp-{}", std::process::id());
@@ -117,6 +164,7 @@ impl Scratch {
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let jj_path = real_jj.map(|bin| isolated_jj_wrapper(&data, bin));
         let scratch = Scratch {
             _far_core: far_core,
             core,
@@ -125,6 +173,7 @@ impl Scratch {
             dir,
             far_home,
             _far_state: far_state,
+            jj_path: jj_path.clone(),
         };
         let repo_path = scratch.repo();
         // Agents started on this side are a stand-in too, never an installed
@@ -133,16 +182,15 @@ impl Scratch {
         std::fs::write(&agent_here, "#!/bin/sh\ntouch .agent-here\nsleep 30\n").unwrap();
         std::fs::set_permissions(&agent_here, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Only agents decide here: no load average is over 64 per core.
-        std::fs::write(
-            data.join("config.json"),
-            serde_json::json!({
-                "worktreeRoot": scratch.dir.path().join("worktrees"),
-                "placement": { "maxLoadPerCore": 64.0, "maxWorkingAgents": 1 },
-                "claudePath": agent_here,
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let mut config = serde_json::json!({
+            "worktreeRoot": scratch.dir.path().join("worktrees"),
+            "placement": { "maxLoadPerCore": 64.0, "maxWorkingAgents": 1 },
+            "claudePath": agent_here,
+        });
+        if let Some(jj_path) = &jj_path {
+            config["jjPath"] = serde_json::json!(jj_path);
+        }
+        std::fs::write(data.join("config.json"), config.to_string()).unwrap();
         std::fs::write(
             data.join("hosts.json"),
             serde_json::json!({
@@ -163,9 +211,14 @@ impl Scratch {
             .to_string(),
         )
         .unwrap();
-        set_up(&repo);
+        set_up(&repo, jj_path.as_deref());
         scratch.control().manager().add_repo(&repo_path).unwrap();
         Some(scratch)
+    }
+
+    fn jj(&self, args: &[&str]) {
+        let bin = self.jj_path.as_deref().unwrap_or_else(|| Path::new("jj"));
+        jj_with(bin, Path::new(&self.repo()), args);
     }
 
     fn repo(&self) -> String {
@@ -449,30 +502,40 @@ fn a_busy_mac_does_not_seem_free_when_its_agents_are_not_listed_again() {
     }
 }
 
-fn jj(dir: &Path, args: &[&str]) {
-    let done = std::process::Command::new("jj").args(args).current_dir(dir).output().unwrap();
-    assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+fn jj_with(bin: &Path, dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new(bin).args(args).current_dir(dir).output().unwrap();
+    if !done.status.success() {
+        panic!(
+            "{}: {}",
+            tempest_core::redact::without_secrets_in_command("jj", args),
+            tempest_core::redact::without_secrets_in_plain_output(&String::from_utf8_lossy(
+                &done.stderr
+            ))
+        );
+    }
 }
 
-fn has_jj() -> bool {
-    let found = tempest_core::config::PathResolver::default().resolve("jj", None).is_ok();
-    if !found {
-        eprintln!("skipped: jj is not installed");
+fn find_jj() -> Option<PathBuf> {
+    match tempest_core::config::PathResolver::default().resolve("jj", None) {
+        Ok(path) => Some(path),
+        Err(_) => {
+            eprintln!("skipped: jj is not installed");
+            None
+        }
     }
-    found
 }
 
 /// A Jujutsu repository with a `.git` folder: a jj workspace here, a Git
 /// worktree on a host.
 #[test]
 fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
-    if !has_jj() {
+    let Some(real_jj) = find_jj() else {
         return;
-    }
-    let Some(scratch) = Scratch::start_on(|repo| {
+    };
+    let Some(scratch) = Scratch::start_on_jj(&real_jj, |repo, jj| {
         git(repo, &["fetch", "-q", "origin"]);
         git(repo, &["branch", "mine", "main"]);
-        jj(repo, &["--quiet", "git", "init", "--colocate", "."]);
+        jj_with(jj, repo, &["--quiet", "git", "init", "--colocate", "."]);
     }) else {
         eprintln!("skipped: hc is not installed");
         return;
@@ -541,10 +604,7 @@ fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
     hosts["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 9.into();
     std::fs::write(&hosts_file, hosts.to_string()).unwrap();
     scratch.busy_here();
-    jj(
-        Path::new(&scratch.repo()),
-        &["--config=user.name=t", "--config=user.email=t@example.com", "commit", "-m", "local"],
-    );
+    scratch.jj(&["commit", "-m", "local"]);
     let run = |place: Option<&str>| tempest_control::types::FanOutParams {
         prompt: "Fix it".into(),
         contestants: vec![
@@ -583,12 +643,12 @@ fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
 /// One without a `.git` folder has nothing a host could clone.
 #[test]
 fn a_jujutsu_repository_without_a_git_folder_stays_here() {
-    if !has_jj() {
+    let Some(real_jj) = find_jj() else {
         return;
-    }
-    let Some(scratch) = Scratch::start_on(|repo| {
+    };
+    let Some(scratch) = Scratch::start_on_jj(&real_jj, |repo, jj| {
         std::fs::remove_dir_all(repo.join(".git")).unwrap();
-        jj(repo, &["--quiet", "git", "init", "--no-colocate", "."]);
+        jj_with(jj, repo, &["--quiet", "git", "init", "--no-colocate", "."]);
     }) else {
         eprintln!("skipped: hc is not installed");
         return;
@@ -1190,4 +1250,137 @@ fn a_clone_of_a_repository_with_other_capitals_is_passed_over() {
     assert_eq!(unsure.machine, None);
     let why = unsure.placement.unwrap();
     assert!(why.contains("could not be told of box, which may have room"), "{why}");
+}
+
+/// Automatic fan-out placement passes over a host whose remembered clone has
+/// another remote now (such as a fork that still has the run's base commit),
+/// whether the clone was matched by its link or by its saved remote id. Naming
+/// the host explicitly still uses it, matching `create_worktree --place`.
+#[test]
+fn a_fan_out_run_on_a_busy_mac_passes_over_a_clone_that_has_another_remote_now() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let upstream = "git@forge.test:team/App.git";
+    let fork = "git@forge.test:someone/App.git";
+    let clone = scratch.far_home.join("repos/app");
+    git(Path::new(&scratch.repo()), &["remote", "set-url", "origin", upstream]);
+    // The host clone still has the run's base commit, but its remote is now a fork.
+    git(&clone, &["remote", "set-url", "origin", fork]);
+
+    let hosts = scratch.dir.path().join("data/hosts.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts).unwrap()).unwrap();
+    saved["repos"][0]["remoteId"] =
+        serde_json::json!(tempest_core::host_worktrees::RemoteId::of(upstream));
+    saved["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 9.into();
+    std::fs::write(&hosts, saved.to_string()).unwrap();
+
+    let fan_out = |name: &str, place: Option<&str>| {
+        scratch.busy_here();
+        scratch.control().fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![
+                tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+                tempest_core::fan_out::ContestantSpec::new(
+                    AgentKind::Claude,
+                    Some("opus".into()),
+                    None,
+                ),
+            ],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some(name.into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+            place: place.map(str::to_owned),
+        })
+    };
+
+    // 1. Linked clone with saved remoteId: automatic placement skips the host.
+    let stayed_linked = fan_out("linked-auto", None).unwrap();
+    assert_eq!(stayed_linked.contestants.len(), 2);
+    for contestant in &stayed_linked.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+    }
+    assert!(!scratch.far_home.join("tempest/worktrees").exists());
+
+    // 2. Unlinked clone matched by saved remoteId alone: automatic placement skips it too.
+    saved["repos"][0].as_object_mut().unwrap().remove("localRepo");
+    std::fs::write(&hosts, saved.to_string()).unwrap();
+    let stayed_by_id = fan_out("id-auto", None).unwrap();
+    assert_eq!(stayed_by_id.contestants.len(), 2);
+    for contestant in &stayed_by_id.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+    }
+    assert!(!scratch.far_home.join("tempest/worktrees").exists());
+
+    // 3. Naming the host explicitly still uses its clone.
+    let named = fan_out("named-box", Some("box")).unwrap();
+    assert_eq!(named.contestants.len(), 2);
+    for contestant in &named.contestants {
+        assert!(contestant.worktree_path.starts_with("ssh://box/"), "{}", contestant.worktree_path);
+    }
+
+    // 4. Naming a reachable host whose saved clone path is no longer a main
+    //    checkout (either a plain directory or deleted outright) returns
+    //    `host_repo_missing` (400), not `host_unreachable` (503).
+    std::fs::remove_dir_all(&clone).unwrap();
+    let deleted = fan_out("deleted-clone", Some("box")).unwrap_err();
+    assert_eq!(deleted.status, 400);
+    assert_eq!(deleted.code, "host_repo_missing");
+
+    std::fs::create_dir_all(&clone).unwrap();
+    let plain = fan_out("plain-clone", Some("box")).unwrap_err();
+    assert_eq!(plain.status, 400);
+    assert_eq!(plain.code, "host_repo_missing");
+}
+
+/// If a host's clone is replaced or gets another remote between contestants of
+/// one fan-out run, the next contestant stops before making a worktree there.
+#[test]
+fn a_fan_out_run_stops_if_a_host_clone_is_replaced_between_contestants() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let clone = scratch.far_home.join("repos/app");
+    let quoted = tempest_core::agents::shell_quote(&clone.to_string_lossy());
+    let settings = tempest_core::config::RepoSettings {
+        prepare_script: format!("git -C {quoted} remote set-url origin git@forge.test:someone/App"),
+        ..Default::default()
+    };
+    scratch.control().manager().save_repo_settings(&scratch.repo(), &settings).unwrap();
+
+    let err = scratch
+        .control()
+        .fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![
+                tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+                tempest_core::fan_out::ContestantSpec::new(
+                    AgentKind::Claude,
+                    Some("opus".into()),
+                    None,
+                ),
+            ],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some("swap".into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+            place: Some("box".into()),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "workspace_create_failed");
+    assert!(err.message.contains("was replaced or got another remote just now"), "{}", err.message);
+
+    // Contestant 1 was checkpointed; contestant 2 was never created in the changed clone.
+    let runs = scratch.control().fan_out_runs(None).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].contestants.len(), 1);
+    let wt_dir = scratch.far_home.join("tempest/worktrees/repos-app");
+    let entries: Vec<_> = std::fs::read_dir(&wt_dir).unwrap().collect();
+    assert_eq!(entries.len(), 1, "only the first contestant worktree should exist");
 }

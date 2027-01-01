@@ -1,0 +1,16 @@
+{
+  "on": true,
+  "needsInput": true,
+  "finished": true,
+  "exited": false,
+  "quietHours": {
+    "on": true,
+    "start": "22:00",
+    "end": "07:00",
+    "timeZone": "Europe/Amsterdam"
+  },
+  "unavailable": null,
+  "message": null,
+  "keyId": "9ba7d7490fed53e4",
+  "marker": "mac-5d1e0c9a7b3f2468"
+}

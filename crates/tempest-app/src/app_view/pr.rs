@@ -48,19 +48,32 @@ use crate::pr_review_view::{
 const PUSHED_ELSEWHERE: &str =
     "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
-/// Whether `found`, a pull request into `origin` from a branch of this one's name,
-/// is from this one, which is pushed to `pushed_to` if that is known. One from
-/// a fork is only when that is where it goes.
-fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
-    pushed_to.is_none_or(|slugs| {
-        if !found.is_cross_repository {
-            return slugs.contains(&origin.to_lowercase());
+/// Whether `found`, a pull request into `origin`, belongs to this branch,
+/// whose push destination is `pushed_to`. One from a fork is only when that
+/// is where it goes, and one from a different remote branch name is not.
+fn is_of_branch(
+    found: &pr::detail::PrDetail,
+    origin: &str,
+    pushed_to: &review::PushTarget,
+) -> bool {
+    match pushed_to {
+        review::PushTarget::Unread => true,
+        review::PushTarget::Unknown => false,
+        review::PushTarget::Known { slugs, branch } => {
+            if !found.head_ref_name.is_empty()
+                && branch.as_deref() != Some(found.head_ref_name.as_str())
+            {
+                return false;
+            }
+            if !found.is_cross_repository {
+                return slugs.contains(&origin.to_lowercase());
+            }
+            slugs
+                .iter()
+                .filter_map(|slug| slug.split_once('/'))
+                .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
         }
-        slugs
-            .iter()
-            .filter_map(|slug| slug.split_once('/'))
-            .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner))
-    })
+    }
 }
 
 /// Where a worktree's own git is asked about its pull request: here, or
@@ -117,12 +130,8 @@ impl AppCore {
     pub(super) fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
         self.repos
             .iter()
-            .map(|repo| pr::review::LocalRepo {
-                id: repo.id.clone(),
-                name: repo.name.clone(),
-                path: repo.path.clone(),
-                vcs: repo.vcs_type,
-                worktrees: self
+            .map(|repo| {
+                let worktrees: Vec<(String, String, Option<String>)> = self
                     .worktrees
                     .get(&repo.id)
                     .into_iter()
@@ -134,7 +143,36 @@ impl AppCore {
                             .and_then(|info| info.bookmark_name.clone());
                         (worktree.name.clone(), worktree.path.clone(), branch)
                     })
-                    .collect(),
+                    .collect();
+                let pr_checkouts = worktrees
+                    .iter()
+                    .filter_map(|(_, path, _)| {
+                        self.pr_checkouts
+                            .get(path)
+                            .filter(|link| {
+                                link.number > 0 && pr::is_valid_repo_slug(&link.repo_slug)
+                            })
+                            .map(|link| {
+                                (
+                                    path.clone(),
+                                    pr::review::LocalPrCheckout {
+                                        repo_slug: link.repo_slug.clone(),
+                                        number: link.number,
+                                        branch: link.branch.clone(),
+                                        head_oid: link.head_oid.clone(),
+                                    },
+                                )
+                            })
+                    })
+                    .collect();
+                pr::review::LocalRepo {
+                    id: repo.id.clone(),
+                    name: repo.name.clone(),
+                    path: repo.path.clone(),
+                    vcs: repo.vcs_type,
+                    worktrees,
+                    pr_checkouts,
+                }
             })
             .collect()
     }
@@ -572,9 +610,18 @@ impl AppView {
                             || pr::current_head(&tools, &path, vcs),
                             |head| {
                                 let slug = pr::origin_slug(&tools, &repo)?;
-                                let found = pr::detail::fetch_in(&tools, &slug, head, &repo)?;
-                                let slugs = review::branch_slugs(&tools, &path, head);
-                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
+                                let target = review::push_target(&tools, &path, head);
+                                let lookup_head = match &target {
+                                    review::PushTarget::Known { branch: Some(name), .. } => {
+                                        name.as_str()
+                                    }
+                                    review::PushTarget::Known { branch: None, .. }
+                                    | review::PushTarget::Unknown => return None,
+                                    review::PushTarget::Unread => head,
+                                };
+                                let found =
+                                    pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)?;
+                                is_of_branch(&found, &slug, &target).then_some(found)
                             },
                         ),
                         Err(_) => Ok(None),
@@ -649,17 +696,31 @@ impl AppView {
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                    let url = pr::lookup_pr_url(&tools, &repo, &head)?;
-                    let slugs = review::branch_slugs(&tools, &path, &head);
-                    if let Some(slug) = pr::origin_slug(&tools, &repo)
-                        && slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase()))
-                    {
-                        let found = pr::detail::fetch_in(&tools, &slug, &head, &repo)
-                            .ok_or("Could not read this branch's pull request from GitHub.")?;
-                        if !is_of_branch(&found, &slug, slugs.as_deref()) {
+                    let target = review::push_target(&tools, &path, &head);
+                    let lookup_head = match &target {
+                        review::PushTarget::Known { branch: Some(name), .. } => name.as_str(),
+                        review::PushTarget::Known { branch: None, .. } => {
                             return Err(PUSHED_ELSEWHERE.to_owned());
                         }
-                    }
+                        review::PushTarget::Unknown | review::PushTarget::Unread => head.as_str(),
+                    };
+                    let url = pr::lookup_pr_url(&tools, &repo, lookup_head)?;
+                    let url = if let Some(slug) = pr::origin_slug(&tools, &repo)
+                        && target != review::PushTarget::Unread
+                    {
+                        let found = pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?;
+                        if !is_of_branch(&found, &slug, &target) {
+                            return Err(PUSHED_ELSEWHERE.to_owned());
+                        }
+                        pr::checks::safe_http_url(&found.url)
+                            .map(str::to_owned)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?
+                    } else {
+                        pr::checks::safe_http_url(&url)
+                            .map(str::to_owned)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?
+                    };
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
@@ -1491,17 +1552,8 @@ impl AppView {
                         // the wrong remote/branch.
                         let checkout_head =
                             (vcs_type == VcsType::Git).then(|| review.branch.clone());
-                        if !review.repo_slug.is_empty() && review.number > 0 {
-                            core.pr_checkouts.insert(
-                                path.clone(),
-                                tempest_core::worktree::PrCheckoutLink {
-                                    repo_slug: review.repo_slug,
-                                    number: review.number,
-                                    url: review.url.clone(),
-                                    branch: checkout_head.clone(),
-                                    head_oid: review.head_oid,
-                                },
-                            );
+                        if let Some(at) = created.pr_checkout_at {
+                            core.pr_checkouts.set_as_of(path.clone(), created.pr_checkout, at);
                         }
                         let initial_state = match review.state {
                             Some(pr::review::DetailState::Open) => Some(pr::detail::PrState::Open),
@@ -3454,21 +3506,34 @@ mod tests {
 
     #[test]
     fn a_pull_request_from_a_fork_is_the_branchs_only_when_it_goes_there() {
-        let found = |is_cross_repository: bool, owner: &str| {
+        let found = |is_cross_repository: bool, owner: &str, head_ref: &str| {
             let raw = serde_json::json!({
+                "headRefName": head_ref,
                 "headRepositoryOwner": { "login": owner },
                 "isCrossRepository": is_cross_repository,
             });
             pr::detail::transform(&raw, Default::default())
         };
-        let is_its = |found, to: &str| is_of_branch(&found, "Acme/Demo", Some(&[to.to_owned()]));
-        assert!(is_its(found(false, "Acme"), "acme/demo"));
-        assert!(!is_its(found(false, "Acme"), "me/demo"));
-        assert!(is_its(found(true, "Me"), "me/demo"));
-        assert!(!is_its(found(true, "Alice"), "me/demo"));
-        assert!(!is_its(found(true, "Alice"), "acme/demo"), "into it, not from it");
-        assert!(!is_of_branch(&found(true, "Me"), "acme/demo", Some(&[])), "not known");
-        assert!(is_of_branch(&found(true, "Me"), "acme/demo", None), "could not be read");
+        let to = |slug: &str, branch: &str| review::PushTarget::Known {
+            slugs: vec![slug.to_owned()],
+            branch: Some(branch.to_owned()),
+        };
+        let is_its = |found, slug: &str| is_of_branch(&found, "Acme/Demo", &to(slug, "topic"));
+        assert!(is_its(found(false, "Acme", "topic"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", "other"), "acme/demo"));
+        assert!(!is_its(found(false, "Acme", "topic"), "me/demo"));
+        assert!(is_its(found(true, "Me", "topic"), "me/demo"));
+        assert!(!is_its(found(true, "Me", "other"), "me/demo"));
+        assert!(!is_its(found(true, "Alice", "topic"), "me/demo"));
+        assert!(!is_its(found(true, "Alice", "topic"), "acme/demo"), "into it, not from it");
+        assert!(
+            !is_of_branch(&found(true, "Me", "topic"), "acme/demo", &review::PushTarget::Unknown),
+            "not known"
+        );
+        assert!(
+            is_of_branch(&found(true, "Me", "topic"), "acme/demo", &review::PushTarget::Unread),
+            "could not be read"
+        );
     }
 
     #[test]
@@ -3585,6 +3650,87 @@ mod tests {
         std::fs::write(&gh, &from_fork).unwrap();
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
+
+        // A branch pushed under another name looks up that remote name, not the local one.
+        let gh_renamed = scratch.config.join("gh-renamed");
+        let renamed_script = r#"#!/bin/sh
+case "$*" in
+'pr view topic '*)
+  echo '{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}'
+  ;;
+'pr view alice-topic '*)
+  echo '{"number": 8, "url": "https://github.com/acme/demo/pull/8", "state": "OPEN", "title": "Mine", "headRefName": "alice-topic", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_renamed, renamed_script).unwrap();
+        std::fs::set_permissions(&gh_renamed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh_renamed.to_string_lossy().into_owned());
+        });
+        forget(cx);
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "origin"]);
+        git(
+            &scratch.repo,
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+        );
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/8"));
+        forget(cx);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "view PR opens the pushed branch name's PR", |cx| {
+            known(cx).as_deref() == Some("https://github.com/acme/demo/pull/8")
+        });
+
+        // Numeric pushed branch name (`123`) uses `gh pr list --head=123`; a fork PR
+        // into `origin` from another user's `123` branch must still be rejected.
+        let gh_numeric = scratch.config.join("gh-numeric-fork");
+        let numeric_script = r#"#!/bin/sh
+case "$*" in
+'pr list --head=123 '*)
+  echo '{"number": 9, "url": "https://github.com/acme/demo/pull/9", "state": "OPEN", "title": "Bob fork", "headRefName": "123", "headRepositoryOwner": {"login": "Bob"}, "isCrossRepository": true}'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_numeric, numeric_script).unwrap();
+        std::fs::set_permissions(&gh_numeric, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh_numeric.to_string_lossy().into_owned());
+            core.notice.clear();
+        });
+        forget(cx);
+        git(&scratch.repo, &["config", "remote.origin.push", "refs/heads/topic:refs/heads/123"]);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "fork PR for numeric pushed branch rejected", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        // An empty or credential-bearing detail URL is refused rather than falling back
+        // to an unvalidated URL or saving credentials into session state.
+        for bad_url_json in ["null", "\"https://user:secret@github.com/acme/demo/pull/8\""] {
+            let bad_script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'pr view alice-topic --repo acme/demo --json url') echo '{{\"url\":\"https://github.com/acme/demo/pull/9\"}}' ;;\n\
+                 'pr view alice-topic '*) echo '{{\"number\":8,\"url\":{bad_url_json},\"state\":\"OPEN\",\"title\":\"Mine\",\"headRefName\":\"alice-topic\",\"headRepositoryOwner\":{{\"login\":\"Acme\"}},\"isCrossRepository\":false}}' ;;\n\
+                 *) exit 1 ;;\nesac\n"
+            );
+            std::fs::write(&gh_numeric, bad_script).unwrap();
+            core.update(cx, |core, _| core.notice.clear());
+            forget(cx);
+            git(
+                &scratch.repo,
+                &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+            );
+            view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+            eventually(cx, "unsafe or missing detail URL refused", |cx| {
+                core.read_with(cx, |core, _| {
+                    core.notice.as_deref()
+                        == Some("Could not read this branch's pull request from GitHub.")
+                })
+            });
+            assert_eq!(known(cx), None);
+        }
     }
 
     #[gpui_kit::test]
@@ -5048,6 +5194,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
         let pr_key2 = super::super::pr_watch::pr_key(&detail2.url);
         core.update(cx, |core, cx| {
             core.pr_viewer = Some("me".into());
+            core.panel_prs.insert(scratch.worktree.clone(), vec![pr_key2.clone()]);
             core.config.pr_defaults = Some(tempest_core::config::PrDefaultsConfig {
                 auto_fix: Some(true),
                 merge_when_ready: None,
@@ -6184,5 +6331,277 @@ esac
             core.cancel_all_pr_auto_reviews(false, cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_that_comes_in_late_undoes_no_pr_checkout(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::app_view::worktree_links::PrCheckoutsOnDisk;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch._dir.path().to_path_buf();
+        let wt_root = root.join("worktrees");
+        let bare = root.join("origin.git");
+
+        crate::app_view::test_support::git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["push", "-q", "-u", "origin", "main"]);
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "-b", "pr-12"]);
+        std::fs::write(scratch.repo.join("pr12.txt"), "pr12\n").unwrap();
+        crate::app_view::test_support::git(&scratch.repo, &["add", "pr12.txt"]);
+        crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "pr 12"]);
+        let pr_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&scratch.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["push", "-q", "origin", "HEAD:refs/pull/12/head"],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "main"]);
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "set-url", "origin", "https://github.com/owner/repo.git"],
+        );
+
+        let sh_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let real_git = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+        let real_git_q = sh_quote(&real_git.to_string_lossy());
+        let instead_of_q = sh_quote(&format!(
+            "url.{}.insteadOf=https://github.com/owner/repo.git",
+            bare.display()
+        ));
+        let git_shim = root.join("git-shim");
+        std::fs::write(
+            &git_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec {real_git_q} -c {instead_of_q} \"$@\"\nelse\n  exec {real_git_q} \"$@\"\nfi\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gh = root.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho '{{\"title\":\"PR Twelve\",\"headRefName\":\"pr-12\",\"headRefOid\":\"{pr_oid}\",\"url\":\"https://github.com/owner/repo/pull/12\",\"state\":\"OPEN\",\"isCrossRepository\":false}}'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.git_path = Some(git_shim.to_string_lossy().into_owned());
+                    c.gh_path = Some(gh.to_string_lossy().into_owned());
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
+
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let (repo, paths) =
+            core.read_with(cx, |core, _| (core.repos[0].clone(), core.paths.clone()));
+
+        // 1. A refresh that began before checking out a PR leaves the new link in place.
+        let before_checkout = PrCheckoutsOnDisk::read(&paths);
+        view.update_in(cx, |app, window, cx| {
+            app.check_out_pr(repo.id.clone(), None, 12, window, cx);
+        });
+        eventually(cx, "PR #12 worktree checked out", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).checking_out.is_empty()
+                    && app.selected.as_deref().is_some_and(|p| p.ends_with("pr-12-pr-twelve"))
+            })
+        });
+        let checked_out_path = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        core.update(cx, |core, _| {
+            assert_eq!(core.pr_checkouts.get(&checked_out_path).map(|l| l.number), Some(12));
+            assert!(!core.pr_checkouts.show(before_checkout));
+            assert_eq!(core.pr_checkouts.get(&checked_out_path).map(|l| l.number), Some(12));
+        });
+
+        // 2. A refresh that began before renaming does not bring the old path back
+        //    or drop the new path.
+        let before_rename = PrCheckoutsOnDisk::read(&paths);
+        let worktree = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id].iter().find(|wt| wt.path == checked_out_path).unwrap().clone()
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.open_rename_worktree(worktree, window, cx);
+            if let Some(state) = &app.dialog
+                && let Dialog::Rename { name, .. } = &state.dialog
+            {
+                name.update(cx, |input, cx| input.set_value("pr-12-renamed", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "PR worktree renamed", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktrees[&repo.id].iter().any(|wt| wt.name == "pr-12-renamed")
+            })
+        });
+        let renamed_path = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| wt.name == "pr-12-renamed")
+                .unwrap()
+                .path
+                .clone()
+        });
+        core.update(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&checked_out_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_path).map(|l| l.number), Some(12));
+            assert!(!core.pr_checkouts.show(before_rename));
+            assert!(!core.pr_checkouts.contains_key(&checked_out_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_path).map(|l| l.number), Some(12));
+        });
+
+        // 3. Renaming a worktree whose PR checkout was written on disk by another
+        //    process (not yet in memory) shows the moved link at the new path.
+        let disk_only_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id].iter().find(|wt| wt.path == renamed_path).unwrap().clone()
+        });
+        core.update(cx, |core, _| {
+            core.pr_checkouts = Default::default();
+            core.pr_work.clear_discovery_nudge_for_test();
+        });
+        let before_disk_rename = PrCheckoutsOnDisk::read(&paths);
+        view.update_in(cx, |app, window, cx| {
+            app.open_rename_worktree(disk_only_wt, window, cx);
+            if let Some(state) = &app.dialog
+                && let Dialog::Rename { name, .. } = &state.dialog
+            {
+                name.update(cx, |input, cx| input.set_value("pr-12-renamed-again", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "PR worktree renamed second time", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktrees[&repo.id].iter().any(|wt| wt.name == "pr-12-renamed-again")
+            })
+        });
+        let renamed_again_path = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| wt.name == "pr-12-renamed-again")
+                .unwrap()
+                .path
+                .clone()
+        });
+        core.update(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&renamed_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_again_path).map(|l| l.number), Some(12));
+            assert!(
+                core.pr_work.discovery_nudged(),
+                "renaming a worktree with a previously unseen disk PR checkout must nudge discovery"
+            );
+            assert!(!core.pr_checkouts.show(before_disk_rename));
+            assert!(!core.pr_checkouts.contains_key(&renamed_path));
+            assert_eq!(core.pr_checkouts.get(&renamed_again_path).map(|l| l.number), Some(12));
+        });
+
+        // 4. A refresh that began while archiving does not bring the link back.
+        let (between_archive, archive_wt) = core.update(cx, |core, cx| {
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| wt.path == renamed_again_path)
+                .unwrap()
+                .clone();
+            core.archive_worktree_now(wt.clone(), None, Default::default(), cx);
+            (PrCheckoutsOnDisk::read(&core.paths), wt)
+        });
+        eventually(cx, "PR worktree archived", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktrees[&repo.id].iter().all(|wt| wt.path != archive_wt.path)
+            })
+        });
+        core.update(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&renamed_again_path));
+            assert!(!core.pr_checkouts.show(between_archive));
+            assert!(!core.pr_checkouts.contains_key(&renamed_again_path));
+        });
+
+        // 5. When saving to `pr-checkouts.json` fails, memory does not claim it was saved.
+        std::fs::write(paths.pr_checkouts_file(), "{corrupt").unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.check_out_pr(repo.id.clone(), None, 12, window, cx);
+        });
+        eventually(cx, "corrupt PR #12 checkout completes", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).checking_out.is_empty()
+                    && app.core.read(cx).worktrees[&repo.id]
+                        .iter()
+                        .any(|wt| wt.name == "pr-12-pr-twelve")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_checkouts.contains_key(&checked_out_path));
+        });
+        std::fs::remove_file(paths.pr_checkouts_file()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn local_repos_includes_valid_pr_checkouts_for_pr_review(cx: &mut TestAppContext) {
+        use tempest_core::worktree::PrCheckoutLink;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        let valid_link = PrCheckoutLink {
+            repo_slug: "org/upstream".into(),
+            number: 7,
+            url: "https://github.com/org/upstream/pull/7".into(),
+            branch: Some("tempest/pr-upstream-7".into()),
+            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        core.update(cx, |core, _| {
+            core.pr_checkouts.insert(scratch.worktree.clone(), valid_link.clone());
+            core.pr_checkouts.insert(
+                "/some/other/worktree".into(),
+                PrCheckoutLink {
+                    repo_slug: "not a slug".into(),
+                    number: 7,
+                    url: String::new(),
+                    branch: None,
+                    head_oid: String::new(),
+                },
+            );
+        });
+
+        core.read_with(cx, |core, _| {
+            let repos = core.local_repos();
+            assert_eq!(repos.len(), 1);
+            assert_eq!(repos[0].pr_checkouts.len(), 1);
+            assert_eq!(
+                repos[0].pr_checkouts.get(&scratch.worktree),
+                Some(&pr::review::LocalPrCheckout {
+                    repo_slug: valid_link.repo_slug.clone(),
+                    number: valid_link.number,
+                    branch: valid_link.branch.clone(),
+                    head_oid: valid_link.head_oid.clone(),
+                })
+            );
+        });
     }
 }

@@ -120,7 +120,8 @@ fn response_item(acc: &mut Accumulator, item: &Value, timestamp: Option<&str>) {
         Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output") => {
             let text = flatten_text(&item["output"]);
             acc.add_chars(ContextKey::ToolResults, length(&text));
-            acc.tool_result(call_id, &text);
+            let is_error = codex_output_is_error(&item["output"], &text);
+            acc.tool_result_with_error(call_id, &text, is_error);
         }
         Some("web_search_call") => {
             let action = &item["action"];
@@ -135,5 +136,141 @@ fn response_item(acc: &mut Accumulator, item: &Value, timestamp: Option<&str>) {
             }
         }
         _ => {}
+    }
+}
+
+fn codex_output_is_error(raw: &Value, text: &str) -> bool {
+    // When a structured status (`is_error`, `exit_code`, or `metadata.exit_code`)
+    // is present, it is authoritative — do not let arbitrary stdout lines like
+    // `echo 'Exit code: 1'` override a structured exit_code of 0.
+    let structured_status = |obj: &serde_json::Map<String, Value>| -> Option<bool> {
+        if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
+            return Some(true);
+        }
+        if let Some(code) = obj.get("exit_code").and_then(Value::as_i64) {
+            return Some(code != 0);
+        }
+        if let Some(code) =
+            obj.get("metadata").and_then(|m| m.get("exit_code")).and_then(Value::as_i64)
+        {
+            return Some(code != 0);
+        }
+        None
+    };
+    if let Some(obj) = raw.as_object()
+        && let Some(failed) = structured_status(obj)
+    {
+        return failed;
+    }
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text.trim())
+        && let Some(failed) = structured_status(&obj)
+    {
+        return failed;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "Process exited with code ",
+            "process exited with code ",
+            "Command exited with code ",
+            "command exited with code ",
+            "Exit code: ",
+            "exit code: ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let token = rest
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_digit() && c != '-')
+                    .next()
+                    .unwrap_or_default();
+                if let Ok(code) = token.parse::<i64>() {
+                    return code != 0;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_codex_tool_output_does_not_credit_existing_pr() {
+        let mut acc = Accumulator::default();
+        for record in [
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"gh pr create --fill\"}"
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "Process exited with code 1\nOutput:\na pull request already exists: https://github.com/o/r/pull/8\n"
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "local_shell_call",
+                    "call_id": "c2",
+                    "action": {"command": ["gh", "pr", "create", "--fill"]}
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "local_shell_call_output",
+                    "call_id": "c2",
+                    "output": "{\"output\":\"already exists: https://github.com/o/r/pull/9\",\"metadata\":{\"exit_code\":1}}"
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c3",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"gh pr create --fill\"}"
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c3",
+                    "output": "Process exited with code 0\nOutput:\nhttps://github.com/o/r/pull/10\n"
+                }
+            }),
+            // Structured exit_code: 0 must not be overridden by stdout text containing "Exit code: 1".
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "local_shell_call",
+                    "call_id": "c4",
+                    "action": {"command": ["bash", "-lc", "gh pr create --fill && echo 'Exit code: 1'"]}
+                }
+            }),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "local_shell_call_output",
+                    "call_id": "c4",
+                    "output": {"output": "https://github.com/o/r/pull/11\nExit code: 1", "metadata": {"exit_code": 0}}
+                }
+            }),
+        ] {
+            ingest(&mut acc, &record);
+        }
+        let urls: Vec<&str> = acc.pull_requests.keys().map(String::as_str).collect();
+        assert_eq!(urls, ["https://github.com/o/r/pull/10", "https://github.com/o/r/pull/11"]);
     }
 }

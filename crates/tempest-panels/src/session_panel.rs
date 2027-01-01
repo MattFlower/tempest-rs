@@ -209,6 +209,18 @@ fn display_path(path: &str, cwd: &str, home: &str) -> String {
     path.to_owned()
 }
 
+/// A search query as Sources shows it, without secrets (also decoding
+/// percent-encoded credentials and masking bare copies of secrets collected
+/// from sibling Sources rows in the same session).
+fn search_label_with_extra(query: &str, extra: &tempest_core::redact::CollectedSecrets) -> String {
+    tempest_core::redact::without_secrets_in_search_query(query, extra)
+}
+
+#[cfg(test)]
+fn search_label(query: &str) -> String {
+    search_label_with_extra(query, &tempest_core::redact::CollectedSecrets::default())
+}
+
 /// An address as its host and the rest, without what in it may be secret.
 fn url_label(url: &str) -> (String, String) {
     let url = tempest_core::url_utils::page_without_secrets(url);
@@ -420,7 +432,10 @@ impl SessionPanel {
                         this.show_insights(insights, worktree_path, cx);
                     }
                     // What was read before is still what the session did.
-                    Err(error) => this.host_error = Some(error),
+                    Err(error) => {
+                        this.host_error =
+                            Some(tempest_core::url_utils::without_secrets_in_output(&error))
+                    }
                 }
                 cx.notify();
             });
@@ -1663,21 +1678,38 @@ impl SessionPanel {
         if source_count > 0 {
             body = body.child(self.folding_section("Sources", Some(source_count.to_string()), cx));
         }
+        let mut shared_search_secrets = tempest_core::redact::CollectedSecrets::default();
+        if !folded("Sources") {
+            // Collect from Search rows first so earlier Fetch rows cannot
+            // displace Search credentials from the bounded shared budget.
+            for source in insights.sources.iter().filter(|s| s.kind == SourceKind::Search) {
+                tempest_core::redact::collect_search_query_secrets(
+                    &source.target,
+                    &mut shared_search_secrets,
+                );
+            }
+            for source in insights.sources.iter().filter(|s| s.kind != SourceKind::Search) {
+                tempest_core::redact::collect_search_query_secrets(
+                    &source.target,
+                    &mut shared_search_secrets,
+                );
+            }
+        }
         let sources = insights.sources.iter().enumerate().filter(|_| !folded("Sources"));
         for (index, source) in sources {
             let mut row = Self::row(format!("source-{index}"));
             row = match source.kind {
                 SourceKind::Search => {
-                    // The same search, in a browser tab.
-                    let url = tempest_core::url_utils::search_url(&source.target);
+                    // The same search, in a browser tab (redacted so clicking
+                    // a query that contained a secret does not send it out).
+                    let shown = search_label_with_extra(&source.target, &shared_search_secrets);
+                    let url = tempest_core::url_utils::search_url(&shown);
                     row.cursor_pointer()
                         .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
                             cx.emit(Self::open_url_event(url.clone(), event))
                         }))
                         .child(div().flex_none().text_color(theme::overlay()).child("search"))
-                        .child(div().flex_1().truncate().child(
-                            tempest_core::url_utils::without_secrets_in_output(&source.target),
-                        ))
+                        .child(div().flex_1().truncate().child(shown))
                 }
                 SourceKind::Fetch => {
                     let (host, rest) = url_label(&source.target);
@@ -1849,6 +1881,20 @@ mod tests {
         assert_eq!(label("https://example.com/"), ("example.com".into(), String::new()));
         assert_eq!(label("https://example.com"), ("example.com".into(), String::new()));
         assert_eq!(label("not a url"), ("not a url".into(), String::new()));
+        assert_eq!(
+            label("Authorization: Bearer demo-token-12345 https://example.com/api"),
+            ("Authorization: Bearer …".into(), String::new())
+        );
+        assert_eq!(
+            label("https://example.com/Authorization: Basic dXNlcjpwYXNz"),
+            ("example.com".into(), "/Authorization: Basic …".into())
+        );
+        assert_eq!(
+            search_label("curl -H 'Authorization: Bearer demo-token-12345' 401"),
+            "curl -H 'Authorization: Bearer …' 401"
+        );
+        assert_eq!(search_label("Authorization: Basic dXNlcjpwYXNz"), "Authorization: Basic …");
+        assert_eq!(search_label("why did apikey%3Ddemo-pass fail"), "why did apikey=… fail");
 
         let now = 1_767_323_045_000; // 2026-01-02T03:04:05Z
         assert_eq!(relative_time(Some("2026-01-02T03:03:35Z"), now), "now");
@@ -1912,12 +1958,50 @@ mod tests {
         // What a session would have looked up and opened.
         panel.update(cx, |panel, cx| {
             let insights = panel.insights.as_mut().expect("the worktree was read");
-            insights.sources = vec![Source {
-                target: "gpui list & scroll".into(),
-                kind: SourceKind::Search,
-                count: 1,
-                last_at: None,
-            }];
+            insights.sources = vec![
+                Source {
+                    target: "gpui list & scroll".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "Authorization: Bearer demo-token-12345".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "apikey=orchid-pass".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "why was orchid-pass rejected".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "why did apikey%3Dpercent-pass fail".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "https://user:fetched-pass@example.test/docs".into(),
+                    kind: SourceKind::Fetch,
+                    count: 1,
+                    last_at: None,
+                },
+                Source {
+                    target: "why was fetched-pass rejected".into(),
+                    kind: SourceKind::Search,
+                    count: 1,
+                    last_at: None,
+                },
+            ];
             insights.pull_requests = vec![
                 PullRequest { url: linked.clone(), repo: "o/r".into(), number: 12 },
                 PullRequest {
@@ -1988,6 +2072,21 @@ mod tests {
         let issue_at = cx.debug_bounds("panel-linked-issue").expect("issue row is drawn").center();
         cx.simulate_click(issue_at, Modifiers::alt());
         assert_eq!(*opened.borrow(), [("tab", linked_issue.url.clone())]);
+
+        // Clicking a search source that contained a secret opens the redacted query,
+        // including bare copies from sibling queries and percent-encoded assignments.
+        opened.borrow_mut().clear();
+        for (row, forbidden) in [
+            ("source-1", "demo-token-12345"),
+            ("source-3", "orchid-pass"),
+            ("source-4", "percent-pass"),
+            ("source-6", "fetched-pass"),
+        ] {
+            let bounds = cx.debug_bounds(row).unwrap_or_else(|| panic!("{row} is drawn")).center();
+            cx.simulate_click(bounds, Modifiers::default());
+            let last = opened.borrow().last().expect("click opened a search").1.clone();
+            assert!(!last.contains(forbidden), "{row} leaked {forbidden} in {last}");
+        }
 
         // Folded away, neither kind of source is drawn; the count stays.
         panel.update(cx, |panel, cx| {
@@ -2595,7 +2694,10 @@ mod tests {
                     asked.fetch_add(1, Ordering::Relaxed);
                     match reachable.load(Ordering::Relaxed) {
                         true => Ok(read(request)),
-                        false => Err("box is unreachable".to_owned()),
+                        false => {
+                            Err("box is unreachable: Authorization: Bearer demo-token-12345"
+                                .to_owned())
+                        }
                     }
                 })
             },
@@ -2643,6 +2745,15 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(asked.load(Ordering::Relaxed), 2);
         assert!(cx.debug_bounds("panel-host-error").is_some());
+        panel.read_with(cx, |panel, _| {
+            let err = panel.host_error.as_deref().unwrap_or("");
+            assert!(
+                err.contains("box is unreachable")
+                    && err.contains("Authorization: Bearer …")
+                    && !err.contains("demo-token-12345"),
+                "{err}"
+            );
+        });
         assert!(cx.debug_bounds("panel-changes-summary").is_some(), "what was read stays");
 
         panel.update(cx, |panel, _| panel.hide());

@@ -330,9 +330,6 @@ pub(super) struct PrWork {
     /// revealed a pull request, so defaults target that exact agent even in a
     /// background or multi-agent worktree.
     pub(super) pr_origin_agent: HashMap<String, (String, String)>,
-    /// Pull requests a session shown in the Session panel mentioned, without it
-    /// being known to have opened them.
-    only_mentioned: HashSet<String>,
     /// PR URLs whose `watch.agent_id` was inferred automatically (without a
     /// known transcript origin yet) and may be refined once transcript
     /// discovery identifies the exact agent in the same worktree.
@@ -340,8 +337,10 @@ pub(super) struct PrWork {
     /// The worktrees with a session whose transcript could not be read to its
     /// end, so that it may have opened more: `None` before the first were read.
     transcripts_behind: Option<HashSet<String>>,
-    /// Whether a background agent-transcript PR discovery scan is in flight.
+    /// Whether a background local agent-transcript PR discovery scan is in flight.
     scanning_transcripts: bool,
+    /// Number of background SSH-host agent-transcript PR discovery tasks in flight.
+    scanning_host_transcripts: usize,
     /// When the last background transcript PR discovery scan started.
     last_transcript_scan: Option<Instant>,
     /// Inactive `(worktree_path, agent_kind, session_id)` triples already scanned
@@ -360,6 +359,9 @@ pub(super) struct PrWork {
     /// PR URLs whose confirmed transition to `DetailState::Merged` has already
     /// triggered a sibling open-PR refresh.
     merged_siblings_polled: HashSet<String>,
+    /// Remote branch names previously pushed by the worktree's current local
+    /// branch before a push-mapping edit (cleared when the local branch changes).
+    remapped_remote_names: HashMap<String, (String, HashSet<String>)>,
     /// Set when an agent finishes a turn in a worktree without a known open PR so
     /// the next tick discovers any newly opened PR promptly.
     nudge_discovery: bool,
@@ -377,12 +379,57 @@ struct PutOff {
 }
 
 impl PrWork {
+    #[cfg(test)]
+    pub(super) fn clear_discovery_nudge_for_test(&mut self) {
+        self.nudge_discovery = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn discovery_nudged(&self) -> bool {
+        self.nudge_discovery
+    }
+
     pub(super) fn forget_worktree(&mut self, path: &str) {
         self.pr_origin_agent.retain(|_, (wt, _)| wt != path);
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != path);
+        self.remapped_remote_names.remove(path);
+    }
+
+    pub(super) fn note_pushed_branch_change(
+        &mut self,
+        worktree_path: &str,
+        prev: &super::core::PushedBranch,
+        next: &super::core::PushedBranch,
+    ) {
+        let prev_local = prev.name.as_deref().map(|n| n.trim_end_matches(['*', '?']));
+        let next_local = next.name.as_deref().map(|n| n.trim_end_matches(['*', '?']));
+        if prev_local != next_local {
+            self.remapped_remote_names.remove(worktree_path);
+            return;
+        }
+        let Some(local) = next_local else {
+            self.remapped_remote_names.remove(worktree_path);
+            return;
+        };
+        if let Some(old_remote) = prev.to.branch()
+            && next.to.branch() != Some(old_remote)
+        {
+            let entry = self
+                .remapped_remote_names
+                .entry(worktree_path.to_owned())
+                .or_insert_with(|| (local.to_owned(), HashSet::new()));
+            if entry.0 != local {
+                entry.0 = local.to_owned();
+                entry.1.clear();
+            }
+            entry.1.insert(old_remote.to_owned());
+        }
     }
 
     pub(super) fn rename_worktree(&mut self, old_path: &str, new_path: &str) {
+        if let Some(remapped) = self.remapped_remote_names.remove(old_path) {
+            self.remapped_remote_names.insert(new_path.to_owned(), remapped);
+        }
         for (wt, _) in self.pr_origin_agent.values_mut() {
             if wt == old_path {
                 *wt = new_path.to_owned();
@@ -506,6 +553,8 @@ struct DiscoveredBranchWorktree {
     /// `Some(branch)` when on a branch/bookmark, `None` when confirmed detached
     /// HEAD or a jj change without a bookmark.
     head: Option<String>,
+    /// The remote branch name looked up on GitHub for this worktree, when known.
+    pushed_head: Option<String>,
     prs: Vec<BranchPr>,
     is_review_checkout: bool,
     /// True when at least one repository lookup failed during this worktree's
@@ -588,14 +637,16 @@ pub(super) fn check_send_lock_key(pr_key: &str, run_key: &str) -> String {
     format!("{pr_key}\0{run_key}")
 }
 
-/// Only providers whose transcript parser extracts PRs strictly from
-/// PR-creation tool outputs (never from free-form assistant mentions) are
-/// scanned in the background; Pi and Antigravity PRs are discovered
-/// authoritatively by `discover_branch_prs` instead.
+/// All five supported coding agents extract pull requests strictly from
+/// PR-creation tool calls and their results (never from free-form assistant
+/// text mentions), so all five are scanned in the background.
 fn background_transcript_agent_kind(kind: &str) -> Option<InsightsAgentKind> {
     match kind {
         "claude" => Some(InsightsAgentKind::Claude),
         "codex" => Some(InsightsAgentKind::Codex),
+        "pi" => Some(InsightsAgentKind::Pi),
+        "antigravity" => Some(InsightsAgentKind::Antigravity),
+        "vibe" => Some(InsightsAgentKind::Vibe),
         _ => None,
     }
 }
@@ -603,13 +654,23 @@ fn background_transcript_agent_kind(kind: &str) -> Option<InsightsAgentKind> {
 /// Whether an agent's session lists only pull requests it opened, as
 /// [`background_transcript_agent_kind`] has it, and none it just mentioned.
 pub(super) fn lists_only_opened_prs(kind: InsightsAgentKind) -> bool {
-    matches!(kind, InsightsAgentKind::Claude | InsightsAgentKind::Codex)
+    matches!(
+        kind,
+        InsightsAgentKind::Claude
+            | InsightsAgentKind::Codex
+            | InsightsAgentKind::Pi
+            | InsightsAgentKind::Antigravity
+            | InsightsAgentKind::Vibe
+    )
 }
 
 fn tab_background_transcript_agent_kind(kind: PaneTabKind) -> Option<InsightsAgentKind> {
     match kind {
         PaneTabKind::Claude => Some(InsightsAgentKind::Claude),
         PaneTabKind::Codex => Some(InsightsAgentKind::Codex),
+        PaneTabKind::Pi => Some(InsightsAgentKind::Pi),
+        PaneTabKind::Antigravity => Some(InsightsAgentKind::Antigravity),
+        PaneTabKind::Vibe => Some(InsightsAgentKind::Vibe),
         _ => None,
     }
 }
@@ -775,7 +836,6 @@ impl AppCore {
         self.discovered_pr_states.remove(path);
         self.discovered_branch_prs.remove(path);
         self.discovered_branch_heads.remove(path);
-        self.pr_checkouts.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
     }
@@ -824,9 +884,18 @@ impl AppCore {
             return PrStanding::NotYetKnown;
         }
         let branch = self.pushed_branches.get(worktree_path);
-        let has_its_name = branch
-            .and_then(|branch| branch.name.as_deref())
-            .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name));
+        let has_its_name = branch.is_some_and(|branch| {
+            let local_clean = branch.name.as_deref().map(|n| n.trim_end_matches(['*', '?']));
+            local_clean.is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name))
+                || branch.to.branch() == Some(detail.head_ref_name.as_str())
+                || local_clean.is_some_and(|local| {
+                    self.pr_work.remapped_remote_names.get(worktree_path).is_some_and(
+                        |(for_local, old_names)| {
+                            for_local == local && old_names.contains(&detail.head_ref_name)
+                        },
+                    )
+                })
+        });
         let is_ruled_out = branch.is_some_and(|branch| branch.to.rules_out(detail));
         let is_chosen = self
             .worktree_pr_state(worktree_path)
@@ -860,7 +929,7 @@ impl AppCore {
         let known: Vec<String> = self
             .pushed_branches
             .iter()
-            .filter(|(_, branch)| matches!(branch.to, PushTarget::Known(_)))
+            .filter(|(_, branch)| matches!(branch.to, PushTarget::Known { .. }))
             .map(|(path, _)| path.clone())
             .collect();
         let mut unbound = Vec::new();
@@ -1023,9 +1092,6 @@ impl AppCore {
         if let Some(head) = self.discovered_branch_heads.remove(old_path) {
             self.discovered_branch_heads.insert(new_path.to_owned(), head);
         }
-        if let Some(link) = self.pr_checkouts.remove(old_path) {
-            self.pr_checkouts.insert(new_path.to_owned(), link);
-        }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);
         }
@@ -1124,14 +1190,42 @@ impl AppCore {
         if refined_watch {
             self.save_pr_watch(cx);
         }
-        self.poll_new_prs(&newly_discovered, cx);
+        // Apply defaults immediately when a branch scan already fetched the PR
+        // detail before transcript discovery confirmed this session opened it.
+        // For open/draft PRs, trigger a fresh poll before acting so Merge when
+        // ready and Auto-fix never act on stale cached checks or reviews.
+        let mut to_poll = Vec::new();
+        for url in newly_discovered {
+            if self.pr_watch.get(&url).dismissed {
+                continue;
+            }
+            if let Some(detail) = self.pr_statuses.get(&url).and_then(|(_, d)| d.clone()) {
+                if !self.pr_work.loaded {
+                    self.pr_work.poll_after_load.insert(url);
+                } else {
+                    let newly_enabled_auto_fix = self.apply_pr_defaults(&url, &detail, cx);
+                    let is_active = self.pr_watch.prs.get(&url).is_some_and(Watch::is_active);
+                    if newly_enabled_auto_fix || is_active {
+                        if matches!(detail.state, DetailState::Open | DetailState::Draft) {
+                            self.poll_pr(url, cx);
+                        } else {
+                            self.act_on_pr(&url, &detail, None, cx);
+                        }
+                    }
+                }
+            } else if !self.pr_work.is_polling(&url) {
+                to_poll.push(url);
+            }
+        }
+        for url in to_poll {
+            self.poll_pr_or_queue(url, cx);
+        }
         changed
     }
 
     /// Pull requests a session mentions, for the Session panel to show. They
     /// say nothing of which agent or worktree they are of.
     pub(super) fn note_mentioned_prs(&mut self, urls: &[String], cx: &mut Context<Self>) {
-        self.pr_work.only_mentioned.extend(urls.iter().map(|url| pr_key(url)));
         self.poll_new_prs(urls, cx);
     }
 
@@ -1158,17 +1252,26 @@ impl AppCore {
         self.discover_session_prs(cx);
     }
 
-    /// Scan local Claude and Codex agent transcripts across all worktrees
-    /// (focused or background, hydrated or unhydrated) off the main thread so
-    /// PRs created by background agents are noticed without needing focus or
-    /// the Session panel. Inactive sessions are only marked complete once a
-    /// read actually reaches EOF so missing/unreadable or > 64 MiB transcripts
-    /// keep progressing on later scans.
+    /// Scan agent transcripts across all worktrees (focused or background,
+    /// hydrated or unhydrated, local and connected SSH hosts) off the main
+    /// thread so PRs created by background agents are noticed without needing
+    /// focus or the Session panel. Inactive local sessions are only marked
+    /// complete once a read actually reaches EOF so missing/unreadable or
+    /// > 64 MiB transcripts keep progressing on later scans.
     pub(super) fn discover_session_prs(&mut self, cx: &mut Context<Self>) {
-        if self.pr_work.scanning_transcripts {
+        let scan_local = !self.pr_work.scanning_transcripts;
+        let scan_hosts = self.pr_work.scanning_host_transcripts == 0;
+        if !scan_local && !scan_hosts {
             return;
         }
         self.pr_work.last_transcript_scan = Some(Instant::now());
+
+        if scan_hosts {
+            self.discover_host_session_prs(cx);
+        }
+        if !scan_local {
+            return;
+        }
 
         // `(worktree, terminal_id, kind, session_id, is_live, request)`
         let mut targets: Vec<(
@@ -1195,6 +1298,7 @@ impl AppCore {
                 continue;
             };
             let key = (hosted.worktree.clone(), kind, session_id.clone());
+            self.pr_work.scanned_inactive_sessions.remove(&key);
             if seen.insert(key) {
                 targets.push((
                     hosted.worktree.clone(),
@@ -1241,7 +1345,9 @@ impl AppCore {
         }
         for (worktree, terminal_id, kind, session_id, is_live) in tree_tabs {
             let key = (worktree.clone(), kind, session_id.clone());
-            if !is_live && self.pr_work.scanned_inactive_sessions.contains(&key) {
+            if is_live {
+                self.pr_work.scanned_inactive_sessions.remove(&key);
+            } else if self.pr_work.scanned_inactive_sessions.contains(&key) {
                 continue;
             }
             if seen.insert(key) {
@@ -1363,6 +1469,202 @@ impl AppCore {
             });
         })
         .detach();
+    }
+
+    /// Scan live and saved agent transcripts on connected SSH hosts in one
+    /// background task per machine so a slow host never stalls local transcript
+    /// discovery, and closed/exited SSH sessions are scanned once until caught up.
+    fn discover_host_session_prs(&mut self, cx: &mut Context<Self>) {
+        struct HostTarget {
+            worktree: String,
+            terminal_id: Option<String>,
+            kind: InsightsAgentKind,
+            session_id: String,
+            is_live: bool,
+            host_session: tempest_history::HostSession,
+            request: InsightsRequest,
+        }
+        let mut by_machine: HashMap<String, Vec<HostTarget>> = HashMap::new();
+        let mut seen: HashSet<(String, InsightsAgentKind, String)> = HashSet::new();
+        let mut resumed_live: Vec<(String, InsightsAgentKind, String)> = Vec::new();
+        let mut push_target = |this: &Self,
+                               worktree: String,
+                               terminal_id: Option<String>,
+                               kind: InsightsAgentKind,
+                               session_id: String,
+                               is_live: bool| {
+            let Some((machine, _)) = hosts::parse_host_path(&worktree) else {
+                return;
+            };
+            if !this.machines.iter().any(|m| m.name == machine && m.is_connected()) {
+                return;
+            }
+            let key = (worktree.clone(), kind, session_id.clone());
+            if is_live {
+                resumed_live.push(key.clone());
+            } else if this.pr_work.scanned_inactive_sessions.contains(&key) {
+                return;
+            }
+            let Some(host_session) = this.host_session(&worktree) else {
+                return;
+            };
+            if !seen.insert(key) {
+                return;
+            }
+            by_machine.entry(machine.to_owned()).or_default().push(HostTarget {
+                worktree: worktree.clone(),
+                terminal_id,
+                kind,
+                session_id: session_id.clone(),
+                is_live,
+                host_session,
+                request: InsightsRequest {
+                    workspace_path: worktree,
+                    agent_kind: Some(kind),
+                    session_id: Some(session_id),
+                },
+            });
+        };
+
+        // 1. Live hosted agents on connected SSH hosts.
+        for (terminal_id, hosted) in &self.hosted {
+            let (Some(kind), Some(session_id)) =
+                (background_transcript_agent_kind(&hosted.kind), hosted.session.as_ref())
+            else {
+                continue;
+            };
+            push_target(
+                self,
+                hosted.worktree.clone(),
+                Some(terminal_id.clone()),
+                kind,
+                session_id.clone(),
+                true,
+            );
+        }
+
+        // 2. Agent tabs in hydrated trees and detached windows for SSH host folders.
+        let mut host_tree_tabs: Vec<(String, Option<String>, InsightsAgentKind, String, bool)> =
+            Vec::new();
+        for (worktree, tree) in self.all_trees() {
+            if hosts::parse_host_path(worktree).is_none() {
+                continue;
+            }
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    let (Some(kind), Some(session_id)) =
+                        (tab_background_transcript_agent_kind(tab.kind), tab.session_id.as_ref())
+                    else {
+                        continue;
+                    };
+                    let is_live =
+                        tab.terminal_id.as_deref().is_some_and(|tid| self.hosted.contains_key(tid));
+                    host_tree_tabs.push((
+                        worktree.to_owned(),
+                        tab.terminal_id.clone(),
+                        kind,
+                        session_id.clone(),
+                        is_live,
+                    ));
+                }
+            }
+        }
+        for (worktree, terminal_id, kind, session_id, is_live) in host_tree_tabs {
+            push_target(self, worktree, terminal_id, kind, session_id, is_live);
+        }
+
+        // 3. Persisted agent tabs for SSH host folders not yet hydrated.
+        if let Some(session) = &self.session {
+            let host_worktrees: Vec<String> = self
+                .host_folders
+                .folders
+                .iter()
+                .map(|folder| folder.worktree_path())
+                .filter(|path| !path.is_empty() && !self.trees.contains_key(path))
+                .collect();
+            for worktree in host_worktrees {
+                let Some(state) = session.pane_state(&worktree) else {
+                    continue;
+                };
+                for tab in state.tabs() {
+                    let (Some(kind), Some(session_id)) =
+                        (background_transcript_agent_kind(&tab.kind), tab.session_id.as_ref())
+                    else {
+                        continue;
+                    };
+                    push_target(
+                        self,
+                        worktree.clone(),
+                        tab.terminal_id.clone(),
+                        kind,
+                        session_id.clone(),
+                        false,
+                    );
+                }
+            }
+        }
+
+        for key in resumed_live {
+            self.pr_work.scanned_inactive_sessions.remove(&key);
+        }
+
+        for (_, targets) in by_machine {
+            self.pr_work.scanning_host_transcripts += 1;
+            cx.spawn(async move |this, cx| {
+                let (found, completed_inactive) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut results: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
+                        let mut completed: Vec<(String, InsightsAgentKind, String)> = Vec::new();
+                        for target in targets {
+                            let Ok((prs, caught_up)) =
+                                target.host_session.pull_requests_checked(&target.request)
+                            else {
+                                continue;
+                            };
+                            if !target.is_live && caught_up {
+                                completed.push((
+                                    target.worktree.clone(),
+                                    target.kind,
+                                    target.session_id,
+                                ));
+                            }
+                            let mut urls: Vec<String> = Vec::new();
+                            for pr in prs.iter().rev() {
+                                let url = pr_key(&pr.url);
+                                if !urls.contains(&url) {
+                                    urls.push(url);
+                                }
+                            }
+                            if !urls.is_empty() {
+                                results.push((target.worktree, target.terminal_id, urls));
+                            }
+                        }
+                        (results, completed)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.pr_work.scanning_host_transcripts =
+                        this.pr_work.scanning_host_transcripts.saturating_sub(1);
+                    for key in completed_inactive {
+                        this.pr_work.scanned_inactive_sessions.insert(key);
+                    }
+                    let mut changed = false;
+                    for (worktree, terminal_id, urls) in found {
+                        if !this.is_known_worktree(&worktree) {
+                            continue;
+                        }
+                        if this.record_panel_prs(&worktree, &urls, terminal_id.as_deref(), cx) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn maybe_discover_branch_prs(&mut self, cx: &mut Context<Self>) {
@@ -1526,6 +1828,7 @@ impl AppCore {
                                 worktree_path: wt,
                                 vcs,
                                 head: None,
+                                pushed_head: None,
                                 prs: Vec::new(),
                                 is_review_checkout: false,
                                 partial: false,
@@ -1548,6 +1851,7 @@ impl AppCore {
                                     worktree_path: wt,
                                     vcs,
                                     head: None,
+                                    pushed_head: None,
                                     prs,
                                     is_review_checkout: true,
                                     partial: false,
@@ -1607,6 +1911,7 @@ impl AppCore {
                                         worktree_path: wt,
                                         vcs,
                                         head: Some(head_before),
+                                        pushed_head: None,
                                         prs,
                                         is_review_checkout: true,
                                         partial: false,
@@ -1616,50 +1921,57 @@ impl AppCore {
                                 }
                                 continue;
                             }
-                            // 2. Ordinary PR(s) whose headRefName matches this branch:
-                            //    check `origin` (same-repo PRs when pushed to `origin`,
-                            //    or cross-repo PRs from the branch's own fork into
-                            //    `origin`) and each repository the branch is pushed to
-                            //    (fetched at most once per repository). When a page is
-                            //    truncated, run the per-head `--head` fallback so older
-                            //    open PRs are never hidden by the 500-PR page cap.
-                            let pushed_to = review::branch_slugs(
+                            // 2. Ordinary PR(s) whose headRefName matches the remote branch
+                            //    name this branch is pushed under: check `origin` (same-repo
+                            //    PRs when pushed to `origin`, or cross-repo PRs from the
+                            //    branch's own fork into `origin`) and each repository the
+                            //    branch is pushed to (fetched at most once per repository).
+                            //    When a page is truncated, run the per-head `--head` fallback
+                            //    so older open PRs are never hidden by the 500-PR page cap.
+                            let push_target = review::push_target(
                                 &tools,
                                 std::path::Path::new(&wt),
                                 &head_before,
                             );
-                            let (ordinary_branch_prs, ordinary_scan_failed, checked_repos) =
-                                match pushed_to.as_deref() {
-                                    None => match origin_key.as_deref().and_then(|key| {
-                                        open_by_repo.get(key).and_then(Option::as_ref)
-                                    }) {
-                                        Some(open) => {
-                                            let mut found = Vec::new();
-                                            let mut seen_keys = HashSet::new();
-                                            let mut any_failed = false;
-                                            lookup_in_repo(
-                                                open,
-                                                &head_before,
-                                                None,
-                                                &mut found,
-                                                &mut seen_keys,
-                                                &mut any_failed,
-                                            );
-                                            let repos = if any_failed {
-                                                Vec::new()
-                                            } else {
-                                                vec![open.owner_repo.to_ascii_lowercase()]
-                                            };
-                                            (
-                                                (!found.is_empty() || !any_failed).then_some(found),
-                                                any_failed,
-                                                repos,
-                                            )
-                                        }
-                                        None => (None, origin_key.is_some(), Vec::new()),
-                                    },
-                                    Some([]) => (Some(Vec::new()), false, Vec::new()),
-                                    Some(slugs) => {
+                            let (
+                                ordinary_branch_prs,
+                                ordinary_scan_failed,
+                                checked_repos,
+                                lookup_head,
+                            ) = match &push_target {
+                                PushTarget::Unread => match origin_key
+                                    .as_deref()
+                                    .and_then(|key| open_by_repo.get(key).and_then(Option::as_ref))
+                                {
+                                    Some(open) => {
+                                        let mut found = Vec::new();
+                                        let mut seen_keys = HashSet::new();
+                                        let mut any_failed = false;
+                                        lookup_in_repo(
+                                            open,
+                                            &head_before,
+                                            None,
+                                            &mut found,
+                                            &mut seen_keys,
+                                            &mut any_failed,
+                                        );
+                                        let repos = if any_failed {
+                                            Vec::new()
+                                        } else {
+                                            vec![open.owner_repo.to_ascii_lowercase()]
+                                        };
+                                        (
+                                            (!found.is_empty() || !any_failed).then_some(found),
+                                            any_failed,
+                                            repos,
+                                            Some(head_before.clone()),
+                                        )
+                                    }
+                                    None => (None, origin_key.is_some(), Vec::new(), None),
+                                },
+                                PushTarget::Unknown => (Some(Vec::new()), false, Vec::new(), None),
+                                PushTarget::Known { slugs, branch } => match branch.as_deref() {
+                                    Some(remote_head) if !slugs.is_empty() => {
                                         let mut found = Vec::new();
                                         let mut seen_keys = HashSet::new();
                                         let mut any_failed = false;
@@ -1674,7 +1986,7 @@ impl AppCore {
                                                 let before = any_failed;
                                                 lookup_in_repo(
                                                     open,
-                                                    &head_before,
+                                                    remote_head,
                                                     Some(slugs),
                                                     &mut found,
                                                     &mut seen_keys,
@@ -1704,7 +2016,7 @@ impl AppCore {
                                                 let before = any_failed;
                                                 lookup_in_repo(
                                                     open,
-                                                    &head_before,
+                                                    remote_head,
                                                     Some(slugs),
                                                     &mut found,
                                                     &mut seen_keys,
@@ -1721,9 +2033,12 @@ impl AppCore {
                                             (!found.is_empty() || !any_failed).then_some(found),
                                             any_failed,
                                             succeeded_repos,
+                                            Some(remote_head.to_owned()),
                                         )
                                     }
-                                };
+                                    _ => (Some(Vec::new()), false, Vec::new(), None),
+                                },
+                            };
                             if let Some(prs) =
                                 ordinary_branch_prs.as_ref().filter(|prs| !prs.is_empty())
                             {
@@ -1731,6 +2046,7 @@ impl AppCore {
                                     worktree_path: wt,
                                     vcs,
                                     head: Some(head_before),
+                                    pushed_head: lookup_head,
                                     prs: prs.clone(),
                                     is_review_checkout: false,
                                     partial: ordinary_scan_failed,
@@ -1780,6 +2096,7 @@ impl AppCore {
                                             worktree_path: wt,
                                             vcs,
                                             head: Some(head_before),
+                                            pushed_head: None,
                                             prs,
                                             is_review_checkout: true,
                                             partial: false,
@@ -1795,6 +2112,7 @@ impl AppCore {
                                     worktree_path: wt,
                                     vcs,
                                     head: Some(head_before),
+                                    pushed_head: lookup_head,
                                     prs: branch_prs,
                                     is_review_checkout: false,
                                     partial: ordinary_scan_failed,
@@ -1965,6 +2283,7 @@ impl AppCore {
                                 worktree_path: item.wt_path,
                                 vcs: VcsType::Git,
                                 head: item.head,
+                                pushed_head: None,
                                 prs: item.prs,
                                 is_review_checkout: item.is_review_checkout,
                                 partial: false,
@@ -2032,7 +2351,7 @@ impl AppCore {
                 // worktree belongs to this exact scanned branch and its repository
                 // was scanned (or it is same-repository) while cached as open,
                 // re-poll it so merged/closed PRs clear promptly.
-                if let Some(head) = item.head.as_deref()
+                if let Some(head) = item.pushed_head.as_deref().or(item.head.as_deref())
                     && let Some(remembered) = self.worktree_pr_state(&item.worktree_path)
                 {
                     let key = pr_key(&remembered.pr_url);
@@ -2219,6 +2538,23 @@ impl AppCore {
                 (false, None)
             };
 
+        let expected_remote_branch: Option<&str> = current_branch.and_then(|local| {
+            let local_clean = local.trim_end_matches(['*', '?']);
+            match self.pushed_branches.get(worktree_path) {
+                Some(pushed)
+                    if pushed.name.as_deref().is_some_and(|name| {
+                        is_bookmark_named(local, name.trim_end_matches(['*', '?']))
+                    }) =>
+                {
+                    match &pushed.to {
+                        PushTarget::Known { branch, .. } => branch.as_deref(),
+                        PushTarget::Unknown | PushTarget::Unread => Some(local_clean),
+                    }
+                }
+                _ => Some(local_clean),
+            }
+        });
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BranchCheck {
             None,
@@ -2247,12 +2583,12 @@ impl AppCore {
                         has_branch_info
                             && !detail.is_cross_repository
                             && !detail.head_ref_name.is_empty()
-                            && current_branch != Some(detail.head_ref_name.as_str())
+                            && expected_remote_branch != Some(detail.head_ref_name.as_str())
                     }
                     BranchCheck::Always => {
                         has_branch_info
                             && !detail.head_ref_name.is_empty()
-                            && current_branch != Some(detail.head_ref_name.as_str())
+                            && expected_remote_branch != Some(detail.head_ref_name.as_str())
                     }
                 };
                 if branch_mismatch {
@@ -2348,7 +2684,7 @@ impl AppCore {
                 || detail.is_cross_repository
                 || (current_branch.is_some()
                     && (detail.head_ref_name.is_empty()
-                        || Some(detail.head_ref_name.as_str()) == current_branch));
+                        || Some(detail.head_ref_name.as_str()) == expected_remote_branch));
             if branch_matches {
                 push_pr(
                     &detail.url,
@@ -2556,7 +2892,8 @@ impl AppCore {
                     || (self.pr_viewer.is_none()
                         && defaults_on
                         && !self.pr_is_done(url)
-                        && watch.is_none_or(Watch::is_receipt_only)));
+                        && watch.is_none_or(Watch::is_receipt_only)
+                        && self.pr_defaults_worktree_path(url).is_some()));
             let has_fast_unknown_retry = (watch.is_some_and(Watch::is_active) || on_show)
                 && self.pr_statuses.get(url).and_then(|(_, d)| d.as_ref()).is_some_and(|d| {
                     matches!(d.state, DetailState::Open | DetailState::Draft)
@@ -2864,8 +3201,10 @@ impl AppCore {
     }
 
     /// Watch a pull request seen for the first time as Settings → Agents
-    /// → Pull requests says, if it is a new one of the user's own.
-    /// Returns `true` when defaults newly enabled auto-fix for `url`.
+    /// → Pull requests says, if it is a new one of the user's own that a
+    /// session in a worktree opened (or that was explicitly opened/linked in
+    /// Tempest). Pull requests found solely by a worktree's branch do not get
+    /// defaults. Returns `true` when defaults newly enabled auto-fix for `url`.
     pub(super) fn apply_pr_defaults(
         &mut self,
         url: &str,
@@ -2889,28 +3228,24 @@ impl AppCore {
         if !watch::takes_defaults(defaults, detail, self.pr_viewer.as_deref()) {
             return false;
         }
-        let worktree = self.pr_worktree_path_for_detail(url, Some(detail));
+        // Defaults apply only to pull requests known to have been opened by a
+        // session in a worktree or explicitly opened/linked in Tempest — never
+        // to pull requests found only by matching a worktree's branch.
+        let Some(worktree) = self.pr_defaults_worktree_path(url) else {
+            return false;
+        };
         let key = pr_key(url);
-        // One a session only mentioned is not watched for that, whatever branch
-        // is checked out: only once it is known to be a worktree's own.
-        if self.pr_work.only_mentioned.contains(&key) && self.pr_worktree_path(url).is_none() {
-            return false;
-        }
-        if worktree.is_none() && self.pr_watch.get(&key).let_go {
-            return false;
-        }
         // Nor one that is, or may turn out to be, another repository's.
-        if worktree
-            .as_deref()
-            .is_some_and(|path| self.pr_standing(path, &key, detail) != PrStanding::Its)
-        {
+        if self.pr_standing(&worktree, &key, detail) != PrStanding::Its {
             return false;
         }
-        let has_origin_for_worktree = worktree.as_deref().is_some_and(|wt| {
-            self.pr_work.pr_origin_agent.get(&key).is_some_and(|(origin_wt, _)| origin_wt == wt)
-        });
-        let agent = worktree.as_deref().and_then(|path| self.pr_agent_terminal(url, path));
-        let mut watch = Watch::from_defaults(defaults, agent, worktree, iso8601(now_ms()));
+        let has_origin_for_worktree = self
+            .pr_work
+            .pr_origin_agent
+            .get(&key)
+            .is_some_and(|(origin_wt, _)| origin_wt == &worktree);
+        let agent = self.pr_agent_terminal(url, &worktree);
+        let mut watch = Watch::from_defaults(defaults, agent, Some(worktree), iso8601(now_ms()));
         if let Some(receipts) = existing_receipts {
             watch.manually_sent_check_runs = receipts;
         }
@@ -2928,6 +3263,56 @@ impl AppCore {
         self.pr_watch.prs.insert(url.to_owned(), watch);
         self.save_pr_watch(cx);
         enabled_auto_fix
+    }
+
+    /// The worktree known to have opened (or explicitly linked) `url`, eligible
+    /// for Settings → Agents → New pull requests defaults. Returns `None` for
+    /// pull requests discovered solely by matching a worktree's branch.
+    fn pr_defaults_worktree_path(&self, url: &str) -> Option<String> {
+        let key = pr_key(url);
+        let find_worktree = |matches: &dyn Fn(&str) -> bool| -> Option<String> {
+            if let Some(found) = self
+                .trees
+                .keys()
+                .map(String::as_str)
+                .chain(self.windows.iter().filter_map(|w| w.worktree.as_deref()))
+                .chain(self.worktrees.values().flatten().map(|w| w.path.as_str()))
+                .chain(self.hosted.values().map(|h| h.worktree.as_str()))
+                .chain(self.panel_prs.keys().map(String::as_str))
+                .chain(self.discovered_pr_states.keys().map(String::as_str))
+                .find(|path| !path.is_empty() && self.is_known_worktree(path) && matches(path))
+            {
+                return Some(found.to_owned());
+            }
+            self.host_folders
+                .folders
+                .iter()
+                .map(|f| f.worktree_path())
+                .find(|path| !path.is_empty() && self.is_known_worktree(path) && matches(path))
+        };
+
+        // 1. Explicitly opened via Tempest's Create Pull Request dialog or
+        //    explicitly linked via Link Existing Pull Request (`linked: true`).
+        if let Some(found) = find_worktree(&|path| {
+            self.worktree_pr_state(path)
+                .is_some_and(|known| known.linked && pr_key(&known.pr_url) == key)
+        }) {
+            return Some(found);
+        }
+
+        // 2. Session whose transcript recorded creating this pull request.
+        if let Some((wt, _)) = self.pr_work.pr_origin_agent.get(&key)
+            && self.is_known_worktree(wt)
+        {
+            return Some(wt.clone());
+        }
+
+        // 3. Any known worktree whose session(s) recorded creating this pull request.
+        find_worktree(&|path| {
+            self.panel_prs
+                .get(path)
+                .is_some_and(|urls| urls.iter().any(|listed| pr_key(listed) == key))
+        })
     }
 
     /// The worktree a pull request is known to be from (whether currently
@@ -2974,7 +3359,7 @@ impl AppCore {
         }
 
         // 2. If GitHub's detail gives a same-repository head branch and a
-        // single known worktree of that repository is checked out on that exact
+        // single known worktree of that repository pushes to that exact remote
         // branch, prefer it ahead of any transcript mention from another
         // worktree. Another repository can have a branch of the same name, also
         // one this has as a remote: the original of a fork.
@@ -2983,19 +3368,30 @@ impl AppCore {
             && !detail.head_ref_name.is_empty()
         {
             let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-            let is_of_repository = |path: &str| {
-                self.pushed_branches.get(path).is_some_and(|branch| branch.to.includes(&slug))
-            };
             let mut branch_matches: Vec<&str> = self
-                .sidebar_info
+                .pushed_branches
                 .iter()
-                .filter(|(path, info)| {
-                    self.is_known_worktree(path)
-                        && info
-                            .bookmark_name
-                            .as_deref()
-                            .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name))
-                        && is_of_repository(path)
+                .filter(|(path, pushed)| {
+                    if !self.is_known_worktree(path) {
+                        return false;
+                    }
+                    if !pushed.to.matches_branch(&slug, &detail.head_ref_name) {
+                        return false;
+                    }
+                    // If sidebar_info has a bookmark name, make sure it still
+                    // agrees with the local branch `pushed` was read for.
+                    match (
+                        self.sidebar_info
+                            .get(path.as_str())
+                            .and_then(|i| i.bookmark_name.as_deref()),
+                        pushed.name.as_deref(),
+                    ) {
+                        (Some(shown), Some(local)) => {
+                            is_bookmark_named(shown, local.trim_end_matches(['*', '?']))
+                        }
+                        (None, Some(_)) => true,
+                        _ => false,
+                    }
                 })
                 .map(|(path, _)| path.as_str())
                 .collect();
@@ -5222,16 +5618,37 @@ esac
 
         core.update(cx, |core, cx| core.discover_branch_prs(cx));
 
-        eventually(cx, "background branch PR discovered, remembered, and auto-fixed", |cx| {
+        // Branch discovery remembers the PR for the sidebar and fetches its
+        // status, but does NOT apply PR defaults when no session opened it.
+        eventually(
+            cx,
+            "background branch PR discovered and polled without enabling defaults",
+            |cx| {
+                core.read_with(cx, |core, _| {
+                    core.session
+                        .as_ref()
+                        .and_then(|s| s.pr_state(&bg_worktree))
+                        .is_some_and(|p| p.pr_url == pr_url)
+                        && core.pr_statuses.get(pr_url).and_then(|(_, d)| d.as_ref()).is_some()
+                })
+            },
+        );
+
+        let watch = core.read_with(cx, |core, _| core.pr_watch.get(pr_url));
+        assert!(!watch.auto_fix, "branch-only PR must not receive auto_fix default");
+        assert!(recorder.sent.lock().is_empty(), "branch-only PR must not send feedback");
+        assert!(!core.read_with(cx, |core, _| core.trees.contains_key(&bg_worktree)));
+
+        // Once a session in that worktree is known to have opened the PR
+        // (even after branch discovery already cached its status), defaults
+        // take effect immediately and auto-fix delivers feedback without focus.
+        core.update(cx, |core, cx| {
+            core.record_panel_prs(&bg_worktree, &[pr_url.into()], Some("persisted-agent-77"), cx);
+        });
+
+        eventually(cx, "session-opened PR immediately receives defaults and auto-fixes", |cx| {
             let sent_len = recorder.sent.lock().len();
-            core.read_with(cx, |core, _| {
-                core.session
-                    .as_ref()
-                    .and_then(|s| s.pr_state(&bg_worktree))
-                    .is_some_and(|p| p.pr_url == pr_url)
-                    && core.pr_watch.get(pr_url).auto_fix
-                    && sent_len > 0
-            })
+            core.read_with(cx, |core, _| core.pr_watch.get(pr_url).auto_fix && sent_len > 0)
         });
 
         let watch = core.read_with(cx, |core, _| core.pr_watch.get(pr_url));
@@ -5243,6 +5660,205 @@ esac
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "persisted-agent-77");
         assert!(sent[0].1.contains("merge conflicts"), "expected conflict message: {}", sent[0].1);
+    }
+
+    #[gpui_kit::test]
+    fn background_transcript_discovery_finds_opened_prs_for_pi_antigravity_and_vibe(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use tempest_core::worktree::Worktree;
+        use tempest_history::insights::service::Service;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pi_wt = scratch._dir.path().join("pi-wt").to_string_lossy().into_owned();
+        let agy_wt = scratch._dir.path().join("agy-wt").to_string_lossy().into_owned();
+        let vibe_wt = scratch._dir.path().join("vibe-wt").to_string_lossy().into_owned();
+        let pr_pi = "https://github.com/o/r/pull/301";
+        let pr_agy = "https://github.com/o/r/pull/302";
+        let pr_vibe = "https://github.com/o/r/pull/303";
+
+        // 1. Pi transcript: mentions #311, fails on #312, opens #301.
+        let pi_dir = scratch._dir.path().join("pi-sessions");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let pi_file = pi_dir.join("session.jsonl");
+        let pi_lines = [
+            serde_json::json!({"type": "session", "cwd": pi_wt}),
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": "Open PR"}}),
+            serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "See https://github.com/o/r/pull/311"},
+                {"type": "toolCall", "id": "p1", "name": "bash", "arguments": {"command": "gh pr create --fill"}},
+                {"type": "toolCall", "id": "p2", "name": "bash", "arguments": {"command": "gh pr create --fill"}}
+            ]}}),
+            serde_json::json!({"type": "message", "message": {
+                "role": "toolResult", "toolCallId": "p1", "toolName": "bash",
+                "content": [{"type": "text", "text": format!("{pr_pi}\n")}], "isError": false
+            }}),
+            serde_json::json!({"type": "message", "message": {
+                "role": "toolResult", "toolCallId": "p2", "toolName": "bash",
+                "content": [{"type": "text", "text": "exists: https://github.com/o/r/pull/312\n"}], "isError": true
+            }}),
+        ];
+        std::fs::write(&pi_file, pi_lines.iter().map(|l| format!("{l}\n")).collect::<String>())
+            .unwrap();
+
+        // 2. Antigravity transcript: mentions #321, fails on #322, opens #302.
+        let agy_id = "22222222-3333-4444-5555-666666666666";
+        let brain_dir = scratch._dir.path().join("agy-brain");
+        let agy_logs = brain_dir.join(agy_id).join(".system_generated/logs");
+        std::fs::create_dir_all(&agy_logs).unwrap();
+        let agy_lines = [
+            serde_json::json!({"type": "USER_INPUT", "content": "<USER_REQUEST>Open PR</USER_REQUEST>"}),
+            serde_json::json!({"type": "PLANNER_RESPONSE", "content": "See https://github.com/o/r/pull/321", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "gh pr create --fill", "WaitMsBeforeAsync": 5000}},
+                {"name": "run_command", "args": {"CommandLine": "gh pr create --fill", "WaitMsBeforeAsync": 5000}}
+            ]}),
+            serde_json::json!({"type": "GENERIC", "status": "DONE", "exit_code": 0, "content": format!("{pr_agy}\n")}),
+            serde_json::json!({"type": "GENERIC", "status": "DONE", "exit_code": 1, "content": "exists: https://github.com/o/r/pull/322\n"}),
+        ];
+        std::fs::write(
+            agy_logs.join("transcript_full.jsonl"),
+            agy_lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        // 3. Mistral Vibe unified session: mentions #331, fails on #332, opens #303.
+        let vibe_id = "33333333-4444-5555-6666-777777777777";
+        let vibe_home = scratch._dir.path().join("vibe-home");
+        let vibe_gen =
+            vibe_home.join("logs/session/unified").join(vibe_id).join("generations/0001");
+        std::fs::create_dir_all(&vibe_gen).unwrap();
+        std::fs::write(
+            vibe_gen.join("checkpoint.json"),
+            serde_json::json!({
+                "context": {
+                    "messages": [
+                        {"role": "user", "content": "Open PR"},
+                        {
+                            "role": "assistant",
+                            "content": "See https://github.com/o/r/pull/331",
+                            "tool_calls": [
+                                {"id": "v1", "function": {"name": "bash", "arguments": "{\"command\":\"gh pr create --fill\"}"}},
+                                {"id": "v2", "function": {"name": "bash", "arguments": "{\"command\":\"gh pr create --fill\"}"}}
+                            ]
+                        },
+                        {"role": "tool", "tool_call_id": "v1", "content": format!("{pr_vibe}\n")},
+                        {"role": "tool", "tool_call_id": "v2", "content": "{\"stdout\":\"\",\"stderr\":\"https://github.com/o/r/pull/332\",\"returncode\":1}"}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let gh = scratch.config.join("fake-gh-all-agents");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view 301 "*|"pr view 302 "*|"pr view 303 "*)
+    num=$(printf '%s\n' "$*" | awk '{print $3}')
+    cat <<JSON
+{"number":$num,"title":"PR $num","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/$num","headRefName":"feat/$num","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-04T10:05:00Z","updatedAt":"2026-12-04T10:05:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","reviewDecision":null,"statusCheckRollup":[],"labels":[]}
+JSON
+    ;;
+  "api graphql "*)
+    printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]},"comments":{"nodes":[]},"reviews":{"nodes":[]}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+
+        let service = Service::new(
+            scratch._dir.path().join("claude-empty"),
+            scratch._dir.path().join("codex-empty"),
+            brain_dir,
+        )
+        .with_vibe_dir(vibe_home);
+
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: Some(true),
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            core.insights_service = Arc::new(parking_lot::Mutex::new(service));
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            for (id, path, tid, kind, session) in [
+                ("pi-wt", &pi_wt, "agent-pi", "pi", pi_file.to_string_lossy().into_owned()),
+                ("agy-wt", &agy_wt, "agent-agy", "antigravity", agy_id.to_owned()),
+                ("vibe-wt", &vibe_wt, "agent-vibe", "vibe", vibe_id.to_owned()),
+            ] {
+                core.worktrees.entry(repo_id.clone()).or_default().push(Worktree {
+                    id: id.into(),
+                    name: id.into(),
+                    path: path.clone(),
+                    repo_path: repo_path.clone(),
+                    title: None,
+                });
+                core.hosted.insert(
+                    tid.into(),
+                    crate::app_view::agents::Hosted {
+                        address: tid.into(),
+                        worktree: path.clone(),
+                        kind: kind.into(),
+                        pid: None,
+                        state: Some("idle".into()),
+                        labelled_at: 0,
+                        turn: 1,
+                        seen_turn: 0,
+                        session: Some(session),
+                        instance: None,
+                        created_ms: 1000,
+                        notify_on_complete: true,
+                    },
+                );
+            }
+        });
+
+        core.update(cx, |core, cx| core.discover_session_prs(cx));
+
+        eventually(cx, "Pi, Antigravity, and Vibe opened PRs discovered and watched", |cx| {
+            core.read_with(cx, |core, _| {
+                [pr_pi, pr_agy, pr_vibe].iter().all(|url| {
+                    let w = core.pr_watch.get(url);
+                    w.auto_fix && w.merge_when_ready && w.auto_archive
+                })
+            })
+        });
+
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.pr_watch.get(pr_pi).agent_id.as_deref(), Some("agent-pi"));
+            assert_eq!(core.pr_watch.get(pr_pi).worktree_path.as_deref(), Some(pi_wt.as_str()));
+            assert_eq!(core.pr_watch.get(pr_agy).agent_id.as_deref(), Some("agent-agy"));
+            assert_eq!(core.pr_watch.get(pr_agy).worktree_path.as_deref(), Some(agy_wt.as_str()));
+            assert_eq!(core.pr_watch.get(pr_vibe).agent_id.as_deref(), Some("agent-vibe"));
+            assert_eq!(core.pr_watch.get(pr_vibe).worktree_path.as_deref(), Some(vibe_wt.as_str()));
+            for skipped in [
+                "https://github.com/o/r/pull/311",
+                "https://github.com/o/r/pull/312",
+                "https://github.com/o/r/pull/321",
+                "https://github.com/o/r/pull/322",
+                "https://github.com/o/r/pull/331",
+                "https://github.com/o/r/pull/332",
+            ] {
+                assert!(!core.pr_watch.prs.contains_key(skipped), "{skipped} must not be watched");
+            }
+        });
     }
 
     #[gpui_kit::test]
@@ -5326,7 +5942,7 @@ esac
                 });
                 core.remember_pr(
                     &bg_worktree,
-                    OpenPrState { bookmark_name: None, pr_url: pr_url.into(), linked: false },
+                    OpenPrState { bookmark_name: None, pr_url: pr_url.into(), linked: true },
                     cx,
                 );
             });
@@ -5481,12 +6097,14 @@ esac
                     notify_on_complete: true,
                 },
             );
-            // Agent A mentions PR #12 in its transcript, but worktree B actually owns PR #12.
+            // Worktree A's session opened PR #12, while worktree B has it
+            // explicitly linked (`linked: true`): worktree B owns it for both
+            // worktree resolution and PR defaults.
             core.pr_work.pr_origin_agent.insert(pr_url.into(), (wt_a.clone(), "agent-a".into()));
             core.panel_prs.insert(wt_a.clone(), vec![pr_url.into()]);
             core.remember_pr(
                 &wt_b,
-                OpenPrState { bookmark_name: None, pr_url: pr_url.into(), linked: false },
+                OpenPrState { bookmark_name: None, pr_url: pr_url.into(), linked: true },
                 cx,
             );
             core.pr_viewer = Some("me".into());
@@ -5578,8 +6196,9 @@ esac
             assert_eq!(core.pr_agent_terminal(pr_url, &wt_live).as_deref(), Some("live-hosted-2"));
         });
 
-        // F6: When branch discovery auto-assigned agent 1, later transcript
-        // discovery for agent 2 in the same worktree refines watch.agent_id.
+        // F6: When Create PR / Link PR (`linked: true`) auto-assigned agent 1,
+        // later transcript discovery for agent 2 in the same worktree refines
+        // watch.agent_id.
         let wt_multi = scratch._dir.path().join("wt-multi").to_string_lossy().into_owned();
         let pr_multi = "https://github.com/o/r/pull/66";
         core.update(cx, |core, cx| {
@@ -5613,7 +6232,7 @@ esac
             }
             core.remember_pr(
                 &wt_multi,
-                OpenPrState { bookmark_name: None, pr_url: pr_multi.into(), linked: false },
+                OpenPrState { bookmark_name: None, pr_url: pr_multi.into(), linked: true },
                 cx,
             );
             core.pr_viewer = Some("me".into());
@@ -5669,7 +6288,10 @@ esac
             core.read_with(cx, |core, _| {
                 let info = core.sidebar_info.get(&scratch.worktree);
                 info.is_some_and(|info| info.bookmark_name.as_deref() == Some(branch))
-                    && core.pushed_branches.values().any(|it| matches!(it.to, PushTarget::Known(_)))
+                    && core
+                        .pushed_branches
+                        .values()
+                        .any(|it| matches!(it.to, PushTarget::Known { .. }))
             })
         });
         core.update(cx, |core, cx| {
@@ -5694,7 +6316,9 @@ esac
             assert_eq!(found(core, "acme", "mobile"), None);
             core.pushed_branches = repos;
 
-            // Nor does the branch make one just mentioned the session's own.
+            // Neither a mentioned PR nor one matched only by its branch gets
+            // defaults; only a PR opened by a session in the worktree (or
+            // explicitly opened/linked) does.
             core.pr_viewer = Some("me".into());
             core.config.pr_defaults = Some(PrDefaultsConfig {
                 auto_fix: Some(true),
@@ -5702,17 +6326,22 @@ esac
                 auto_archive: None,
                 since: Some("2026-12-04T10:00:00.000Z".into()),
             });
-            for (number, is_watched) in [(8, false), (9, true)] {
+            for (number, opened_by_session) in [(8, false), (9, false), (10, true)] {
                 let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
                 (detail.owner, detail.repo) = ("acme".to_owned(), "mobile".to_owned());
                 detail.head_ref_name = branch.to_owned();
                 let url = format!("https://github.com/acme/mobile/pull/{number}");
-                if !is_watched {
+                if number == 8 {
                     core.note_mentioned_prs(std::slice::from_ref(&url), cx);
+                } else if opened_by_session {
+                    core.panel_prs.entry(scratch.worktree.clone()).or_default().push(url.clone());
                 }
                 core.apply_pr_defaults(&url, &detail, cx);
                 let watch = core.pr_watch.get(&url);
-                assert_eq!((watch.auto_fix, watch.merge_when_ready), (is_watched, is_watched));
+                assert_eq!(
+                    (watch.auto_fix, watch.merge_when_ready),
+                    (opened_by_session, opened_by_session)
+                );
             }
         });
         // A fork's branch is not the original's, though that is a remote too.
@@ -5765,7 +6394,10 @@ esac
         });
         let wt = scratch.worktree.clone();
         let url = |number: u64| format!("https://github.com/acme/demo/pull/{number}");
-        let goes_to = |slug: &str| PushTarget::Known(vec![slug.to_owned()]);
+        let goes_to = |slug: &str| PushTarget::Known {
+            slugs: vec![slug.to_owned()],
+            branch: Some("topic".to_owned()),
+        };
         let set_up = |core: &mut super::AppCore,
                       linked: bool,
                       cx: &mut gpui_kit::Context<super::AppCore>| {
@@ -5837,7 +6469,9 @@ esac
             core.panel_prs.insert(wt.clone(), vec![url(1)]);
             core.let_go_of_others_prs(cx);
             assert_eq!(state(core), (true, true, false), "a session opened it");
-            for target in [goes_to("me/demo"), PushTarget::Known(Vec::new())] {
+            for target in
+                [goes_to("me/demo"), PushTarget::Known { slugs: Vec::new(), branch: None }]
+            {
                 set_up(core, false, cx);
                 core.pushed_branches.insert(wt.clone(), topic_to(target));
                 core.let_go_of_others_prs(cx);
@@ -5922,7 +6556,7 @@ esac
         let tools = tempest_core::pr::Tools::new(&config, &Default::default());
         let expected = PushedBranch {
             name: Some("topic".into()),
-            to: PushTarget::Known(vec!["me/demo".into()]),
+            to: PushTarget::Known { slugs: vec!["me/demo".into()], branch: Some("topic".into()) },
         };
         assert_eq!(PushedBranch::read(&tools, dir.path(), None), expected);
         assert_eq!(PushedBranch::read(&tools, dir.path(), Some("topic")), expected);
@@ -5961,18 +6595,19 @@ esac
         let mut number = 200;
         for worktree in [&local, &host] {
             for (agent, opened) in [
-                (InsightsAgentKind::Pi, false),
-                (InsightsAgentKind::Antigravity, false),
-                (InsightsAgentKind::Vibe, false),
-                (InsightsAgentKind::Claude, true),
-                (InsightsAgentKind::Codex, true),
+                (None, false),
+                (Some(InsightsAgentKind::Pi), true),
+                (Some(InsightsAgentKind::Antigravity), true),
+                (Some(InsightsAgentKind::Vibe), true),
+                (Some(InsightsAgentKind::Claude), true),
+                (Some(InsightsAgentKind::Codex), true),
             ] {
                 number += 1;
                 let url = format!("https://github.com/else/where/pull/{number}");
                 panel.update(cx, |_, cx| {
                     cx.emit(SessionPanelEvent::Listed {
                         worktree_path: worktree.clone(),
-                        agent: Some(agent),
+                        agent,
                         urls: vec![url.clone()],
                     });
                 });
@@ -6065,7 +6700,7 @@ esac
                 });
                 core.remember_pr(
                     &bg_wt,
-                    OpenPrState { bookmark_name: None, pr_url: pr_failed.into(), linked: false },
+                    OpenPrState { bookmark_name: None, pr_url: pr_failed.into(), linked: true },
                     cx,
                 );
                 core.panel_prs.insert(bg_wt.clone(), vec![pr_no_viewer.into()]);
@@ -6778,6 +7413,7 @@ esac
                     worktree_path: wt_to_origin.clone(),
                     vcs: tempest_core::types::VcsType::Git,
                     head: Some("feat/to-origin".into()),
+                    pushed_head: Some("feat/to-origin".into()),
                     prs: Vec::new(),
                     is_review_checkout: false,
                     partial: false,
@@ -6792,6 +7428,258 @@ esac
                 "empty scan of checked truncated origin must re-poll open fork-to-origin PR"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_branch_pushed_under_another_name_matches_its_pushed_pr_not_local_name(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        git(&scratch.repo, &["checkout", "-q", "-b", "topic"]);
+        let topic_wt = scratch.worktree.clone();
+        git(
+            &scratch.repo,
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+        );
+
+        let gh = scratch.config.join("fake-gh-renamed-branch");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  "pr list "*)
+    cat <<'JSON'
+[
+  {"number": 301, "url": "https://github.com/acme/demo/pull/301", "title": "Someone else's topic", "state": "OPEN", "isDraft": false, "headRefName": "topic", "isCrossRepository": false},
+  {"number": 302, "url": "https://github.com/acme/demo/pull/302", "title": "Alice's pushed topic", "state": "OPEN", "isDraft": false, "headRefName": "alice-topic", "isCrossRepository": false}
+]
+JSON
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+        });
+        let applied = core.update(cx, |core, cx| {
+            core.refresh_sidebar_info(cx);
+            core.sidebar_info_gen
+        });
+        eventually(cx, "sidebar info refreshed for renamed branch", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_info_applied_gen >= applied
+                    && core
+                        .sidebar_info
+                        .get(&topic_wt)
+                        .and_then(|info| info.bookmark_name.as_deref())
+                        == Some("topic")
+            })
+        });
+
+        // 1. `discover_branch_prs` picks #302 (`alice-topic`), not #301 (`topic`).
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "pushed-name branch PR discovered", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&topic_wt).iter().any(|pr| pr.number == 302)
+            })
+        });
+        let open = core.read_with(cx, |core, _| core.sidebar_open_prs(&topic_wt));
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].number, 302);
+
+        // 2. `pr_worktree_path_for_detail` matches `alice-topic` and rejects `topic`
+        //    even without discovered/remembered PRs; `sidebar_open_prs` also keeps
+        //    a remembered `alice-topic` PR visible while filtering out `topic`.
+        core.update(cx, |core, cx| {
+            use tempest_core::session_state::OpenPrState;
+
+            core.discovered_branch_prs.remove(&topic_wt);
+            core.discovered_pr_states.remove(&topic_wt);
+            if let Some(session) = &mut core.session {
+                session.save_pr_state(&topic_wt, None);
+            }
+            let mut theirs = pr(301, "bob", "2026-12-04T10:05:00Z");
+            (theirs.owner, theirs.repo) = ("acme".into(), "demo".into());
+            theirs.head_ref_name = "topic".into();
+            let mut ours = pr(302, "alice", "2026-12-04T10:05:00Z");
+            (ours.owner, ours.repo) = ("acme".into(), "demo".into());
+            ours.head_ref_name = "alice-topic".into();
+            assert_eq!(
+                core.pr_worktree_path_for_detail(
+                    "https://github.com/acme/demo/pull/301",
+                    Some(&theirs),
+                ),
+                None
+            );
+            assert_eq!(
+                core.pr_worktree_path_for_detail(
+                    "https://github.com/acme/demo/pull/302",
+                    Some(&ours),
+                )
+                .as_deref(),
+                Some(topic_wt.as_str())
+            );
+            let ours_url = "https://github.com/acme/demo/pull/302".to_owned();
+            core.pr_statuses.insert(ours_url.clone(), (std::time::Instant::now(), Some(ours)));
+            core.remember_pr(
+                &topic_wt,
+                OpenPrState { bookmark_name: None, pr_url: ours_url, linked: false },
+                cx,
+            );
+            let shown = core.sidebar_open_prs(&topic_wt);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].number, 302);
+        });
+
+        // 3. `let_go_of_others_prs` drops a mistakenly remembered `topic` PR on
+        //    this worktree while keeping `alice-topic`.
+        core.update(cx, |core, cx| {
+            use tempest_core::session_state::OpenPrState;
+
+            let theirs_url = "https://github.com/acme/demo/pull/301".to_owned();
+            let mut theirs = pr(301, "bob", "2026-12-04T10:05:00Z");
+            (theirs.owner, theirs.repo) = ("acme".into(), "demo".into());
+            theirs.head_ref_name = "topic".into();
+            core.pr_statuses.insert(theirs_url.clone(), (std::time::Instant::now(), Some(theirs)));
+            core.pr_work.transcripts_behind = Some(Default::default());
+            core.remember_pr(
+                &topic_wt,
+                OpenPrState { bookmark_name: None, pr_url: theirs_url.clone(), linked: false },
+                cx,
+            );
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&topic_wt).is_none());
+        });
+
+        // 3b. Remapping the same local branch from `alice-topic` to `bob-topic` (which has
+        //     no open PR) drops the previously remembered `alice-topic` PR and unbinds its watch.
+        core.update(cx, |core, cx| {
+            use tempest_core::session_state::OpenPrState;
+
+            let ours_url = "https://github.com/acme/demo/pull/302".to_owned();
+            core.pr_work.transcripts_behind = Some(Default::default());
+            core.remember_pr(
+                &topic_wt,
+                OpenPrState { bookmark_name: None, pr_url: ours_url.clone(), linked: false },
+                cx,
+            );
+            let watch = core.pr_watch.entry(&ours_url);
+            watch.auto_fix = true;
+            watch.agent_id = Some("t-1".into());
+            watch.worktree_path = Some(topic_wt.clone());
+        });
+        git(
+            &scratch.repo,
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/bob-topic"],
+        );
+        let remapped = core.update(cx, |core, cx| {
+            core.refresh_sidebar_info(cx);
+            core.sidebar_info_gen
+        });
+        eventually(cx, "remapped push target clears old alice-topic PR and watch", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_info_applied_gen >= remapped
+                    && core.worktree_pr_state(&topic_wt).is_none()
+                    && core
+                        .pr_watch
+                        .get("https://github.com/acme/demo/pull/302")
+                        .worktree_path
+                        .is_none()
+            })
+        });
+
+        // 3c. Temporarily switching to another local branch (`main`) does NOT erase
+        //     watch settings on the original branch's remembered PR.
+        core.update(cx, |core, cx| {
+            use tempest_core::session_state::OpenPrState;
+
+            let ours_url = "https://github.com/acme/demo/pull/302".to_owned();
+            core.remember_pr(
+                &topic_wt,
+                OpenPrState { bookmark_name: None, pr_url: ours_url.clone(), linked: false },
+                cx,
+            );
+            let watch = core.pr_watch.entry(&ours_url);
+            watch.auto_fix = true;
+            watch.agent_id = Some("t-2".into());
+            watch.worktree_path = Some(topic_wt.clone());
+        });
+        git(&scratch.repo, &["checkout", "-q", "main"]);
+        let switched = core.update(cx, |core, cx| {
+            core.refresh_sidebar_info(cx);
+            core.sidebar_info_gen
+        });
+        eventually(cx, "switching to main preserves watch on original PR", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_info_applied_gen >= switched
+                    && core
+                        .sidebar_info
+                        .get(&topic_wt)
+                        .and_then(|info| info.bookmark_name.as_deref())
+                        == Some("main")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let watch = core.pr_watch.get("https://github.com/acme/demo/pull/302");
+            assert!(watch.auto_fix, "switching branches must not erase watch settings");
+            assert_eq!(watch.worktree_path.as_deref(), Some(topic_wt.as_str()));
+        });
+        git(&scratch.repo, &["checkout", "-q", "topic"]);
+        let back = core.update(cx, |core, cx| {
+            core.refresh_sidebar_info(cx);
+            core.sidebar_info_gen
+        });
+        eventually(cx, "switched back to topic", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_info_applied_gen >= back
+                    && core
+                        .sidebar_info
+                        .get(&topic_wt)
+                        .and_then(|info| info.bookmark_name.as_deref())
+                        == Some("topic")
+            })
+        });
+
+        // 4. Tracking a differently-named upstream branch with `push.default = upstream`
+        //    also discovers #302 (`alice-topic`), not #301 (`topic`).
+        git(&scratch.repo, &["config", "--unset-all", "remote.origin.push"]);
+        git(&scratch.repo, &["config", "branch.topic.remote", "origin"]);
+        git(&scratch.repo, &["config", "branch.topic.merge", "refs/heads/alice-topic"]);
+        git(&scratch.repo, &["config", "push.default", "upstream"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "upstream-tracked renamed branch PR discovered", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&topic_wt).iter().any(|pr| pr.number == 302)
+            })
+        });
+        let open = core.read_with(cx, |core, _| core.sidebar_open_prs(&topic_wt));
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].number, 302);
+
+        // 5. A branch that only tracks `origin/main` (trunk) still looks up its own
+        //    local branch name (`topic`), not `main`, even with `push.default = upstream`.
+        git(&scratch.repo, &["config", "branch.topic.merge", "refs/heads/main"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "trunk-tracking branch looks up local name", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&topic_wt).iter().any(|pr| pr.number == 301)
+            })
+        });
+        let open = core.read_with(cx, |core, _| core.sidebar_open_prs(&topic_wt));
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].number, 301);
     }
 
     #[gpui_kit::test]

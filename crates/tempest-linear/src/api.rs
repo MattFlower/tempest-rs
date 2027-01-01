@@ -30,9 +30,9 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::{REDACTED, redact, redact_folded, redact_prompt};
 use crate::{Error, Result};
 use crate::{http, ptrack};
+use tempest_core::redact::{REDACTED, redact, redact_folded, redact_json_strings, redact_prompt};
 
 /// A client for the signed-in person.
 #[derive(Clone, Debug)]
@@ -684,7 +684,7 @@ impl Answer {
         let clean = |text: &str| redact(text, [secret, &lower, &upper]);
         match self {
             Answer::Data(mut data) => {
-                claude::redact_json_strings(&mut data, &clean);
+                redact_json_strings(&mut data, &clean);
                 Answer::Data(data)
             }
             Answer::Refused(text) => Answer::Refused(clean(&text)),

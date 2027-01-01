@@ -876,10 +876,21 @@ fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
     ))
 }
 
+fn safe_hc_error_code(kind: &str) -> &str {
+    let valid_shape = !kind.is_empty()
+        && kind.len() <= 64
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if valid_shape && tempest_core::redact::without_secrets_in_output(kind) == kind {
+        kind
+    } else {
+        "herdr_core_error"
+    }
+}
+
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => {
-            ControlError::new(500, &kind, clean_message(&message))
+            ControlError::new(500, safe_hc_error_code(&kind), clean_message(&message))
         }
         other => {
             ControlError::new(503, "herdr_core_unavailable", clean_message(&other.to_string()))
@@ -5364,6 +5375,27 @@ os.fsync = slow
             assert!(!error.message.contains("demo-pass"), "{}", error.message);
             assert!(!error.message.contains('\x1b'), "{:?}", error.message);
             assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
+        }
+
+        // Structured error codes from `herdr-core` must not leak tokens or malformed text.
+        for safe_kind in
+            ["unavailable", "not_found", "machine_unknown", "blocked", "no_git_for_windows"]
+        {
+            assert_eq!(hc_error(refused(safe_kind, "failed")).code, safe_kind);
+        }
+        for unsafe_kind in [
+            "ptk_example12345",
+            "ghp_1234567890abcdef1234567890abcdef1234",
+            "https://build:demo-pass@forge.test/app.git",
+            "bad\x1b[31mcode",
+            "bad code",
+            "",
+        ] {
+            let err = hc_error(refused(unsafe_kind, &format!("rejected {unsafe_kind}")));
+            assert_eq!(err.code, "herdr_core_error", "kind={unsafe_kind:?}");
+            let json = serde_json::Value::Object(err.to_json()).to_string();
+            assert!(!json.contains("ptk_example12345"), "{json}");
+            assert!(!json.contains("demo-pass"), "{json}");
         }
     }
 

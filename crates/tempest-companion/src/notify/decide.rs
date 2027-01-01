@@ -17,6 +17,9 @@ use crate::model::{Doing, Watched};
 
 /// Somebody who used the Mac this long ago is still taken to be at it.
 pub const AT_THE_MAC_FOR: u64 = 2 * 60 * 1000;
+/// herdr-core says that an agent stopped, and then counts the turn. How
+/// long the second is waited for.
+const COUNTED_WITHIN: u64 = 1000;
 /// A turn or an end this old is not news to a daemon that only now finds it.
 const NEWS_FOR: u64 = 60 * 60 * 1000;
 /// Nor is a prompt this old.
@@ -151,8 +154,14 @@ impl Decider {
         self.told.unsent.retain(|id, key| now.agents.get(id).is_some_and(|a| a.key == *key));
         self.waiting.clear();
 
+        // One that has just stopped is as it was until its turn is counted.
+        let settled: Vec<&Watched> = now
+            .agents
+            .values()
+            .filter(|agent| !agent.settling || agent.since + COUNTED_WITHIN <= now.ms)
+            .collect();
         let mut news = Vec::new();
-        for agent in now.agents.values() {
+        for agent in settled.iter().copied() {
             if now.open.contains(&agent.id) {
                 self.looked_at.insert(agent.id.clone(), agent.key.clone());
             }
@@ -187,7 +196,7 @@ impl Decider {
         }
         // What is over and was not worth telling must not be news after a
         // restart.
-        for agent in now.agents.values() {
+        for agent in settled {
             let over =
                 matches!(agent.doing, Doing::NeedsInput | Doing::Finished | Doing::Ended { .. })
                     && !self.attention.is_pending(&agent.id)
@@ -242,7 +251,8 @@ impl Decider {
         } else if self.blind && another && activity == Activity::DoneUnseen {
             // A turn that began and ended out of sight: nobody knows how
             // long it took.
-            self.attention.found_waiting(id, false, now.ms);
+            let is_old = agent.since + matters_for(NoticeKind::Finished) < now.ms;
+            self.attention.found_waiting(id, is_old, now.ms);
         }
         if activity == Activity::NeedsInput && seen {
             self.attention.mark_seen(id, now.ms, now.config);
@@ -352,6 +362,7 @@ mod tests {
                 key,
                 since: self.now,
                 seen_at: None,
+                settling: false,
             };
             self.agents.insert(id.into(), agent);
         }
@@ -578,6 +589,35 @@ mod tests {
         bench.now += 10 * MINUTE;
         bench.is("a", Doing::Finished, 3);
         assert_eq!(bench.run(MINUTE), finished());
+        // Not one that is hours old by the time it is back.
+        bench.decider.lost_sight();
+        bench.is("a", Doing::Finished, 4);
+        bench.now += 3 * 60 * MINUTE;
+        assert_eq!(bench.run(MINUTE), []);
+    }
+
+    #[test]
+    fn a_look_between_the_stop_and_its_turn_loses_nothing() {
+        // The first turn, and a later one. What is seen between is idle
+        // with the turn as it was.
+        for (turn, between) in [(0, Doing::Nothing), (4, Doing::Finished)] {
+            let mut bench = Bench::new(Some(Told::default()));
+            bench.is("a", Doing::Working, turn);
+            assert_eq!(bench.run(MINUTE), []);
+            bench.is("a", between.clone(), turn);
+            bench.agents.get_mut("a").unwrap().settling = true;
+            assert_eq!(bench.run(0), []);
+            bench.is("a", Doing::Finished, turn + 1);
+            assert_eq!(bench.run(MINUTE), finished(), "after turn {turn}");
+            // A turn that is never counted is not waited for.
+            bench.is("a", Doing::Working, turn + 1);
+            bench.run(MINUTE);
+            bench.is("a", Doing::Nothing, turn + 1);
+            bench.agents.get_mut("a").unwrap().settling = true;
+            bench.run(MINUTE);
+            assert!(!bench.waits("a"));
+            assert_eq!(bench.decider.attention.state("a"), Some(Activity::Idle));
+        }
     }
 
     #[test]

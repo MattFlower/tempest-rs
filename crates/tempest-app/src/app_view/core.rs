@@ -2589,10 +2589,10 @@ impl AppCore {
             );
         }
         if let Some(folder) = self.host_folders.find(path) {
-            return Some(folder.name.clone());
+            return Some(folder.label().to_owned());
         }
         if let Some(cloud) = self.cloud_worktrees.find(path) {
-            return Some(cloud.name.clone());
+            return Some(cloud.label().to_owned());
         }
         None
     }
@@ -4844,6 +4844,7 @@ impl AppCore {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn ordered_worktrees_for<'a>(
         &self,
         repo_path: &str,

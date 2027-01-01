@@ -36,8 +36,8 @@ pub use locks::{
 };
 pub use platform::{
     LaunchctlOps, LaunchdScheduler, NoopScheduler, ScheduledJobSpec, ScheduledJobStatus,
-    SchedulerBackend, build_job_spec, channel_schedule_prefix, default_scheduler,
-    hc_session_override_from_env, plist_environment,
+    SchedulerBackend, SystemctlOps, SystemdScheduler, build_job_spec, channel_schedule_prefix,
+    default_scheduler, hc_session_override_from_env, plist_environment,
 };
 
 /// Default cap on simultaneously active scheduled agent runs.

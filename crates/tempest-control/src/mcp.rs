@@ -895,8 +895,17 @@ fn call_tool(
     let done = |value: Value| Ok(json_text(value));
     match name {
         "show_webpage" | "show_mermaid_diagram" | "show_markdown" => {
-            let mut show =
-                |file: &Path| Some(connect().is_ok_and(|control| control.show_page(file)));
+            // Local Linux builds do not have an embedded browser pane yet, so
+            // open generated pages directly in the user's system browser.
+            // On macOS and on SSH hosts (whose Mac host renders the pane),
+            // notify Tempest through herdr-core as usual.
+            let mut show = |file: &Path| {
+                Some(if cfg!(target_os = "macos") || on_host {
+                    connect().is_ok_and(|control| control.show_page(file))
+                } else {
+                    false
+                })
+            };
             let text = match name {
                 "show_webpage" => show_webpage(pages, &args, on_host, &mut show)?,
                 "show_mermaid_diagram" => show_mermaid_diagram(pages, &args, on_host, &mut show)?,
@@ -1275,9 +1284,28 @@ impl Server<'_> {
         (self.host_machine.is_none() && crate::computer::is_on(&socket)).then_some(socket)
     }
 
+    /// Whether the embedded browser pane is available to drive from this server:
+    /// always on macOS, on SSH hosts (where the Mac host owns the browser pane),
+    /// or when a unit test injects a mock browser client.
+    fn browser_pane_available(&self) -> bool {
+        #[cfg(test)]
+        {
+            cfg!(target_os = "macos") || self.host_machine.is_some() || self.browser.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            cfg!(target_os = "macos") || self.host_machine.is_some()
+        }
+    }
+
     /// Every tool on offer.
     fn offered(&mut self) -> Vec<Value> {
         let mut offered = tools(self.config.as_ref());
+        if !self.browser_pane_available() {
+            offered.retain(|tool| {
+                !tool["name"].as_str().is_some_and(|name| name.starts_with("browser_"))
+            });
+        }
         if let Some(reviews) = self.reviews() {
             offered.extend(review::tools(reviews.mode));
         }
@@ -1367,6 +1395,19 @@ impl Server<'_> {
                 };
                 let offered = self.offered().iter().any(|tool| tool["name"] == name);
                 if !offered {
+                    let browser_enabled =
+                        self.config.as_ref().and_then(|c| c.browser_control) != Some(false);
+                    if name.starts_with("browser_")
+                        && browser_enabled
+                        && !self.browser_pane_available()
+                    {
+                        return fail(
+                            -32602,
+                            format!(
+                                "Tool '{name}' is not available on Linux yet because the embedded browser pane is macOS-only."
+                            ),
+                        );
+                    }
                     return fail(-32602, format!("Unknown tool: {name}"));
                 }
                 let none = Map::new();
@@ -1482,28 +1523,29 @@ mod tests {
                 .contains("notify_on_complete=false")
         );
         let listed = answers[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(
-            names(listed),
-            [
-                "show_webpage",
-                "show_mermaid_diagram",
-                "show_markdown",
-                "list_repos",
-                "list_worktrees",
-                "create_worktree",
-                "set_worktree_title",
-                "archive_worktree",
-                "launch_agent",
-                "list_agents",
-                "send_agent_message",
-                "reply_to_agent",
-                "read_agent_output",
-                "wait_for_agent",
-                "get_agent_messages",
-                "agent_whoami",
-                "fan_out_agents",
-                "list_workspaces",
-                "create_workspace",
+        let mut expected = vec![
+            "show_webpage",
+            "show_mermaid_diagram",
+            "show_markdown",
+            "list_repos",
+            "list_worktrees",
+            "create_worktree",
+            "set_worktree_title",
+            "archive_worktree",
+            "launch_agent",
+            "list_agents",
+            "send_agent_message",
+            "reply_to_agent",
+            "read_agent_output",
+            "wait_for_agent",
+            "get_agent_messages",
+            "agent_whoami",
+            "fan_out_agents",
+            "list_workspaces",
+            "create_workspace",
+        ];
+        if cfg!(target_os = "macos") {
+            expected.extend([
                 "browser_tabs",
                 "browser_open",
                 "browser_navigate",
@@ -1519,9 +1561,10 @@ mod tests {
                 "browser_forward",
                 "browser_forwards",
                 "browser_unforward",
-                "browser_eval"
-            ]
-        );
+                "browser_eval",
+            ]);
+        }
+        assert_eq!(names(listed), expected);
         for tool in listed {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert!(tool["description"].as_str().unwrap().len() > 20);
@@ -2028,5 +2071,59 @@ mod tests {
         assert!(snap_body["tree"].as_str().unwrap().contains("- button \"Click me\" [ref=e1]"));
 
         server_thread.join().unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browser_tools_are_hidden_locally_on_linux_but_offered_on_ssh_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("mcp-pages");
+        let mut connect = || Err(ControlError::not_running());
+
+        let mut local = Server {
+            config: None,
+            pages: &pages,
+            host_machine: None,
+            browser: None,
+            reviews: None,
+            connect: &mut connect,
+        };
+        let list =
+            local.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.iter().any(|n| n.starts_with("browser_")), "local Linux hides browser_*");
+        let call = local
+            .handle(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "browser_tabs", "arguments": {} }
+            }))
+            .unwrap();
+        assert!(call["error"]["message"].as_str().unwrap().contains("not available on Linux"));
+
+        let mut remote = Server {
+            config: None,
+            pages: &pages,
+            host_machine: Some("buildbox".into()),
+            browser: None,
+            reviews: None,
+            connect: &mut connect,
+        };
+        let remote_list =
+            remote.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" })).unwrap();
+        let remote_names: Vec<&str> = remote_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            remote_names.contains(&"browser_tabs"),
+            "SSH hosts still relay browser_* tools to the Mac"
+        );
     }
 }

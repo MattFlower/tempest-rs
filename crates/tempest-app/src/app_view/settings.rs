@@ -143,7 +143,8 @@ impl AppCore {
         // Shortcuts are looked up in a map made from the settings.
         if self.keybinding_overrides != self.config.keybindings {
             self.keybinding_overrides = self.config.keybindings.clone();
-            self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
+            self.keymap =
+                Keymap::new_available(self.keybinding_overrides.as_ref(), super::is_available);
         }
         cx.notify();
         self.save_config(cx);
@@ -1491,23 +1492,24 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                 .description("Agents carry on, and are there when Tempest is opened again."),
             ),
         )
-        .group(
-            SettingGroup::new()
-                .title("Updates")
-                .item(
-                    SettingItem::new(
-                        "Check for updates automatically",
-                        switch(
-                            view,
-                            |config| config.check_for_updates != Some(false),
-                            |config, on| config.check_for_updates = (!on).then_some(false),
-                        ),
-                    )
-                    .description(
-                        "A new release is shown in the status bar. Homebrew installs are updated with brew; development builds never update.",
+        .group({
+            let mut updates_group = SettingGroup::new().title("Updates").item(
+                SettingItem::new(
+                    "Check for updates automatically",
+                    switch(
+                        view,
+                        |config| config.check_for_updates != Some(false),
+                        |config, on| config.check_for_updates = (!on).then_some(false),
                     ),
                 )
-                .item(
+                .description(if cfg!(target_os = "macos") {
+                    "A new release is shown in the status bar. Homebrew installs are updated with brew; development builds never update."
+                } else {
+                    "A new release is shown in the status bar with a link to download it. Development builds never check."
+                }),
+            );
+            if cfg!(target_os = "macos") {
+                updates_group = updates_group.item(
                     SettingItem::new(
                         "Install updates when Tempest quits",
                         switch(
@@ -1519,8 +1521,10 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     .description(
                         "Download a new release when it is found and put it in place on quit, without asking each time.",
                     ),
-                ),
-        );
+                );
+            }
+            updates_group
+        });
 
     let editor = SettingPage::new("Editor")
         .icon(Icon::new(IconName::FileCode))
@@ -1620,6 +1624,54 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         .group(default_formatter_group(view, app))
         .group(per_language_formatters_group(view, app));
 
+    let mut how_group = SettingGroup::new()
+        .title("How")
+        .item(SettingItem::new(
+            "Play a sound",
+            switch(
+                view,
+                |config| notifications(config).play_sound,
+                |config, on| notify(config).play_sound = Some(on),
+            ),
+        ))
+        .item(
+            SettingItem::new(
+                "Sound",
+                choice(
+                    view,
+                    SOUNDS,
+                    |config| notifications(config).sound_name.into(),
+                    |config, name| {
+                        // Chosen, it is heard, as in System Settings.
+                        crate::native::play_sound(&name);
+                        notify(config).sound_name = Some(name.to_string());
+                    },
+                ),
+            )
+            .description("One of the system's alert sounds."),
+        );
+    if cfg!(target_os = "macos") {
+        how_group = how_group.item(SettingItem::new(
+            "Count waiting agents on the Dock icon",
+            switch(
+                view,
+                |config| notifications(config).show_dock_badge,
+                |config, on| notify(config).show_dock_badge = Some(on),
+            ),
+        ));
+    }
+    how_group = how_group.item(
+        SettingItem::new(
+            "Silence all notifications",
+            switch(
+                view,
+                |config| notifications(config).silenced,
+                |config, on| notify(config).silenced = Some(on),
+            ),
+        )
+        .description("Agents are still marked in the sidebar and the Attention list."),
+    );
+
     let notifications_page = SettingPage::new("Notifications")
         .icon(Icon::new(IconName::Bell))
         .group(
@@ -1642,109 +1694,66 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     ),
                 )),
         )
-        .group(
-            SettingGroup::new()
-                .title("How")
-                .item(SettingItem::new(
-                    "Play a sound",
-                    switch(
-                        view,
-                        |config| notifications(config).play_sound,
-                        |config, on| notify(config).play_sound = Some(on),
-                    ),
-                ))
-                .item(
-                    SettingItem::new(
-                        "Sound",
-                        choice(
-                            view,
-                            SOUNDS,
-                            |config| notifications(config).sound_name.into(),
-                            |config, name| {
-                                // Chosen, it is heard, as in System Settings.
-                                crate::native::play_sound(&name);
-                                notify(config).sound_name = Some(name.to_string());
-                            },
-                        ),
-                    )
-                    .description("One of the system's alert sounds."),
-                )
-                .item(SettingItem::new(
-                    "Count waiting agents on the Dock icon",
-                    switch(
-                        view,
-                        |config| notifications(config).show_dock_badge,
-                        |config, on| notify(config).show_dock_badge = Some(on),
-                    ),
-                ))
-                .item(
-                    SettingItem::new(
-                        "Silence all notifications",
-                        switch(
-                            view,
-                            |config| notifications(config).silenced,
-                            |config, on| notify(config).silenced = Some(on),
-                        ),
-                    )
-                    .description("Agents are still marked in the sidebar and the Attention list."),
-                ),
-        );
+        .group(how_group);
 
-    let agents = SettingPage::new("Agents")
+    let mut agent_tools_group = SettingGroup::new()
+        .title("Tools offered to agents")
+        .description("What agents running in Tempest may ask it to do.")
+        .item(SettingItem::new(
+            "Show a web page",
+            switch(
+                view,
+                |config| tool_on(config, |tools| tools.show_webpage),
+                |config, on| tools(config).show_webpage = Some(on),
+            ),
+        ))
+        .item(SettingItem::new(
+            "Show a Mermaid diagram",
+            switch(
+                view,
+                |config| tool_on(config, |tools| tools.show_mermaid_diagram),
+                |config, on| tools(config).show_mermaid_diagram = Some(on),
+            ),
+        ))
+        .item(SettingItem::new(
+            "Show markdown",
+            switch(
+                view,
+                |config| tool_on(config, |tools| tools.show_markdown),
+                |config, on| tools(config).show_markdown = Some(on),
+            ),
+        ))
+        .item(SettingItem::new(
+            "Launch and message other agents",
+            switch(
+                view,
+                |config| tool_on(config, |tools| tools.agent_control),
+                |config, on| tools(config).agent_control = Some(on),
+            ),
+        ));
+    if cfg!(target_os = "macos") {
+        agent_tools_group = agent_tools_group
+            .item(SettingItem::new(
+                "Drive browser panes",
+                switch(
+                    view,
+                    |config| tool_on(config, |tools| tools.browser_control),
+                    |config, on| tools(config).browser_control = Some(on),
+                ),
+            ))
+            .item(SettingItem::new(
+                "Evaluate JavaScript in browser panes",
+                switch(
+                    view,
+                    |config| tool_on(config, |tools| tools.browser_eval),
+                    |config, on| tools(config).browser_eval = Some(on),
+                ),
+            ));
+    }
+
+    let mut agents = SettingPage::new("Agents")
         .icon(Icon::new(IconName::Bot))
-        .group(
-            SettingGroup::new()
-                .title("Tools offered to agents")
-                .description("What agents running in Tempest may ask it to do.")
-                .item(SettingItem::new(
-                    "Show a web page",
-                    switch(
-                        view,
-                        |config| tool_on(config, |tools| tools.show_webpage),
-                        |config, on| tools(config).show_webpage = Some(on),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "Show a Mermaid diagram",
-                    switch(
-                        view,
-                        |config| tool_on(config, |tools| tools.show_mermaid_diagram),
-                        |config, on| tools(config).show_mermaid_diagram = Some(on),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "Show markdown",
-                    switch(
-                        view,
-                        |config| tool_on(config, |tools| tools.show_markdown),
-                        |config, on| tools(config).show_markdown = Some(on),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "Launch and message other agents",
-                    switch(
-                        view,
-                        |config| tool_on(config, |tools| tools.agent_control),
-                        |config, on| tools(config).agent_control = Some(on),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "Drive browser panes",
-                    switch(
-                        view,
-                        |config| tool_on(config, |tools| tools.browser_control),
-                        |config, on| tools(config).browser_control = Some(on),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "Evaluate JavaScript in browser panes",
-                    switch(
-                        view,
-                        |config| tool_on(config, |tools| tools.browser_eval),
-                        |config, on| tools(config).browser_eval = Some(on),
-                    ),
-                )),
-        )
+        .group(agent_tools_group)
         .group(
             SettingGroup::new()
                 .title("Change Review")
@@ -1847,8 +1856,9 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                         "Opt-in shadow trial (off by default). After a complete first review settles, independently asks gpt-6.1-terra (medium) about eligible focused Follow-ups in newly added files and records only local metadata in change-review-second-opinion.jsonl without changing the report or agent instructions.",
                     ),
                 ),
-        )
-        .group(
+        );
+    if cfg!(target_os = "macos") {
+        agents = agents.group(
             SettingGroup::new()
                 .title("Browser automation")
                 .description(
@@ -1897,7 +1907,9 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                         "Off by default: browser_eval only runs on localhost/loopback origins unless enabled.",
                     ),
                 ),
-        )
+        );
+    }
+    let agents = agents
         .group(
             SettingGroup::new()
                 .title("New pull requests")
@@ -3284,7 +3296,7 @@ fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::FolderOpen)
-                                    .tooltip("Reveal in Finder")
+                                    .tooltip(crate::native::REVEAL_LABEL)
                                     .on_click(move |_, _, cx| {
                                         let target = std::path::Path::new(&path_to_reveal);
                                         if target.exists() {
@@ -3644,8 +3656,10 @@ fn keyboard_page(view: &WeakEntity<AppView>) -> SettingPage {
         "Click a shortcut, then press the keys it should be. Escape leaves it as it was.",
     );
     for category in CommandCategory::ALL {
-        let commands: Vec<&'static Command> =
-            COMMANDS.iter().filter(|command| command.category == category).collect();
+        let commands: Vec<&'static Command> = COMMANDS
+            .iter()
+            .filter(|command| command.category == category && super::is_available(command.id))
+            .collect();
         if commands.is_empty() {
             continue;
         }
@@ -3677,6 +3691,7 @@ fn shortcut_field(command: &'static Command, view: &WeakEntity<AppView>, cx: &Ap
     let clash = keys.as_ref().and_then(|keys| {
         COMMANDS.iter().find(|other| {
             other.id != command.id
+                && super::is_available(other.id)
                 && effective_keystroke_for(other.id, overrides) == Some(keys.as_str())
         })
     });

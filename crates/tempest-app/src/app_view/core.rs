@@ -1249,7 +1249,7 @@ impl AppCore {
                 }
             }
         })];
-        if live {
+        if live && cfg!(target_os = "macos") {
             let socket_path = paths.browser_socket();
             let server_task = cx.spawn(async move |this, cx| {
                 let started = cx
@@ -1384,7 +1384,7 @@ impl AppCore {
             session_written: Default::default(),
             session_unwritten: None,
             keybinding_overrides: None,
-            keymap: tempest_core::commands::Keymap::new(None),
+            keymap: tempest_core::commands::Keymap::new_available(None, super::is_available),
             env_asked: 0,
             env_latest: HashMap::new(),
             closed_terminals: Vec::new(),

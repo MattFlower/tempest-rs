@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{CONFIG_DIR_ENV, Paths, default_dir_name, home_dir};
+use crate::launchd::systemd::{self, ServiceUnitSpec, SystemdUnitInfo};
 use crate::launchd::{self, CalendarDict, LaunchdJob, PlistSpec};
 
 /// What a platform scheduler needs in order to register one schedule.
@@ -464,13 +465,413 @@ impl SchedulerBackend for NoopScheduler {
     }
 }
 
+/// Low-level `systemctl --user` and unit-file operations, replaceable in unit
+/// tests to inject failures and verify full rollback behavior.
+pub trait SystemctlOps: Send + Sync {
+    fn daemon_reload(&self) -> Result<(), String>;
+    fn enable_now(&self, unit: &str) -> Result<(), String>;
+    fn disable_now(&self, unit: &str) -> Result<(), String>;
+    fn inspect(&self, unit: &str) -> Result<Option<SystemdUnitInfo>, String>;
+
+    fn read_unit(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
+    fn write_unit(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        launchd::write_plist_bytes(path, bytes)
+    }
+
+    fn remove_unit(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+}
+
+struct RealSystemctl;
+
+impl SystemctlOps for RealSystemctl {
+    fn daemon_reload(&self) -> Result<(), String> {
+        systemd::daemon_reload()
+    }
+
+    fn enable_now(&self, unit: &str) -> Result<(), String> {
+        systemd::enable_now(unit)
+    }
+
+    fn disable_now(&self, unit: &str) -> Result<(), String> {
+        systemd::disable_now(unit)
+    }
+
+    fn inspect(&self, unit: &str) -> Result<Option<SystemdUnitInfo>, String> {
+        systemd::inspect_unit(unit)
+    }
+}
+
+/// Linux `systemd --user` implementation writing paired `.service` and `.timer`
+/// unit files into `~/.config/systemd/user`.
+#[derive(Clone)]
+pub struct SystemdScheduler {
+    units_dir: PathBuf,
+    label_prefix: String,
+    /// When `None`, writes/deletes unit files on disk without calling `systemctl`.
+    ops: Option<Arc<dyn SystemctlOps>>,
+}
+
+impl std::fmt::Debug for SystemdScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemdScheduler")
+            .field("units_dir", &self.units_dir)
+            .field("label_prefix", &self.label_prefix)
+            .field("call_systemctl", &self.ops.is_some())
+            .finish()
+    }
+}
+
+impl SystemdScheduler {
+    /// The real per-user systemd backend for this build's channel.
+    pub fn for_channel() -> Self {
+        Self {
+            units_dir: systemd::user_units_dir(),
+            label_prefix: channel_schedule_prefix(),
+            ops: cfg!(target_os = "linux")
+                .then(|| Arc::new(RealSystemctl) as Arc<dyn SystemctlOps>),
+        }
+    }
+
+    /// Custom directory and prefix — used for tests and isolated scratch runs.
+    pub fn custom(
+        units_dir: impl Into<PathBuf>,
+        label_prefix: impl Into<String>,
+        call_systemctl: bool,
+    ) -> Self {
+        Self {
+            units_dir: units_dir.into(),
+            label_prefix: label_prefix.into(),
+            ops: call_systemctl.then(|| Arc::new(RealSystemctl) as Arc<dyn SystemctlOps>),
+        }
+    }
+
+    /// Custom directory, prefix, and injected `systemctl` operations (for
+    /// failure-injection unit tests).
+    pub fn with_ops(
+        units_dir: impl Into<PathBuf>,
+        label_prefix: impl Into<String>,
+        ops: Arc<dyn SystemctlOps>,
+    ) -> Self {
+        Self { units_dir: units_dir.into(), label_prefix: label_prefix.into(), ops: Some(ops) }
+    }
+
+    pub fn units_dir(&self) -> &Path {
+        &self.units_dir
+    }
+
+    pub fn service_unit_name(label: &str) -> String {
+        format!("{label}.service")
+    }
+
+    pub fn timer_unit_name(label: &str) -> String {
+        format!("{label}.timer")
+    }
+
+    pub fn service_path(&self, label: &str) -> PathBuf {
+        self.units_dir.join(Self::service_unit_name(label))
+    }
+
+    pub fn timer_path(&self, label: &str) -> PathBuf {
+        self.units_dir.join(Self::timer_unit_name(label))
+    }
+
+    fn ensure_owned_label(&self, label: &str) -> Result<(), String> {
+        if !label.starts_with(&self.label_prefix) {
+            return Err(format!(
+                "Refusing to touch systemd unit '{label}' outside channel prefix '{}'.",
+                self.label_prefix
+            ));
+        }
+        let suffix = &label[self.label_prefix.len()..];
+        if suffix.is_empty()
+            || !suffix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || suffix.contains("..")
+        {
+            return Err(format!("Invalid systemd unit label '{label}'."));
+        }
+        Ok(())
+    }
+
+    fn read_optional(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        let res = match &self.ops {
+            Some(ops) => ops.read_unit(path),
+            None => std::fs::read(path),
+        };
+        match res {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => {
+                Err(format!("Could not read existing systemd unit {}: {err}", path.display()))
+            }
+        }
+    }
+
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        match &self.ops {
+            Some(ops) => ops.write_unit(path, bytes),
+            None => launchd::write_plist_bytes(path, bytes),
+        }
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        match &self.ops {
+            Some(ops) => ops.remove_unit(path),
+            None => std::fs::remove_file(path),
+        }
+    }
+
+    fn restore_unit_file(
+        &self,
+        path: &Path,
+        prior: Option<&[u8]>,
+        errs: &mut Vec<String>,
+        kind: &str,
+    ) {
+        match prior {
+            Some(bytes) => {
+                if let Err(err) = self.write_bytes(path, bytes) {
+                    errs.push(format!("restore prior {kind} unit failed: {err}"));
+                }
+            }
+            None => {
+                if let Err(err) = self.remove_file(path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    errs.push(format!("remove new {kind} unit failed: {err}"));
+                }
+            }
+        }
+    }
+}
+
+impl SchedulerBackend for SystemdScheduler {
+    fn label_prefix(&self) -> &str {
+        &self.label_prefix
+    }
+
+    fn install(&self, spec: &ScheduledJobSpec) -> Result<(), String> {
+        self.ensure_owned_label(&spec.label)?;
+        if spec.calendar_intervals.is_empty() {
+            return Err("Cannot install a systemd schedule with no calendar intervals.".into());
+        }
+        let service_name = Self::service_unit_name(&spec.label);
+        let timer_name = Self::timer_unit_name(&spec.label);
+        let service_path = self.service_path(&spec.label);
+        let timer_path = self.timer_path(&spec.label);
+
+        let service_text = systemd::render_service_unit(&ServiceUnitSpec {
+            description: format!("Tempest scheduled work: {}", spec.schedule_id),
+            service_type: "oneshot",
+            program_arguments: spec.program_arguments.clone(),
+            environment_variables: spec.environment_variables.clone(),
+            log_path: Some(spec.log_path.clone()),
+            restart_on_failure: false,
+            wanted_by: None,
+            keep_descendants: true,
+        })?;
+        let timer_text = systemd::render_timer_unit(
+            &format!("Tempest schedule timer: {}", spec.schedule_id),
+            &service_name,
+            &spec.calendar_intervals,
+        )?;
+
+        if let Some(log_parent) = spec.log_path.parent() {
+            let _ = std::fs::create_dir_all(log_parent);
+        }
+
+        let prior_service = self.read_optional(&service_path)?;
+        let prior_timer = self.read_optional(&timer_path)?;
+        let was_active = match &self.ops {
+            Some(ops) => ops.inspect(&timer_name)?.is_some_and(|info| info.is_enabled_or_active()),
+            None => false,
+        };
+
+        if let Err(err) = self.write_bytes(&service_path, service_text.as_bytes()) {
+            return Err(format!(
+                "Could not write systemd service {}: {err}",
+                service_path.display()
+            ));
+        }
+        if let Err(err) = self.write_bytes(&timer_path, timer_text.as_bytes()) {
+            let mut rollback_errs = Vec::new();
+            self.restore_unit_file(
+                &service_path,
+                prior_service.as_deref(),
+                &mut rollback_errs,
+                "service",
+            );
+            let primary = format!("Could not write systemd timer {}: {err}", timer_path.display());
+            if rollback_errs.is_empty() {
+                return Err(primary);
+            }
+            return Err(format!("{primary}; rollback also failed: {}", rollback_errs.join("; ")));
+        }
+
+        if let Some(ops) = &self.ops {
+            let activation = ops.daemon_reload().and_then(|()| ops.enable_now(&timer_name));
+            if let Err(primary) = activation {
+                let mut rollback_errs = Vec::new();
+                self.restore_unit_file(
+                    &service_path,
+                    prior_service.as_deref(),
+                    &mut rollback_errs,
+                    "service",
+                );
+                self.restore_unit_file(
+                    &timer_path,
+                    prior_timer.as_deref(),
+                    &mut rollback_errs,
+                    "timer",
+                );
+                if let Err(err) = ops.daemon_reload() {
+                    rollback_errs.push(format!("rollback daemon-reload failed: {err}"));
+                } else if was_active
+                    && prior_timer.is_some()
+                    && let Err(err) = ops.enable_now(&timer_name)
+                {
+                    rollback_errs.push(format!("re-enable prior timer failed: {err}"));
+                }
+                if rollback_errs.is_empty() {
+                    return Err(primary);
+                }
+                return Err(format!(
+                    "{primary}; rollback also failed: {}",
+                    rollback_errs.join("; ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn uninstall(&self, schedule_id: &str) -> Result<(), String> {
+        let label = self.label_for(schedule_id);
+        self.ensure_owned_label(&label)?;
+        let timer_name = Self::timer_unit_name(&label);
+        let service_path = self.service_path(&label);
+        let timer_path = self.timer_path(&label);
+
+        let prior_service = self.read_optional(&service_path)?;
+        let prior_timer = self.read_optional(&timer_path)?;
+        let was_active = match &self.ops {
+            Some(ops) => ops.inspect(&timer_name)?.is_some_and(|info| info.is_enabled_or_active()),
+            None => false,
+        };
+
+        if let Some(ops) = &self.ops {
+            ops.disable_now(&timer_name)?;
+        }
+
+        let mut remove_err = None;
+        if prior_timer.is_some()
+            && let Err(err) = self.remove_file(&timer_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            remove_err =
+                Some(format!("Could not remove systemd timer {}: {err}", timer_path.display()));
+        }
+        if remove_err.is_none()
+            && prior_service.is_some()
+            && let Err(err) = self.remove_file(&service_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            remove_err =
+                Some(format!("Could not remove systemd service {}: {err}", service_path.display()));
+        }
+
+        if let Some(primary) = remove_err {
+            let mut rollback_errs = Vec::new();
+            self.restore_unit_file(
+                &service_path,
+                prior_service.as_deref(),
+                &mut rollback_errs,
+                "service",
+            );
+            self.restore_unit_file(
+                &timer_path,
+                prior_timer.as_deref(),
+                &mut rollback_errs,
+                "timer",
+            );
+            if let Some(ops) = &self.ops {
+                if let Err(err) = ops.daemon_reload() {
+                    rollback_errs.push(format!("rollback daemon-reload failed: {err}"));
+                } else if was_active && let Err(err) = ops.enable_now(&timer_name) {
+                    rollback_errs.push(format!("re-enable prior timer failed: {err}"));
+                }
+            }
+            if rollback_errs.is_empty() {
+                return Err(primary);
+            }
+            return Err(format!("{primary}; rollback also failed: {}", rollback_errs.join("; ")));
+        }
+
+        if let Some(ops) = &self.ops
+            && (prior_timer.is_some() || prior_service.is_some())
+        {
+            ops.daemon_reload()?;
+        }
+        Ok(())
+    }
+
+    fn status(&self, schedule_id: &str) -> Option<ScheduledJobStatus> {
+        let label = self.label_for(schedule_id);
+        self.ensure_owned_label(&label).ok()?;
+        let Some(ops) = &self.ops else {
+            let exists = self.timer_path(&label).is_file() && self.service_path(&label).is_file();
+            return exists.then(|| ScheduledJobStatus {
+                loaded: true,
+                state: Some("installed".into()),
+                ..Default::default()
+            });
+        };
+        let timer = ops.inspect(&Self::timer_unit_name(&label)).ok().flatten()?;
+        if !timer.is_loaded() {
+            return None;
+        }
+        let service = ops.inspect(&Self::service_unit_name(&label)).ok().flatten();
+        Some(ScheduledJobStatus {
+            loaded: true,
+            state: timer.active_state.or(timer.sub_state),
+            runs: service.as_ref().and_then(|s| s.n_restarts),
+            last_exit: service.and_then(|s| s.exec_main_status.map(|c| c.to_string())),
+        })
+    }
+
+    fn list_installed(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.units_dir) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".timer")
+                && self.ensure_owned_label(stem).is_ok()
+                && let Some(id) = stem.strip_prefix(&self.label_prefix)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        ids
+    }
+}
+
 /// Default platform scheduler for this build.
 pub fn default_scheduler() -> Box<dyn SchedulerBackend> {
     #[cfg(target_os = "macos")]
     {
         Box::new(LaunchdScheduler::for_channel())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(SystemdScheduler::for_channel())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Box::new(NoopScheduler::default())
     }
@@ -717,5 +1118,168 @@ mod tests {
         assert!(*ops.loaded.lock().unwrap(), "existing service must remain untouched");
         assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
         *ops.fail_job_query.lock().unwrap() = false;
+    }
+
+    struct FakeSystemctl {
+        active: Mutex<bool>,
+        fail_enable_remaining: Mutex<usize>,
+        fail_disable: Mutex<bool>,
+        fail_inspect: Mutex<bool>,
+        fail_remove: Mutex<bool>,
+        disable_calls: Mutex<usize>,
+    }
+
+    impl FakeSystemctl {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                active: Mutex::new(false),
+                fail_enable_remaining: Mutex::new(0),
+                fail_disable: Mutex::new(false),
+                fail_inspect: Mutex::new(false),
+                fail_remove: Mutex::new(false),
+                disable_calls: Mutex::new(0),
+            })
+        }
+    }
+
+    impl SystemctlOps for FakeSystemctl {
+        fn daemon_reload(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn enable_now(&self, _unit: &str) -> Result<(), String> {
+            let mut rem = self.fail_enable_remaining.lock().unwrap();
+            if *rem > 0 {
+                *rem -= 1;
+                return Err("injected enable error".into());
+            }
+            *self.active.lock().unwrap() = true;
+            Ok(())
+        }
+
+        fn disable_now(&self, _unit: &str) -> Result<(), String> {
+            *self.disable_calls.lock().unwrap() += 1;
+            if *self.fail_disable.lock().unwrap() {
+                return Err("injected disable error".into());
+            }
+            *self.active.lock().unwrap() = false;
+            Ok(())
+        }
+
+        fn inspect(&self, _unit: &str) -> Result<Option<SystemdUnitInfo>, String> {
+            if *self.fail_inspect.lock().unwrap() {
+                return Err("injected inspect error".into());
+            }
+            Ok((*self.active.lock().unwrap()).then(|| SystemdUnitInfo {
+                load_state: Some("loaded".into()),
+                active_state: Some("active".into()),
+                sub_state: Some("waiting".into()),
+                unit_file_state: Some("enabled".into()),
+                main_pid: Some(0),
+                exec_main_status: Some(0),
+                n_restarts: Some(0),
+            }))
+        }
+
+        fn remove_unit(&self, path: &Path) -> std::io::Result<()> {
+            if *self.fail_remove.lock().unwrap() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected unlink error",
+                ));
+            }
+            std::fs::remove_file(path)
+        }
+    }
+
+    #[test]
+    fn systemd_scheduler_enforces_channel_prefix_filters_invalid_ids_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let units_dir = dir.path().join("systemd-user");
+        let paths = Paths::new(&data_dir);
+        let ops = FakeSystemctl::new();
+        let backend =
+            SystemdScheduler::with_ops(&units_dir, channel_schedule_prefix(), ops.clone());
+
+        let bad = ScheduledJobSpec {
+            schedule_id: "s1".into(),
+            label: "com.tempest.app.schedule.s1".into(),
+            program_arguments: vec!["/usr/bin/tempest".into()],
+            calendar_intervals: vec![CalendarDict {
+                hour: Some(9),
+                minute: Some(0),
+                ..Default::default()
+            }],
+            environment_variables: BTreeMap::new(),
+            log_path: dir.path().join("s1.log"),
+        };
+        assert!(backend.install(&bad).is_err());
+        assert!(backend.uninstall("../escape").is_err());
+
+        let spec1 = build_job_spec(
+            &backend,
+            "daily-check",
+            Path::new("/home/user/.local/bin/tempest"),
+            &paths,
+            vec![CalendarDict { hour: Some(9), minute: Some(15), ..Default::default() }],
+            Some("tempest3-scratch"),
+        );
+        let svc_path = backend.service_path(&spec1.label);
+        let tmr_path = backend.timer_path(&spec1.label);
+
+        *ops.fail_enable_remaining.lock().unwrap() = 1;
+        assert!(backend.install(&spec1).is_err());
+        assert!(!svc_path.exists());
+        assert!(!tmr_path.exists());
+
+        backend.install(&spec1).unwrap();
+        let orig_svc = std::fs::read_to_string(&svc_path).unwrap();
+        let orig_tmr = std::fs::read_to_string(&tmr_path).unwrap();
+        assert!(orig_svc.contains("KillMode=process\n"));
+        assert!(orig_svc.contains("TEMPEST_CONFIG_DIR"));
+        assert!(orig_svc.contains("TEMPEST_HC_SESSION"));
+        assert!(orig_tmr.contains("OnCalendar=*-*-* 09:15:00"));
+        assert!(orig_tmr.contains("Persistent=true"));
+
+        // Invalid unit names (such as `..`) are ignored by list_installed so it
+        // never returns an ID that status/uninstall would reject.
+        std::fs::write(
+            units_dir.join(format!("{}old..copy.timer", channel_schedule_prefix())),
+            "[Timer]\n",
+        )
+        .unwrap();
+        assert_eq!(backend.list_installed(), vec!["daily-check"]);
+        assert!(backend.status("daily-check").is_some_and(|s| s.loaded));
+
+        let spec2 = build_job_spec(
+            &backend,
+            "daily-check",
+            Path::new("/home/user/.local/bin/tempest"),
+            &paths,
+            vec![CalendarDict { hour: Some(18), minute: Some(0), ..Default::default() }],
+            None,
+        );
+        *ops.fail_enable_remaining.lock().unwrap() = 1;
+        assert!(backend.install(&spec2).is_err());
+        assert_eq!(std::fs::read_to_string(&svc_path).unwrap(), orig_svc);
+        assert_eq!(std::fs::read_to_string(&tmr_path).unwrap(), orig_tmr);
+        assert!(*ops.active.lock().unwrap());
+
+        *ops.fail_remove.lock().unwrap() = true;
+        assert!(backend.uninstall("daily-check").is_err());
+        assert!(svc_path.is_file() && tmr_path.is_file());
+        assert!(*ops.active.lock().unwrap());
+        *ops.fail_remove.lock().unwrap() = false;
+
+        let disables_before = *ops.disable_calls.lock().unwrap();
+        *ops.fail_inspect.lock().unwrap() = true;
+        assert!(backend.uninstall("daily-check").is_err());
+        assert_eq!(*ops.disable_calls.lock().unwrap(), disables_before);
+        *ops.fail_inspect.lock().unwrap() = false;
+
+        backend.uninstall("daily-check").unwrap();
+        assert!(!svc_path.exists() && !tmr_path.exists());
+        assert!(backend.list_installed().is_empty());
     }
 }

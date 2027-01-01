@@ -24,6 +24,7 @@ use tempest_core::html_preview;
 
 #[cfg(not(target_os = "macos"))]
 use crate::theme;
+#[cfg(any(target_os = "macos", test))]
 use crate::widgets::safe_http_url;
 
 /// Whether a rendered HTML toggle belongs on a file: rendered HTML preview is
@@ -42,6 +43,7 @@ pub struct HtmlSurfaceKey {
 }
 
 /// Navigation decision computed from a WebKit navigation action.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PolicyDecision {
     AllowInitial,
@@ -50,17 +52,22 @@ enum PolicyDecision {
     CancelAndOpenExternal(String),
 }
 
+#[cfg(any(target_os = "macos", test))]
 const WK_NAV_LINK_ACTIVATED: isize = 0;
+#[cfg(any(target_os = "macos", test))]
 const WK_NAV_OTHER: isize = -1;
 
+#[cfg(any(target_os = "macos", test))]
 fn is_about_blank(address: &str) -> bool {
     address.is_empty() || address.eq_ignore_ascii_case("about:blank")
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_about_blank_fragment(address: &str) -> bool {
     address.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("about:blank#"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn decide_navigation_policy(
     is_main_frame: bool,
     nav_type: isize,

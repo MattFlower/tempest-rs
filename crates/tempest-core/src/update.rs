@@ -278,11 +278,20 @@ pub enum InstallSource {
     ReadOnly,
     /// Installed from the download or the install script: it updates itself.
     Direct,
+    /// Released build on a platform without self-update (Linux): checks for
+    /// newer releases and notifies the user without downloading or replacing
+    /// the binary.
+    NotifyOnly,
 }
 
 impl InstallSource {
     pub fn updates_itself(&self) -> bool {
         *self == InstallSource::Direct
+    }
+
+    /// Whether this installation checks GitHub for newer releases.
+    pub fn checks_for_updates(&self) -> bool {
+        matches!(self, InstallSource::Direct | InstallSource::Homebrew | InstallSource::NotifyOnly)
     }
 
     /// Why a check would find nothing to do, for the user.
@@ -302,6 +311,9 @@ impl InstallSource {
                 "Tempest cannot write to the folder it is in (a disk image, or a folder you do not own), so it cannot update itself. Install it with the install script, or move it to the Applications folder."
             }
             InstallSource::Direct => "Tempest updates itself.",
+            InstallSource::NotifyOnly => {
+                "Tempest checks for new releases and shows a notice when one is out. Self-update is not available on this platform yet."
+            }
         }
     }
 }
@@ -365,6 +377,14 @@ pub fn install_source(
 
 /// How the running app was installed, and its bundle.
 pub fn detect_install_source() -> (InstallSource, Option<PathBuf>) {
+    if !cfg!(target_os = "macos") {
+        let source = if crate::config::is_release() {
+            InstallSource::NotifyOnly
+        } else {
+            InstallSource::Development
+        };
+        return (source, None);
+    }
     let bundle = std::env::current_exe()
         .ok()
         .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
@@ -439,8 +459,9 @@ fn last_line(ran: &crate::process::Ran) -> String {
 
 /// Fetch an address with curl: to a file, or into a string.
 fn curl(address: &str, to: Option<&Path>, timeout: Duration) -> Result<String, String> {
+    let curl_bin = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
     let mut command = vec![
-        "/usr/bin/curl",
+        curl_bin,
         "--fail-with-body",
         "--silent",
         "--show-error",
@@ -487,15 +508,27 @@ pub struct Staged {
     pub dir: PathBuf,
 }
 
+fn cache_root() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        crate::config::home_dir().join("Library/Caches").join(BUNDLE_ID)
+    } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        && xdg.is_absolute()
+    {
+        xdg.join("tempest")
+    } else {
+        crate::config::home_dir().join(".cache/tempest")
+    }
+}
+
 /// Where downloads wait to be installed.
 pub fn updates_dir() -> PathBuf {
-    crate::config::home_dir().join("Library/Caches").join(BUNDLE_ID).join("Updates")
+    cache_root().join("Updates")
 }
 
 /// What the last swap said, kept outside [`updates_dir`] so that clearing
 /// old downloads does not lose it.
 pub fn swap_log() -> PathBuf {
-    crate::config::home_dir().join("Library/Caches").join(BUNDLE_ID).join("update.log")
+    cache_root().join("update.log")
 }
 
 /// Why the last swap did not happen, from its log: `None` when it worked

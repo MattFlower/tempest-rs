@@ -345,6 +345,24 @@ pub(super) fn linux_host(
     Some((host, home))
 }
 
+/// Like [`linux_host`], except `box` reports a POSIX operating system other
+/// than the machine running the tests (Linux on macOS, macOS on Linux), so
+/// tickets labelled for that system must route to the host rather than run locally.
+pub(super) fn other_os_host(
+    name: &str,
+    scratch: &Scratch,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) -> Option<(ScratchHost, String)> {
+    let (host, home) = linux_host(name, scratch, view, cx)?;
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| {
+            core.pretend_other_os("box", &home);
+        })
+    });
+    Some((host, home))
+}
+
 /// A herdr-core that says nothing, connected to for as long as the stream is
 /// kept.
 pub(super) fn core_that_is_up() -> (SessionHost, UnixStream) {

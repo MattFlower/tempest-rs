@@ -195,6 +195,146 @@ jobs:
         if: always()
         run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true
 
+  test-linux:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test
+          add-job-id-key: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            ripgrep \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libx11-dev \
+            libx11-xcb-dev
+      - name: Test on Linux
+        run: cargo test --workspace
+      - name: sccache stats
+        if: always()
+        run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true
+
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version being built
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          BUILT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$BUILT" != "$GITHUB_REF_NAME" ]; then
+            echo "ERROR: the tag is $GITHUB_REF_NAME but Cargo.toml says $BUILT" >&2
+            exit 1
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release-x86_64
+          add-job-id-key: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libx11-dev \
+            libx11-xcb-dev
+      - name: Build Linux x86_64 desktop package
+        env:
+          CHANNEL: stable
+          CARGO_TARGET_DIR: target
+        run: |
+          scripts/bundle-linux.sh
+          cp target/bundle/Tempest-linux-x86_64.tar.gz Tempest-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempest-linux-x86_64
+          path: Tempest-linux-x86_64.tar.gz
+      - name: sccache stats
+        if: always()
+        run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true
+
+  build-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version being built
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          BUILT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$BUILT" != "$GITHUB_REF_NAME" ]; then
+            echo "ERROR: the tag is $GITHUB_REF_NAME but Cargo.toml says $BUILT" >&2
+            exit 1
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release-aarch64
+          add-job-id-key: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libx11-dev \
+            libx11-xcb-dev
+      - name: Build Linux arm64 desktop package
+        env:
+          CHANNEL: stable
+          CARGO_TARGET_DIR: target
+        run: |
+          scripts/bundle-linux.sh
+          cp target/bundle/Tempest-linux-aarch64.tar.gz Tempest-linux-aarch64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempest-linux-aarch64
+          path: Tempest-linux-aarch64.tar.gz
+      - name: sccache stats
+        if: always()
+        run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true
+
   helpers-linux-x86_64:
     runs-on: ubuntu-latest
     env:
@@ -406,7 +546,10 @@ jobs:
   publish:
     needs:
       - test
+      - test-linux
       - build-macos
+      - build-linux-x86_64
+      - build-linux-aarch64
       - helpers-linux-x86_64
       - helpers-linux-aarch64
       - helpers-macos-x86_64
@@ -426,6 +569,8 @@ jobs:
           sha256sum \
             Tempest.dmg \
             Tempest.zip \
+            Tempest-linux-x86_64.tar.gz \
+            Tempest-linux-aarch64.tar.gz \
             tempest-helpers-darwin-aarch64.tar.gz \
             tempest-helpers-darwin-x86_64.tar.gz \
             tempest-helpers-linux-x86_64.tar.gz \
@@ -439,6 +584,8 @@ jobs:
           path: |
             Tempest.dmg
             Tempest.zip
+            Tempest-linux-x86_64.tar.gz
+            Tempest-linux-aarch64.tar.gz
             tempest-helpers-darwin-aarch64.tar.gz
             tempest-helpers-darwin-x86_64.tar.gz
             tempest-helpers-linux-x86_64.tar.gz
@@ -490,6 +637,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             Tempest.dmg \
             Tempest.zip \
+            Tempest-linux-x86_64.tar.gz \
+            Tempest-linux-aarch64.tar.gz \
             tempest-helpers-darwin-aarch64.tar.gz \
             tempest-helpers-darwin-x86_64.tar.gz \
             tempest-helpers-linux-x86_64.tar.gz \

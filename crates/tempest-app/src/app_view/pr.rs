@@ -978,6 +978,15 @@ impl AppView {
                             })
                             .detach();
                         }
+                        PrReviewEvent::OpenExternalHtml { worktree, path, head_oid } => {
+                            this.open_external_html_from_worktree(
+                                worktree.clone(),
+                                path.clone(),
+                                head_oid.clone(),
+                                window,
+                                cx,
+                            );
+                        }
                         PrReviewEvent::OpenMermaid { title, diagram } => {
                             // Written off the main thread, then shown as
                             // any address from PR Review is.

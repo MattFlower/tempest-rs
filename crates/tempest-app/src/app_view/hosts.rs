@@ -249,6 +249,19 @@ impl AppCore {
         self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
     }
 
+    /// Take a host for one that runs a different POSIX system from this machine
+    /// (Linux on macOS, macOS on Linux), whatever it does run.
+    #[cfg(test)]
+    pub(super) fn pretend_other_os(&mut self, machine: &str, home: &str) {
+        let target = if cfg!(target_os = "macos") {
+            tempest_core::host_helpers::HostTarget::LinuxX86_64
+        } else {
+            tempest_core::host_helpers::HostTarget::DarwinAarch64
+        };
+        let status = HostHelpersStatus::Missing { target, home: home.to_owned() };
+        self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
+    }
+
     /// Take a host for one that runs the same system as this machine.
     #[cfg(test)]
     pub(super) fn pretend_local(&mut self, machine: &str, home: &str) {

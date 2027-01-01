@@ -151,7 +151,8 @@ fn editor_language_and_formatting_keys_use_keymap_and_rebind(cx: &mut TestAppCon
             overrides.insert("editor.rename".to_owned(), Some("cmd+alt+r".to_owned()));
             overrides.insert("editor.find-references".to_owned(), None);
             core.keybinding_overrides = Some(overrides);
-            core.keymap = Keymap::new(core.keybinding_overrides.as_ref());
+            core.keymap =
+                Keymap::new_available(core.keybinding_overrides.as_ref(), super::is_available);
         });
     });
     editor.update(cx, |editor, cx| editor.set_cursor(5, cx));

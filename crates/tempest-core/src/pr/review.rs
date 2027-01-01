@@ -1168,6 +1168,43 @@ pub fn worktree_contains_commit(
     }
 }
 
+/// Verify that the working-copy file `rel_path` inside `worktree` exists at
+/// commit `oid` and matches it byte-for-byte (rejecting uncommitted edits or
+/// newer local commits that altered the file).
+pub fn verify_worktree_file_matches_commit(
+    tools: &Tools,
+    worktree: &Path,
+    oid: &str,
+    rel_path: &str,
+) -> Result<(), String> {
+    if !is_commit_oid(oid) {
+        return Err("Missing the pull request's head commit.".to_owned());
+    }
+    let spec = format!("{oid}:{rel_path}");
+    let exists = tools
+        .git
+        .output(&["cat-file", "-e", &spec], worktree)
+        .map_err(|err| format!("Could not verify {rel_path} against PR head: {err}"))?;
+    if exists.code != 0 {
+        return Err(format!(
+            "Could not find {rel_path} at PR head commit {oid}; fetch or check out the PR head first."
+        ));
+    }
+    let diff = tools
+        .git
+        .output(&["diff", "--no-ext-diff", "--quiet", oid, "--", rel_path], worktree)
+        .map_err(|err| format!("Could not verify {rel_path} against PR head: {err}"))?;
+    if diff.code == 1 {
+        return Err(format!(
+            "Local copy of {rel_path} differs from the PR's head commit (uncommitted edits or newer local commits)."
+        ));
+    }
+    if diff.code != 0 {
+        return Err(format!("Could not verify {rel_path} matches the PR's head commit."));
+    }
+    Ok(())
+}
+
 /// The GitHub repositories in `git remote -v` or `jj git remote list`
 /// output, lower case, each once.
 pub fn parse_remote_slugs(output: &str) -> Vec<String> {
@@ -5108,6 +5145,60 @@ esac
         assert!(
             !logged.contains("api repos/o/r/pulls/32"),
             "must not probe REST for merged PRs: {logged}"
+        );
+    }
+
+    #[test]
+    fn verify_worktree_file_matches_commit_rejects_edits_and_later_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("page.html"), "<h1>v1</h1>\n").unwrap();
+        run(&["add", "page.html"]);
+        run(&["commit", "-m", "v1"]);
+        let head_v1 = run(&["rev-parse", "HEAD"]);
+
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        // Clean checkout at PR head passes.
+        assert!(
+            verify_worktree_file_matches_commit(&tools, dir.path(), &head_v1, "page.html").is_ok()
+        );
+
+        // Uncommitted edit is rejected.
+        std::fs::write(dir.path().join("page.html"), "<h1>edited</h1>\n").unwrap();
+        assert!(
+            verify_worktree_file_matches_commit(&tools, dir.path(), &head_v1, "page.html").is_err()
+        );
+
+        // Committing the edit still fails against head_v1 (worktree has newer local commit).
+        run(&["add", "page.html"]);
+        run(&["commit", "-m", "v2"]);
+        assert!(
+            verify_worktree_file_matches_commit(&tools, dir.path(), &head_v1, "page.html").is_err()
+        );
+
+        // Missing file at head_v1 is rejected.
+        assert!(
+            verify_worktree_file_matches_commit(&tools, dir.path(), &head_v1, "missing.html")
+                .is_err()
         );
     }
 

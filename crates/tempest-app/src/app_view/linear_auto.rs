@@ -4755,6 +4755,7 @@ mod tests {
     use crate::app_view::issue_links::IssueLinksOnDisk;
     use crate::app_view::test_support::{
         app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
+        other_os_host,
     };
     use tempest_core::hosts::HostRepo;
 
@@ -8498,6 +8499,29 @@ mod tests {
         fake.issue_state(id).unwrap()
     }
 
+    /// A POSIX operating system different from the machine running the tests
+    /// (Linux on macOS, macOS on Linux), so tickets asking for it must route
+    /// to an SSH host rather than run locally.
+    #[cfg(target_os = "macos")]
+    const OTHER_OS: HostOs = HostOs::Linux;
+    #[cfg(not(target_os = "macos"))]
+    const OTHER_OS: HostOs = HostOs::MacOs;
+
+    /// Make a worktree on a host running `OTHER_OS` with nothing in its way.
+    fn make_on_other_os(
+        hosts: &TicketHosts,
+        place: TicketPlace,
+        issue: &tempest_core::issue::IssueDetail,
+    ) -> Result<HostTicketWorktree, String> {
+        let nothing = |_: &[_]| None::<std::convert::Infallible>;
+        hosts.make(place, &[OTHER_OS], issue, nothing).map_err(|error| match error {
+            NotMade::BeforeStart(error) | NotMade::Failed(error) | NotMade::CannotRecord(error) => {
+                error
+            }
+            NotMade::InTheWay { what, .. } => match what {},
+        })
+    }
+
     /// Make a worktree on a Linux host with nothing in its way.
     fn make_on_linux(
         hosts: &TicketHosts,
@@ -8569,10 +8593,10 @@ mod tests {
         let (_scratch, view, cx) = app_on_repo(cx);
         let (fake, repo) = connect(&view, cx);
         add_issue(&fake, "TEM-1", "Fix it", &["Bug", "Windows"]);
-        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-2", "Fix it", &[OTHER_OS.label()]);
         add_issue(&fake, "TEM-3", "Fix it", &["Bug"]);
         add_issue(&fake, "TEM-4", "Fix it", &["linux", "windows", "macOS"]);
-        add_issue(&fake, "TEM-5", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-5", "Fix it", &[OTHER_OS.label()]);
         let waiting = poll(&view, &repo, 5, cx).expect("tickets wait");
         assert_eq!(
             waiting,
@@ -8610,13 +8634,13 @@ mod tests {
     #[gpui_kit::test]
     fn a_ticket_on_a_host_is_given_back_when_its_launch_cannot_be_saved(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("tb", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("tb", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
         fake.add_file("/files/a/b", PNG);
         let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
-        add_issue(&fake, "TEM-1", &text, &["linux"]);
+        add_issue(&fake, "TEM-1", &text, &[OTHER_OS.label()]);
         let paths = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.set_takes_work("box", true);
@@ -8724,7 +8748,7 @@ mod tests {
                 core.config.placement.as_mut().unwrap().max_working_agents = Some(3);
             })
         });
-        add_issue(&fake, "TEM-1B", "Fix it without images", &["linux"]);
+        add_issue(&fake, "TEM-1B", "Fix it without images", &[OTHER_OS.label()]);
         let hosts_before = std::fs::read(&hosts_file).unwrap();
         std::fs::remove_file(&hosts_file).unwrap();
         std::fs::create_dir_all(hosts_file.join("in the way")).unwrap();
@@ -8783,7 +8807,7 @@ mod tests {
                 core.config.placement.as_mut().unwrap().max_working_agents = Some(3);
             })
         });
-        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-2", "Fix it", &[OTHER_OS.label()]);
         let (error, _) = poll_for_error(&view, &repo, 2, cx);
         let error = error.expect("the user is told");
         let kept = format!("its worktree at {} is still there", folder.display());
@@ -8829,7 +8853,7 @@ mod tests {
                 });
             })
         });
-        add_issue(&fake, "TEM-3", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-3", "Fix it", &[OTHER_OS.label()]);
         std::fs::remove_file(paths.root().join(super::UNSTARTED_DIR)).unwrap();
         assert_eq!(poll(&view, &repo, 4, cx), None);
         for id in ["TEM-2", "TEM-3"] {
@@ -8851,7 +8875,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("up", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("up", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -8877,7 +8901,7 @@ mod tests {
 
         // First trigger a clone on the host, then lock new worktrees in its
         // post-checkout hook and block recording unstarted marks.
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
         block_launches(&paths);
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         assert!(error.is_some());
@@ -8925,7 +8949,7 @@ mod tests {
         });
         fake.add_file("/files/a/b", PNG);
         let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
-        add_issue(&fake, "TEM-2", &text, &["linux"]);
+        add_issue(&fake, "TEM-2", &text, &[OTHER_OS.label()]);
         assert_eq!(poll(&view, &repo, 2, cx), None);
         assert_eq!(state(&fake, "TEM-2"), "In Progress");
         let second = made()
@@ -8985,20 +9009,23 @@ mod tests {
     #[gpui_kit::test]
     fn a_ticket_for_linux_is_worked_on_and_finished_on_a_linux_host(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("tk", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("tk", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
         fake.add_file("/files/a/b", PNG);
         let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
-        add_issue(&fake, "TEM-1", &text, &["Linux"]);
-        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+        let other_name = OTHER_OS.to_string();
+        add_issue(&fake, "TEM-1", &text, &[&other_name]);
+        add_issue(&fake, "TEM-2", "Fix it", &[OTHER_OS.label()]);
         add_issue(&fake, "TEM-3", "Fix it", &["windows"]);
 
         // 1. A host is only given work once the user has said it takes any.
         let waiting = poll(&view, &repo, 1, cx).expect("tickets wait");
         assert!(
-            waiting.starts_with("TEM-1 is only for Linux: no connected Linux host takes new"),
+            waiting.starts_with(&format!(
+                "TEM-1 is only for {OTHER_OS}: no connected {OTHER_OS} host takes new"
+            )),
             "{waiting}"
         );
         assert_eq!(state(&fake, "TEM-1"), "Todo");
@@ -9006,7 +9033,7 @@ mod tests {
         // 2. Then the ticket goes there, and counts against the limit of one.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                assert_eq!(core.ticket_label_of("box"), Some("linux"));
+                assert_eq!(core.ticket_label_of("box"), Some(OTHER_OS.label()));
                 core.host_folders.set_takes_work("box", true);
             });
         });
@@ -9576,7 +9603,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("tn", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("tn", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -9598,7 +9625,7 @@ mod tests {
         };
 
         set_script(cut_the_line(host.far_state_dir()));
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
         poll(&view, &repo, 1, cx);
         let notice = told(cx);
         let why = "but could not start agent: The prepare script could not be run: ";
@@ -9722,7 +9749,7 @@ mod tests {
         // 2. Host pending launch (with herdr-core): opening the worktree while
         //    its host is down opens a shell, so when the host returns pickup
         //    still prepares and starts the ticket's agent once with its prompt.
-        let Some((host, home)) = linux_host("tp", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("tp", &scratch, &view, cx) else {
             return;
         };
         let manager = view.update(cx, |app, cx| {
@@ -9739,7 +9766,7 @@ mod tests {
         };
 
         set_script(cut_the_line(host.far_state_dir()));
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
         poll(&view, &repo, 1, cx);
         let launches = super::load_pending_launches(&paths);
         let [(path, _)] = &launches.iter().collect::<Vec<_>>()[..] else {
@@ -9913,7 +9940,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("tq", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("tq", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -9952,7 +9979,7 @@ mod tests {
         set_script("");
         fake.add_file("/files/a/b", PNG);
         let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
-        add_issue(&fake, "TEM-1", &text, &["linux"]);
+        add_issue(&fake, "TEM-1", &text, &[OTHER_OS.label()]);
         poll(&view, &repo, 1, cx);
         assert_eq!(ran(), "run\n");
         assert!(!told(cx).contains("prepare script"), "{}", told(cx));
@@ -10737,12 +10764,12 @@ mod tests {
     #[gpui_kit::test]
     fn a_host_that_cannot_take_a_ticket_is_passed_over(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((_host, home)) = linux_host("tu", &scratch, &view, cx) else {
+        let Some((_host, home)) = other_os_host("tu", &scratch, &view, cx) else {
             return;
         };
         let (_fake, repo) = connect(&view, cx);
-        let linux = [HostOs::Linux];
-        let refusal = |hosts: &TicketHosts| hosts.place(&linux).err().expect("no host");
+        let other_os = [OTHER_OS];
+        let refusal = |hosts: &TicketHosts| hosts.place(&other_os).err().expect("no host");
         let hosts = |cx: &mut gpui_kit::VisualTestContext| {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
@@ -10758,26 +10785,27 @@ mod tests {
         std::fs::create_dir_all(&blocked).unwrap();
         std::fs::write(format!("{blocked}/file"), "").unwrap();
         let this_poll = hosts(cx);
-        let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let place = this_poll.place(&other_os).unwrap_or_else(|why| panic!("{why}"));
         let issue = ticket("TEM-1", "me/task");
-        let why = make_on_linux(&this_poll, place, &issue).err().expect("no worktree");
+        let why = make_on_other_os(&this_poll, place, &issue).err().expect("no worktree");
         assert!(why.starts_with("box: ") && why.contains("already there"), "{why}");
-        assert!(refusal(&this_poll).contains("no connected Linux host"));
+        assert!(refusal(&this_poll).contains(&format!("no connected {OTHER_OS} host")));
         // The next poll asks again, and the room was let go.
-        assert!(hosts(cx).place(&linux).is_ok());
+        assert!(hosts(cx).place(&other_os).is_ok());
         //    One that has its clone but not its worktree is not ruled out:
         //    the next ticket can still go there.
         std::fs::remove_dir_all(&blocked).unwrap();
         let in_the_way = format!("{home}/tempest/worktrees");
         std::fs::write(&in_the_way, "").unwrap();
         let this_poll = hosts(cx);
-        let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let place = this_poll.place(&other_os).unwrap_or_else(|why| panic!("{why}"));
         let other = ticket("TEM-2", "me/other");
-        let why = make_on_linux(&this_poll, place, &other).err().expect("no room for it");
+        let why = make_on_other_os(&this_poll, place, &other).err().expect("no room for it");
         assert!(why.starts_with("box: ") && why.contains("tempest/worktrees"), "{why}");
         std::fs::remove_file(&in_the_way).unwrap();
-        let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
-        let made = make_on_linux(&this_poll, place, &issue).unwrap_or_else(|why| panic!("{why}"));
+        let place = this_poll.place(&other_os).unwrap_or_else(|why| panic!("{why}"));
+        let made =
+            make_on_other_os(&this_poll, place, &issue).unwrap_or_else(|why| panic!("{why}"));
         let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
         tempest_core::placement::release_worktree(&paths, &made.path);
 
@@ -10796,7 +10824,7 @@ mod tests {
                 core.host_folders.unlink_local_repo("/elsewhere/app");
             })
         });
-        assert!(hosts(cx).place(&linux).is_ok());
+        assert!(hosts(cx).place(&other_os).is_ok());
 
         // 3. It would have to be sent what may be a token to clone the
         //    repository, and nobody is there to ask. With a clone it is not.
@@ -10811,15 +10839,15 @@ mod tests {
                 core.host_folders.repos[0].local_repo = Some(repo.path.clone());
             });
         });
-        assert!(hosts(cx).place(&linux).is_ok());
+        assert!(hosts(cx).place(&other_os).is_ok());
         git(&scratch.repo, &["remote", "set-url", "origin", "git@example.test:team/app.git"]);
 
         // 4. The name leads to another machine than the one that was asked
-        //    what it runs: that one is asked, and runs what this Mac does.
+        //    what it runs: that one is asked, and runs what this machine does.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.machines[0].id = "another".into());
         });
-        assert!(refusal(&hosts(cx)).contains("no connected Linux host"));
+        assert!(refusal(&hosts(cx)).contains(&format!("no connected {OTHER_OS} host")));
     }
 
     #[gpui_kit::test]
@@ -10890,7 +10918,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_ticket_gives_way_to_a_worktree_made_while_its_host_was_at_work(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((_host, home)) = linux_host("tx", &scratch, &view, cx) else {
+        let Some((_host, home)) = other_os_host("tx", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -10966,7 +10994,7 @@ mod tests {
             || -> Vec<String> { IssueLinkStore::load(&paths).all().keys().cloned().collect() };
 
         // 1. During the clone, another ticket takes the last place.
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
         let other = by_hand("TEM-2");
         assert_eq!(poll(&view, &repo, 1, cx), None);
         let other = other.join().unwrap();
@@ -10993,7 +11021,7 @@ mod tests {
         //    cannot be deleted, and the tracker does not take the ticket back.
         //    Both are told as one ticket's.
         std::fs::remove_file(&waiting).unwrap();
-        add_issue(&fake, "TEM-6", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-6", "Fix it", &[OTHER_OS.label()]);
         let lock = clone.join(".git/refs/heads/me/tem-6.lock");
         let other = by_hand_while("TEM-7", {
             let (fake, lock) = (fake.clone(), lock.clone());
@@ -11025,7 +11053,7 @@ mod tests {
                 .update(cx, |core, _| core.ticket_hosts(&repo, manager.clone(), AgentKind::Claude))
         });
         let left_by = |id: &str, hold: &dyn Fn(&str)| {
-            let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+            let place = hosts.place(&[OTHER_OS]).unwrap_or_else(|why| panic!("{why}"));
             let issue = ticket(id, &format!("me/{id}"));
             let in_the_way = |_: &[_]| {
                 let listed = there(&["worktree", "list", "--porcelain"]);
@@ -11033,7 +11061,7 @@ mod tests {
                 hold(made.unwrap());
                 Some(made.unwrap().to_owned())
             };
-            match hosts.make(place, &[HostOs::Linux], &issue, in_the_way) {
+            match hosts.make(place, &[OTHER_OS], &issue, in_the_way) {
                 Err(NotMade::InTheWay { what, left }) => (what, left.expect("something is left")),
                 _ => panic!("it is not kept, nor given up for another reason"),
             }
@@ -11049,7 +11077,7 @@ mod tests {
 
         // 5. With nothing in the way the next ticket goes there, its place
         //    taken before its worktree is prepared.
-        add_issue(&fake, "TEM-4", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-4", "Fix it", &[OTHER_OS.label()]);
         assert_eq!(poll(&view, &repo, 1, cx), None);
         assert_eq!(state(&fake, "TEM-4"), "In Progress");
         let [path] = &linked()[..] else { panic!("one worktree") };
@@ -11062,7 +11090,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_ticket_keeps_its_worktree_when_the_host_cannot_list_it(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((_host, home)) = linux_host("tl", &scratch, &view, cx) else {
+        let Some((_host, home)) = other_os_host("tl", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -11083,7 +11111,7 @@ mod tests {
         config.push_str(&format!("[init]\n\ttemplateDir = {}\n", far("template").display()));
         std::fs::write(far(".gitconfig"), config).unwrap();
 
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
         assert_eq!(poll(&view, &repo, 2, cx), None);
         assert_eq!(state(&fake, "TEM-1"), "In Progress");
         let made = || -> Vec<String> {
@@ -11125,7 +11153,7 @@ mod tests {
                 manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
             })
         });
-        add_issue(&fake, "TEM-2", "Fix that", &["linux"]);
+        add_issue(&fake, "TEM-2", "Fix that", &[OTHER_OS.label()]);
         assert_eq!(poll(&view, &repo, 3, cx), None);
         assert_eq!(state(&fake, "TEM-2"), "In Progress");
         let second = made().into_iter().find(|made| made != folder).expect("it has one too");
@@ -11560,25 +11588,34 @@ mod tests {
     #[gpui_kit::test]
     fn a_ticket_waits_for_a_host_that_has_its_agent(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((_host, home)) = linux_host("tv", &scratch, &view, cx) else {
+        let Some((_host, home)) = other_os_host("tv", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
         });
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
-        // Only what the system comes with, whatever the machine that runs
-        // the tests has.
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
+        // Hide `claude` even on systems where it is packaged in `/usr/bin`,
+        // while keeping `uname` available for the helper probe.
+        let empty_bin = Path::new(&home).join("no-agent-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        for uname in ["/usr/bin/uname", "/bin/uname"] {
+            if Path::new(uname).exists() {
+                let _ = std::os::unix::fs::symlink(uname, empty_bin.join("uname"));
+                break;
+            }
+        }
+        let no_agent_path = format!("PATH={}; export PATH\n", empty_bin.display());
         let profiles = [".profile", ".zprofile", ".bash_profile"].map(|name| {
             let file = Path::new(&home).join(name);
             let with_agent = std::fs::read_to_string(&file).unwrap();
-            std::fs::write(&file, "PATH=/usr/bin:/bin; export PATH\n").unwrap();
+            std::fs::write(&file, &no_agent_path).unwrap();
             (file, with_agent)
         });
         assert_eq!(
-            poll(&view, &repo, 1, cx).as_deref(),
-            Some("TEM-1 is only for Linux: Claude is not installed on box.")
+            poll(&view, &repo, 1, cx),
+            Some(format!("TEM-1 is only for {OTHER_OS}: Claude is not installed on box."))
         );
         assert_eq!(state(&fake, "TEM-1"), "Todo");
         assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing is cloned for it");
@@ -11627,9 +11664,9 @@ mod tests {
             app.core.update(cx, |core, _| {
                 core.machines = host.client.machines().unwrap();
                 core.pretend_local("box", &home);
-                core.pretend_linux("vps", &home);
+                core.pretend_other_os("vps", &home);
                 assert_eq!(core.ticket_label_of("box"), None);
-                assert_eq!(core.ticket_label_of("vps"), Some("linux"));
+                assert_eq!(core.ticket_label_of("vps"), Some(OTHER_OS.label()));
                 core.host_folders.set_takes_work("box", true);
                 core.host_folders.set_takes_work("vps", true);
             });
@@ -11662,7 +11699,7 @@ mod tests {
         // 2. With both this Mac and `box` at their limit, a ticket labelled
         //    with both this Mac's system and Linux can go to `vps`.
         let local_label = HostOs::local().expect("known local OS").label();
-        add_issue(&fake, "TEM-3", "Either macOS or Linux", &[local_label, "linux"]);
+        add_issue(&fake, "TEM-3", "Either macOS or Linux", &[local_label, OTHER_OS.label()]);
         assert_eq!(poll(&view, &repo, 3, cx), None);
         assert_eq!(state(&fake, "TEM-3"), "In Progress");
         let third = path_of("TEM-3", cx);
@@ -11734,17 +11771,17 @@ mod tests {
         // 2. With none that is there, it stays on this Mac, however busy. One
         //    for another system waits, and says why.
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.pretend_linux("box", &home));
+            app.core.update(cx, |core, _| core.pretend_other_os("box", &home));
         });
         allow(AutomaticHostsMode::Selected, &["gone"], cx);
         add_issue(&fake, "TEM-2", "For here", &[]);
-        add_issue(&fake, "TEM-3", "For Linux", &["linux"]);
+        add_issue(&fake, "TEM-3", "For other OS", &[OTHER_OS.label()]);
         assert_eq!(
-            poll(&view, &repo, 9, cx).as_deref(),
-            Some(
-                "TEM-3 is only for Linux: no Linux host allowed for this repository (Repository \
+            poll(&view, &repo, 9, cx),
+            Some(format!(
+                "TEM-3 is only for {OTHER_OS}: no {OTHER_OS} host allowed for this repository (Repository \
                  Settings) is connected and takes new worktrees (Settings → SSH Hosts)."
-            )
+            ))
         );
         let path = path_of("TEM-2", cx).expect("picked up");
         assert!(!super::is_on_host(&path), "{path}");
@@ -11759,10 +11796,10 @@ mod tests {
         };
         limit("vps", 1, cx);
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.pretend_linux("vps", &home));
+            app.core.update(cx, |core, _| core.pretend_other_os("vps", &home));
         });
         allow(AutomaticHostsMode::Selected, &["vps"], cx);
-        let full = "TEM-3 is only for Linux: vps is busy, or did not answer";
+        let full = format!("TEM-3 is only for {OTHER_OS}: vps is busy, or did not answer");
         assert_eq!(
             poll(&view, &repo, 9, cx),
             Some(format!("{full}, and Repository Settings leave out box."))
@@ -11770,20 +11807,20 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.pretend_local("box", &home));
         });
-        assert_eq!(poll(&view, &repo, 9, cx), Some(format!("{full}.")), "box is a Mac");
+        assert_eq!(poll(&view, &repo, 9, cx), Some(format!("{full}.")), "box matches local OS");
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.pretend_linux("box", &home));
+            app.core.update(cx, |core, _| core.pretend_other_os("box", &home));
         });
 
         // 3. So it is with This Mac only.
         allow(AutomaticHostsMode::ThisMac, &[], cx);
         add_issue(&fake, "TEM-4", "For here too", &[]);
         assert_eq!(
-            poll(&view, &repo, 9, cx).as_deref(),
-            Some(
-                "TEM-3 is only for Linux: Repository Settings keep this repository's work on this \
+            poll(&view, &repo, 9, cx),
+            Some(format!(
+                "TEM-3 is only for {OTHER_OS}: Repository Settings keep this repository's work on this \
                  Mac."
-            )
+            ))
         );
         let path = path_of("TEM-4", cx).expect("picked up");
         assert!(!super::is_on_host(&path), "{path}");
@@ -11825,32 +11862,34 @@ mod tests {
                 core.host_folders.set_takes_work("box", true);
             });
         });
-        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-1", "Fix it", &[OTHER_OS.label()]);
         assert_eq!(
-            poll(&view, &repo, 1, cx).as_deref(),
-            Some("TEM-1 is only for Linux: box did not say which operating system it runs.")
+            poll(&view, &repo, 1, cx),
+            Some(format!(
+                "TEM-1 is only for {OTHER_OS}: box did not say which operating system it runs."
+            ))
         );
 
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.host_folders.set_takes_work("vps", true));
         });
         assert_eq!(
-            poll(&view, &repo, 1, cx).as_deref(),
-            Some(
-                "TEM-1 is only for Linux: box and vps did not say which operating systems they \
+            poll(&view, &repo, 1, cx),
+            Some(format!(
+                "TEM-1 is only for {OTHER_OS}: box and vps did not say which operating systems they \
                  run."
-            )
+            ))
         );
         assert_eq!(state(&fake, "TEM-1"), "Todo");
 
         // They answer, and run what this machine does.
         std::fs::remove_file(&helper).unwrap();
         assert_eq!(
-            poll(&view, &repo, 1, cx).as_deref(),
-            Some(
-                "TEM-1 is only for Linux: no connected Linux host takes new worktrees (Settings → \
+            poll(&view, &repo, 1, cx),
+            Some(format!(
+                "TEM-1 is only for {OTHER_OS}: no connected {OTHER_OS} host takes new worktrees (Settings → \
                  SSH Hosts)."
-            )
+            ))
         );
     }
 
@@ -12134,7 +12173,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((_host, home)) = linux_host("bh", &scratch, &view, cx) else {
+        let Some((_host, home)) = other_os_host("bh", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -12556,7 +12595,7 @@ mod tests {
         use tempest_core::host_worktrees::{self, RemoteId};
 
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("tc", &scratch, &view, cx) else {
+        let Some((host, home)) = other_os_host("tc", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -12598,7 +12637,7 @@ mod tests {
 
         // 1. Quit while `git clone` was in progress and left no clone behind:
         //    with pickup disabled, `poll_linear_auto` returns the ticket to Todo.
-        add_issue(&fake, "TEM-1", "Clone interrupted", &["linux"]);
+        add_issue(&fake, "TEM-1", "Clone interrupted", &[OTHER_OS.label()]);
         let (issue, moved, prev, att) = claim_ticket("TEM-1", "claim-1");
         assert_eq!(state(&fake, "TEM-1"), "In Progress");
         let claim = super::PendingLinearClaim {

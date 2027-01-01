@@ -3604,7 +3604,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        let profile = format!("PATH={}:/usr/bin:/bin; export PATH\n", bin.display());
+        // Keep `/usr/bin` out of `.profile`'s PATH so packaged system binaries
+        // such as `/usr/bin/claude` on Linux do not leak into the test.
+        let profile = format!("PATH={}; export PATH\n", bin.display());
         std::fs::write(home.path().join(".profile"), profile).unwrap();
         let agent = bin.join("agy");
         std::fs::write(&agent, "#!/bin/sh\n").unwrap();
@@ -3612,13 +3614,17 @@ mod tests {
         let tools = home.path().join("tools");
         std::fs::create_dir(&tools).unwrap();
         std::fs::copy(&agent, tools.join("codex")).unwrap();
+        // Use an empty directory instead of `/usr/bin:/bin` so packaged
+        // system binaries such as `/usr/bin/claude` on Linux do not leak in.
+        let empty_path = home.path().join("empty-path");
+        std::fs::create_dir(&empty_path).unwrap();
         let ask_in = |kind: &str, bin_dir: Option<&str>| {
             let argv = host_agent_probe_argv(kind, bin_dir).unwrap();
             std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .env("SHELL", "/bin/sh")
                 .env("HOME", home.path())
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", &empty_path)
                 .status()
                 .unwrap()
                 .code()

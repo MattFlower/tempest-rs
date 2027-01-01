@@ -844,7 +844,39 @@ fn verify_socket_server_uid(stream: &std::os::unix::net::UnixStream) -> Result<(
             ));
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+        let mut len: libc::socklen_t = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `getsockopt(SO_PEERCRED)` writes a `ucred` for a connected Unix socket.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Could not verify browser.sock server peer UID.",
+            ));
+        }
+        // SAFETY: `geteuid()` has no invariants.
+        let my_uid = unsafe { libc::geteuid() };
+        if cred.uid != my_uid {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Refusing to send credentials: browser.sock peer UID does not match current user.",
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = stream;
     }

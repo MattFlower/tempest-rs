@@ -1499,6 +1499,56 @@ fn is_env_assignment_arg(arg: &str) -> bool {
     })
 }
 
+fn wrapper_option_takes_value(wrapper: &str, arg: &str) -> bool {
+    match wrapper {
+        "env" => matches!(arg, "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"),
+        "sudo" => matches!(
+            arg,
+            "-u" | "-g"
+                | "-h"
+                | "-p"
+                | "-C"
+                | "-D"
+                | "-R"
+                | "-T"
+                | "-U"
+                | "-r"
+                | "-t"
+                | "--user"
+                | "--group"
+                | "--host"
+                | "--prompt"
+                | "--chdir"
+                | "--close-from"
+                | "--other-user"
+                | "--role"
+                | "--type"
+                | "--command-timeout"
+        ),
+        "timeout" => matches!(arg, "-k" | "-s" | "--kill-after" | "--signal"),
+        "nice" => matches!(arg, "-n" | "--adjustment"),
+        "stdbuf" => matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
+        "ionice" => matches!(arg, "-c" | "-n" | "--class" | "--classdata"),
+        "xargs" => matches!(
+            arg,
+            "-n" | "-L"
+                | "-P"
+                | "-I"
+                | "-E"
+                | "-d"
+                | "-s"
+                | "-a"
+                | "--max-args"
+                | "--max-lines"
+                | "--max-procs"
+                | "--delimiter"
+                | "--arg-file"
+        ),
+        "exec" => arg == "-a",
+        _ => false,
+    }
+}
+
 /// Find the index in `parts` of the effective executable after any leading
 /// command wrappers (`env`, `sudo`, `timeout`, `command`, `exec`, `time`,
 /// `nohup`, `nice`, `stdbuf`, `ionice`, `xargs`), their options, and inline
@@ -1511,8 +1561,9 @@ fn effective_command_index(parts: &[&str]) -> usize {
             idx += 1;
             continue;
         }
+        let wrapper = base.to_ascii_lowercase();
         let is_wrapper = matches!(
-            base.to_ascii_lowercase().as_str(),
+            wrapper.as_str(),
             "env"
                 | "command"
                 | "exec"
@@ -1529,48 +1580,25 @@ fn effective_command_index(parts: &[&str]) -> usize {
             break;
         }
         idx += 1;
+        let mut consumed_timeout_duration = false;
         while idx < parts.len() {
             let arg = parts[idx];
             if arg == "--" {
                 idx += 1;
                 break;
             }
-            if matches!(
-                arg,
-                "-u" | "-C"
-                    | "-g"
-                    | "-n"
-                    | "-k"
-                    | "-s"
-                    | "-p"
-                    | "--user"
-                    | "--group"
-                    | "--host"
-                    | "--chdir"
-                    | "--unset"
-                    | "--split-string"
-                    | "--signal"
-                    | "--kill-after"
-                    | "--adjustment"
-                    | "--class"
-                    | "--classdata"
-                    | "--input"
-                    | "--output"
-                    | "--error"
-                    | "--prompt"
-                    | "--role"
-                    | "--type"
-                    | "--other-user"
-                    | "--close-from"
-                    | "--max-args"
-                    | "--max-lines"
-                    | "--max-procs"
-                    | "--delimiter"
-            ) {
+            if wrapper_option_takes_value(&wrapper, arg) {
                 idx = (idx + 2).min(parts.len());
                 continue;
             }
-            if arg.starts_with('-') || is_wrapper_duration(arg) || is_env_assignment_arg(arg) {
+            if wrapper == "timeout" && !consumed_timeout_duration && is_wrapper_duration(arg) {
+                consumed_timeout_duration = true;
+                idx += 1;
+                continue;
+            }
+            if arg.starts_with('-')
+                || (matches!(wrapper.as_str(), "env" | "sudo") && is_env_assignment_arg(arg))
+            {
                 idx += 1;
                 continue;
             }
@@ -1632,7 +1660,10 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         if is_curl
             && in_effective_cmd
             && arg.len() > "--user=".len()
-            && arg[.."--user=".len()].eq_ignore_ascii_case("--user=")
+            && arg
+                .as_bytes()
+                .get(.."--user=".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"--user="))
         {
             let attached = &arg["--user=".len()..];
             if !is_angle_placeholder(attached)
@@ -7518,6 +7549,29 @@ mod tests {
                 &["-u", "build", "curl", "-uci:orchid-7391", "https://forge.test"],
             ),
             "sudo -u build curl -u… https://forge.test"
+        );
+        // F1/F3(r1): Per-wrapper option tables do not let `sudo -n`/`-s`/`-k` or `time -p` swallow `curl`.
+        assert_eq!(
+            without_secrets_in_command(
+                "sudo",
+                &["-n", "curl", "-uci:orchid-7391", "https://forge.test"],
+            ),
+            "sudo -n curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "time",
+                &["-p", "curl", "-u", "ci:orchid-7391", "https://forge.test"],
+            ),
+            "time -p curl -u … https://forge.test"
+        );
+        // F2/F4(r1): Multi-byte UTF-8 curl arguments never panic the `--user=` prefix check.
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["--data", "café☕", "résumé.txt", "--user=alice:orchid-7391"],
+            ),
+            "curl --data café☕ résumé.txt --user=…"
         );
 
         // F30/Ask F9/F31/Ask F5/Ask F8: mixed quoting, shell line continuations,

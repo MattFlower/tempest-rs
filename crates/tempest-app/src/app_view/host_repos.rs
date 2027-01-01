@@ -4889,11 +4889,33 @@ mod tests {
         git(&bare, &["worktree", "add", "-q", "-b", "theirs", other.to_str().unwrap(), "main"]);
         std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
         git(&other, &["add", "theirs.txt"]);
-        git(&other, &["-c", "user.name=t", "-c", "user.email=t@e.test", "commit", "-qm", "theirs"]);
+        git(
+            &other,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "theirs",
+            ],
+        );
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         assert_eq!(repo.vcs_type, VcsType::Jj);
         let place = new_worktree_place(&view, &repo, cx);
         assert_eq!((place.hosts, place.no_remote), (vec!["box".to_owned()], false));
+        // `app_on_jj_repo` isolates `JJ_CONFIG`, so a remote-only bookmark is
+        // still listed as `theirs@origin` even if the user's own `jj` config
+        // auto-tracks remote bookmarks.
+        eventually(cx, "the bookmarks are listed", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                    if branches.iter().any(|option| option.name == "theirs@origin" && !option.local))
+            })
+        });
 
         view.update_in(cx, |app, window, cx| {
             app.set_new_worktree_place(Place::Host("box".into()), cx);
@@ -5027,6 +5049,140 @@ mod tests {
             if !goes {
                 assert!(std::path::Path::new(&made).join(".jj").exists());
                 // The tests' worktrees are made outside the scratch folder.
+                std::fs::remove_dir_all(&made).unwrap();
+            }
+        }
+    }
+
+    /// With `remotes.origin.auto-track-bookmarks = "*"`, `jj` tracks remote
+    /// bookmarks locally and New Worktree lists them without `@origin`.
+    /// Starting a host worktree from one still works for both an explicit host
+    /// and Automatic placement, and stays on this Mac once it has unpushed
+    /// commits.
+    #[gpui_kit::test]
+    fn a_colocated_jujutsu_repository_with_auto_tracked_bookmarks_starts_on_a_host(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_jj_repo_with_config, eventually, git, linux_host};
+
+        let Some((scratch, view, cx)) = app_on_jj_repo_with_config(
+            cx,
+            true,
+            "[remotes.origin]\nauto-track-bookmarks = \"*\"\n",
+        ) else {
+            return;
+        };
+        let Some((_host, home)) = linux_host("ja", &scratch, &view, cx) else {
+            return;
+        };
+        for name in ["main", "theirs"] {
+            git(&scratch.repo, &["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"]);
+        }
+        let bare = scratch.repo.parent().unwrap().join("remote.git");
+        let other = scratch.repo.parent().unwrap().join("other");
+        git(&bare, &["worktree", "add", "-q", "-b", "theirs", other.to_str().unwrap(), "main"]);
+        std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
+        git(&other, &["add", "theirs.txt"]);
+        git(
+            &other,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "theirs",
+            ],
+        );
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        assert_eq!(repo.vcs_type, VcsType::Jj);
+
+        // `jj` auto-tracks `theirs@origin`, so New Worktree lists it bare.
+        let place = new_worktree_place(&view, &repo, cx);
+        assert_eq!((place.hosts, place.no_remote), (vec!["box".to_owned()], false));
+        eventually(cx, "the auto-tracked bookmark is listed without @origin", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                    if branches.iter().any(|option| option.name == "theirs" && option.local)
+                        && !branches.iter().any(|option| option.name == "theirs@origin"))
+            })
+        });
+
+        // Explicit host starts from `origin/theirs` when given the bare name.
+        view.update_in(cx, |app, window, cx| {
+            app.set_new_worktree_place(Place::Host("box".into()), cx);
+            let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            branch.clone().update(cx, |input, cx| input.set_value("theirs", window, cx));
+        });
+        cx.simulate_input("far");
+        cx.simulate_keystrokes("enter");
+        let folder = format!("{home}/tempest/worktrees/repos-app/far");
+        let path = format!("ssh://box{folder}");
+        eventually(cx, "the explicit host worktree is made", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.selected.as_deref() == Some(path.as_str())
+            })
+        });
+        let there = std::path::Path::new(&folder);
+        assert!(there.join(".git").is_file() && !there.join(".jj").exists());
+        assert!(there.join("theirs.txt").exists(), "it starts from theirs");
+
+        // Automatic placement on a busy Mac also sends an unmodified
+        // auto-tracked bookmark to the host, and keeps it here once it has
+        // unpushed local commits.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
+        });
+        for (label, advance_local, goes) in
+            [("auto-pushed", false, true), ("auto-ahead", true, false)]
+        {
+            if advance_local {
+                scratch.jj(&["--quiet", "new", "theirs", "-m", "local"]);
+                scratch.jj(&["--quiet", "bookmark", "set", "theirs", "-r", "@"]);
+            }
+            new_worktree_place(&view, &repo, cx);
+            eventually(cx, "the auto-tracked bookmark is listed again", |cx| {
+                view.read_with(cx, |app, _| {
+                    matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                        if branches.iter().any(|option| option.name == "theirs" && option.local))
+                })
+            });
+            view.update_in(cx, |app, window, cx| {
+                let Some(DialogState { dialog: Dialog::New { branch, from, .. }, .. }) =
+                    &mut app.dialog
+                else {
+                    panic!("the New Worktree dialog is open");
+                };
+                from.place.as_mut().unwrap().measured =
+                    Some(none_on_file(measured(load(40.0, 4), load(0.1, 4))));
+                branch.clone().update(cx, |input, cx| input.set_value("theirs", window, cx));
+            });
+            let name = format!("{label}-{}", std::process::id());
+            cx.simulate_input(&name);
+            cx.simulate_keystrokes("enter");
+            eventually(cx, "the automatic worktree is made", |cx| {
+                view.read_with(cx, |app, _| {
+                    if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                        panic!("the dialog failed: {error}");
+                    }
+                    app.selected.as_deref().is_some_and(|path| path.ends_with(&name))
+                })
+            });
+            let made = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+            assert_eq!(hosts::is_host_path(&made), goes, "{label}: {made}");
+            if goes {
+                let dir = made.strip_prefix("ssh://box").unwrap();
+                assert!(std::path::Path::new(dir).join("theirs.txt").exists());
+            } else {
+                assert!(std::path::Path::new(&made).join(".jj").exists());
                 std::fs::remove_dir_all(&made).unwrap();
             }
         }

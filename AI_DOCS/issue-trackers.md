@@ -85,7 +85,10 @@ only: a worktree someone asks for is made where they asked.
   the worktree has begun, no other is (and no fallback to this Mac is made
   either, as the worktree may already exist there). So whatever can be known to
   be wrong with a clone, such as a remembered one that is now a worktree of
-  another checkout, is looked for before that (`TicketHosts::checkout_on`).
+  another checkout, is looked for before that (`TicketHosts::checkout_on`),
+  which also confirms from `machine.list` that the host's name still leads to
+  the chosen machine and refuses to touch the host when that cannot be
+  confirmed or the name no longer leads to any machine.
   For a ticket that can run here, if no host can take it in `place` or before
   worktree creation has begun in `make` (`NotMade::BeforeStart`), it runs here
   instead, holding a reservation, rather than waiting or failing. A remembered clone has

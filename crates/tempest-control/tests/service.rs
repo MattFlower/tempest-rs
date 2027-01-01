@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tempest_control::service::{Caller, Control};
+use tempest_control::service::{Caller, Control, HostContext};
 use tempest_control::types::{
     ActivityLabel, AgentKind, BusyTab, ControlError, CreateWorktreeParams, Delivery, ExitCode,
     FanOutParams, LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
@@ -4508,6 +4508,53 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     let client = HcClient::connect_socket(&scratch.socket).unwrap();
     let mut far = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
     assert_eq!(code(far.archive_worktree(true, true).unwrap_err()), "unsupported_on_host");
+}
+
+#[test]
+fn an_agent_on_a_host_asks_the_app_to_archive_its_worktree() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let on = |machine: &str| {
+        let caller = Caller {
+            agent_id: Some(agent.clone()),
+            worktree_path: Some("ssh://buildbox/srv/app".into()),
+            cwd: "/srv/app".into(),
+            hc_terminal: Some(address.clone()),
+            host: Some(HostContext { machine: machine.into(), folder: "/srv/app".into() }),
+        };
+        let client = HcClient::connect_socket(&scratch.socket).unwrap();
+        let data = Paths::new(scratch.dir.path().join("data"));
+        let mut far = Control::new(client, data, caller);
+        far.poll = Duration::from_millis(15);
+        far
+    };
+    let mut far = on("buildbox");
+    // The app asks the host's git over the line.
+    assert_eq!(far.app_wait, tempest_core::archive_request::HOST_ANSWER_WAIT);
+
+    far.app_wait = Duration::from_millis(50);
+    let unheard = far.archive_worktree(false, false).unwrap_err();
+    assert_eq!(unheard.code, "app_not_answering");
+    assert!(unheard.message.contains("connected to buildbox"), "{}", unheard.message);
+    // A machine can go by a name that is a token.
+    let token = "ghp_0123456789abcdef0123456789abcdef0123";
+    let mut named_so = on(token);
+    named_so.app_wait = Duration::from_millis(50);
+    let unheard = named_so.archive_worktree(false, false).unwrap_err();
+    assert_eq!(unheard.code, "app_not_answering");
+    assert!(!unheard.message.contains(token), "{}", unheard.message);
+    let labels = scratch.client.get(&address).unwrap().labels;
+    assert!(!labels.contains_key(tempest_hc::labels::ARCHIVE), "the request is taken back");
+
+    far.app_wait = Duration::from_secs(30);
+    let app = stand_in_app(&scratch, &address, vec![ArchiveVerdict::Archiving]);
+    assert!(far.archive_worktree(false, false).unwrap().archiving);
+    assert_eq!(app.join().unwrap().len(), 1);
 }
 
 #[test]

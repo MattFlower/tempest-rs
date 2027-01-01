@@ -1780,6 +1780,23 @@ pub fn without_secrets_in_plain_path(path: &str) -> String {
     redact_slash_separated_headers(&cleaned)
 }
 
+/// The names of several folders shown together, given their paths: what comes
+/// before a name can tell that it is a secret. One that a path gives away is hidden
+/// in the other names too.
+pub fn names_without_secrets(paths: &[&str]) -> String {
+    let mut shared = CollectedSecrets::default();
+    for path in paths {
+        shared.merge_from(without_secrets_in_output_collecting(path).1);
+    }
+    let shared = shared.as_extra_list();
+    let shown = paths.iter().map(|path| {
+        let path = without_secrets_in_plain_path(path);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        without_secrets_in_plain_output_with_known(name, &shared)
+    });
+    shown.collect::<Vec<_>>().join(", ")
+}
+
 /// Like [`without_secrets_in_output`], and also redacts header-form secrets
 /// preceded by `/` in embedded filesystem paths (such as
 /// `docs/Authorization: Basic ... is too large to diff.`).

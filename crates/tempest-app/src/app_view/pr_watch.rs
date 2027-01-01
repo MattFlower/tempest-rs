@@ -363,6 +363,75 @@ pub(super) struct PrWork {
     /// Set when an agent finishes a turn in a worktree without a known open PR so
     /// the next tick discovers any newly opened PR promptly.
     nudge_discovery: bool,
+    /// Cached canonical `owner/repo` names from GitHub for push targets whose
+    /// fork may have been renamed while the local remote kept its old name.
+    repo_slugs: RepoSlugCache,
+}
+
+/// How long a resolved repository name from GitHub stays fresh before being
+/// re-checked on a mismatch.
+const REPO_RESOLVE_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct RepoSlugCache {
+    /// Settled canonical `owner/repo` names returned by GitHub.
+    settled: HashMap<String, (String, Instant)>,
+    /// Lookup failures (transient errors or inaccessible private repositories),
+    /// retried after [`UNREADABLE_EVERY`].
+    failed: HashMap<String, Instant>,
+    /// Lower-case `owner/repo` slugs currently being looked up via `gh`.
+    in_flight: HashSet<String>,
+}
+
+impl RepoSlugCache {
+    fn canonical(&self, slug: &str) -> Option<&str> {
+        let key = slug.to_ascii_lowercase();
+        self.settled.get(&key).map(|(canon, _)| canon.as_str())
+    }
+
+    fn is_settled(&self, slug: &str) -> bool {
+        let key = slug.to_ascii_lowercase();
+        self.settled.get(&key).is_some_and(|(_, at)| at.elapsed() < REPO_RESOLVE_TTL)
+    }
+
+    fn needs_lookup(&self, key: &str) -> bool {
+        if self.in_flight.contains(key) {
+            return false;
+        }
+        if let Some((_, at)) = self.settled.get(key)
+            && at.elapsed() < REPO_RESOLVE_TTL
+        {
+            return false;
+        }
+        if let Some(at) = self.failed.get(key)
+            && at.elapsed() < UNREADABLE_EVERY
+        {
+            return false;
+        }
+        true
+    }
+
+    fn start_lookup(&mut self, slug: &str) -> bool {
+        let key = slug.to_ascii_lowercase();
+        if !self.needs_lookup(&key) {
+            return false;
+        }
+        self.in_flight.insert(key)
+    }
+
+    fn finish_lookup(&mut self, slug: &str, result: review::RepoSlugResolution) {
+        let key = slug.to_ascii_lowercase();
+        self.in_flight.remove(&key);
+        match result {
+            review::RepoSlugResolution::Canonical(canon) => {
+                self.failed.remove(&key);
+                self.settled.insert(key, (canon, Instant::now()));
+            }
+            review::RepoSlugResolution::Unavailable => {
+                self.failed.insert(key, Instant::now());
+            }
+        }
+    }
 }
 
 /// An archive that was put off, to be tried at a later poll.
@@ -819,7 +888,9 @@ impl AppCore {
         let has_its_name = branch
             .and_then(|branch| branch.name.as_deref())
             .is_some_and(|name| is_bookmark_named(name, &detail.head_ref_name));
-        let is_ruled_out = branch.is_some_and(|branch| branch.to.rules_out(detail));
+        let is_ruled_out = branch.is_some_and(|branch| {
+            branch.to.rules_out_resolved(detail, |slug| self.pr_work.repo_slugs.canonical(slug))
+        });
         let is_chosen = self
             .worktree_pr_state(worktree_path)
             .is_some_and(|saved| saved.linked && pr_key(&saved.pr_url) == key);
@@ -835,10 +906,60 @@ impl AppCore {
         if !has_its_name || !is_ruled_out || is_chosen || is_opened_there {
             return PrStanding::Its;
         }
+        if branch.is_some_and(|branch| {
+            branch
+                .to
+                .renamed_fork_candidates(detail)
+                .iter()
+                .any(|slug| !self.pr_work.repo_slugs.is_settled(slug))
+        }) {
+            return PrStanding::NotYetKnown;
+        }
         match &self.pr_work.transcripts_behind {
             Some(behind) if !behind.contains(worktree_path) => PrStanding::Anothers,
             _ => PrStanding::NotYetKnown,
         }
+    }
+
+    fn resolve_renamed_fork_candidates_for(
+        &mut self,
+        worktree_path: &str,
+        detail: &Detail,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(candidates) = self
+            .pushed_branches
+            .get(worktree_path)
+            .map(|branch| branch.to.renamed_fork_candidates(detail))
+        else {
+            return;
+        };
+        for slug in candidates {
+            self.ensure_repo_slug_resolved(&slug, cx);
+        }
+    }
+
+    fn ensure_repo_slug_resolved(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let Some(slug) = review::repo_key(slug) else {
+            return;
+        };
+        if !self.pr_work.repo_slugs.start_lookup(&slug) {
+            return;
+        }
+        let tools = self.pr_tools();
+        cx.spawn(async move |this, cx| {
+            let slug_for_bg = slug.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { review::resolve_repo_slug(&tools, &slug_for_bg) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pr_work.repo_slugs.finish_lookup(&slug, result);
+                this.let_go_of_others_prs(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Forget the pull requests that were taken for a worktree's own and are
@@ -857,7 +978,25 @@ impl AppCore {
             .collect();
         let mut unbound = Vec::new();
         let mut dropped = Vec::new();
+        let mut to_resolve: Vec<String> = Vec::new();
         for path in known {
+            let mut note_candidates = |url: &str| {
+                let key = pr_key(url);
+                let Some(detail) =
+                    self.pr_statuses.get(&key).and_then(|(_, detail)| detail.as_ref())
+                else {
+                    return;
+                };
+                if self.pr_standing(&path, &key, detail) == PrStanding::NotYetKnown
+                    && let Some(branch) = self.pushed_branches.get(&path)
+                {
+                    for slug in branch.to.renamed_fork_candidates(detail) {
+                        if !to_resolve.contains(&slug) {
+                            to_resolve.push(slug);
+                        }
+                    }
+                }
+            };
             let is_anothers = |url: &str| {
                 let key = pr_key(url);
                 let detail = self.pr_statuses.get(&key).and_then(|(_, detail)| detail.as_ref());
@@ -865,25 +1004,33 @@ impl AppCore {
                     self.pr_standing(&path, &key, detail) == PrStanding::Anothers
                 })
             };
-            let watched: Vec<String> = self
+            let watched_urls: Vec<String> = self
                 .pr_watch
                 .prs
                 .iter()
-                .filter(|(url, watch)| {
-                    watch.worktree_path.as_deref() == Some(path.as_str()) && is_anothers(url)
-                })
+                .filter(|(_, watch)| watch.worktree_path.as_deref() == Some(path.as_str()))
                 .map(|(url, _)| url.clone())
                 .collect();
-            let listed: Vec<String> = self
+            for url in &watched_urls {
+                note_candidates(url);
+            }
+            let watched: Vec<String> =
+                watched_urls.into_iter().filter(|url| is_anothers(url)).collect();
+            let listed_urls: Vec<String> = self
                 .discovered_branch_prs
                 .get(&path)
                 .filter(|discovered| !discovered.is_review_checkout)
                 .map(|discovered| discovered.prs.iter().map(|pr| pr.url.clone()).collect())
                 .unwrap_or_default();
-            let listed: Vec<String> = listed.into_iter().filter(|url| is_anothers(url)).collect();
+            for url in &listed_urls {
+                note_candidates(url);
+            }
+            let listed: Vec<String> =
+                listed_urls.into_iter().filter(|url| is_anothers(url)).collect();
             let saved = self.worktree_pr_state(&path).filter(|saved| !saved.linked);
             let saved = saved.map(|saved| pr_key(&saved.pr_url));
             if let Some(key) = saved {
+                note_candidates(&key);
                 if is_anothers(&key) {
                     self.discovered_pr_states.remove(&path);
                     if let Some(session) = &mut self.session {
@@ -940,6 +1087,9 @@ impl AppCore {
             }
         }
         self.watches_were_unbound(&unbound, cx);
+        for slug in to_resolve {
+            self.ensure_repo_slug_resolved(&slug, cx);
+        }
     }
 
     /// Turn off Auto-fix for `url` (using the exact `WatchStore` key so
@@ -2691,11 +2841,15 @@ impl AppCore {
             return false;
         }
         // Nor one that is, or may turn out to be, another repository's.
-        if worktree
-            .as_deref()
-            .is_some_and(|path| self.pr_standing(path, &key, detail) != PrStanding::Its)
-        {
-            return false;
+        if let Some(path) = worktree.as_deref() {
+            match self.pr_standing(path, &key, detail) {
+                PrStanding::Its => {}
+                PrStanding::NotYetKnown => {
+                    self.resolve_renamed_fork_candidates_for(path, detail, cx);
+                    return false;
+                }
+                PrStanding::Anothers => return false,
+            }
         }
         let has_origin_for_worktree = worktree.as_deref().is_some_and(|wt| {
             self.pr_work.pr_origin_agent.get(&key).is_some_and(|(origin_wt, _)| origin_wt == wt)
@@ -2999,9 +3153,10 @@ impl AppCore {
         }
         // Whose it is comes first: what is said to an agent cannot be taken back.
         // It is asked about again shortly.
-        if let Some(path) = self.pr_watch.get(url).worktree_path.as_deref()
-            && self.pr_standing(path, url, detail) == PrStanding::NotYetKnown
+        if let Some(path) = self.pr_watch.get(url).worktree_path.clone()
+            && self.pr_standing(&path, url, detail) == PrStanding::NotYetKnown
         {
+            self.resolve_renamed_fork_candidates_for(&path, detail, cx);
             return;
         }
         if detail.mergeable == Mergeable::Conflicting {
@@ -3657,7 +3812,10 @@ impl AppCore {
         if let Some(wt) = resolved_worktree.as_deref() {
             match self.pr_standing(wt, &url, detail) {
                 PrStanding::Its => {}
-                PrStanding::NotYetKnown => return,
+                PrStanding::NotYetKnown => {
+                    self.resolve_renamed_fork_candidates_for(wt, detail, cx);
+                    return;
+                }
                 PrStanding::Anothers => {
                     self.complete_merge_notification(&url, detail, false, cx);
                     return;
@@ -5680,6 +5838,170 @@ esac
                 core.let_go_of_others_prs(cx);
                 assert_eq!(core.pr_work.is_polling(&url(1)), is_asked);
             }
+        });
+    }
+
+    /// Fork matching compares the full `owner/repo` while still keeping a fork
+    /// that was renamed on GitHub (and holding off on transient lookup errors).
+    #[gpui_kit::test]
+    fn fork_matching_distinguishes_same_account_repos_and_keeps_renamed_forks(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::core::PushedBranch;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::session_state::OpenPrState;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let gh = scratch.config.join("fake-gh-fork-rename");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case "$1 $2 $3" in
+  "repo view me/demo")
+    echo '{"nameWithOwner": "Me/demo"}'
+    ;;
+  "repo view me/old-demo")
+    echo '{"nameWithOwner": "Me/new-demo"}'
+    ;;
+  "repo view me/flaky-demo")
+    echo "HTTP 500: Internal Server Error" >&2
+    exit 1
+    ;;
+  "repo view me/private-demo")
+    echo "GraphQL: Could not resolve to a Repository with the name 'me/private-demo'. (repository)" >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wt = scratch.worktree.clone();
+        let pr_url = "https://github.com/acme/demo/pull/42".to_owned();
+        let seed_fork_pr = |core: &mut super::AppCore,
+                            push_slug: &str,
+                            head_repo: Option<&str>,
+                            cx: &mut gpui_kit::Context<super::AppCore>| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pr_work.transcripts_behind = Some(Default::default());
+            core.panel_prs.clear();
+            core.pushed_branches.insert(
+                wt.clone(),
+                PushedBranch {
+                    name: Some("topic".into()),
+                    to: PushTarget::Known(vec![push_slug.to_owned()]),
+                },
+            );
+            let mut detail = pr(42, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = ("acme".into(), "demo".into());
+            detail.head_ref_name = "topic".into();
+            detail.is_cross_repository = true;
+            detail.head_owner = "Me".into();
+            detail.head_repo = head_repo.map(str::to_owned);
+            core.pr_statuses.insert(pr_url.clone(), (std::time::Instant::now(), Some(detail)));
+            core.remember_pr(
+                &wt,
+                OpenPrState { bookmark_name: None, pr_url: pr_url.clone(), linked: false },
+                cx,
+            );
+            let watch = core.pr_watch.entry(&pr_url);
+            (watch.auto_fix, watch.agent_id) = (true, Some("t-1".into()));
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(wt.clone());
+        };
+
+        // 1. Another repository of the same account (`me/other-demo` vs `me/demo`):
+        // held while checking for a rename, then dropped once GitHub confirms `me/demo`.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/demo", Some("me/other-demo"), cx);
+            core.let_go_of_others_prs(cx);
+            assert!(
+                core.worktree_pr_state(&wt).is_some(),
+                "held as NotYetKnown while checking if fork was renamed"
+            );
+        });
+        eventually(cx, "same-account other repo is let go of after resolution", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktree_pr_state(&wt).is_none()
+                    && core.pr_watch.get(&pr_url).agent_id.is_none()
+            })
+        });
+
+        // 2. Fork renamed on GitHub (`me/old-demo` -> `me/new-demo`): kept once resolved.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/old-demo", Some("me/new-demo"), cx);
+            core.let_go_of_others_prs(cx);
+        });
+        eventually(cx, "renamed fork resolves to canonical slug", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.repo_slugs.canonical("me/old-demo") == Some("me/new-demo")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::Its);
+            assert!(core.worktree_pr_state(&wt).is_some());
+            assert_eq!(core.pr_watch.get(&pr_url).agent_id.as_deref(), Some("t-1"));
+        });
+
+        // 3. Transient `gh` error keeps the PR held (`NotYetKnown`) instead of dropping it.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/flaky-demo", Some("me/other-demo"), cx);
+            core.let_go_of_others_prs(cx);
+        });
+        eventually(cx, "transient lookup failure recorded", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.repo_slugs.failed.contains_key("me/flaky-demo")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::NotYetKnown);
+            assert!(core.worktree_pr_state(&wt).is_some());
+        });
+
+        // 4. Inaccessible private fork ("Could not resolve to a Repository") also stays
+        // held (`NotYetKnown`) instead of dropping a saved watch on lost visibility.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/private-demo", Some("me/new-demo"), cx);
+            core.let_go_of_others_prs(cx);
+        });
+        eventually(cx, "inaccessible private lookup recorded", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.repo_slugs.failed.contains_key("me/private-demo")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::NotYetKnown);
+            assert!(core.worktree_pr_state(&wt).is_some());
+        });
+
+        // 5. Invalid push-target slug (extra path segment) is ruled out immediately
+        // instead of waiting forever for a lookup that cannot run.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/old/extra", Some("me/new-demo"), cx);
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::Anothers);
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&wt).is_none());
+        });
+
+        // 6. Deleted fork (`head_repo: None`) falls back to owner matching immediately.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/deleted-demo", None, cx);
+            core.let_go_of_others_prs(cx);
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::Its);
+            assert!(core.worktree_pr_state(&wt).is_some());
         });
     }
 

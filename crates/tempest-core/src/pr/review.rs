@@ -11,9 +11,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) use super::is_name;
+pub use super::repo_key;
 use super::understanding::CritiqueFinding;
 use super::unified_diff::DiffFile;
-use super::{Tools, parse_github_remote};
+use super::{Tools, is_safe_slug, parse_github_remote, parse_head_repo};
 use crate::config::home_dir;
 use crate::diff::{Row, RowKind};
 use crate::time::{iso8601, parse_iso8601};
@@ -324,6 +326,8 @@ pub struct Detail {
     pub is_cross_repository: bool,
     /// Who has the repository its branch is in. Empty when that is not known.
     pub head_owner: String,
+    /// The repository its branch is in (`owner/repo`, lower case), when GitHub gives it.
+    pub head_repo: Option<String>,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: u64,
@@ -407,14 +411,6 @@ pub fn filter_prs<'a>(prs: &'a [ListedPr], query: &str) -> Vec<&'a ListedPr> {
 }
 
 // --- Checking what goes into gh's arguments ---
-
-/// An owner or repository name: letters, digits, `.`, `_`, `-`, not
-/// starting with punctuation.
-pub(super) fn is_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
 
 /// A commit id: 7 to 64 hex digits.
 pub fn is_commit_oid(text: &str) -> bool {
@@ -606,14 +602,6 @@ impl ListScope {
     }
 }
 
-/// `owner/repo` in lower case, if `slug` is a repository's name. A
-/// repository's name may start with `.`, as `.github` does.
-pub fn repo_key(slug: &str) -> Option<String> {
-    let (owner, repo) = slug.trim().split_once('/')?;
-    (is_name(owner) && is_safe_slug(repo) && repo != "." && repo != "..")
-        .then(|| format!("{owner}/{repo}").to_ascii_lowercase())
-}
-
 pub(crate) fn search(
     tools: &Tools,
     query: &[&str],
@@ -673,11 +661,6 @@ impl Lists {
             list.retain(|pr| scope.admits(pr));
         }
     }
-}
-
-fn is_safe_slug(part: &str) -> bool {
-    !part.is_empty()
-        && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Build one batched GraphQL query fetching CI rollup, mergeability, and
@@ -821,7 +804,7 @@ pub fn fetch_triage_batch(
 // --- One pull request ---
 
 const DETAIL_FIELDS: &str = "number,title,body,url,state,isDraft,author,createdAt,updatedAt,headRefName,\
-headRepositoryOwner,baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
+headRepository,headRepositoryOwner,baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
 reviewRequests,latestReviews,statusCheckRollup,labels";
 
 /// Combine GitHub's GraphQL `mergeable` (`MergeableState`) and
@@ -1076,6 +1059,7 @@ pub fn parse_detail(stdout: &str, owner: &str, repo: &str) -> Option<Detail> {
     };
     let mergeable =
         parse_mergeable_fields(raw["mergeable"].as_str(), raw["mergeStateStatus"].as_str());
+    let (head_owner, head_repo) = parse_head_repo(&raw);
     Some(Detail {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -1091,7 +1075,8 @@ pub fn parse_detail(stdout: &str, owner: &str, repo: &str) -> Option<Detail> {
         base_ref_name: text("baseRefName"),
         head_ref_oid: text("headRefOid"),
         is_cross_repository: raw["isCrossRepository"].as_bool() == Some(true),
-        head_owner: raw["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
+        head_owner,
+        head_repo,
         additions: raw["additions"].as_u64().unwrap_or(0),
         deletions: raw["deletions"].as_u64().unwrap_or(0),
         changed_files: raw["changedFiles"].as_u64().unwrap_or(0),
@@ -1212,6 +1197,37 @@ pub enum PushTarget {
     Unread,
 }
 
+/// What GitHub says a repository name currently resolves to (following renames).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoSlugResolution {
+    /// The repository's current `owner/repo` in lower case.
+    Canonical(String),
+    /// GitHub could not be asked, could not see the repository (including an
+    /// inaccessible private repository), or answered something unreadable.
+    Unavailable,
+}
+
+fn parse_resolved_repo_slug(stdout: &str) -> Option<String> {
+    let raw: Value = serde_json::from_str(stdout).ok()?;
+    raw["nameWithOwner"].as_str().and_then(repo_key)
+}
+
+/// Ask GitHub for the current `owner/repo` (lower case) of `slug`, following
+/// repository renames.
+pub fn resolve_repo_slug(tools: &Tools, slug: &str) -> RepoSlugResolution {
+    let Some(slug) = repo_key(slug) else {
+        return RepoSlugResolution::Unavailable;
+    };
+    let Ok(output) = gh(tools, &["repo", "view", &slug, "--json", "nameWithOwner"]) else {
+        return RepoSlugResolution::Unavailable;
+    };
+    if output.code == 0 {
+        return parse_resolved_repo_slug(&output.stdout)
+            .map_or(RepoSlugResolution::Unavailable, RepoSlugResolution::Canonical);
+    }
+    RepoSlugResolution::Unavailable
+}
+
 impl PushTarget {
     /// Whether the branch is known to go to `owner_repo`, in lower case.
     pub fn includes(&self, owner_repo: &str) -> bool {
@@ -1221,18 +1237,71 @@ impl PushTarget {
     /// Whether a pull request into `detail`'s repository, from a branch of this
     /// one's name, is known to be from another repository than this one goes to.
     pub fn rules_out(&self, detail: &Detail) -> bool {
+        self.rules_out_resolved(detail, |_| None)
+    }
+
+    /// Like [`Self::rules_out`], using `canonical` to resolve any push target
+    /// whose repository may have been renamed on GitHub to its current
+    /// `owner/repo` (lower case).
+    pub fn rules_out_resolved<'a>(
+        &self,
+        detail: &Detail,
+        canonical: impl Fn(&str) -> Option<&'a str>,
+    ) -> bool {
         let Self::Known(slugs) = self else {
             return false;
         };
+        let base = format!("{}/{}", detail.owner, detail.repo).to_ascii_lowercase();
         if !detail.is_cross_repository {
-            let base = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-            return !slugs.contains(&base);
+            return !slugs.iter().any(|slug| slug.eq_ignore_ascii_case(&base));
+        }
+        if let Some(head_repo) = detail.head_repo.as_deref().and_then(repo_key) {
+            return !slugs.iter().any(|slug| {
+                slug.eq_ignore_ascii_case(&head_repo)
+                    || (!slug.eq_ignore_ascii_case(&base)
+                        && canonical(slug)
+                            .and_then(repo_key)
+                            .is_some_and(|resolved| resolved == head_repo))
+            });
         }
         !detail.head_owner.is_empty()
             && !slugs
                 .iter()
                 .filter_map(|slug| slug.split_once('/'))
                 .any(|(owner, _)| owner.eq_ignore_ascii_case(&detail.head_owner))
+    }
+
+    /// Push-target slugs that share the head repository's owner with a
+    /// cross-repository pull request, are not the base repository, and do not
+    /// directly match `detail.head_repo`. Such a slug may be a fork whose
+    /// repository was renamed on GitHub while the local remote kept its old name.
+    pub fn renamed_fork_candidates(&self, detail: &Detail) -> Vec<String> {
+        let Self::Known(slugs) = self else {
+            return Vec::new();
+        };
+        if !detail.is_cross_repository {
+            return Vec::new();
+        }
+        let Some(head_repo) = detail.head_repo.as_deref().and_then(repo_key) else {
+            return Vec::new();
+        };
+        if slugs.iter().any(|slug| slug.eq_ignore_ascii_case(&head_repo)) {
+            return Vec::new();
+        }
+        let Some((head_owner, _)) = head_repo.split_once('/') else {
+            return Vec::new();
+        };
+        let base = format!("{}/{}", detail.owner, detail.repo).to_ascii_lowercase();
+        slugs
+            .iter()
+            .filter_map(|slug| repo_key(slug))
+            .filter(|slug| {
+                !slug.eq_ignore_ascii_case(&base)
+                    && slug
+                        .split_once('/')
+                        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
+            })
+            .collect()
     }
 }
 
@@ -3944,9 +4013,152 @@ mod tests {
         detail.is_cross_repository = true;
         assert!(!known("me/app").rules_out(&detail), "whose fork is not known");
         detail.head_owner = "Me".into();
+        // When GitHub omits `headRepository` (e.g. deleted fork), fall back to owner.
         assert!(!known("me/app").rules_out(&detail));
         assert!(known("another/app").rules_out(&detail));
         assert!(known("acme/app").rules_out(&detail));
+        assert!(known("me/app").renamed_fork_candidates(&detail).is_empty());
+
+        // When GitHub gives the full head repository, compare `owner/repo`.
+        detail.head_repo = Some("me/app".into());
+        assert!(!known("me/app").rules_out(&detail));
+        assert!(known("me/app").renamed_fork_candidates(&detail).is_empty());
+        assert!(known("me/other-app").rules_out(&detail), "another repo of the same account");
+        assert_eq!(known("me/other-app").renamed_fork_candidates(&detail), vec!["me/other-app"]);
+        assert!(known("another/app").rules_out(&detail));
+        assert!(known("another/app").renamed_fork_candidates(&detail).is_empty());
+
+        // A fork named differently from the base repository still matches when pushed there.
+        detail.head_repo = Some("me/my-fork".into());
+        assert!(!known("me/my-fork").rules_out(&detail));
+        assert!(known("me/my-fork").renamed_fork_candidates(&detail).is_empty());
+        // A fork renamed on GitHub while the local remote kept its old name matches once resolved.
+        assert!(known("me/old-fork").rules_out(&detail));
+        assert_eq!(known("me/old-fork").renamed_fork_candidates(&detail), vec!["me/old-fork"]);
+        assert!(!known("me/old-fork").rules_out_resolved(&detail, |slug| {
+            (slug == "me/old-fork").then_some("me/my-fork")
+        }));
+        assert!(known("me/other-fork").rules_out_resolved(&detail, |slug| {
+            (slug == "me/other-fork").then_some("me/other-fork")
+        }));
+        // Invalid push-target slugs (such as an extra path segment) are never rename candidates.
+        detail.head_owner = "Me".into();
+        detail.head_repo = Some("me/my-fork".into());
+        assert!(known("me/old/extra").rules_out(&detail));
+        assert!(known("me/old/extra").renamed_fork_candidates(&detail).is_empty());
+
+        // The base repository itself is never a renamed fork of a cross-repo PR into it.
+        detail.head_owner = "Acme".into();
+        detail.head_repo = Some("acme/app-fork".into());
+        assert!(known("acme/app").rules_out(&detail));
+        assert!(known("acme/app").renamed_fork_candidates(&detail).is_empty());
+        assert!(known("acme/app").rules_out_resolved(&detail, |_| Some("acme/app-fork")));
+    }
+
+    #[test]
+    fn parse_detail_reads_head_repository_with_fallbacks() {
+        // Modern `gh`: `headRepository.nameWithOwner` + `headRepositoryOwner.login`.
+        let mut raw = detail_json();
+        raw["isCrossRepository"] = json!(true);
+        raw["headRepositoryOwner"] = json!({"login": "Me"});
+        raw["headRepository"] = json!({"name": "My-Fork", "nameWithOwner": "Me/My-Fork"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "Me");
+        assert_eq!(detail.head_repo.as_deref(), Some("me/my-fork"));
+
+        // Older `gh`: `headRepository` only provides `name`, combined with owner login.
+        raw["headRepository"] = json!({"name": "My-Fork"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "Me");
+        assert_eq!(detail.head_repo.as_deref(), Some("me/my-fork"));
+
+        // `nameWithOwner` alone still populates both fields.
+        raw["headRepositoryOwner"] = Value::Null;
+        raw["headRepository"] = json!({"nameWithOwner": "Me/Solo"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "me");
+        assert_eq!(detail.head_repo.as_deref(), Some("me/solo"));
+
+        // Deleted fork: `headRepository` is null, owner remains available.
+        raw["headRepositoryOwner"] = json!({"login": "Me"});
+        raw["headRepository"] = Value::Null;
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "Me");
+        assert_eq!(detail.head_repo, None);
+
+        // Malformed `nameWithOwner` is ignored.
+        raw["headRepository"] = json!({"nameWithOwner": "not/a/valid/slug"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_repo, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_repo_slug_follows_renames_and_classifies_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("fake-gh");
+        let log = dir.path().join("gh.log");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$3" in
+  "me/old-fork")
+    echo '{{"nameWithOwner": "Me/New-Fork"}}'
+    ;;
+  "me/same")
+    echo '{{"nameWithOwner": "Me/Same"}}'
+    ;;
+  "me/gone")
+    echo "GraphQL: Could not resolve to a Repository with the name 'me/gone'. (repository)" >&2
+    exit 1
+    ;;
+  "me/flaky")
+    echo "HTTP 500: Internal Server Error" >&2
+    exit 1
+    ;;
+  *)
+    echo "not json"
+    ;;
+esac
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = Tools {
+            git: crate::vcs::Tool::new("git", None, Default::default()),
+            jj: crate::vcs::Tool::new("jj", None, Default::default()),
+            gh: crate::vcs::Tool::new(
+                "gh",
+                Some(gh.to_string_lossy().into_owned()),
+                Default::default(),
+            ),
+        };
+
+        assert_eq!(
+            resolve_repo_slug(&tools, "Me/Old-Fork"),
+            RepoSlugResolution::Canonical("me/new-fork".into())
+        );
+        assert_eq!(
+            resolve_repo_slug(&tools, "me/same"),
+            RepoSlugResolution::Canonical("me/same".into())
+        );
+        assert_eq!(resolve_repo_slug(&tools, "me/gone"), RepoSlugResolution::Unavailable);
+        assert_eq!(resolve_repo_slug(&tools, "me/flaky"), RepoSlugResolution::Unavailable);
+        assert_eq!(resolve_repo_slug(&tools, "me/garbage"), RepoSlugResolution::Unavailable);
+
+        // Invalid slugs are rejected before invoking `gh`.
+        for bad in ["-flag/repo", "me/..", "https://github.com/me/repo", "noslash", ""] {
+            assert_eq!(resolve_repo_slug(&tools, bad), RepoSlugResolution::Unavailable);
+        }
+        let called = std::fs::read_to_string(&log).unwrap();
+        assert!(!called.contains("-flag") && !called.contains("https://"), "{called}");
     }
 
     #[test]

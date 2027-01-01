@@ -1192,6 +1192,7 @@ mod tests {
             head_ref_oid: "abcdef1234567".into(),
             is_cross_repository: false,
             head_owner: String::new(),
+            head_repo: None,
             additions: 0,
             deletions: 0,
             changed_files: 0,

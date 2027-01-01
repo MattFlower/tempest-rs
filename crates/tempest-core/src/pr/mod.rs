@@ -86,6 +86,53 @@ fn run(tool: &Tool, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
     Ok(output.stdout.trim().to_owned())
 }
 
+/// An owner or repository name: letters, digits, `.`, `_`, `-`, not
+/// starting with punctuation.
+pub(super) fn is_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+pub(super) fn is_safe_slug(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// `owner/repo` in lower case, if `slug` is a repository's name. A
+/// repository's name may start with `.`, as `.github` does.
+pub fn repo_key(slug: &str) -> Option<String> {
+    let (owner, repo) = slug.trim().split_once('/')?;
+    (is_name(owner) && is_safe_slug(repo) && repo != "." && repo != "..")
+        .then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+/// Extract a pull request's head repository owner and full `owner/repo` slug
+/// (lower case) from `gh pr view`/`gh pr list` JSON.
+///
+/// Prefers `headRepository.nameWithOwner`, falling back to
+/// `headRepositoryOwner.login` + `headRepository.name` for older `gh` versions
+/// that do not include `nameWithOwner`. Returns `None` for the slug when GitHub
+/// omits `headRepository` (for example, after a fork is deleted).
+pub(super) fn parse_head_repo(raw: &serde_json::Value) -> (String, Option<String>) {
+    let owner =
+        raw["headRepositoryOwner"]["login"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let name_with_owner = raw["headRepository"]["nameWithOwner"].as_str().and_then(repo_key);
+    let repo_name = raw["headRepository"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let head_repo = name_with_owner.or_else(|| {
+        let owner = owner?;
+        let name = repo_name?;
+        repo_key(&format!("{owner}/{name}"))
+    });
+    let head_owner = owner
+        .map(str::to_owned)
+        .or_else(|| {
+            head_repo.as_deref().and_then(|slug| slug.split_once('/').map(|(o, _)| o.to_owned()))
+        })
+        .unwrap_or_default();
+    (head_owner, head_repo)
+}
+
 /// Whether `slug` is a valid `owner/repo` GitHub repository slug (each part
 /// starts with an ASCII alphanumeric character and contains only ASCII
 /// alphanumeric characters, `.`, `_`, or `-`). Rejects URLs, credentials,

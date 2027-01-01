@@ -659,6 +659,7 @@ esac
             base_ref_name: "main".into(),
             is_cross_repository: false,
             head_owner: String::new(),
+            head_repo: None,
             created_at: "2026-04-01T10:00:00Z".into(),
             updated_at: "2026-04-01T10:00:00Z".into(),
             additions: 10,

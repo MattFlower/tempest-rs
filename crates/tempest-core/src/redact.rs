@@ -1100,6 +1100,23 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         if arg == "login" {
             saw_login = true;
         }
+        if is_curl
+            && let Some(attached) = arg.strip_prefix("-u")
+            && !attached.is_empty()
+            && !attached.starts_with('<')
+            && !is_benign_value(attached)
+            && !is_shell_var_reference("-u", attached)
+        {
+            per_part_ranges[i].push(2..arg.len());
+            push_into(
+                &mut exact_arg_secrets,
+                &deferred_exact_secrets,
+                &mut all_extracted,
+                &deferred_extracted,
+                attached,
+            );
+            continue;
+        }
         let Some(&next) = parts.get(i + 1) else { continue };
         let expects_secret = if arg.eq_ignore_ascii_case("bearer") {
             !is_bearer_prose_word(next)
@@ -3762,11 +3779,18 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
     // 2. Command-specific short credential flags (`curl -u`/`--user` and
     // container/registry `login -p`).
     static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b[^\r\n]*?(?:\s(?:-u|--user)[ \t]+|\s--user=)").unwrap()
+        Regex::new(
+            r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b[^\r\n]*?(?:\s--user(?:=|[ \t]+)|\s-u[ \t]*)",
+        )
+        .unwrap()
     });
     for m in CURL_USER.find_iter(text) {
         let val_start = m.end();
-        if val_start >= text.len() || text[val_start..].starts_with(['-', '<', '\r', '\n']) {
+        let after_space = text[..val_start].ends_with([' ', '\t']);
+        if val_start >= text.len()
+            || text[val_start..].starts_with(['<', '\r', '\n'])
+            || (after_space && text[val_start..].starts_with('-'))
+        {
             continue;
         }
         let (redact_start, redact_end) = scan_assignment_value(text, val_start);
@@ -4219,6 +4243,20 @@ mod tests {
                 "+ docker login -u alice -p … registry.example",
             ),
             ("+ curl -u alice:s3cret https://api.example/v1", "+ curl -u … https://api.example/v1"),
+            (
+                "+ curl -ualice:demo-pass https://forge.test/api",
+                "+ curl -u… https://forge.test/api",
+            ),
+            (
+                "+ curl -s -u'alice:my secret' https://forge.test/api",
+                "+ curl -s -u'…' https://forge.test/api",
+            ),
+            (
+                "+ curl -u\"alice:my secret\" https://forge.test/api",
+                "+ curl -u\"…\" https://forge.test/api",
+            ),
+            ("+ curl -u:demo-pass https://forge.test/api", "+ curl -u… https://forge.test/api"),
+            ("+ curl -u-pass:123 https://forge.test/api", "+ curl -u… https://forge.test/api"),
             (
                 "+ curl --user 'alice:my secret' https://api.example/v1",
                 "+ curl --user '…' https://api.example/v1",
@@ -4910,6 +4948,21 @@ mod tests {
         assert_eq!(
             without_secrets_in_command("jj", &["/tmp/https://forge.test/ws", "-r", "@-"],),
             "jj /tmp/https://forge.test/ws -r @-"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["-ualice:demo-pass", "https://forge.test/api", "alice:demo-pass"],
+            ),
+            "curl -u… https://forge.test/api …"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl -u -v https://forge.test/api"),
+            "+ curl -u -v https://forge.test/api"
+        );
+        assert_eq!(
+            without_secrets_in_output("+ curl --url https://forge.test/api"),
+            "+ curl --url https://forge.test/api"
         );
     }
 

@@ -1660,7 +1660,6 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         {
             let attached = &arg["--user=".len()..];
             if !is_angle_placeholder(attached)
-                && !is_bracket_placeholder(attached)
                 && !is_benign_value(attached)
                 && !is_shell_var_reference("--user", attached)
             {
@@ -1692,7 +1691,6 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         {
             if !attached.is_empty() {
                 if !is_angle_placeholder(attached)
-                    && !is_bracket_placeholder(attached)
                     && !is_benign_value(attached)
                     && !is_shell_var_reference("-u", attached)
                 {
@@ -4554,6 +4552,15 @@ fn unescape_shell_word(s: &str) -> String {
             }
         } else if ch == '\\' {
             if let Some(escaped) = chars.next() {
+                if escaped == '\n' {
+                    continue;
+                }
+                if escaped == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    continue;
+                }
                 out.push(escaped);
             }
         } else {
@@ -4565,9 +4572,10 @@ fn unescape_shell_word(s: &str) -> String {
 
 /// Scan the end of an unquoted `curl -u` / `--user` credential value starting
 /// at `start`. Unlike [`scan_unquoted_assignment_end`], commas, angle
-/// brackets, brackets, and embedded quoted segments (`alice:'orchid 7391'`,
-/// `ci:"orchid private"`) stay part of the value while closing tags (`</...`)
-/// and shell redirects (`>/tmp/out`) end the value cleanly.
+/// brackets, brackets, POSIX line continuations (`\\\n`), and embedded quoted
+/// segments (`alice:'orchid 7391'`, `ci:"orchid private"`) stay part of the
+/// value while closing tags (`</...`) and shell redirects (`>/tmp/out`) end
+/// the value cleanly.
 fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = start;
@@ -4575,7 +4583,15 @@ fn scan_unquoted_curl_value_end(text: &str, start: usize) -> usize {
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
-            if matches!(next, b'n' | b'r' | b'"' | b'\n' | b'\r') {
+            if next == b'\n' {
+                i += 2;
+                continue;
+            }
+            if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            if matches!(next, b'n' | b'r' | b'"' | b'\r') {
                 break;
             }
             i = advance_escaped_char(text, i);
@@ -4679,7 +4695,15 @@ fn scan_curl_word_end(text: &str, start: usize) -> usize {
             break;
         }
         if b == b'\\' && pos + 1 < bytes.len() {
-            if matches!(bytes[pos + 1], b'\r' | b'\n') {
+            if bytes[pos + 1] == b'\n' {
+                pos += 2;
+                continue;
+            }
+            if bytes[pos + 1] == b'\r' && bytes.get(pos + 2) == Some(&b'\n') {
+                pos += 3;
+                continue;
+            }
+            if bytes[pos + 1] == b'\r' {
                 break;
             }
             pos = advance_escaped_char(text, pos);
@@ -7619,6 +7643,25 @@ mod tests {
         assert_eq!(
             without_secrets_in_output("curl -u \\\n alice:orchid-7391 https://forge.test"),
             "curl -u \\\n … https://forge.test"
+        );
+        // F17: Mid-word POSIX line continuation inside a curl credential word.
+        assert_eq!(
+            without_secrets_in_output(
+                "curl -u ci:\\\norchid-7391 https://forge.test\nrejected orchid-7391"
+            ),
+            "curl -u … https://forge.test\nrejected …"
+        );
+        // Ask F9: Attached `-u[build:pass]` and `--user=[build:pass]` stay redacted.
+        assert_eq!(
+            without_secrets_in_command("curl", &["-u[build:orchid-7391]", "https://forge.test"]),
+            "curl -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_command(
+                "curl",
+                &["--user=[build:orchid-7391]", "https://forge.test"],
+            ),
+            "curl --user=… https://forge.test"
         );
         assert_eq!(
             without_secrets_in_output(

@@ -1078,7 +1078,7 @@ fn parse_untracked_options_from_raw(
 }
 
 /// What to say of an error of herdr-core's. Its own words can have an address in
-/// them, or a folder named after one, and so a password.
+/// them, or a folder named after one, or headers/tokens, and so secrets.
 pub fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
         Some("unavailable") => format!("{machine} is out of reach."),
@@ -1087,6 +1087,10 @@ pub fn hc_error(machine: &str, error: HcError) -> String {
         Some("not_text") => "This file is not text.".to_owned(),
         _ => tempest_core::hosts::shown_reason(&error.to_string()),
     }
+}
+
+fn stderr_reason(stderr: &[u8]) -> String {
+    tempest_core::hosts::shown_reason(&String::from_utf8_lossy(stderr)).trim().to_owned()
 }
 
 /// Version identity of a remote file: exact POSIX `cksum` (`"<crc> <len>"`)
@@ -1231,7 +1235,7 @@ impl HostFs {
             Some(3) => return Err(FsError::NotADirectory),
             Some(4) => return Err(FsError::Permission),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 return Err(FsError::Other(if reason.is_empty() {
                     format!("Could not list {remote_dir}")
                 } else {
@@ -1365,7 +1369,7 @@ impl HostFs {
             }
             Some(22) => Err(FsError::InvalidName("Invalid path")),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(FsError::Other(if reason.is_empty() {
                     "Could not create entry".to_owned()
                 } else {
@@ -1402,7 +1406,7 @@ impl HostFs {
             }
             Some(22) => Err(FsError::Other("Refusing to delete outside the worktree.".to_owned())),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(FsError::Other(if reason.is_empty() {
                     "Delete failed".to_owned()
                 } else {
@@ -1482,7 +1486,7 @@ impl HostFs {
                 Err(format!("python3 is required on {} for safe file reads.", self.machine))
             }
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(if reason.is_empty() {
                     format!("Could not read {rel_path} on {}.", self.machine)
                 } else {
@@ -1577,7 +1581,7 @@ impl HostFs {
                 ));
             }
             _ => {
-                let reason = String::from_utf8_lossy(&check.stderr).trim().to_owned();
+                let reason = stderr_reason(&check.stderr);
                 return Err(RemoteWriteError::Other(if reason.is_empty() {
                     format!("Could not verify file state on {}.", self.machine)
                 } else {
@@ -1623,7 +1627,7 @@ impl HostFs {
                 self.machine
             ))),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(RemoteWriteError::Other(if reason.is_empty() {
                     format!("Could not create {remote_path} on {}.", self.machine)
                 } else {
@@ -1756,7 +1760,7 @@ exit 1
                 contents,
                 GIT_TIMEOUT,
             )
-            .map_err(|err| BlameError::Failed(err.to_string()))?;
+            .map_err(|err| BlameError::Failed(hc_error(&pinned.machine, err)))?;
         pinned.verify().map_err(BlameError::Failed)?;
         if out.timed_out {
             return Err(BlameError::Failed("git blame timed out on remote host.".to_owned()));
@@ -1796,7 +1800,7 @@ exit 1
                 None,
                 FS_TIMEOUT,
             )
-            .map_err(|err| BlameError::Failed(err.to_string()))?;
+            .map_err(|err| BlameError::Failed(hc_error(&pinned.machine, err)))?;
         pinned.verify().map_err(BlameError::Failed)?;
         if out.timed_out {
             return Err(BlameError::Failed("git show timed out on remote host.".to_owned()));
@@ -1806,12 +1810,11 @@ exit 1
         }
         let code = out.code.unwrap_or(-1);
         if code != 0 {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let msg = stderr.trim();
+            let msg = stderr_reason(&out.stderr);
             return Err(BlameError::Failed(if msg.is_empty() {
                 format!("git show failed (exit {code}).")
             } else {
-                msg.to_owned()
+                msg
             }));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -1887,8 +1890,9 @@ done";
             match self.exec_sh(PROBE_SCRIPT, &refs, cwd) {
                 Err(err) => {
                     return ResolvedFile::Error(format!(
-                        "Could not check file on {}: {err}",
-                        self.machine
+                        "Could not check file on {}: {}",
+                        self.machine,
+                        hc_error(&self.machine, err)
                     ));
                 }
                 Ok(out) if out.timed_out => {
@@ -1916,7 +1920,7 @@ done";
                         }
                         Some(2) => {}
                         _ => {
-                            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                            let detail = stderr_reason(&out.stderr);
                             let msg = if detail.is_empty() {
                                 format!("Could not check file on {}.", self.machine)
                             } else {
@@ -1939,8 +1943,9 @@ done";
             let list_out = match self.exec_sh(LIST_FILES_SCRIPT, &[], Some(remote_worktree)) {
                 Err(err) => {
                     return ResolvedFile::Error(format!(
-                        "Could not search files on {}: {err}",
-                        self.machine
+                        "Could not search files on {}: {}",
+                        self.machine,
+                        hc_error(&self.machine, err)
                     ));
                 }
                 Ok(out) if out.timed_out => {
@@ -1985,8 +1990,9 @@ done";
                 match self.exec_sh(FILTER_REGULAR_FILES_SCRIPT, &refs, Some(remote_worktree)) {
                     Err(err) => {
                         return ResolvedFile::Error(format!(
-                            "Could not check file on {}: {err}",
-                            self.machine
+                            "Could not check file on {}: {}",
+                            self.machine,
+                            hc_error(&self.machine, err)
                         ));
                     }
                     Ok(out) if out.timed_out || !out.succeeded() => {
@@ -2135,9 +2141,9 @@ done";
     /// and fail closed if the alias is disconnected, rebound, or replaced.
     pub fn pin_identity(&self) -> Result<PinnedHostIdentity, String> {
         let client = self.client();
-        let machines = client
-            .machines()
-            .map_err(|error| format!("Could not verify {}: {error}", self.machine))?;
+        let machines = client.machines().map_err(|error| {
+            format!("Could not verify {}: {}", self.machine, hc_error(&self.machine, error))
+        })?;
         let found = machines
             .into_iter()
             .find(|m| m.name == self.machine && m.is_connected() && !m.id.is_empty())
@@ -2177,7 +2183,13 @@ done";
                 &[remote_file, remote_worktree, extra, &exist_arg, &read_arg, &bin_arg],
                 Some(remote_worktree),
             )
-            .map_err(|err| format!("Could not reach {} to format: {err}", self.machine))?;
+            .map_err(|err| {
+                format!(
+                    "Could not reach {} to format: {}",
+                    self.machine,
+                    hc_error(&self.machine, err)
+                )
+            })?;
         pinned.verify()?;
         if out.timed_out {
             return Err(format!("Timed out checking formatters on {}", self.machine));
@@ -2186,7 +2198,7 @@ done";
             return Err(format!("Formatter probe output exceeded limit on {}", self.machine));
         }
         if !out.succeeded() {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let detail = stderr_reason(&out.stderr);
             return Err(if detail.is_empty() {
                 format!("Could not check formatters on {}", self.machine)
             } else {
@@ -2313,10 +2325,9 @@ impl PinnedHostIdentity {
     /// Confirm the alias on the pinned `HcClient` is still connected to the
     /// exact same `machine_id` and `target`.
     pub fn verify(&self) -> Result<(), String> {
-        let machines = self
-            .client
-            .machines()
-            .map_err(|error| format!("Could not verify {}: {error}", self.machine))?;
+        let machines = self.client.machines().map_err(|error| {
+            format!("Could not verify {}: {}", self.machine, hc_error(&self.machine, error))
+        })?;
         let still_same = machines.iter().any(|m| {
             m.name == self.machine
                 && m.is_connected()
@@ -2357,9 +2368,13 @@ impl PinnedHostIdentity {
         for p in remote_paths {
             args.push(p.as_str());
         }
-        let out = self
-            .exec_sh(CANONICALIZE_MANY_SCRIPT, &args, None)
-            .map_err(|err| format!("Could not verify remote paths on {}: {err}", self.machine))?;
+        let out = self.exec_sh(CANONICALIZE_MANY_SCRIPT, &args, None).map_err(|err| {
+            format!(
+                "Could not verify remote paths on {}: {}",
+                self.machine,
+                hc_error(&self.machine, err)
+            )
+        })?;
         self.verify()?;
         if !out.succeeded() || out.truncated {
             return Err("the remote worktree's folder is not there".to_owned());
@@ -2428,7 +2443,7 @@ impl PinnedHostIdentity {
                 Err(format!("python3 is required on {} for safe remote edits.", self.machine))
             }
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(if reason.is_empty() {
                     format!("Could not read {rel_path} on {}.", self.machine)
                 } else {
@@ -2500,7 +2515,7 @@ impl PinnedHostIdentity {
             });
         }
         if out.code != Some(0) {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let detail = stderr_reason(&out.stderr);
             let why = if out.code == Some(127) {
                 format!("python3 is required on {} for safe remote edits", self.machine)
             } else if detail.is_empty() {
@@ -3042,7 +3057,7 @@ impl tempest_core::formatters::FormatterHost for RemoteFormatEnv {
             .pinned
             .client
             .exec_argv(Some(&self.pinned.machine), &argv, cwd, &env, Some(input), timeout)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| hc_error(&self.pinned.machine, err))?;
         Ok(tempest_core::formatters::FormatterExecResult {
             code: output.code,
             stdout: output.stdout,
@@ -3195,7 +3210,7 @@ impl RemoteGit {
             )));
         }
         if !out.succeeded() {
-            let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let reason = stderr_reason(&out.stderr);
             return Err(VcsError::new(if reason.is_empty() {
                 "Not a Git repository".to_owned()
             } else {
@@ -3973,7 +3988,7 @@ impl GitHost for RemoteGit {
                 self.machine
             ))),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(VcsError::new(if reason.is_empty() {
                     format!("Could not read {relative} on {}.", self.machine)
                 } else {
@@ -4011,7 +4026,7 @@ impl GitHost for RemoteGit {
             Some(0) | Some(2) => Ok(()),
             Some(18) => Err(VcsError::new("Refusing to remove through a symbolic link.")),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(VcsError::new(if reason.is_empty() {
                     format!("Could not remove {relative}")
                 } else {
@@ -4048,7 +4063,7 @@ impl GitHost for RemoteGit {
                 self.machine
             ))),
             _ => {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let reason = stderr_reason(&out.stderr);
                 Err(VcsError::new(if reason.is_empty() {
                     format!("Could not restore permissions on {relative} on {}.", self.machine)
                 } else {
@@ -4335,7 +4350,9 @@ fn verify_live_machine_target(
     let Some(want) = expected_target else {
         return Ok(());
     };
-    let live = client.machines().map_err(|error| format!("Could not verify {machine}: {error}"))?;
+    let live = client
+        .machines()
+        .map_err(|error| format!("Could not verify {machine}: {}", hc_error(machine, error)))?;
     if !live.iter().any(|m| m.name == machine && m.is_connected() && m.target == want) {
         return Err(format!(
             "SSH target for {machine} changed or disconnected during installation; aborted."
@@ -4406,7 +4423,7 @@ pub fn install_host_helpers_for_target(
         )
         .map_err(|error| hc_error(machine, error))?;
     if !init.succeeded() {
-        let reason = String::from_utf8_lossy(&init.stderr).trim().to_owned();
+        let reason = stderr_reason(&init.stderr);
         return Err(if reason.is_empty() {
             format!("Could not prepare helper directory on {machine}.")
         } else {
@@ -4433,7 +4450,7 @@ pub fn install_host_helpers_for_target(
                     )
                     .map_err(|error| hc_error(machine, error))?;
                 if !appended.succeeded() {
-                    let reason = String::from_utf8_lossy(&appended.stderr).trim().to_owned();
+                    let reason = stderr_reason(&appended.stderr);
                     return Err(if reason.is_empty() {
                         format!("Failed uploading {name} to {machine}.")
                     } else {
@@ -4474,7 +4491,7 @@ pub fn install_host_helpers_for_target(
             if !committed.timed_out && matches!(committed.code, Some(1 | 18 | 22 | 41 | 42 | 43)) {
                 preserve_stage_for_recovery = false;
             }
-            let reason = String::from_utf8_lossy(&committed.stderr).trim().to_owned();
+            let reason = stderr_reason(&committed.stderr);
             return Err(if reason.is_empty() {
                 format!("Failed verifying or installing helpers on {machine}.")
             } else {
@@ -4577,7 +4594,7 @@ pub fn fetch_remote_mcp_page_classified(
         )));
     }
     if !out.succeeded() {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let detail = stderr_reason(&out.stderr);
         return Err(match out.code {
             Some(2) => RemotePageFetchError::permanent(format!(
                 "Remote page {uuid} not found on {machine}"
@@ -4855,6 +4872,20 @@ mod tests {
             let message = format!("Cannot open {address}");
             let said = hc_error("box", HcError::Refused { kind: "blocked".into(), message });
             assert!(said.contains("example.test/repo") && !said.contains("demo-pass"), "{said}");
+        }
+        for (message, secret) in [
+            ("proxy rejected Authorization: Bearer demo-token-12345", "demo-token-12345"),
+            ("proxy rejected Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("header X-Api-Key: secret-key-12345", "secret-key-12345"),
+        ] {
+            let said = hc_error(
+                "box",
+                HcError::Refused { kind: "blocked".into(), message: message.into() },
+            );
+            assert!(!said.contains(secret) && said.contains('…'), "{said}");
+            let from_stderr = stderr_reason(message.as_bytes());
+            assert!(!from_stderr.contains(secret) && from_stderr.contains('…'), "{from_stderr}");
         }
     }
 

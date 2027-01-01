@@ -79,7 +79,7 @@ fn helper_stderr_detail(out: &ExecOutput) -> String {
     } else {
         raw.as_ref()
     };
-    kept.trim().to_owned()
+    hosts::shown_reason(kept).trim().to_owned()
 }
 
 fn hc_error(machine: &str, error: HcError) -> String {
@@ -88,7 +88,7 @@ fn hc_error(machine: &str, error: HcError) -> String {
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => tempest_core::redact::without_secrets_in_output(&error.to_string()),
+        _ => hosts::shown_reason(&error.to_string()),
     }
 }
 
@@ -305,7 +305,7 @@ sys.exit(0)
     } else if !out.timed_out && out.code == Some(1) {
         Ok(false)
     } else {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let detail = helper_stderr_detail(&out);
         Err(if out.timed_out {
             format!("Session check timed out on {machine}")
         } else if detail.is_empty() {
@@ -1179,5 +1179,14 @@ mod tests {
             truncated: false,
         };
         assert_eq!(helper_stderr_detail(&complete), "permission denied");
+
+        let with_secret = ExecOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"Authorization: Bearer demo-token-12345\n".to_vec(),
+            timed_out: false,
+            truncated: false,
+        };
+        assert_eq!(helper_stderr_detail(&with_secret), "Authorization: Bearer …");
     }
 }

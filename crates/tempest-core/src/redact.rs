@@ -1001,12 +1001,22 @@ fn hide_with_unescaped(
     if hidden == plain { written } else { hidden }
 }
 
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// The address of a page, and nothing else, without its sign-in, its query and
-/// fragment, and the parts of its path that look like a token. Where its sign-in
-/// can be is known, so an `@` further on stays: `/package/@types/node`. Another
-/// address in its path (`web.archive.org/web/…/https://…`) loses its own too.
+/// fragment, the parts of its path that look like a token, or non-address
+/// secrets (such as `Authorization: Bearer …` or `Authorization: Basic …`).
+/// Where its sign-in can be is known, so an `@` further on stays:
+/// `/package/@types/node`. Another address in its path
+/// (`web.archive.org/web/…/https://…`) loses its own too.
 pub fn page_without_secrets(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((scheme, rest)) =
+        url.split_once("://").filter(|(scheme, _)| is_valid_url_scheme(scheme))
+    else {
         return without_secrets_in_output(url);
     };
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
@@ -1016,21 +1026,147 @@ pub fn page_without_secrets(url: &str) -> String {
     if ["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) {
         address = address.replace('\\', "/").trim_start_matches('/').to_owned();
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+    let mut collected = CollectedSecrets::default();
     // Whether a sign-in can be next: of this address, or of one within.
     let mut is_start = true;
+    let mut offset = 0usize;
     for (at, part) in address.split('/').enumerate() {
-        let read = percent_decode(part);
-        parts.push(match part.rsplit_once('@') {
-            _ if at > 0 && looks_like_token(part) => "…",
-            Some((_, host)) if is_start => host,
-            _ if read.contains('@') && (is_start || read.contains("://")) => "…",
-            _ => part,
-        });
+        let tail = &address[offset..];
+        offset += part.len() + 1;
+        let has_percent = part.contains('%');
+        let read: std::borrow::Cow<'_, str> = if has_percent {
+            std::borrow::Cow::Owned(percent_decode(part))
+        } else {
+            std::borrow::Cow::Borrowed(part)
+        };
+        let mut spanning_header = false;
+        let cleaned = match part.rsplit_once('@') {
+            _ if at > 0 && looks_like_token(part) => std::borrow::Cow::Borrowed("…"),
+            Some((_, host)) if is_start => std::borrow::Cow::Borrowed(host),
+            _ if read.contains('@') && (is_start || read.contains("://")) => {
+                std::borrow::Cow::Borrowed("…")
+            }
+            _ if at > 0 => {
+                // Only inspect the remaining path tail when *this* segment
+                // itself carries an unquoted secret header right up to its
+                // trailing `/` (e.g. `Authorization: Basic dXNl/cjpwYXNz`),
+                // keeping normal paths strictly linear and leaving later
+                // segments (quoted fields, headers, nested URLs) intact.
+                let has_more = tail.len() > part.len();
+                let mut raw_spans_slash = false;
+                if has_more && part.contains(':') {
+                    let mut seg_headers = Vec::new();
+                    find_secret_headers_and_json_fields(part, &mut seg_headers);
+                    raw_spans_slash = seg_headers
+                        .iter()
+                        .any(|r| part[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t')));
+                }
+                let mut decoded_spans_slash = false;
+                if !raw_spans_slash && has_more && has_percent && read.contains(':') {
+                    let mut seg_headers = Vec::new();
+                    find_secret_headers_and_json_fields(&read, &mut seg_headers);
+                    decoded_spans_slash = seg_headers
+                        .iter()
+                        .any(|r| read[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t')));
+                }
+                if raw_spans_slash {
+                    let mut tail_headers = Vec::new();
+                    find_secret_headers_and_json_fields(tail, &mut tail_headers);
+                    if tail_headers.iter().any(|r| {
+                        r.start < part.len()
+                            && r.end > part.len()
+                            && tail[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+                    }) {
+                        spanning_header = true;
+                        let (hidden, seg_secrets) =
+                            redact_non_address_secrets_split(tail, false, &[]);
+                        collected.merge_from(seg_secrets);
+                        std::borrow::Cow::Owned(hidden)
+                    } else {
+                        let (hidden, seg_secrets) =
+                            redact_non_address_secrets_split(part, false, &[]);
+                        collected.merge_from(seg_secrets);
+                        if hidden == part {
+                            std::borrow::Cow::Borrowed(part)
+                        } else {
+                            std::borrow::Cow::Owned(hidden)
+                        }
+                    }
+                } else if decoded_spans_slash {
+                    let decoded_tail = percent_decode(tail);
+                    let mut tail_headers = Vec::new();
+                    find_secret_headers_and_json_fields(&decoded_tail, &mut tail_headers);
+                    if tail_headers.iter().any(|r| {
+                        r.start < read.len()
+                            && r.end > read.len()
+                            && decoded_tail[r.end..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+                    }) {
+                        spanning_header = true;
+                        let (_, seg_secrets) =
+                            redact_non_address_secrets_split(&decoded_tail, false, &[]);
+                        collected.merge_from(seg_secrets);
+                        std::borrow::Cow::Borrowed("…")
+                    } else {
+                        let (hidden_read, seg_secrets) =
+                            redact_non_address_secrets_split(&read, false, &[]);
+                        if hidden_read != read.as_ref() {
+                            collected.merge_from(seg_secrets);
+                            std::borrow::Cow::Borrowed("…")
+                        } else {
+                            std::borrow::Cow::Borrowed(part)
+                        }
+                    }
+                } else if has_percent && read.as_ref() != part {
+                    let (hidden_read, seg_secrets) =
+                        redact_non_address_secrets_split(&read, false, &[]);
+                    if hidden_read != read.as_ref() {
+                        collected.merge_from(seg_secrets);
+                        std::borrow::Cow::Borrowed("…")
+                    } else {
+                        let (hidden, seg_secrets) =
+                            redact_non_address_secrets_split(part, false, &[]);
+                        collected.merge_from(seg_secrets);
+                        if hidden == part {
+                            std::borrow::Cow::Borrowed(part)
+                        } else {
+                            std::borrow::Cow::Owned(hidden)
+                        }
+                    }
+                } else {
+                    let (hidden, seg_secrets) = redact_non_address_secrets_split(part, false, &[]);
+                    collected.merge_from(seg_secrets);
+                    if hidden == part {
+                        std::borrow::Cow::Borrowed(part)
+                    } else {
+                        std::borrow::Cow::Owned(hidden)
+                    }
+                }
+            }
+            _ => std::borrow::Cow::Borrowed(part),
+        };
+        parts.push(cleaned);
+        if spanning_header {
+            break;
+        }
         // One slash can have been lost of an address within: `https:/name`.
         is_start = part.ends_with(':') || part.is_empty() && is_start && at > 0;
     }
-    format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
+    let extra = collected.as_extra_list();
+    if !extra.is_empty() {
+        for part in parts.iter_mut().skip(1) {
+            if part.contains('%') {
+                let read = percent_decode(part);
+                if read != part.as_ref()
+                    && redact_non_address_secrets(&read, false, &extra).0 != read
+                {
+                    *part = std::borrow::Cow::Borrowed("…");
+                }
+            }
+        }
+    }
+    let formatted = format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)));
+    redact_non_address_secrets(&formatted, false, &extra).0
 }
 
 /// Secret values extracted while redacting one piece of text, keeping ordinary
@@ -3022,6 +3158,7 @@ const AUTH_SCHEMES: &[&str] = &[
     "basic",
     "token",
     "digest",
+    "dpop",
     "oauth",
     "apikey",
     "bot",
@@ -3030,6 +3167,12 @@ const AUTH_SCHEMES: &[&str] = &[
     "ntlm",
     "hoba",
     "mutual",
+    "mac",
+    "hawk",
+    "signature",
+    "ssws",
+    "splunk",
+    "vapid",
 ];
 
 fn strip_auth_scheme_prefix(value: &str) -> Option<usize> {
@@ -3057,7 +3200,9 @@ fn is_opening_quote(text: &str, quote_pos: usize) -> bool {
 }
 
 fn is_auth_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization")
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("proxy_authorization")
 }
 
 fn is_cookie_header(name: &str) -> bool {
@@ -3067,7 +3212,20 @@ fn is_cookie_header(name: &str) -> bool {
 fn is_secret_header_name(name: &str) -> bool {
     is_auth_header(name)
         || is_cookie_header(name)
-        || (name.contains('-') && (is_secret_key_name(name) || name.eq_ignore_ascii_case("x-auth")))
+        || (name.contains(['-', '_'])
+            && (is_secret_key_name(name)
+                || name.eq_ignore_ascii_case("x-auth")
+                || name.eq_ignore_ascii_case("x_auth")))
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "apikey"
+                | "authtoken"
+                | "passphrase"
+                | "privatekey"
+                | "secretkey"
+                | "accesskey"
+                | "pgpassword"
+        )
 }
 
 /// Whether `raw_name` (env var, config key, CLI flag, JSON field, or `.npmrc`
@@ -3645,7 +3803,12 @@ fn find_secret_headers_and_json_fields(text: &str, out: &mut Vec<Range<usize>>) 
         }
         // YAML/config fields with quoted values (`api_key: "demo-123"`) keep their
         // surrounding quotes cleanly.
-        if is_yaml_secret && let Some(&q @ (b'"' | b'\'')) = text.as_bytes().get(val_start) {
+        if at_yaml_key_start
+            && !is_auth_header(name)
+            && !is_cookie_header(name)
+            && outer_quote.is_none()
+            && let Some(&q @ (b'"' | b'\'')) = text.as_bytes().get(val_start)
+        {
             push_quoted_json_value(text, val_start, q, false, false, out);
             continue;
         }
@@ -4103,7 +4266,9 @@ fn is_line_break(c: char) -> bool {
 /// Detector 3: standalone `Bearer <token>` (in quotes, across wrapped lines,
 /// or in JSON/colored output via `TextView`).
 fn find_bearer_tokens(text: &str, out: &mut Vec<Range<usize>>) {
-    static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)bearer").unwrap());
+    static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)b(?:\r?\n)?e(?:\r?\n)?a(?:\r?\n)?r(?:\r?\n)?e(?:\r?\n)?r").unwrap()
+    });
     let mut last_end = 0usize;
     for m in BEARER.find_iter(text) {
         if m.start() < last_end {
@@ -4196,11 +4361,47 @@ fn opening_quotes_len(text: &str) -> usize {
     len
 }
 
+fn is_bearer_token_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ']' | ';' | '>')
+}
+
+fn is_escape_introducer(c: char) -> bool {
+    matches!(c, '\x1b' | '\u{90}' | '\u{98}' | '\u{9b}' | '\u{9d}' | '\u{9e}' | '\u{9f}')
+}
+
 fn scan_bearer_token_len(text: &str) -> usize {
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
         let Some(c) = rest.chars().next() else { break };
+        if at > 0 && is_escape_introducer(c) {
+            let mut probe = at;
+            while probe < text.len() {
+                let Some(next_ch) = text[probe..].chars().next() else { break };
+                if !is_escape_introducer(next_ch) {
+                    break;
+                }
+                let (len, kept) = strip_next(&text[probe..]);
+                if kept.is_some() || len == 0 {
+                    break;
+                }
+                probe += len;
+            }
+            if probe > at {
+                let continues = text[probe..].chars().next().is_some_and(|ch| {
+                    !is_bearer_token_stop(ch)
+                        && !(ch == '\\'
+                            && text[probe..]
+                                .trim_start_matches('\\')
+                                .starts_with(['"', '\'', 'n', 'r']))
+                });
+                if continues {
+                    at = probe;
+                    continue;
+                }
+                break;
+            }
+        }
         if c == '\\' {
             let after_slashes = rest.trim_start_matches('\\');
             if after_slashes.starts_with(['"', '\'', 'n', 'r']) {
@@ -4209,7 +4410,7 @@ fn scan_bearer_token_len(text: &str) -> usize {
             at = text.len() - after_slashes.len();
             continue;
         }
-        if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ']' | ';' | '>') {
+        if is_bearer_token_stop(c) {
             break;
         }
         at += c.len_utf8();
@@ -4290,7 +4491,7 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
                     .map(|i| text.as_bytes()[i])
             })
             .flatten();
-        let (redact_start, redact_end) = if let Some(q) = outer_quote {
+        let (mut redact_start, mut redact_end) = if let Some(q) = outer_quote {
             let end = scan_outer_quoted_end_multiline(text, val_start, q);
             (val_start, end)
         } else if env_line {
@@ -4301,11 +4502,98 @@ fn find_secret_assignments(text: &str, out: &mut Vec<Range<usize>>) {
         if redact_start >= redact_end {
             continue;
         }
+        let mut extra_auth_range: Option<Range<usize>> = None;
+        if is_auth_header(key.trim_start_matches('-')) {
+            let raw_val = &text[redact_start..redact_end];
+            if outer_quote.is_none() && !env_line && !val_has_own_quote {
+                if AUTH_SCHEMES.iter().any(|known| raw_val.eq_ignore_ascii_case(known)) {
+                    let ws = text[redact_end..]
+                        .bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    let cred_start = redact_end + ws;
+                    if ws == 0 || cred_start >= text.len() {
+                        continue;
+                    }
+                    let is_multi_param = matches!(
+                        raw_val.to_ascii_lowercase().as_str(),
+                        "digest" | "oauth" | "aws4-hmac-sha256" | "mac" | "hawk" | "signature"
+                    );
+                    if is_multi_param {
+                        let mut end = scan_unquoted_header_end(text, cred_start);
+                        while end > cred_start && matches!(text.as_bytes()[end - 1], b' ' | b'\t') {
+                            end -= 1;
+                        }
+                        redact_start = cred_start;
+                        redact_end = end;
+                    } else {
+                        let (cs, ce) = scan_assignment_value(text, cred_start);
+                        redact_start = cs;
+                        redact_end = ce;
+                    }
+                } else {
+                    // Unlisted auth scheme in an unquoted assignment (e.g.
+                    // `Authorization=CustomScheme sample-access-value`): keep
+                    // the first word as its own range (so bare copies of a raw
+                    // credential are still tracked individually) and redact a
+                    // following credential-shaped token as a separate range.
+                    let looks_like_scheme = !raw_val.is_empty()
+                        && raw_val.len() <= 24
+                        && raw_val.as_bytes()[0].is_ascii_alphabetic()
+                        && raw_val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && !looks_like_token(raw_val);
+                    if looks_like_scheme {
+                        let ws = text[redact_end..]
+                            .bytes()
+                            .take_while(|b| matches!(b, b' ' | b'\t'))
+                            .count();
+                        let cred_start = redact_end + ws;
+                        if ws > 0
+                            && cred_start < text.len()
+                            && !text[cred_start..].starts_with(['-', '\r', '\n'])
+                        {
+                            let (cs, ce) = scan_assignment_value(text, cred_start);
+                            if cs < ce {
+                                let next_val = &text[cs..ce];
+                                let quoted = cs > cred_start;
+                                let looks_like_kv = next_val.trim_end_matches('=').contains('=');
+                                let credential_shaped = quoted
+                                    || next_val.len() >= 16
+                                    || next_val.ends_with('=')
+                                    || next_val.bytes().any(|b| {
+                                        b.is_ascii_digit()
+                                            || matches!(b, b'-' | b'_' | b'/' | b'+' | b'.')
+                                    });
+                                if !looks_like_kv
+                                    && credential_shaped
+                                    && !is_cli_flag_prose_word(next_val)
+                                    && !is_benign_value(next_val)
+                                    && !is_shell_var_reference(key, next_val)
+                                {
+                                    extra_auth_range = Some(cs..ce);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                match strip_auth_scheme_prefix(raw_val) {
+                    Some(skip) => redact_start += skip,
+                    None => continue,
+                }
+            }
+            if redact_start >= redact_end {
+                continue;
+            }
+        }
         let val = &text[redact_start..redact_end];
         if is_benign_value(val) || is_shell_var_reference(key, val) {
             continue;
         }
         out.push(redact_start..redact_end);
+        if let Some(extra) = extra_auth_range {
+            out.push(extra);
+        }
     }
 }
 
@@ -6362,6 +6650,58 @@ mod tests {
             ),
             ("https://web.test/https:/token@x.test/a", "https://web.test/https:/x.test/a"),
             ("https://web.test/https%3A%2F%2Fsam%3Apw%40x.test", "https://web.test/…"),
+            (
+                "Authorization: Bearer demo-token-12345 https://example.test/v1",
+                "Authorization: Bearer …",
+            ),
+            (
+                "curl -H 'Authorization: Basic dXNlcjpwYXNz' https://example.test/v1",
+                "curl -H 'Authorization: Basic …' https://example.test/v1",
+            ),
+            (
+                "https://example.test/Authorization: Bearer demo-token-12345",
+                "https://example.test/Authorization: Bearer …",
+            ),
+            (
+                "https://example.test/Authorization: Basic dXNlcjpwYXNz",
+                "https://example.test/Authorization: Basic …",
+            ),
+            (
+                "https://example.test/Authorization:%20Basic%20dXNlcjpwYXNz",
+                "https://example.test/…",
+            ),
+            ("https://example.test/ptk_readonly", "https://example.test/…"),
+            ("https://example.test/NPM_TOKEN=demo-secret", "https://example.test/NPM_TOKEN=…"),
+            (
+                "https://example.test/docs Authorization: Basic YWJj/ZGVm",
+                "https://example.test/docs Authorization: Basic …",
+            ),
+            (
+                "https://example.test/Authorization: Basic dXNl/cjpwYXNz",
+                "https://example.test/Authorization: Basic …",
+            ),
+            ("https://example.test/Authorization%3A%20Basic%20YWJj/ZGVm", "https://example.test/…"),
+            (
+                "https://example.test/NPM_TOKEN=orchidsecret/orchidsecret",
+                "https://example.test/NPM_TOKEN=…/…",
+            ),
+            (
+                "https://example.test/api_key=demo-pass/demo-pass",
+                "https://example.test/api_key=…/…",
+            ),
+            (
+                "https://site.test/guides/%7B%22api_key%22%3A%22sample%22%7D/index",
+                "https://site.test/guides/…/index",
+            ),
+            (
+                "https://outer.test/docs/'token':'violetsecret'/X-Api-Key:orchidsecret",
+                "https://outer.test/docs/'token':'…'/X-Api-Key:…",
+            ),
+            (
+                "https://outer.test/docs/'token':'violetsecret'/https://alice:orchid@inner.test/a",
+                "https://outer.test/docs/'token':'…'/https://inner.test/a",
+            ),
+            ("https://example.test/docs/api_key=true", "https://example.test/docs/api_key=true"),
         ] {
             assert_eq!(page_without_secrets(url), shown, "{url}");
         }
@@ -6406,6 +6746,46 @@ mod tests {
                 "+ curl -H 'X-Api-Key: demo-key-123' https://api.example/v1",
                 "+ curl -H 'X-Api-Key: …' https://api.example/v1",
             ),
+            (
+                "+ curl -H 'apikey: demo-key-123' https://api.example/v1",
+                "+ curl -H 'apikey: …' https://api.example/v1",
+            ),
+            (
+                "+ curl -H 'x_api_key: demo-key-123' https://api.example/v1",
+                "+ curl -H 'x_api_key: …' https://api.example/v1",
+            ),
+            ("proxy_authorization: Basic dXNlcjpwYXNz", "proxy_authorization: Basic …"),
+            ("Authorization=Basic dXNlcjpwYXNz", "Authorization=Basic …"),
+            ("Authorization=Basic dXNlcjpwYXNz failed", "Authorization=Basic … failed"),
+            ("Proxy-Authorization=Basic dXNlcjpwYXNz", "Proxy-Authorization=Basic …"),
+            ("Authorization=Bearer demo-token-12345", "Authorization=Bearer …"),
+            ("Authorization=DPoP sample-access-value", "Authorization=DPoP …"),
+            ("Authorization=CustomScheme sample-access-value", "Authorization=… …"),
+            ("Authorization=CustomScheme sample-access-value failed", "Authorization=… … failed"),
+            (
+                "Authorization=CustomScheme sample-access-value\nretry sample-access-value",
+                "Authorization=… …\nretry …",
+            ),
+            (
+                "+ Authorization=orchidsecret curl\n+ retry orchidsecret",
+                "+ Authorization=… curl\n+ retry …",
+            ),
+            (
+                "Authorization=Custom YWJjZA== rejected because the account expired",
+                "Authorization=… … rejected because the account expired",
+            ),
+            (
+                "request rejected: Authorization=orchid status=403 upstream refused the request",
+                "request rejected: Authorization=… status=403 upstream refused the request",
+            ),
+            ("Authorization=MAC id=\"h480djs93hd8\", mac=\"xyz123\"", "Authorization=MAC …"),
+            ("Authorization=\"Basic dXNlcjpwYXNz\"", "Authorization=\"Basic …\""),
+            (
+                "Authorization=Digest username=\"Mufasa\", response=\"6629fae49393a05397450978507c4ef1\"",
+                "Authorization=Digest …",
+            ),
+            ("AUTHORIZATION=Basic dXNlcjpwYXNz", "AUTHORIZATION=Basic …"),
+            ("Authorization=Bearer ", "Authorization=Bearer "),
             // Empty auth scheme stays visible so an unset variable is obvious
             ("> Authorization: Bearer ", "> Authorization: Bearer "),
             (r#"{"Authorization":"Bearer "}"#, r#"{"Authorization":"Bearer "}"#),
@@ -6414,6 +6794,8 @@ mod tests {
             ("Bearer \"demo-token-12345\" failed", "Bearer \"…\" failed"),
             ("Bearer 'demo-token-12345', failed", "Bearer '…', failed"),
             ("Bea\x1b[0mrer demo-token-12345 failed", "Bea\x1b[0mrer … failed"),
+            ("Bea\nrer demo-token-12345 failed", "Bea\nrer … failed"),
+            ("\x1b[Bearer abc\x1b[3\n1mdef no", "\x1b[Bearer … no"),
             (
                 "\x1b[1mBearer\x1b[0m \x1b[31mdemo-token-12345\x1b[0m failed",
                 "\x1b[1mBearer\x1b[0m \x1b[31m…\x1b[0m failed",
@@ -7712,6 +8094,8 @@ mod tests {
         ] {
             let _ = unescape_addresses(&text, true);
         }
+        let deep_url = format!("https://site.test{}", "/a".repeat(2_000));
+        assert_eq!(page_without_secrets(&deep_url), deep_url);
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 

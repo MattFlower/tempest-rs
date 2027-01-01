@@ -2758,7 +2758,7 @@ if [[ "$$" = "$__tempest_pid" && -n "$__tempest_bin" ]]; then
   }
   precmd_functions+=(__tempest_init_path)
   if builtin zmodload -i zsh/sched 2>/dev/null; then
-    builtin sched +0 __tempest_sched_path 2>/dev/null
+    builtin sched +0 '(( $+functions[__tempest_sched_path] )) && __tempest_sched_path' 2>/dev/null
   fi
 else
   builtin unset __tempest_bin
@@ -4099,13 +4099,14 @@ mod tests {
             let mut child = cmd.spawn().unwrap();
             child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
             let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "{shell} failed ({:?}):\nstdout: {}\nstderr: {}",
+                "{shell} failed ({:?}):\nstdout: {}\nstderr: {stderr}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
             );
+            assert!(!stderr.contains("__tempest_"), "{shell} shim error:\n{stderr}");
             String::from_utf8_lossy(&out.stdout).into_owned()
         }
 

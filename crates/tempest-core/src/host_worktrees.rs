@@ -3855,6 +3855,8 @@ impl HostRemoval {
 /// - `13`: checked out in a worktree during deletion and restoring the ref failed (stdout is path).
 /// - `14`: rebase/bisect started during deletion and restoring the ref failed.
 /// - `15`: post-delete verification failed and restoring the ref failed.
+/// - `16`: a checkout or index update is in progress in a worktree (stdout is its path).
+/// - `17`: a checkout or index update was in progress during deletion and restoring failed (stdout is path).
 /// - any other non-zero code: inspection error (fail closed).
 const DELETE_BRANCH_SCRIPT: &str = "\
 nl='
@@ -3988,13 +3990,132 @@ restore_if_absent() {
   git show-ref --verify --quiet \"$ref\"
 }
 
-used=$(check_checked_out && echo .)
-rc=$?
-case $rc in
-  0) printf '%s' \"${used%\"$nl.\"}\"; exit 10 ;;
-  1) ;;
-  *) exit 2 ;;
-esac
+check_dir_busy() {
+  dir=$1
+  [ -r \"$dir\" ] && [ -x \"$dir\" ] || exit 2
+  check_sub \"$dir/reftable\"
+  [ -e \"$dir/index.lock\" ] || [ -e \"$dir/HEAD.lock\" ] || [ -e \"$dir/reftable/tables.list.lock\" ]
+}
+
+check_busy() {
+  if check_dir_busy \"$common\"; then
+    worktree_path_of \"$common\"
+    return 0
+  fi
+  if [ -d \"$common/worktrees\" ]; then
+    [ -r \"$common/worktrees\" ] && [ -x \"$common/worktrees\" ] || exit 2
+    for dir in \"$common/worktrees\"/* \"$common/worktrees\"/.*; do
+      case $dir in */. | */..) continue ;; esac
+      [ -d \"$dir\" ] || continue
+      if check_dir_busy \"$dir\"; then
+        worktree_path_of \"$dir\"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+wait_until_quiet() {
+  busy=$(check_busy && echo .)
+  rc=$?
+  case $rc in
+    0) ;;
+    1) return 1 ;;
+    *) exit 2 ;;
+  esac
+  if sleep 0.05 2>/dev/null; then
+    step=0.05
+    tries=40
+  else
+    step=1
+    tries=2
+  fi
+  while [ \"$tries\" -gt 0 ]; do
+    busy=$(check_busy && echo .)
+    rc=$?
+    case $rc in
+      0) ;;
+      1)
+        sleep \"$step\"
+        busy=$(check_busy && echo .)
+        rc=$?
+        case $rc in
+          0) ;;
+          1) return 1 ;;
+          *) exit 2 ;;
+        esac
+        ;;
+      *) exit 2 ;;
+    esac
+    tries=$((tries - 1))
+    [ \"$tries\" -gt 0 ] && sleep \"$step\"
+  done
+  printf '%s\\n' \"${busy%\"$nl.\"}\"
+  return 0
+}
+
+pre_check_head() {
+  busy=$(wait_until_quiet && echo .)
+  rc=$?
+  case $rc in
+    0) printf '%s' \"${busy%\"$nl.\"}\"; exit 16 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+
+  used=$(check_checked_out && echo .)
+  rc=$?
+  case $rc in
+    0) printf '%s' \"${used%\"$nl.\"}\"; exit 10 ;;
+    1) ;;
+    *) exit 2 ;;
+  esac
+}
+
+post_check_head() {
+  busy=$(wait_until_quiet && echo .)
+  rc=$?
+  case $rc in
+    0)
+      if restore_if_absent; then
+        printf '%s' \"${busy%\"$nl.\"}\"
+        exit 16
+      fi
+      printf '%s' \"${busy%\"$nl.\"}\"
+      exit 17
+      ;;
+    1) ;;
+    *)
+      if restore_if_absent; then
+        exit 2
+      fi
+      exit 15
+      ;;
+  esac
+
+  used=$(check_checked_out && echo .)
+  rc=$?
+  case $rc in
+    0)
+      if restore_if_absent; then
+        printf '%s' \"${used%\"$nl.\"}\"
+        exit 10
+      fi
+      printf '%s' \"${used%\"$nl.\"}\"
+      exit 13
+      ;;
+    1) ;;
+    *)
+      if restore_if_absent; then
+        exit 2
+      fi
+      exit 15
+      ;;
+  esac
+}
+
+pre_check_head
 
 check_rebased_or_bisected
 rc=$?
@@ -4003,6 +4124,8 @@ case $rc in
   1) ;;
   *) exit 2 ;;
 esac
+
+pre_check_head
 
 has_cfg=0
 if before_cfg=$(read_branch_config) && [ -n \"$before_cfg\" ]; then
@@ -4013,25 +4136,7 @@ if ! git update-ref --no-deref -d \"$ref\" \"$at\"; then
   exit 12
 fi
 
-used=$(check_checked_out && echo .)
-rc=$?
-case $rc in
-  0)
-    if restore_if_absent; then
-      printf '%s' \"${used%\"$nl.\"}\"
-      exit 10
-    fi
-    printf '%s' \"${used%\"$nl.\"}\"
-    exit 13
-    ;;
-  1) ;;
-  *)
-    if restore_if_absent; then
-      exit 2
-    fi
-    exit 15
-    ;;
-esac
+post_check_head
 
 check_rebased_or_bisected
 rc=$?
@@ -4050,6 +4155,8 @@ case $rc in
     exit 15
     ;;
 esac
+
+post_check_head
 
 if [ \"$has_cfg\" -eq 1 ]; then
   git show-ref --verify --quiet \"$ref\"
@@ -4132,6 +4239,22 @@ fn delete_branch(runner: &dyn HostRunner, repo: &str, branch: &BranchAt) -> Resu
         Some(15) => Err(format!(
             "it was deleted, could not be verified afterwards, and could not be restored (previous commit: {at})"
         )),
+        Some(16) => {
+            let where_busy = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!("a checkout or index update is in progress {where_busy}"))
+        }
+        Some(17) => {
+            let where_busy = match out.require_complete_utf8("checking branch worktrees") {
+                Ok(()) => format!("at {}", shown_host_path(&out.stdout)),
+                Err(_) => "in another worktree".to_owned(),
+            };
+            Err(format!(
+                "it was deleted while a checkout or index update was in progress {where_busy} and could not be restored (previous commit: {at})"
+            ))
+        }
         None => Err("Deleting the branch took too long".to_owned()),
         Some(_) => {
             let reason = out.reason();
@@ -9185,6 +9308,51 @@ mod tests {
         assert!(lossy_err.contains("could not be restored"), "{lossy_err}");
         assert!(lossy_err.contains(&at2), "{lossy_err}");
         assert!(!lossy_err.contains('\u{FFFD}'), "{lossy_err}");
+
+        // 6. An in-flight checkout holding `index.lock` while `update-ref -d`
+        //    runs, and only attaching HEAD after `index.lock` clears, is waited
+        //    out, detected, and restored without losing the branch.
+        sh(&runner, &repo, &format!("git update-ref refs/heads/topic {at2}"));
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt5 = format!("{home}/wt5");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt5}"));
+        let inflight_hook = GitHook::new(
+            &runner,
+            &home,
+            "inflight-checkout",
+            &format!(
+                "if [ \"$1 $2 $3\" = 'update-ref --no-deref -d' ] && [ \"$4\" = 'refs/heads/topic' ]; then\n\
+                   : > '{other_gitdir}/index.lock'\n\
+                   (sleep 0.2; rm -f '{other_gitdir}/index.lock'; git --git-dir='{other_gitdir}' symbolic-ref HEAD refs/heads/topic) </dev/null >/dev/null 2>&1 &\n\
+                 fi\n\
+                 exec git \"$@\""
+            ),
+        );
+        let err = remove_worktree(&inflight_hook, &repo, &wt5, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("in-flight checkout keeps and restores the branch");
+        assert!(err.contains("checked out at"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
+        assert_eq!(current_branch(&runner, &other).unwrap().as_deref(), Some("topic"));
+        assert_eq!(
+            git_ok(&runner, &repo, &["config", "--local", "branch.topic.remote"], QUICK)
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+
+        // 7. A persistent `index.lock` in another worktree fails closed before
+        //    deleting the ref.
+        sh(&runner, &other, "git checkout -q --detach HEAD");
+        let wt6 = format!("{home}/wt6");
+        sh(&runner, &repo, &format!("git worktree add -q -d {wt6}"));
+        std::fs::write(format!("{other_gitdir}/index.lock"), b"").unwrap();
+        let err = remove_worktree(&runner, &repo, &wt6, HostRemoval::Unforced, Some(&seen2))
+            .unwrap()
+            .expect("persistent index.lock refuses branch deletion");
+        std::fs::remove_file(format!("{other_gitdir}/index.lock")).unwrap();
+        assert!(err.contains("in progress"), "{err}");
+        assert_eq!(branch_target(&runner, &repo, "topic").unwrap().as_deref(), Some(&*at2));
     }
 
     #[test]

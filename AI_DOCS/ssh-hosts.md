@@ -403,14 +403,17 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   A branch is deleted only if it still points to the commit it was seen at
   (`BranchAt`, `branch_target` read before checking changes and before asking,
   or the commit a new ticket worktree started at): `remove_worktree` runs a
-  single host script (`DELETE_BRANCH_SCRIPT`) that checks no worktree has it
-  checked out or is rebasing/bisecting it, deletes it atomically with
-  `git update-ref --no-deref -d`, re-checks afterwards and restores the ref
-  only if absent (`""` oldvalue) when a concurrent checkout or rebase slipped
-  in, and removes its local `branch.<name>` config only if it had settings
-  before deletion, was not recreated, and its settings did not change,
-  keeping the branch and reporting `BRANCH_MOVED_ERROR` if a commit was made
-  in the meantime.
+  single host script (`DELETE_BRANCH_SCRIPT`) that waits briefly for any
+  in-flight worktree `index.lock` / `HEAD.lock` / reftable lock to clear
+  (failing closed if still locked), checks no worktree has it checked out or
+  is rebasing/bisecting it, deletes it atomically with
+  `git update-ref --no-deref -d`, re-checks locks, `HEAD`, and rebase/bisect
+  afterwards (re-checking locks/`HEAD` again after the rebase scan) and
+  restores the ref only if absent (`""` oldvalue) when a concurrent checkout
+  or rebase slipped in, and removes its local `branch.<name>` config only if
+  it had settings before deletion, was not recreated, and its settings did not
+  change, keeping the branch and reporting `BRANCH_MOVED_ERROR` if a commit
+  was made in the meantime.
   It also deletes commits and stashes that only a submodule or another repository
   in it has, unforced too if that is in a folder that is ignored, so the question
   always tells of those as well (`has_commits_only_in_submodules`).

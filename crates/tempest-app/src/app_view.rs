@@ -743,6 +743,10 @@ pub struct AppView {
     notice: core::NoticeSlot,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
+    /// Terminal tab `(worktree, tab_id)` awaiting delayed creation (e.g. host
+    /// connecting or probing helpers) so it takes focus once ready, provided
+    /// the user has not moved focus away from the app's fallback handle.
+    pending_terminal_focus: Option<(String, String)>,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
     find_searches: find::FindSearches,
@@ -1019,6 +1023,7 @@ impl AppView {
             tab_menu: None,
             notice: core::NoticeSlot::default(),
             refocus,
+            pending_terminal_focus: None,
             find: None,
             find_searches: Default::default(),
             vcs_mode: HashSet::new(),
@@ -1727,6 +1732,7 @@ impl AppView {
         let editor =
             selected_tab.as_ref().and_then(|tab| self.core.read(cx).editors.get(&tab.id).cloned());
         if let Some(editor) = editor {
+            self.pending_terminal_focus = None;
             editor.update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
@@ -1736,20 +1742,30 @@ impl AppView {
         let browser =
             selected_tab.as_ref().and_then(|tab| self.core.read(cx).browsers.get(&tab.id).cloned());
         if let Some(browser) = browser {
+            self.pending_terminal_focus = None;
             browser.update(cx, |browser, cx| {
                 browser.rebind_window(window, cx);
                 browser.focus(window, cx);
             });
             return;
         }
-        let target = self
-            .selected
-            .clone()
-            .zip(selected_tab)
-            .and_then(|(path, tab)| self.terminal_for(&tab, &path, cx));
+        let target = self.selected.clone().zip(selected_tab).map(|(path, tab)| {
+            let view = self.terminal_for(&tab, &path, cx);
+            (path, tab, view)
+        });
         match target {
-            Some(view) => view.read(cx).focus_handle().focus(window, cx),
-            None => self.focus.focus(window, cx),
+            Some((_, _, Some(view))) => {
+                self.pending_terminal_focus = None;
+                view.read(cx).focus_handle().focus(window, cx);
+            }
+            Some((path, tab, None)) if tab.needs_terminal() => {
+                self.pending_terminal_focus = Some((path, tab.id));
+                self.focus.focus(window, cx);
+            }
+            _ => {
+                self.pending_terminal_focus = None;
+                self.focus.focus(window, cx);
+            }
         }
     }
 
@@ -6805,12 +6821,14 @@ impl AppView {
                         let launching = tab.terminal_id.as_ref().is_some_and(|id| {
                             core.launching.contains(&(worktree_path.to_owned(), id.clone()))
                         });
-                        match core.tab_errors.get(&tab.id) {
-                            Some(error) => error.clone(),
-                            None if launching => format!("Starting {}…", tab.label),
-                            None => {
-                                format!("{} tabs are not available in this build yet.", tab.label)
-                            }
+                        if let Some(error) = core.tab_errors.get(&tab.id) {
+                            error.clone()
+                        } else if launching {
+                            format!("Starting {}…", tab.label)
+                        } else if let Some(wait) = core.host_waiting_message(worktree_path, tab) {
+                            wait
+                        } else {
+                            format!("{} tabs are not available in this build yet.", tab.label)
                         }
                     };
                     div()
@@ -7409,6 +7427,17 @@ impl Render for AppView {
         self.sync_change_reviews(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
+        } else if let Some((want_path, want_tab)) = self.pending_terminal_focus.clone() {
+            let still_selected = self.selected.as_deref() == Some(want_path.as_str())
+                && self
+                    .current_pane(cx)
+                    .and_then(|pane| pane.selected_tab())
+                    .is_some_and(|tab| tab.id == want_tab);
+            if still_selected && self.focus.is_focused(window) {
+                self.focus_current_tab(window, cx);
+            } else {
+                self.pending_terminal_focus = None;
+            }
         }
         self.release_hidden_terminals(window.is_window_active(), cx);
         let find = self.render_find(window, cx);

@@ -820,10 +820,19 @@ pub fn page_without_secrets(url: &str) -> String {
 /// Secret values extracted while redacting one piece of text, keeping ordinary
 /// secret assignments/headers/flags in their own budget separate from deferred
 /// URL query parameters so many query tokens can never displace a password.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CollectedSecrets {
     ordinary: Vec<String>,
     deferred: Vec<String>,
+}
+
+impl std::fmt::Debug for CollectedSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CollectedSecrets")
+            .field("ordinary_len", &self.ordinary.len())
+            .field("deferred_len", &self.deferred.len())
+            .finish()
+    }
 }
 
 impl CollectedSecrets {
@@ -3877,6 +3886,164 @@ fn scan_in_quoted_arg(text: &str, val_start: usize, quote: &str) -> (usize, usiz
     (val_start, close)
 }
 
+/// Scan one shell word inside a `curl` command line starting at `start`,
+/// advancing across quoted segments (`'...'`, `"..."`, `$'...'`) and backslash
+/// escapes on the same line until whitespace or a shell command separator
+/// (`;`, `&`, `|`, `` ` ``, `)`).
+fn scan_curl_word_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`') {
+            break;
+        }
+        if b == b'\\' && pos + 1 < bytes.len() {
+            if matches!(bytes[pos + 1], b'\r' | b'\n') {
+                break;
+            }
+            pos = advance_escaped_char(text, pos);
+            continue;
+        }
+        if text[pos..].starts_with("$'") {
+            pos += 2;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                if bytes[pos] == b'\\'
+                    && pos + 1 < bytes.len()
+                    && !matches!(bytes[pos + 1], b'\r' | b'\n')
+                {
+                    pos = advance_escaped_char(text, pos);
+                    continue;
+                }
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    break;
+                }
+                pos += text[pos..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if b == b'\'' {
+            pos += 1;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            pos += 1;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                if bytes[pos] == b'\\'
+                    && pos + 1 < bytes.len()
+                    && !matches!(bytes[pos + 1], b'\r' | b'\n')
+                {
+                    pos = advance_escaped_char(text, pos);
+                    continue;
+                }
+                if bytes[pos] == b'"' {
+                    pos += 1;
+                    break;
+                }
+                pos += text[pos..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        pos += text[pos..].chars().next().unwrap().len_utf8();
+    }
+    pos
+}
+
+/// True when `flag` is a `curl` option that consumes the following argv element
+/// as its non-`-u` value (e.g. `--data '-upload report'`), so a quoted payload
+/// starting with `-u` is not mistaken for a credential option.
+fn curl_option_takes_separate_value(flag: &str) -> bool {
+    if let Some(long) = flag.strip_prefix("--") {
+        if long.contains('=') {
+            return false;
+        }
+        return matches!(
+            long,
+            "data"
+                | "data-ascii"
+                | "data-binary"
+                | "data-raw"
+                | "data-urlencode"
+                | "json"
+                | "header"
+                | "form"
+                | "form-string"
+                | "request"
+                | "output"
+                | "user-agent"
+                | "referer"
+                | "cookie"
+                | "cookie-jar"
+                | "upload-file"
+                | "config"
+                | "write-out"
+                | "max-time"
+                | "connect-timeout"
+                | "proxy"
+                | "proxy-user"
+                | "url"
+                | "resolve"
+                | "connect-to"
+                | "cert"
+                | "key"
+                | "cacert"
+                | "dump-header"
+                | "range"
+                | "interface"
+                | "retry"
+                | "retry-delay"
+                | "retry-max-time"
+                | "oauth2-bearer"
+                | "aws-sigv4"
+                | "unix-socket"
+                | "abstract-unix-socket"
+        );
+    }
+    let Some(rest) = flag.strip_prefix('-') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && CURL_NO_ARG_SHORT_FLAGS.contains(&bytes[idx]) {
+        idx += 1;
+    }
+    idx + 1 == bytes.len()
+        && matches!(
+            bytes[idx],
+            b'A' | b'b'
+                | b'c'
+                | b'C'
+                | b'd'
+                | b'D'
+                | b'e'
+                | b'E'
+                | b'F'
+                | b'H'
+                | b'K'
+                | b'm'
+                | b'o'
+                | b'Q'
+                | b'r'
+                | b't'
+                | b'T'
+                | b'U'
+                | b'w'
+                | b'x'
+                | b'X'
+                | b'y'
+                | b'Y'
+                | b'z'
+        )
+}
+
 /// Detector 4b: space-separated credentials in `set -x` / CLI command traces:
 /// - `--<secret-flag> <value>` (`+ some-cli --token demo-token-12345`)
 /// - `npm config set <secret-key> <value>` / `:_authToken <value>`
@@ -3927,30 +4094,131 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
 
     // 2. Command-specific short credential flags (`curl -u`/`--user` and
     // container/registry `login -p`).
-    static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b[^\r\n]*?\s(\$'|"|')?(?:--user(?:=|[ \t]+)|-[46BafgGiIjJklLMnNOpqRsSvVZ#]*u[ \t]*)"#,
-        )
-        .unwrap()
-    });
-    for cap in CURL_USER.captures_iter(text) {
-        let Some(m) = cap.get(0) else { continue };
-        let val_start = m.end();
-        let outer_quote = cap.get(1).map(|q| q.as_str());
-        let after_space = text[..val_start].ends_with([' ', '\t']);
-        if val_start >= text.len()
-            || text[val_start..].starts_with(['<', '\r', '\n'])
-            || (after_space && outer_quote.is_none() && text[val_start..].starts_with('-'))
-        {
+    static CURL_CMD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?curl\b").unwrap());
+    let mut scanned_until = 0usize;
+    let bytes = text.as_bytes();
+    for m in CURL_CMD.find_iter(text) {
+        if m.start() < scanned_until {
             continue;
         }
-        let (redact_start, redact_end) = match outer_quote {
-            Some(q) => scan_in_quoted_arg(text, val_start, q),
-            None => scan_assignment_value(text, val_start),
-        };
-        if redact_start < redact_end && !is_benign_value(&text[redact_start..redact_end]) {
-            out.push(redact_start..redact_end);
+        let mut pos = m.end();
+        let mut expect_user_value = false;
+        let mut skip_next_arg = false;
+        while pos < bytes.len() {
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            if pos >= bytes.len()
+                || matches!(bytes[pos], b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`')
+            {
+                break;
+            }
+            let word_start = pos;
+            let word_end = scan_curl_word_end(text, word_start);
+            if word_end == word_start {
+                break;
+            }
+            pos = word_end;
+
+            if expect_user_value {
+                expect_user_value = false;
+                if !text[word_start..].starts_with(['-', '<', '\r', '\n']) {
+                    let (redact_start, redact_end) = scan_assignment_value(text, word_start);
+                    if redact_start < redact_end
+                        && !is_benign_value(&text[redact_start..redact_end])
+                    {
+                        out.push(redact_start..redact_end);
+                    }
+                    pos = pos.max(redact_end);
+                }
+                continue;
+            }
+
+            if skip_next_arg {
+                skip_next_arg = false;
+                continue;
+            }
+
+            let word = &text[word_start..word_end];
+            if word == "--" {
+                break;
+            }
+
+            let (outer_quote, flag_start, closing_q) = if word.starts_with("$'") {
+                (Some("$'"), word_start + 2, Some(b'\''))
+            } else if word.starts_with('\'') {
+                (Some("'"), word_start + 1, Some(b'\''))
+            } else if word.starts_with('"') {
+                (Some("\""), word_start + 1, Some(b'"'))
+            } else {
+                (None, word_start, None)
+            };
+
+            let flag_end = match closing_q {
+                Some(q) if word_end > flag_start && bytes[word_end - 1] == q => word_end - 1,
+                _ => word_end,
+            };
+            let flag_text = &text[flag_start..flag_end];
+
+            if flag_text == "--user" {
+                expect_user_value = true;
+                continue;
+            }
+            if let Some(attached) = flag_text.strip_prefix("--user=") {
+                if !attached.is_empty() && !attached.starts_with('<') {
+                    let val_start = flag_start + "--user=".len();
+                    let (redact_start, redact_end) = match outer_quote {
+                        Some(q) => scan_in_quoted_arg(text, val_start, q),
+                        None => scan_assignment_value(text, val_start),
+                    };
+                    if redact_start < redact_end
+                        && !is_benign_value(&text[redact_start..redact_end])
+                    {
+                        out.push(redact_start..redact_end);
+                    }
+                    if redact_end > pos {
+                        pos = redact_end;
+                        if let Some(q) = closing_q
+                            && bytes.get(pos) == Some(&q)
+                        {
+                            pos += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((val_offset, attached)) = curl_short_user_flag(flag_text) {
+                if attached.is_empty() {
+                    expect_user_value = true;
+                } else if !attached.starts_with('<') {
+                    let val_start = flag_start + val_offset;
+                    let (redact_start, redact_end) = match outer_quote {
+                        Some(q) => scan_in_quoted_arg(text, val_start, q),
+                        None => scan_assignment_value(text, val_start),
+                    };
+                    if redact_start < redact_end
+                        && !is_benign_value(&text[redact_start..redact_end])
+                    {
+                        out.push(redact_start..redact_end);
+                    }
+                    if redact_end > pos {
+                        pos = redact_end;
+                        if let Some(q) = closing_q
+                            && bytes.get(pos) == Some(&q)
+                        {
+                            pos += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if curl_option_takes_separate_value(flag_text) {
+                skip_next_arg = true;
+            }
         }
+        scanned_until = scanned_until.max(pos);
     }
 
     static LOGIN_PASS: LazyLock<Regex> = LazyLock::new(|| {
@@ -5176,6 +5444,18 @@ mod tests {
             without_secrets_in_output("+ curl -duser=1 https://forge.test/api"),
             "+ curl -duser=1 https://forge.test/api"
         );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl --data '-upload report' -ualice:orchid-7391 https://forge.test"
+            ),
+            "+ curl --data '-upload report' -u… https://forge.test"
+        );
+        assert_eq!(
+            without_secrets_in_output(
+                "+ curl -sd '-upload report' -ualice:orchid-7391 https://forge.test"
+            ),
+            "+ curl -sd '-upload report' -u… https://forge.test"
+        );
     }
 
     #[test]
@@ -5202,11 +5482,14 @@ mod tests {
         assert_eq!(error, "PASSWORD=…\nrejected …");
         assert_eq!(warning, "PASSWORD=…");
 
-        // F3/F6: Secrets collected during prepare-script redaction clean a later bare launch error.
+        // F3/F6: Secrets collected during prepare-script redaction clean a later bare launch error,
+        // and Debug formatting CollectedSecrets never prints the plaintext values.
         let (clean_prepare, prepare_secrets) = without_secrets_in_output_collecting(
             "Prepare script failed (exit 1):\nPASSWORD=demo-pass-42",
         );
         assert_eq!(clean_prepare, "Prepare script failed (exit 1):\nPASSWORD=…");
+        let debug_repr = format!("{prepare_secrets:?}");
+        assert!(!debug_repr.contains("demo-pass-42"), "{debug_repr}");
         assert_eq!(
             without_secrets_in_output_with_extra(
                 "authentication rejected for demo-pass-42",

@@ -1216,71 +1216,64 @@ impl AppView {
                             }
                         };
 
-                        let (agent_id, launch_error, prestarted, launch_override) =
-                            if let Some(session_host) = &host {
-                                // Live app with herdr-core: launch through the exact same
-                                // `Control::launch` path so hooks, MCP, keychain env vars,
-                                // and labels match every other agent and all contestants
-                                // start working immediately in parallel.
-                                let caller = Caller {
-                                    agent_id: None,
-                                    worktree_path: Some(created.worktree_path.clone()),
-                                    cwd: created.worktree_path.clone(),
-                                    hc_terminal: None,
-                                    host: None,
-                                };
-                                let mut control = Control::new(
-                                    session_host.client().clone(),
-                                    paths.clone(),
-                                    caller,
-                                );
-                                control.hook_binary = hook_binary.clone();
-                                control.mcp_binary = mcp_binary.clone();
-                                control.mcp_hint = mcp_binary.is_some();
-                                match control.launch(LaunchAgentParams {
-                                    agent: Some(planned.spec.agent),
-                                    prompt: Some(created.prompt(repo.vcs_type, &plan.prompt)),
-                                    worktree: Some(created.worktree_path.clone()),
-                                    cwd_fallback: None,
-                                    model: planned.spec.model.clone(),
-                                    effort: planned.spec.effort.clone(),
-                                    plan_mode: false,
-                                    label: Some(planned.tab_label.clone()),
-                                    focus: false,
-                                    from_agent_id: None,
-                                    no_header: true,
-                                    ..Default::default()
-                                }) {
-                                    Ok(launched) => {
-                                        reservation.consume_one();
-                                        (Some(launched.id), None, true, None)
-                                    }
-                                    Err(err) => {
-                                        let clean_err =
-                                        tempest_core::redact::without_secrets_in_output_with_extra(
-                                            &err.message,
-                                            &created.prepare_secrets,
-                                        );
-                                        if err.agent_may_be_running {
-                                            let name = &created.worktree_name;
-                                            unsure.push(format!("{name}: {clean_err}"));
-                                        }
-                                        (None, Some(clean_err), false, None)
-                                    }
-                                }
-                            } else {
-                                // Harness tests (`live_mode = false`): allocate the tab's
-                                // terminal id without spawning a real agent.
-                                reservation.consume_one();
-                                let id = uuid::Uuid::new_v4().to_string();
-                                let ov = live_mode.then(|| AgentLaunchOverride {
-                                    prompt: Some(plan.prompt.clone()),
-                                    model: planned.spec.model.clone(),
-                                    effort: planned.spec.effort.clone(),
-                                    ..Default::default()
-                                });
-                                (Some(id), None, false, ov)
+                        let (
+                            agent_id,
+                            raw_launch_error,
+                            agent_may_be_running,
+                            prestarted,
+                            launch_override,
+                        ) = if let Some(session_host) = &host {
+                            // Live app with herdr-core: launch through the exact same
+                            // `Control::launch` path so hooks, MCP, keychain env vars,
+                            // and labels match every other agent and all contestants
+                            // start working immediately in parallel.
+                            let caller = Caller {
+                                agent_id: None,
+                                worktree_path: Some(created.worktree_path.clone()),
+                                cwd: created.worktree_path.clone(),
+                                hc_terminal: None,
+                                host: None,
                             };
+                            let mut control =
+                                Control::new(session_host.client().clone(), paths.clone(), caller);
+                            control.hook_binary = hook_binary.clone();
+                            control.mcp_binary = mcp_binary.clone();
+                            control.mcp_hint = mcp_binary.is_some();
+                            match control.launch(LaunchAgentParams {
+                                agent: Some(planned.spec.agent),
+                                prompt: Some(created.prompt(repo.vcs_type, &plan.prompt)),
+                                worktree: Some(created.worktree_path.clone()),
+                                cwd_fallback: None,
+                                model: planned.spec.model.clone(),
+                                effort: planned.spec.effort.clone(),
+                                plan_mode: false,
+                                label: Some(planned.tab_label.clone()),
+                                focus: false,
+                                from_agent_id: None,
+                                no_header: true,
+                                ..Default::default()
+                            }) {
+                                Ok(launched) => {
+                                    reservation.consume_one();
+                                    (Some(launched.id), None, false, true, None)
+                                }
+                                Err(err) => {
+                                    (None, Some(err.message), err.agent_may_be_running, false, None)
+                                }
+                            }
+                        } else {
+                            // Harness tests (`live_mode = false`): allocate the tab's
+                            // terminal id without spawning a real agent.
+                            reservation.consume_one();
+                            let id = uuid::Uuid::new_v4().to_string();
+                            let ov = live_mode.then(|| AgentLaunchOverride {
+                                prompt: Some(plan.prompt.clone()),
+                                model: planned.spec.model.clone(),
+                                effort: planned.spec.effort.clone(),
+                                ..Default::default()
+                            });
+                            (Some(id), None, false, false, ov)
+                        };
 
                         if let Some(tid) = &agent_id {
                             let mut tab = PaneTab::new(
@@ -1296,8 +1289,7 @@ impl AppView {
                             ));
                         }
 
-                        let is_initial = run.contestants.is_empty();
-                        run.contestants.push(FanOutContestant {
+                        let mut contestant = FanOutContestant {
                             host_repo: created.host_repo,
                             id: uuid::Uuid::new_v4().to_string(),
                             agent: planned.spec.agent,
@@ -1310,9 +1302,19 @@ impl AppView {
                             branch_name: planned.branch_name,
                             agent_id,
                             prepare_error: created.prepare_error,
-                            launch_error,
+                            launch_error: raw_launch_error,
                             worktree_include: created.include_report,
-                        });
+                        };
+                        contestant.redact_secrets_with_extra(&created.prepare_secrets);
+                        if agent_may_be_running
+                            && let Some(clean_err) = contestant.launch_error.as_deref()
+                        {
+                            let name = &contestant.worktree_name;
+                            unsure.push(format!("{name}: {clean_err}"));
+                        }
+
+                        let is_initial = run.contestants.is_empty();
+                        run.contestants.push(contestant);
 
                         // Checkpoint after each contestant under lock, preserving
                         // any concurrent Keep selection or removal.

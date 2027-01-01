@@ -15,7 +15,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
-use crate::redact::without_secrets_in_output_fields;
+use crate::redact::{
+    CollectedSecrets, without_secrets_in_output_fields, without_secrets_in_output_fields_with_extra,
+};
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
 use crate::worktree::is_valid_worktree_name;
@@ -1125,6 +1127,13 @@ impl FanOutContestant {
     /// fields so bare repetitions in the sibling field are masked too).
     /// Returns `true` if either field changed.
     pub fn redact_secrets(&mut self) -> bool {
+        self.redact_secrets_with_extra(&CollectedSecrets::default())
+    }
+
+    /// Like [`Self::redact_secrets`], also masking bare copies of secrets
+    /// already collected while scrubbing an earlier field (such as a failed
+    /// prepare script).
+    pub fn redact_secrets_with_extra(&mut self, extra: &CollectedSecrets) -> bool {
         let mut fields: Vec<&mut String> = Vec::with_capacity(2);
         if let Some(err) = self.prepare_error.as_mut() {
             fields.push(err);
@@ -1132,7 +1141,7 @@ impl FanOutContestant {
         if let Some(err) = self.launch_error.as_mut() {
             fields.push(err);
         }
-        without_secrets_in_output_fields(&mut fields)
+        without_secrets_in_output_fields_with_extra(&mut fields, extra)
     }
 
     pub fn display_label(&self) -> String {
@@ -3150,5 +3159,34 @@ mod tests {
         let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
         assert!(!disk.contains("demo-pass-42"), "{disk}");
         assert!(!disk.contains("bare-token-77"), "{disk}");
+    }
+
+    #[test]
+    fn contestant_redact_secrets_with_extra_cleans_both_directions() {
+        let (clean_prepare, prepare_secrets) = crate::redact::without_secrets_in_output_collecting(
+            "PASSWORD=demo-pass-42\nauthentication rejected for orchid-7391",
+        );
+        let mut contestant = FanOutContestant {
+            id: "c1".into(),
+            agent: AgentKind::Claude,
+            model: None,
+            effort: None,
+            worktree_id: "w1".into(),
+            worktree_name: "demo-claude".into(),
+            worktree_path: "/tmp/w1".into(),
+            branch_name: "demo-claude".into(),
+            worktree_identity: None,
+            host_repo: None,
+            agent_id: None,
+            prepare_error: Some(clean_prepare),
+            launch_error: Some("PASSWORD=orchid-7391\nrejected demo-pass-42".into()),
+            worktree_include: None,
+        };
+        assert!(contestant.redact_secrets_with_extra(&prepare_secrets));
+        assert_eq!(
+            contestant.prepare_error.as_deref(),
+            Some("PASSWORD=…\nauthentication rejected for …")
+        );
+        assert_eq!(contestant.launch_error.as_deref(), Some("PASSWORD=…\nrejected …"));
     }
 }

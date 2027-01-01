@@ -493,6 +493,34 @@ impl Attention {
         effects
     }
 
+    /// Correct what was assumed of an agent that was already waiting when it
+    /// was first observed, for a caller that keeps count across its own
+    /// restarts (the phone daemon does). `announced` says whether this wait
+    /// was announced by an earlier run; one that was not is announced after
+    /// the usual wait.
+    pub fn found_waiting(&mut self, terminal_id: &str, announced: bool, now: u64) {
+        let Some(record) = self.records.get_mut(terminal_id) else {
+            return;
+        };
+        let (kind, wait) = match record.state {
+            Activity::NeedsInput => (Waiting::NeedsInput, NEEDS_INPUT_DEBOUNCE_MS),
+            Activity::DoneUnseen => (Waiting::Done, TURN_FINISHED_DEBOUNCE_MS),
+            Activity::Working | Activity::Idle => return,
+        };
+        if announced {
+            record.notified = Some(kind);
+            self.pending.remove(terminal_id);
+        } else {
+            record.notified = None;
+            self.pending.insert(terminal_id.to_owned(), (kind, now + wait));
+        }
+    }
+
+    /// Whether an announcement about this terminal is waiting to be due.
+    pub fn is_pending(&self, terminal_id: &str) -> bool {
+        self.pending.contains_key(terminal_id)
+    }
+
     /// A terminal ended or its tab closed.
     pub fn forget(
         &mut self,
@@ -1047,6 +1075,33 @@ mod tests {
             effects,
             [Effect::Withdraw("tempest-attention-t1".into()), Effect::Badge("".into())]
         );
+    }
+
+    #[test]
+    fn a_caller_that_remembers_says_what_was_announced_before_it_started() {
+        for (state, debounce) in
+            [(NeedsInput, NEEDS_INPUT_DEBOUNCE_MS), (DoneUnseen, TURN_FINISHED_DEBOUNCE_MS)]
+        {
+            let mut attention = Attention::new();
+            attention.observe("t1", subject(), Some(state), 0, &config());
+            attention.found_waiting("t1", true, 0);
+            assert!(!attention.is_pending("t1"));
+            assert_eq!(attention.tick(60_000, &config()), []);
+
+            let mut attention = Attention::new();
+            attention.observe("t1", subject(), Some(state), 0, &config());
+            attention.found_waiting("t1", false, 0);
+            assert!(attention.is_pending("t1"));
+            assert_eq!(attention.tick(debounce - 1, &config()), []);
+            let effects = attention.tick(debounce, &config());
+            assert!(matches!(effects.as_slice(), [Effect::Notify(_), ..]), "{effects:?}");
+        }
+        // Nothing to say of one that is at work, or of none at all.
+        let mut attention = Attention::new();
+        attention.observe("t1", subject(), Some(Working), 0, &config());
+        attention.found_waiting("t1", false, 0);
+        attention.found_waiting("t2", false, 0);
+        assert_eq!(attention.next_due(), None);
     }
 
     #[test]

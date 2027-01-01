@@ -182,6 +182,15 @@ pub struct HcTerminal {
     pub status_ms: Option<u64>,
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// The signal that ended it, if one did.
+    #[serde(default)]
+    pub signal: Option<i32>,
+    /// Why it finished: `exited` by itself, `killed`, or `server_stop`.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When it finished, in milliseconds since the epoch.
+    #[serde(default)]
+    pub finished_ms: Option<u64>,
     #[serde(default)]
     pub foreground: Option<Foreground>,
     #[serde(default)]

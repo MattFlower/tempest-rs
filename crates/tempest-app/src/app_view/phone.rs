@@ -19,9 +19,11 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Hsla, SharedString, WeakEntity, div, px};
+use gpui_kit::{AnyElement, App, AsyncApp, Context, Hsla, SharedString, WeakEntity, div, px};
 use tempest_core::companion::store::{self, Decision, Offer, Settings};
-use tempest_core::companion::{self, DaemonState, Files, Hello, LaunchdJob, Registration, Status};
+use tempest_core::companion::{
+    self, CatchUp, DaemonState, Files, Hello, LaunchdJob, Registration, Status,
+};
 
 use super::AppView;
 use super::core::AppCore;
@@ -106,14 +108,11 @@ fn look(plist: &str, files: &Files) -> Seen {
 
 impl AppCore {
     /// Look at the daemon every few seconds while Settings is open; and,
-    /// once at startup, restart it if it runs an older build than this
-    /// one (an update replaced the bundle it was started from).
+    /// once at startup, see that it runs this build and not an older one
+    /// (an update replaced the bundle it was started from).
     pub(super) fn watch_phone(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let restarted = cx.background_executor().spawn(async { restart_after_update() }).await;
-            if let Some(why) = restarted {
-                eprintln!("tempest: {why}");
-            }
+            Self::catch_up_phone(&this, cx).await;
             loop {
                 let Ok(open) = this.update(cx, |this, _| this.settings_window.is_some()) else {
                     return;
@@ -137,6 +136,34 @@ impl AppCore {
             }
         })
         .detach();
+    }
+
+    /// See to a daemon that is turned on and that launchd runs an older
+    /// build of, or cannot start.
+    async fn catch_up_phone(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
+        // The switch waits meanwhile, so that it is not turned on again
+        // right after somebody turned it off.
+        let free = this.update(cx, |this, _| !std::mem::replace(&mut this.phone.busy, true));
+        let Ok(true) = free else {
+            return;
+        };
+        let needed = cx
+            .background_executor()
+            .spawn(async { needed_after_update(&Files::of(&companion::launchd_paths())) })
+            .await;
+        if needed != CatchUp::Nothing {
+            let said = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_up_after_update(&Files::of(&companion::launchd_paths()), needed)
+                })
+                .await;
+            eprintln!("tempest: {said}");
+        }
+        let _ = this.update(cx, |this, cx| {
+            this.phone.busy = false;
+            cx.notify();
+        });
     }
 
     fn phone_seen(&mut self, seen: Seen, cx: &mut Context<Self>) {
@@ -366,6 +393,7 @@ impl AppCore {
                 .background_executor()
                 .spawn(async move {
                     let plist = companion::plist_name();
+                    files.forget_register_again();
                     let done = if on {
                         login_item::register(&plist).map(|_| ())
                     } else {
@@ -374,9 +402,10 @@ impl AppCore {
                     (done, look(&plist, &files))
                 })
                 .await;
+            let enabled = on && seen.registration == Registration::Enabled;
             let _ = this.update(cx, |this, cx| {
                 this.phone.busy = false;
-                if on && seen.registration == Registration::Enabled {
+                if enabled {
                     // Starting now, whatever was seen before.
                     this.phone.enabled_since = Some(Instant::now());
                 }
@@ -389,6 +418,12 @@ impl AppCore {
                 });
                 this.phone_seen(seen, cx);
             });
+            // macOS may still hold on to what an older Tempest registered,
+            // though it was turned off since (`ANSWERS_WITHIN`).
+            if enabled {
+                cx.background_executor().timer(companion::ANSWERS_WITHIN).await;
+                Self::catch_up_phone(&this, cx).await;
+            }
         })
         .detach();
     }
@@ -413,27 +448,96 @@ impl AppView {
     }
 }
 
-/// If the registered daemon answers with another version than this
-/// Tempest's, or its binary was replaced after it started, restart it so
-/// that it runs the binary in the bundle now. Only this channel's daemon
-/// is ever touched. Says what it did, if anything.
-fn restart_after_update() -> Option<String> {
-    if login_item::status(&companion::plist_name()) != Registration::Enabled {
-        return None;
+/// What macOS and the daemon say, for `companion::register_again`.
+struct ThisMac<'a> {
+    plist: String,
+    files: &'a Files,
+    /// When it was last registered: a daemon that started before that is
+    /// the old one, still on its way out.
+    registered_at: std::cell::Cell<u64>,
+}
+
+impl companion::Registrar for ThisMac<'_> {
+    fn unregister(&self) -> Result<(), String> {
+        login_item::unregister(&self.plist)
     }
-    let files = Files::of(&companion::launchd_paths());
-    let hello = companion::probe_hello(&files, files.read_settings().port, PROBE_TIMEOUT).ok()?;
-    let state = files.read_state();
-    let binary = std::env::current_exe().ok()?.parent()?.join("tempest-companion");
-    let ours = env!("CARGO_PKG_VERSION");
-    if !companion::needs_restart(&hello, state.as_ref(), companion::modified_ms(&binary), ours) {
-        return None;
+
+    fn register(&self) -> Result<Registration, String> {
+        self.registered_at.set(tempest_core::time::now_ms());
+        login_item::register(&self.plist)
     }
+
+    fn answers(&self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        loop {
+            let started = self.files.read_state().map_or(0, |state| state.started_at);
+            let port = self.files.read_settings().port;
+            if started >= self.registered_at.get()
+                && companion::probe_hello(self.files, port, PROBE_TIMEOUT).is_ok()
+            {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+/// What the daemon that is turned on needs after an update, if anything:
+/// to be started again, so that it runs the binary in the bundle now, or to
+/// be registered again, where launchd cannot start that one. One that is off
+/// is left off, and only this channel's is ever touched.
+fn needed_after_update(files: &Files) -> CatchUp {
+    match login_item::status(&companion::plist_name()) {
+        Registration::Enabled => {}
+        // Turned on, and cut short while it was being registered again.
+        Registration::NotRegistered if files.register_again().exists() => {
+            return CatchUp::RegisterAgain;
+        }
+        _ => return CatchUp::Nothing,
+    }
+    let daemon = std::env::current_exe().ok().and_then(|exe| companion::daemon_of(&exe));
+    let hello = companion::probe_hello(files, files.read_settings().port, PROBE_TIMEOUT);
+    let needed = companion::catch_up(
+        companion::launchd_job(companion::launchd_label()).as_ref(),
+        &hello,
+        files.read_state().as_ref(),
+        daemon.and_then(|daemon| companion::modified_ms(&daemon)),
+        env!("CARGO_PKG_VERSION"),
+    );
+    // It got there, though Tempest was quit before it saw that. Left
+    // behind, the file could turn on one that was turned off since.
+    if needed != CatchUp::RegisterAgain && hello.is_ok() {
+        files.forget_register_again();
+    }
+    needed
+}
+
+/// Do it, and say what was done.
+fn catch_up_after_update(files: &Files, needed: CatchUp) -> String {
     let label = companion::launchd_label();
-    Some(match companion::restart_job(label) {
-        Ok(()) => format!("restarted the phone daemon ({label}), which ran {}", hello.version),
-        Err(error) => format!("could not restart the phone daemon ({label}): {error}"),
-    })
+    let (what, done) = match needed {
+        CatchUp::Nothing => return String::new(),
+        CatchUp::Restart => ("restart", companion::restart_job(label)),
+        CatchUp::RegisterAgain => {
+            let mac = ThisMac {
+                plist: companion::plist_name(),
+                files,
+                registered_at: Default::default(),
+            };
+            ("register", companion::register_again(files, &mac))
+        }
+    };
+    match done {
+        Ok(()) => format!("{what}ed the phone daemon ({label}) again"),
+        Err(error) => format!("could not {what} the phone daemon ({label}): {error}"),
+    }
 }
 
 pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {

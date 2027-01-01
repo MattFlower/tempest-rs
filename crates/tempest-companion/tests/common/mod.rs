@@ -22,6 +22,7 @@ use tempest_companion::auth::{Auth, Limits};
 use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_companion::listen::{self, Open, Serving};
 use tempest_companion::net::{Network, Target};
+use tempest_companion::notify::Notifier;
 use tempest_companion::once::Once;
 use tempest_companion::server::Companion;
 use tempest_companion::start::{self, Programs, Starts};
@@ -114,6 +115,7 @@ pub struct Daemon {
     pub fingerprint: String,
     pub serving: Arc<Serving>,
     pub starts: Arc<Starts>,
+    pub notifier: Arc<Notifier>,
     pub paths: Paths,
     stop: Arc<AtomicBool>,
     _open: Open,
@@ -245,6 +247,22 @@ impl Daemon {
         streams: stream::Limits,
         start_wait: Duration,
     ) -> Daemon {
+        let none = |hub, paths| Notifier::new(hub, paths, None, Box::new(|| None));
+        Daemon::telling(files, hub, core, limits, heartbeat, streams, start_wait, none)
+    }
+
+    /// One whose notifications go where `notifier` sends them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn telling(
+        files: Files,
+        hub: Arc<Hub>,
+        core: CoreAddress,
+        limits: Limits,
+        heartbeat: Duration,
+        streams: stream::Limits,
+        start_wait: Duration,
+        notifier: impl FnOnce(Arc<Hub>, Paths) -> Arc<Notifier>,
+    ) -> Daemon {
         let identity = tls::load_or_make(&files).unwrap();
         let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), limits));
         // Its files are in the data directory's `companion` folder.
@@ -259,6 +277,7 @@ impl Daemon {
             session,
             start_wait,
         );
+        let notifier = notifier(hub.clone(), paths.clone());
         let companion = Arc::new(Companion {
             hub: hub.clone(),
             auth: auth.clone(),
@@ -266,6 +285,7 @@ impl Daemon {
             agents,
             asked: Once::default(),
             starts: starts.clone(),
+            notifier: notifier.clone(),
             heartbeat,
         });
         let serving = Serving::new(companion, identity.config, tokio::runtime::Handle::current());
@@ -290,6 +310,7 @@ impl Daemon {
             fingerprint: identity.fingerprint,
             serving,
             starts,
+            notifier,
             paths,
             stop,
             _open: open,
@@ -444,6 +465,7 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.notifier.stop();
     }
 }
 

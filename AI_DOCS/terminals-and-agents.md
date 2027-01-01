@@ -15,7 +15,7 @@ they outlive the app. The app is one client of it among several:
 | The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
 | `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
 | `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
-| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events, reading and answering agents, starting agents and making worktrees (through `tempest-control`), and live terminal streams (a watch-only attach, typing into a shell only if Settings → Phone allows it). Run by launchd once Settings → Phone turns it on (see below) |
+| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events, reading and answering agents, starting agents and making worktrees (through `tempest-control`), and live terminal streams (a watch-only attach, typing into a shell only if Settings → Phone allows it). Sends notifications through the user's iCloud, when a phone turned them on. Run by launchd once Settings → Phone turns it on (see below) |
 
 There is no server inside the app and no socket of the app's own
 (PLAN.md, Phase 4). Everything they need to share is in herdr-core:
@@ -48,6 +48,10 @@ Easy to get wrong, because it is the one client that runs on its own:
 - **After an update** the app, at startup, restarts it
   (`launchctl kickstart -k`) when `/v1/hello` reports another version or
   the bundle's `tempest-companion` is newer than the run in `state.json`.
+  When launchd cannot start the one in the bundle (it moved, or its signing
+  name changed, and launchd pins that name at registration), the app
+  registers it again instead, at startup and after the switch is turned on,
+  and only if it is on (`docs/companion-api.md`, "After an update").
 - **The app tells it things only by writing files** in
   `<data dir>/companion/` (`tempest_core::companion::store`), which the
   daemon reads twice a second: `settings.json` (port, local network,

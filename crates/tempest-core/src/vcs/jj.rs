@@ -733,6 +733,15 @@ impl VcsProvider for JjProvider {
     }
 
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+        self.archive_worktree_before(name, path, &mut || Ok(()))
+    }
+
+    fn archive_worktree_before(
+        &self,
+        name: &str,
+        path: &Path,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
         // Nothing is deleted that is not this repository's workspace.
         if path.exists() && !self.is_own_workspace(path) {
             return Err(VcsError::new(format!(
@@ -740,8 +749,10 @@ impl VcsProvider for JjProvider {
                 without_secrets_in_path(&path.display().to_string())
             )));
         }
+        before_remove()?;
         self.jj.run(&["workspace", "forget", name], &self.repo_path)?;
         if path.exists() {
+            before_remove()?;
             std::fs::remove_dir_all(path).map_err(|error| io_error("remove", path, error))?;
         }
         Ok(())

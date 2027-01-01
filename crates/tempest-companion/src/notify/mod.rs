@@ -23,19 +23,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use parking_lot::{Condvar, Mutex};
 use tempest_core::companion::Files;
 use tempest_core::companion::store::{Stamp, stamp};
 use tempest_core::config::{AppConfig, NotificationsConfig, Paths, ResolvedNotificationsConfig};
-use tempest_core::time::now_ms;
 
 use crate::api::{
     NotificationKey, NotificationLog, Notifications, NotificationsRequest,
     NotificationsUnavailable, QuietHours,
 };
-use crate::hub::Hub;
-use crate::server::Failure;
+use crate::hub::{Hub, now_ms};
 use decide::{Decider, Now};
 use deliver::{Deliver, Parcel, Trouble};
 use post::{About, Call, Post};
@@ -52,10 +49,11 @@ const RETRY_LAST: u64 = 5 * 60 * 1000;
 /// How often iCloud is asked whether all is well when nothing is wrong:
 /// the account may have been changed.
 const CHECK_EVERY: u64 = 60 * 60 * 1000;
-/// A phone that asks gets an answer no older than this.
+/// A phone that asks gets an answer no older than this, if iCloud gives one
+/// in time.
 const CHECK_FOR_A_PHONE: u64 = 10_000;
-/// How long a phone waits for the first one.
-const FIRST_ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// How long a phone waits for a newer one.
+const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
 /// How delivery is doing.
 #[derive(Default)]
@@ -74,7 +72,21 @@ struct Health {
     prepared: bool,
 }
 
+/// Why something a phone asked for was not done.
+#[derive(Debug)]
+pub enum Refused {
+    /// It makes no sense.
+    Wrong(String),
+    /// This Mac could not do it.
+    Failed(String),
+}
+
 impl Health {
+    /// Whether a phone that asks at `now` is to have a newer answer.
+    fn is_stale(&self, now: u64) -> bool {
+        !self.known || now >= self.checked_at + CHECK_FOR_A_PHONE
+    }
+
     fn failed(&mut self, trouble: Trouble, now: u64) {
         let doubled = RETRY_FIRST.saturating_mul(1 << self.failures.min(10)).min(RETRY_LAST);
         let asked = trouble.again_in.map_or(0, |wait| wait.as_millis() as u64);
@@ -95,8 +107,14 @@ struct State {
     health: Health,
     /// A phone wants to know how delivery is doing.
     asked: bool,
+    /// Whether what waits to be written was held against the agents, the
+    /// settings and the clock since any of them was lost sight of or
+    /// changed.
+    current: bool,
     /// What is on disk.
     saved: Book,
+    /// It could not be written last time.
+    unsaved: bool,
 }
 
 impl State {
@@ -163,7 +181,16 @@ impl Notifier {
             post.clear(now);
         }
         let health = Health::default();
-        let state = State { chosen, decider, post, health, asked: false, saved };
+        let state = State {
+            chosen,
+            decider,
+            post,
+            health,
+            asked: false,
+            current: false,
+            saved,
+            unsaved: false,
+        };
         Arc::new(Notifier {
             hub,
             paths,
@@ -225,9 +252,16 @@ impl Notifier {
         if book == state.saved {
             return;
         }
-        match self.store.lock().save_book(&book) {
-            Ok(()) => state.saved = book,
-            Err(error) => self.log(&format!("cannot write notices.json: {error}")),
+        // Let go of the store first: the log is written through it too.
+        let result = self.store.lock().save_book(&book);
+        match result {
+            Ok(()) => (state.saved, state.unsaved) = (book, false),
+            Err(error) => {
+                // Once, and not every second until there is room again.
+                if !std::mem::replace(&mut state.unsaved, true) {
+                    self.log(&format!("cannot write notices.json: {error}"));
+                }
+            }
         }
     }
 
@@ -274,7 +308,9 @@ impl Notifier {
             return LOOK_SELDOM;
         }
         let Some(agents) = self.hub.watched() else {
-            if let Some(decider) = &mut self.state.lock().decider {
+            let mut state = self.state.lock();
+            state.current = false;
+            if let Some(decider) = &mut state.decider {
                 decider.lost_sight();
             }
             return LOOK_EVERY;
@@ -305,6 +341,7 @@ impl Notifier {
         let due = [decider.next_due(), post.next_due()].into_iter().flatten().min();
         let (calls, idle) = (post.has_calls(), post.is_empty());
         state.settle(over);
+        state.current = true;
         self.save(&mut state);
         drop(state);
         if calls {
@@ -314,16 +351,25 @@ impl Notifier {
         due.map_or(within, |due| within.min(Duration::from_millis(due.saturating_sub(now).max(10))))
     }
 
+    /// Whether something may be written now. What waits is gone through
+    /// by [`Notifier::look`], on the other thread, which may not have got
+    /// to it: after a sleep, say.
+    fn may_write(&self, state: &State, now: u64) -> bool {
+        state.current && self.hub.is_connected() && !is_quiet(&state.chosen.quiet_hours, now)
+    }
+
     /// Wait for something to do, and do it: one call to iCloud, or one
     /// look at whether it can be reached.
     fn deliver_next(&self, deliver: &dyn Deliver) {
         let mut state = self.state.lock();
         let now = now_ms();
+        if state.post.expire(now) {
+            self.save(&mut state);
+        }
         let health = &state.health;
         let wanted = state.chosen.on || state.post.has_calls();
         let due = wanted && now >= health.next_check;
-        let asked = state.asked && now >= health.checked_at + CHECK_FOR_A_PHONE;
-        if due || asked || (state.asked && !health.known) {
+        if due || (state.asked && health.is_stale(now)) {
             state.asked = false;
             let marker = state.chosen.on.then(|| state.chosen.marker.clone()).flatten();
             drop(state);
@@ -332,7 +378,9 @@ impl Notifier {
         state.asked = false;
         if state.health.known
             && state.health.trouble.is_none()
-            && let Some(call) = state.post.next_call()
+            && state.post.has_calls()
+            && let may_write = self.may_write(&state, now)
+            && let Some(call) = state.post.next_call(now, may_write)
         {
             // On disk before the call: it may be in the database from
             // here on.
@@ -360,10 +408,12 @@ impl Notifier {
         let is = match result {
             Ok(()) => {
                 let idle = !state.post.has_calls();
+                // Turned on since this began: the zones are still to be made.
+                let more = state.chosen.on && !prepares;
                 let health = &mut state.health;
                 (health.trouble, health.known) = (None, true);
                 health.prepared = prepares;
-                health.next_check = now + CHECK_EVERY;
+                health.next_check = if more { now } else { now + CHECK_EVERY };
                 if idle {
                     health.failures = 0;
                 }
@@ -440,17 +490,21 @@ impl Notifier {
         self.save(&mut state);
         drop(state);
         self.log(&line);
+        // What was gathered meanwhile may have waited for this.
+        self.hub.stir();
     }
 
-    /// `GET /v1/notifications`. Waits a moment for the first word from
-    /// iCloud, so not for a thread that serves.
+    /// `GET /v1/notifications`. Waits a moment for word from iCloud, so not
+    /// for a thread that serves.
     pub fn settings(&self) -> Notifications {
         let mut state = self.state.lock();
         if self.deliver.is_some() {
             state.asked = true;
             self.changed.notify_all();
-            let until = Instant::now() + FIRST_ANSWER_WITHIN;
-            while !state.health.known && !self.changed.wait_until(&mut state, until).timed_out() {}
+            let (asked, until) = (now_ms(), Instant::now() + ANSWER_WITHIN);
+            while state.health.is_stale(asked)
+                && !self.changed.wait_until(&mut state, until).timed_out()
+            {}
         }
         let health = &state.health;
         let trouble = health.trouble.as_ref().or(health.refusal.as_ref());
@@ -480,9 +534,9 @@ impl Notifier {
     }
 
     /// `POST /v1/notifications`.
-    pub fn change(&self, request: &NotificationsRequest) -> Result<(), Failure> {
+    pub fn change(&self, request: &NotificationsRequest) -> Result<(), Refused> {
         if let Some(hours) = &request.quiet_hours {
-            sound(hours).map_err(|why| Failure(StatusCode::BAD_REQUEST, "bad_request", why))?;
+            sound(hours).map_err(Refused::Wrong)?;
         }
         let mut state = self.state.lock();
         let mut chosen = state.chosen.clone();
@@ -500,14 +554,12 @@ impl Notifier {
         if chosen == state.chosen {
             return Ok(());
         }
-        self.store.lock().save_chosen(&chosen).map_err(|error| {
-            Failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                format!("The settings cannot be kept: {error}"),
-            )
-        })?;
+        self.store
+            .lock()
+            .save_chosen(&chosen)
+            .map_err(|error| Refused::Failed(format!("The settings cannot be kept: {error}")))?;
         state.chosen = chosen;
+        state.current = false;
         let on = state.chosen.on;
         if on != was_on {
             // Whoever turns them on is looking at what waits already.
@@ -529,14 +581,9 @@ impl Notifier {
     }
 
     /// `GET /v1/notifications/key`, for a phone with a session.
-    pub fn key(&self, phone: &str) -> Result<NotificationKey, Failure> {
-        self.store.lock().key_for(phone).map_err(|_| {
-            Failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "The key cannot be kept on this Mac".into(),
-            )
-        })
+    pub fn key(&self, phone: &str) -> Result<NotificationKey, Refused> {
+        let key = self.store.lock().key_for(phone);
+        key.map_err(|_| Refused::Failed("The key cannot be kept on this Mac".into()))
     }
 
     /// `GET /v1/notifications/log`.
@@ -667,5 +714,154 @@ mod tests {
         }
         assert!(sound(&hours("22:00", "07:00", Some("Mars/Olympus"))).is_err());
         assert!(sound(&hours("22:00", "07:00", Some("../../etc/passwd"))).is_err());
+    }
+
+    /// Stands in for iCloud.
+    #[derive(Default)]
+    struct Cloud {
+        zones: Mutex<Vec<String>>,
+        sent: Mutex<Vec<String>>,
+        down: Mutex<Option<NotificationsUnavailable>>,
+        /// What happens while it looks at the account.
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Deliver for Cloud {
+        fn check(&self) -> Result<(), Trouble> {
+            if let Some(meanwhile) = self.meanwhile.lock().take() {
+                meanwhile();
+            }
+            self.down.lock().map_or(Ok(()), |why| Err(Trouble::new(why, "down")))
+        }
+
+        fn prepare(&self, marker: &str) -> Result<(), Trouble> {
+            self.zones.lock().push(marker.to_owned());
+            Ok(())
+        }
+
+        fn send(&self, parcel: &Parcel) -> Result<(), Trouble> {
+            self.sent.lock().push(parcel.id.clone());
+            Ok(())
+        }
+
+        fn withdraw(&self, _: &str) -> Result<(), Trouble> {
+            Ok(())
+        }
+    }
+
+    /// One whose threads are not started, with a phone that is paired.
+    fn notifier() -> (tempfile::TempDir, Arc<Cloud>, Arc<Notifier>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let files = Files::of(&paths);
+        files.ensure_dir().unwrap();
+        let phone = tempest_core::companion::store::Phone {
+            id: "p".into(),
+            name: "Phone".into(),
+            public_key: String::new(),
+            paired_at: 0,
+        };
+        files.update_phones(|all| all.push(phone)).unwrap();
+        let cloud = Arc::new(Cloud::default());
+        let notifier = Notifier::new(Hub::new(), paths, Some(cloud.clone()), Box::new(|| None));
+        (dir, cloud, notifier)
+    }
+
+    fn on() -> NotificationsRequest {
+        NotificationsRequest { on: Some(true), ..Default::default() }
+    }
+
+    /// Something that waits to be written.
+    fn queue(state: &mut State) {
+        state.post.add(decide::News {
+            agent: "a".into(),
+            key: "k".into(),
+            kind: crate::api::NoticeKind::NeedsInput,
+            at: 0,
+            title: "one".into(),
+            body: "two".into(),
+            worktree_id: None,
+        });
+        state.post.step(now_ms(), false, false, |_| true);
+    }
+
+    #[test]
+    fn a_full_disk_is_logged_once_and_stops_nothing() {
+        let (_dir, _, notifier) = notifier();
+        let file = Files::of(&notifier.paths).dir().join("notices.json");
+        std::fs::create_dir(&file).unwrap();
+        let mut state = notifier.state.lock();
+        queue(&mut state);
+        notifier.save(&mut state);
+        notifier.save(&mut state);
+        let log = || {
+            let log = Files::of(&notifier.paths).dir().join("companion.log");
+            std::fs::read_to_string(log).unwrap().matches("cannot write notices.json").count()
+        };
+        assert_eq!(log(), 1);
+        std::fs::remove_dir(&file).unwrap();
+        notifier.save(&mut state);
+        assert!(file.is_file() && state.saved == state.book());
+    }
+
+    #[test]
+    fn nothing_is_written_out_of_sight_in_quiet_hours_or_before_it_was_gone_through() {
+        let (_dir, cloud, notifier) = notifier();
+        notifier.change(&on()).unwrap();
+        notifier.deliver_next(&*cloud);
+        queue(&mut notifier.state.lock());
+        let quiet = |on| {
+            let clock = |minutes: u64| {
+                let at = (now_ms() / 60_000 + minutes) % 1440;
+                format!("{:02}:{:02}", at / 60, at % 60)
+            };
+            QuietHours { on, ..hours(&clock(1380), &clock(60), Some("UTC")) }
+        };
+        for (connected, current, is_quiet) in
+            [(false, true, false), (true, false, false), (true, true, true), (true, true, false)]
+        {
+            if connected {
+                notifier.hub.replace_terminals(Vec::new());
+            }
+            let mut state = notifier.state.lock();
+            state.current = current;
+            state.chosen.quiet_hours = quiet(is_quiet);
+            drop(state);
+            notifier.deliver_next(&*cloud);
+            let may = connected && current && !is_quiet;
+            assert_eq!(cloud.sent.lock().len(), usize::from(may), "{connected} {current}");
+        }
+        // Another choice is held against what waits first.
+        let less = NotificationsRequest { finished: Some(false), ..Default::default() };
+        notifier.change(&less).unwrap();
+        assert!(!notifier.state.lock().current);
+    }
+
+    #[test]
+    fn turning_them_on_during_a_check_still_makes_the_marker() {
+        let (_dir, cloud, notifier) = notifier();
+        let turns_on = notifier.clone();
+        *cloud.meanwhile.lock() = Some(Box::new(move || turns_on.change(&on()).unwrap()));
+        notifier.state.lock().asked = true;
+        notifier.deliver_next(&*cloud);
+        assert!(cloud.zones.lock().is_empty(), "they were off when it began");
+        notifier.deliver_next(&*cloud);
+        let marker = notifier.settings().marker.expect("the phone is told of it");
+        assert_eq!(*cloud.zones.lock(), [marker]);
+    }
+
+    #[test]
+    fn a_phone_that_asks_is_not_told_of_trouble_that_is_over() {
+        let (_dir, cloud, notifier) = notifier();
+        *cloud.down.lock() = Some(NotificationsUnavailable::NoAccount);
+        notifier.start().unwrap();
+        assert_eq!(notifier.settings().unavailable, Some(NotificationsUnavailable::NoAccount));
+        *cloud.down.lock() = None;
+        let hour = 60 * 60 * 1000;
+        let mut state = notifier.state.lock();
+        (state.health.checked_at, state.health.next_check) = (now_ms() - hour, now_ms() + hour);
+        drop(state);
+        assert_eq!(notifier.settings().unavailable, None);
+        notifier.stop();
     }
 }

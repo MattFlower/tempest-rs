@@ -193,11 +193,6 @@ impl Store {
     }
 }
 
-/// A random name for a record or a thread.
-pub fn name() -> String {
-    hex(&random::<16>())
-}
-
 /// A random name for this Mac's zone.
 pub fn marker() -> String {
     format!("mac-{}", hex(&random::<8>()))

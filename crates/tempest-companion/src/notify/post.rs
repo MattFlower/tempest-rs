@@ -4,10 +4,10 @@
 //! "Delivery"). Pure: the time comes in, and calls to make come out.
 
 use serde::{Deserialize, Serialize};
+use tempest_core::companion::store::{hex, random};
 
 use super::decide::{News, matters_for};
 use super::deliver::Trouble;
-use super::store::name;
 use crate::api::{LoggedNotice, NoticeOutcome};
 
 /// What follows a notification within this long is gathered into one.
@@ -16,6 +16,11 @@ pub const GATHER_FOR: u64 = 10_000;
 const TAKE_BACK_FOR: u64 = 24 * 60 * 60 * 1000;
 /// How many are remembered for the log.
 const LOGGED: usize = 200;
+
+/// A random name for a record or a thread.
+fn name() -> String {
+    hex(&random::<16>())
+}
 
 /// A wait of an agent's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +39,11 @@ struct Item {
 impl Item {
     fn about(&self) -> About {
         About { agent: self.news.agent.clone(), key: self.news.key.clone() }
+    }
+
+    /// Whether it has waited so long to be sent that it no longer matters.
+    fn is_late(&self, now: u64) -> bool {
+        self.ready.is_some_and(|ready| ready + matters_for(self.news.kind) <= now)
     }
 }
 
@@ -96,6 +106,8 @@ pub struct Post {
     quiet: bool,
     /// Until when what comes is gathered, and what it would replace.
     window: Option<(u64, String)>,
+    /// What is being written just now.
+    writing: Option<String>,
 }
 
 impl Post {
@@ -135,8 +147,19 @@ impl Post {
 
     /// When to come back even if nothing happens.
     pub fn next_due(&self) -> Option<u64> {
-        let (until, _) = self.window.as_ref()?;
-        (!self.held.is_empty()).then_some(*until)
+        let (until, first) = self.window.as_ref()?;
+        // What becomes of the first is heard of, not waited for.
+        (!self.held.is_empty() && self.writing.as_ref() != Some(first)).then_some(*until)
+    }
+
+    /// Give up taking back what that was tried with for too long. Says
+    /// whether there was any.
+    pub fn expire(&mut self, now: u64) -> bool {
+        let before = self.book.notices.len();
+        self.book
+            .notices
+            .retain(|kept| kept.stage != Stage::ToTakeBack || kept.since + TAKE_BACK_FOR > now);
+        self.book.notices.len() < before
     }
 
     /// Something to tell. An agent's later news takes the place of its
@@ -226,10 +249,7 @@ impl Post {
             kept.about.retain(|about| still(about) || (over.push(about.clone()), false).1);
             let mut outcome = NoticeOutcome::NotNeeded;
             if kept.stage == Stage::ToWrite {
-                let late = |item: &Item| {
-                    item.ready.is_some_and(|ready| ready + matters_for(item.news.kind) <= now)
-                };
-                for item in kept.items.iter().filter(|item| late(item)) {
+                for item in kept.items.iter().filter(|item| item.is_late(now)) {
                     let about = item.about();
                     if kept.about.contains(&about) {
                         kept.about.retain(|other| *other != about);
@@ -246,9 +266,7 @@ impl Post {
         for (id, outcome) in gone {
             self.take_back(&id, outcome, now);
         }
-        self.book
-            .notices
-            .retain(|kept| kept.stage != Stage::ToTakeBack || kept.since + TAKE_BACK_FOR > now);
+        self.expire(now);
 
         if quiet {
             self.unsend(true, now);
@@ -263,6 +281,10 @@ impl Post {
         if self.window.as_ref().is_some_and(|(until, _)| now < *until) {
             return over;
         }
+        // Whether the first got there says whether the next takes its place.
+        if self.window.as_ref().is_some_and(|(_, first)| self.writing.as_ref() == Some(first)) {
+            return over;
+        }
         let first = self.window.take().map(|(_, id)| id);
         if !self.held.is_empty() {
             self.make(first, stuck, now);
@@ -275,6 +297,10 @@ impl Post {
     fn make(&mut self, first: Option<String>, stuck: bool, now: u64) {
         let of_first = |kept: &&Kept| Some(&kept.id) == first.as_ref();
         let replaced = self.at(Stage::Written).find(of_first).cloned();
+        // It may have got there without a word of it. In the same thread
+        // the phone shows one of the two.
+        let unsure = self.at(Stage::ToWrite).find(of_first).filter(|kept| kept.attempts > 0);
+        let thread = replaced.as_ref().or(unsure).map_or_else(name, |kept| kept.thread.clone());
         // What could not be sent so far goes with it: one when iCloud can
         // be reached again, not ten.
         if stuck || self.at(Stage::ToWrite).any(|kept| of_first(&kept)) {
@@ -296,7 +322,7 @@ impl Post {
         let id = name();
         self.book.notices.push(Kept {
             id: id.clone(),
-            thread: replaced.as_ref().map_or_else(name, |replaced| replaced.thread.clone()),
+            thread,
             about: items.iter().map(Item::about).collect(),
             stage: Stage::ToWrite,
             since: now,
@@ -320,10 +346,17 @@ impl Post {
     }
 
     /// The next call to make. It counts as tried from here on, so what is
-    /// kept must be saved before the call is made.
-    pub fn next_call(&mut self) -> Option<Call> {
-        if let Some(kept) = self.book.notices.iter_mut().find(|kept| kept.stage == Stage::ToWrite) {
+    /// kept must be saved before the call is made. Nothing is written
+    /// unless it `may_write`, nor what is too old by now.
+    pub fn next_call(&mut self, now: u64, may_write: bool) -> Option<Call> {
+        let next = self.book.notices.iter_mut().find(|kept| {
+            may_write
+                && kept.stage == Stage::ToWrite
+                && !kept.items.iter().any(|item| item.is_late(now))
+        });
+        if let Some(kept) = next {
             kept.attempts += 1;
+            self.writing = Some(kept.id.clone());
             let (id, attempts) = (kept.id.clone(), kept.attempts);
             let call = Call::Write {
                 id: id.clone(),
@@ -343,6 +376,7 @@ impl Post {
     /// be.
     pub fn done(&mut self, call: &Call, result: &Result<(), Trouble>, now: u64) -> Vec<About> {
         let id = call.id();
+        self.writing = None;
         let Some(at) = self.book.notices.iter().position(|kept| kept.id == id) else {
             return Vec::new();
         };
@@ -435,7 +469,7 @@ mod tests {
             self.now += after;
             self.step();
             let mut made = Vec::new();
-            while let Some(call) = self.post.next_call() {
+            while let Some(call) = self.post.next_call(self.now, true) {
                 let result = if self.stuck { Err(unreachable()) } else { Ok(()) };
                 self.post.done(&call, &result, self.now);
                 made.push(call);
@@ -580,10 +614,10 @@ mod tests {
         let mut bench = Bench::default();
         bench.news("a", NoticeKind::Finished);
         bench.step();
-        let call = bench.post.next_call().unwrap();
+        let call = bench.post.next_call(bench.now, true).unwrap();
         let refused = Trouble::new(NotificationsUnavailable::Refused, "full");
         assert_eq!(bench.post.done(&call, &Err(refused), 1).len(), 1, "settled");
-        assert!(bench.post.next_call().is_none() && bench.post.is_empty());
+        assert!(bench.post.next_call(bench.now, true).is_none() && bench.post.is_empty());
         assert_eq!(bench.outcomes(), [NoticeOutcome::Refused]);
     }
 
@@ -592,7 +626,7 @@ mod tests {
         let mut bench = Bench::default();
         bench.news("a", NoticeKind::NeedsInput);
         bench.step();
-        let call = bench.post.next_call().unwrap();
+        let call = bench.post.next_call(bench.now, true).unwrap();
         bench.waiting.clear();
         bench.step();
         assert_eq!(bench.post.done(&call, &Ok(()), 1), [], "it was settled already");
@@ -633,5 +667,50 @@ mod tests {
         bench.post.clear(1);
         assert_eq!(bench.run(20_000).len(), 1);
         assert!(bench.post.is_empty() && bench.run(20_000).is_empty());
+    }
+
+    #[test]
+    fn what_may_not_be_written_waits_and_what_is_too_old_never_goes() {
+        let mut bench = Bench::default();
+        bench.news("a", NoticeKind::Finished);
+        bench.step();
+        assert_eq!(bench.post.next_call(0, false), None);
+        let hour = 60 * 60 * 1000;
+        assert_eq!(bench.post.next_call(hour, true), None, "nobody has gone through it yet");
+        let call = bench.post.next_call(hour - 1, true).unwrap();
+        bench.post.done(&call, &Ok(()), hour - 1);
+        // Taking back is always allowed.
+        bench.post.clear(hour);
+        assert_eq!(
+            bench.post.next_call(hour, false),
+            Some(Call::TakeBack { id: call.id().to_owned() })
+        );
+        // And given up by itself, with nobody going through anything.
+        assert!(!bench.post.expire(hour + TAKE_BACK_FOR - 1) && bench.post.has_calls());
+        assert!(bench.post.expire(hour + TAKE_BACK_FOR) && !bench.post.has_calls());
+    }
+
+    #[test]
+    fn a_burst_waits_for_its_first_to_get_there() {
+        for arrives in [true, false] {
+            let mut bench = Bench::default();
+            bench.news("a", NoticeKind::NeedsInput);
+            bench.step();
+            let first = bench.post.next_call(0, true).unwrap();
+            let Call::Write { thread, .. } = first.clone() else { panic!("{first:?}") };
+            bench.news("b", NoticeKind::NeedsInput);
+            bench.now = GATHER_FOR + 1;
+            bench.step();
+            assert_eq!(bench.post.book().notices.len(), 1, "its call is not over");
+            assert_eq!(bench.post.next_due(), None, "which wakes whoever waits");
+            let result = if arrives { Ok(()) } else { Err(unreachable()) };
+            bench.post.done(&first, &result, bench.now);
+            bench.step();
+            let second = bench.post.next_call(bench.now, true).unwrap();
+            assert_eq!(agents(&second), if arrives { ["a", "b"] } else { ["b", "a"] });
+            let Call::Write { thread: same, update, .. } = second else { panic!() };
+            // Without a word of the first, it may be there all the same.
+            assert_eq!((same, update), (thread, arrives));
+        }
     }
 }

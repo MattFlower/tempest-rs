@@ -28,7 +28,7 @@ pub fn used_at() -> Option<u64> {
     let any = CGEventType(u32::MAX);
     let seconds =
         CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, any);
-    let now = tempest_core::time::now_ms();
+    let now = crate::hub::now_ms();
     (seconds.is_finite() && seconds >= 0.0).then(|| now.saturating_sub((seconds * 1000.0) as u64))
 }
 
@@ -44,6 +44,6 @@ mod tests {
         // `None` on a Mac nobody is logged in to, such as a CI runner.
         let used_at = super::used_at();
         println!("{used_at:?}");
-        assert!(used_at.is_none_or(|at| at <= tempest_core::time::now_ms()));
+        assert!(used_at.is_none_or(|at| at <= crate::hub::now_ms()));
     }
 }

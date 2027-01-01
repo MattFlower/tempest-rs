@@ -35,7 +35,8 @@ pub fn additional_data(key_id: &str, record: &str) -> String {
 /// At most `most` characters, and none that would break a line or hide
 /// what is there.
 fn clean(text: &str, most: usize) -> String {
-    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let text: String = text.chars().filter(|c| !breaks(*c)).collect();
     if text.chars().count() <= most {
         return text;
     }
@@ -232,7 +233,8 @@ mod tests {
             assert!(len(&many) <= 2448, "{}", len(&many));
             assert!(len(&many[..1]) <= 2448);
         }
-        let odd = notice("r", &[news("a", NoticeKind::Finished, "a\nb\u{7}c")], false, 1);
+        let odd =
+            notice("r", &[news("a", NoticeKind::Finished, "a\nb\u{7}\u{2028}c\u{2029}")], false, 1);
         assert_eq!(odd.title, "abc");
     }
 }

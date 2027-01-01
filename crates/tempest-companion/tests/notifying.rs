@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tempest_companion::api::{Notice, NoticeKind, NotificationsUnavailable};
 use tempest_companion::auth::Limits;
-use tempest_companion::hub::{self, CoreAddress, Hub};
+use tempest_companion::hub::{self, CoreAddress, Hub, now_ms};
 use tempest_companion::notify::Notifier;
 use tempest_companion::notify::deliver::{Deliver, Parcel, Trouble};
 use tempest_companion::notify::seal;
@@ -23,7 +23,6 @@ use tempest_control::types::{AgentKind, LaunchAgentParams};
 use tempest_core::companion::Files;
 use tempest_core::companion::store::base64_decode;
 use tempest_core::config::Paths;
-use tempest_core::time::now_ms;
 use tempest_hc::labels;
 
 /// iCloud, as far as the daemon can tell.
@@ -208,8 +207,11 @@ async fn on_screen(rig: &Rig, address: &str) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let client = &rig.scratch.client;
     let terminals = client.list_all(&Default::default()).unwrap();
-    let turn = terminals.iter().find(|terminal| terminal.address == address).unwrap().turn;
-    client.label(address, &[(labels::SEEN.to_owned(), turn.to_string())].into()).unwrap();
+    let terminal = terminals.iter().find(|terminal| terminal.address == address).unwrap();
+    // How old something found in a listing is goes by this.
+    assert!(terminal.status_ms.is_some_and(|at| at <= now_ms() && at + 60_000 > now_ms()));
+    let seen = [(labels::SEEN.to_owned(), terminal.turn.to_string())];
+    client.label(address, &seen.into()).unwrap();
 }
 
 /// Long enough for anything that is going to be sent to have been.

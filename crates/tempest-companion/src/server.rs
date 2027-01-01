@@ -30,7 +30,7 @@ use crate::api::{
 use crate::auth::{Auth, Granted};
 use crate::hub::Hub;
 use crate::listen::Conn;
-use crate::notify::Notifier;
+use crate::notify::{Notifier, Refused};
 use crate::once::{Once, Refusal, is_id};
 use crate::screen::exact;
 use crate::start::Starts;
@@ -68,6 +68,17 @@ pub type Outcome = Result<Option<bool>, Failure>;
 /// An error reply with a stable `kind`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure(pub StatusCode, pub &'static str, pub String);
+
+impl From<Refused> for Failure {
+    fn from(refused: Refused) -> Failure {
+        match refused {
+            Refused::Wrong(message) => bad_request(message),
+            Refused::Failed(message) => {
+                Failure(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
+            }
+        }
+    }
+}
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
@@ -460,7 +471,8 @@ async fn notification_key(
     State(companion): State<Arc<Companion>>,
     Extension(granted): Extension<Granted>,
 ) -> Result<([(axum::http::HeaderName, &'static str); 1], Json<NotificationKey>), Failure> {
-    let key = ask_notifier(&companion, move |notifier| notifier.key(&granted.phone_id)).await?;
+    let key =
+        ask_notifier(&companion, move |notifier| Ok(notifier.key(&granted.phone_id)?)).await?;
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], key))
 }
 

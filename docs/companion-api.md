@@ -1455,7 +1455,10 @@ the first record is deleted once the new one is there. (A phone that takes
 a notification away when its record is deleted must therefore go by the
 record's name, not by `thread`.) So five agents stopping together are one
 banner that changes once. The second carries `"update": true`, so that the
-extension can leave out the sound.
+extension can leave out the sound. If the first is still on its way when
+the ten seconds are over, the second waits to hear of it. When nobody can
+say whether it got there, the second has its `thread` all the same, without
+`update`.
 
 ### Delivery
 
@@ -1467,6 +1470,10 @@ the same for all.
 - **On a thread of its own**, one thing at a time, each call given at most
   20 seconds. Nothing else in the daemon waits for it, and no lock is held
   across a call.
+- **Only what is known to hold is written.** Nothing is while herdr-core
+  cannot be reached, nor after a change of the settings until what waits
+  has been held against them, and the clock is looked at right before each
+  call. Taking back goes on all the while.
 - **Withdrawn when the agent has been dealt with**: answered, seen,
   working again, its terminal gone. One that covers several agents stays
   until the last of them is.
@@ -1575,7 +1582,8 @@ name and sealed text, with what it must open to.
 | `unreachable` | iCloud cannot be reached, or asks to wait. What is waiting is sent later | Will try again |
 | `unknown` | Not found out yet | Ask again shortly |
 
-More may be added. `message` is for people. The settings can be changed
+More may be added. The answer is no older than ten seconds, unless iCloud
+takes more than three to give a newer one. `message` is for people. The settings can be changed
 whatever this says, and hold once it works.
 
 **A binary that claims iCloud without a profile is killed at launch, and

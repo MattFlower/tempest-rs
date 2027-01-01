@@ -239,7 +239,7 @@ impl Hub {
         state.worktrees = worktrees;
     }
 
-    fn replace_terminals(&self, terminals: Vec<tempest_hc::HcTerminal>) {
+    pub(crate) fn replace_terminals(&self, terminals: Vec<tempest_hc::HcTerminal>) {
         let mut state = self.state.lock();
         state.model.replace(terminals, now_ms());
         state.connected = true;

@@ -504,7 +504,15 @@ fn a_busy_mac_does_not_seem_free_when_its_agents_are_not_listed_again() {
 
 fn jj_with(bin: &Path, dir: &Path, args: &[&str]) {
     let done = std::process::Command::new(bin).args(args).current_dir(dir).output().unwrap();
-    assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    if !done.status.success() {
+        panic!(
+            "{}: {}",
+            tempest_core::redact::without_secrets_in_command("jj", args),
+            tempest_core::redact::without_secrets_in_plain_output(&String::from_utf8_lossy(
+                &done.stderr
+            ))
+        );
+    }
 }
 
 fn find_jj() -> Option<PathBuf> {

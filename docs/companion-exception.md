@@ -244,8 +244,10 @@ same schema and fixtures, and the phone changes only its transport.
     unregisters it, and nothing of it then runs.
   - It is a fourth client of herdr-core, beside the app, `tempest` and
     `tempest-hook`. herdr-core stays the source of truth.
-  - The only state of its own is its certificate, the paired phones and
-    their notification preferences. Restarting it loses nothing else.
+  - The only state of its own is its certificate, the paired phones, their
+    notification preferences, the key their notifications are sealed with,
+    and a record of which were sent (ids and times, no text). Restarting it
+    loses nothing else.
 - **No relay.** A `tempest-push-relay`, run off the Mac to hold the APNs
   key, was named here as the other way to send notifications. CloudKit was
   chosen instead (mobile plan, session 11, 2027-01-01) and works, so it is

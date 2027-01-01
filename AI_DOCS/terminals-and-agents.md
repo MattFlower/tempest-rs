@@ -48,6 +48,10 @@ Easy to get wrong, because it is the one client that runs on its own:
 - **After an update** the app, at startup, restarts it
   (`launchctl kickstart -k`) when `/v1/hello` reports another version or
   the bundle's `tempest-companion` is newer than the run in `state.json`.
+  When launchd cannot start the one in the bundle (it moved, or its signing
+  name changed, and launchd pins that name at registration), the app
+  registers it again instead, at startup and after the switch is turned on,
+  and only if it is on (`docs/companion-api.md`, "After an update").
 - **The app tells it things only by writing files** in
   `<data dir>/companion/` (`tempest_core::companion::store`), which the
   daemon reads twice a second: `settings.json` (port, local network,

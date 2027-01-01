@@ -37,6 +37,8 @@ struct State {
     model: Model,
     /// Whether herdr-core is reachable and the model follows it.
     connected: bool,
+    /// How many times the terminals were listed anew.
+    listings: u64,
     seq: u64,
     agents: BTreeMap<String, Agent>,
     terminals: BTreeMap<String, Terminal>,
@@ -70,6 +72,7 @@ impl Hub {
             state: Mutex::new(State {
                 model: Model::default(),
                 connected: false,
+                listings: 0,
                 seq: 0,
                 agents: BTreeMap::new(),
                 terminals: BTreeMap::new(),
@@ -113,10 +116,12 @@ impl Hub {
     }
 
     /// Every agent as the notifier watches it; `None` while herdr-core
-    /// cannot be reached, when nothing is known of them.
-    pub fn watched(&self) -> Option<BTreeMap<String, Watched>> {
+    /// cannot be reached, when nothing is known of them. With it, how many
+    /// times they were listed anew: what they did before the last is not
+    /// known.
+    pub fn watched(&self) -> Option<(u64, BTreeMap<String, Watched>)> {
         let state = self.state.lock();
-        state.connected.then(|| state.model.watched())
+        state.connected.then(|| (state.listings, state.model.watched()))
     }
 
     /// Something changed that the notifier should look at.
@@ -243,6 +248,7 @@ impl Hub {
         let mut state = self.state.lock();
         state.model.replace(terminals, now_ms());
         state.connected = true;
+        state.listings += 1;
         self.publish(&mut state, true);
     }
 

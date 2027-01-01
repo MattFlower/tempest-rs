@@ -1393,7 +1393,8 @@ The daemon has no channel to the app and gets none. What it can tell:
   Tempest in front, and everything then counts as seen: just when the phone
   matters most. So the daemon believes the label only if the Mac's
   keyboard, mouse or trackpad was used less than **two minutes** before it
-  was written, or has been used since, with the screen unlocked. Until then
+  was written, or has been used since, with the screen unlocked. One written
+  behind a locked screen never counts, however lately it was locked. Until then
   the agent is unseen as far as the phone is concerned. Coming back to the
   Mac is what withdraws the notification. The daemon reads two things from
   macOS for this, the seconds since the last input and whether the screen
@@ -1458,7 +1459,9 @@ banner that changes once. The second carries `"update": true`, so that the
 extension can leave out the sound. If the first is still on its way when
 the ten seconds are over, the second waits to hear of it. When nobody can
 say whether it got there, the second has its `thread` all the same, without
-`update`.
+`update`. Later news of the same agent is a notification of its own, with a
+`thread` of its own: one may be about several agents, so `thread` does not
+name any.
 
 ### Delivery
 
@@ -1483,8 +1486,13 @@ the same for all.
 - **What piles up while iCloud cannot be reached is sent as one** when it
   can be again.
 - **Given up** when it no longer matters: `finished` and `exited` an hour
-  after it could first be sent, `needsInput` after twelve. Quiet hours do
-  not count against it. Taking one back is tried for a day.
+  after it could first be sent, `needsInput` after twelve. Starting the
+  daemon again changes nothing about that. Quiet hours do not count against
+  it, and it has all of that time again after them. Taking one back is tried
+  for a day.
+- **What the user no longer wants is dropped** if it is not written yet: of
+  a kind that was turned off, or about a worktree that was muted. One that is
+  on the phone stays until the agent has been dealt with.
 - **What was not sent when the daemon stopped** is worked out again when it
   starts, from what is still true ("Once each" above), so no text is kept
   on disk.
@@ -1552,7 +1560,8 @@ so a text put in another record does not open. What it opens to is JSON
   "more": 0, "update": false }
 ```
 
-`agents` has at most eight, and `more` is how many were left out. All of
+A password or token in a name is left out of both texts, as Tempest does
+elsewhere: they are read on a locked screen. `agents` has at most eight, and `more` is how many were left out. All of
 it is at most 2,448 characters: a push loses a field somewhere past 2,572
 (measured). `schema/fixtures/vector-notice.json` is a fixed key, record
 name and sealed text, with what it must open to.
@@ -1578,12 +1587,12 @@ name and sealed text, with what it must open to.
 | `noAccount` | The Mac is not signed in to iCloud | Sign in to iCloud on the Mac |
 | `accountNeedsAttention` | It is, but iCloud wants something first, such as the password | Look at System Settings on the Mac |
 | `restricted` | Parental controls or a work profile forbid it | |
-| `refused` | iCloud refused: storage full, or access denied | Show `message` |
+| `refused` | iCloud refused the last notification: storage full, or access denied. It says so until one is taken, since only that shows that it was put right | Show `message` |
 | `unreachable` | iCloud cannot be reached, or asks to wait. What is waiting is sent later | Will try again |
 | `unknown` | Not found out yet | Ask again shortly |
 
 More may be added. The answer is no older than ten seconds, unless iCloud
-takes more than three to give a newer one. `message` is for people. The settings can be changed
+takes more than three to give a newer one or asked to be left alone. `message` is for people. The settings can be changed
 whatever this says, and hold once it works.
 
 **A binary that claims iCloud without a profile is killed at launch, and
@@ -1611,7 +1620,7 @@ the push carries too), `decidedAt`, `writtenAt`, `withdrawnAt`, how many
 | `waiting` | Not written yet |
 | `written` | In the database, as far as the daemon knows |
 | `withdrawn` | It was, and has been taken back |
-| `notNeeded` | Dealt with before it was written, or taken into a later one |
+| `notNeeded` | Dealt with before it was written, or taken into a later one. With a `withdrawnAt`, iCloud never said whether it was written, and it was taken back in case it was |
 | `tooOld` | Given up: it no longer mattered |
 | `refused` | iCloud would not have it |
 

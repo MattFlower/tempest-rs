@@ -33,8 +33,10 @@ pub fn additional_data(key_id: &str, record: &str) -> String {
 }
 
 /// At most `most` characters, and none that would break a line or hide
-/// what is there.
+/// what is there. A name can be anything, and this is read on a locked
+/// screen, so no passwords or tokens either.
 fn clean(text: &str, most: usize) -> String {
+    let text = tempest_core::redact::without_secrets_in_plain_output(text);
     let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
     let text: String = text.chars().filter(|c| !breaks(*c)).collect();
     if text.chars().count() <= most {
@@ -165,6 +167,7 @@ mod tests {
             title: title.into(),
             body: body_of(kind).into(),
             worktree_id: Some("w1".into()),
+            ready: None,
         }
     }
 
@@ -236,5 +239,21 @@ mod tests {
         let odd =
             notice("r", &[news("a", NoticeKind::Finished, "a\nb\u{7}\u{2028}c\u{2029}")], false, 1);
         assert_eq!(odd.title, "abc");
+    }
+
+    #[test]
+    fn a_secret_in_a_name_stays_on_the_mac() {
+        let secret = "demo · API_TOKEN=example-only-123";
+        for count in [1, 2] {
+            let news = vec![news("a", NoticeKind::Finished, secret); count];
+            let notice = notice("r", &news, false, 1);
+            let all = format!("{} {}", notice.title, notice.body);
+            assert!(!all.contains("example-only-123") && all.contains("demo"), "{all}");
+        }
+        for plain in ["fix-login · Claude", "TEM-12: Fix the token refresh · Codex", "a/b_c · Pi"]
+        {
+            let notice = notice("r", &[news("a", NoticeKind::Finished, plain)], false, 1);
+            assert_eq!(notice.title, plain);
+        }
     }
 }

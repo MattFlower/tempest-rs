@@ -44,6 +44,23 @@ pub struct News {
     pub title: String,
     pub body: String,
     pub worktree_id: Option<String>,
+    /// Since when it could have been sent, if an earlier run could have.
+    pub ready: Option<u64>,
+}
+
+/// A wait that was decided on and is not sent yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsent {
+    pub key: String,
+    /// Since when it could have been sent. Quiet hours do not count.
+    pub ready: Option<u64>,
+}
+
+impl Unsent {
+    /// Whether it has waited so long to be sent that it no longer matters.
+    fn is_late(&self, kind: NoticeKind, now: u64) -> bool {
+        self.ready.is_some_and(|ready| ready + matters_for(kind) <= now)
+    }
 }
 
 /// What was told of which wait, kept across restarts: for each agent, the
@@ -53,8 +70,7 @@ pub struct News {
 pub struct Told {
     /// Told, seen, or not worth telling.
     pub settled: BTreeMap<String, String>,
-    /// Decided on, and not sent yet.
-    pub unsent: BTreeMap<String, String>,
+    pub unsent: BTreeMap<String, Unsent>,
 }
 
 /// What is known at one moment.
@@ -70,6 +86,21 @@ pub struct Now<'a> {
     pub exited: bool,
 }
 
+impl Now<'_> {
+    /// Whether the user wants this kind of news of this agent, by what is
+    /// chosen now.
+    pub fn wants(&self, kind: NoticeKind, agent: &Watched) -> bool {
+        let chosen = match kind {
+            NoticeKind::NeedsInput => self.config.notify_on_needs_input,
+            NoticeKind::Finished => self.config.notify_on_turn_finished,
+            NoticeKind::Exited => self.exited,
+        };
+        chosen
+            && (kind == NoticeKind::NeedsInput || agent.subject.notify_on_complete)
+            && !self.config.muted_worktree_paths.contains(&agent.subject.worktree_path)
+    }
+}
+
 pub struct Decider {
     attention: Attention,
     told: Told,
@@ -78,6 +109,10 @@ pub struct Decider {
     begin: bool,
     /// When the Mac was last known to be used.
     used_at: u64,
+    /// When it was last found with its screen unlocked, and whether the
+    /// screen is locked now.
+    unlocked_at: u64,
+    locked: bool,
     /// Waits that were looked at on a phone.
     looked_at: HashMap<String, String>,
     /// What each agent was last doing, and the key of it.
@@ -86,6 +121,8 @@ pub struct Decider {
     waiting: HashMap<String, String>,
     /// Nothing was known of the agents for a while.
     blind: bool,
+    /// Waits an earlier run could have sent, and since when.
+    resumed: HashMap<String, (String, u64)>,
 }
 
 impl Decider {
@@ -97,10 +134,13 @@ impl Decider {
             begin: told.is_none(),
             told: told.unwrap_or_default(),
             used_at: 0,
+            unlocked_at: 0,
+            locked: false,
             looked_at: HashMap::new(),
             before: HashMap::new(),
             waiting: HashMap::new(),
             blind: false,
+            resumed: HashMap::new(),
         }
     }
 
@@ -126,20 +166,33 @@ impl Decider {
 
     /// It has been sent, or never will be.
     pub fn settle(&mut self, agent: &str, key: &str) {
-        if self.told.unsent.get(agent).is_some_and(|unsent| unsent == key) {
+        if self.told.unsent.get(agent).is_some_and(|unsent| unsent.key == key) {
             self.told.unsent.remove(agent);
         }
         self.told.settled.insert(agent.to_owned(), key.to_owned());
     }
 
-    /// Whether what was on screen at `at` was seen by anybody.
+    /// It waits to be sent, and could have been since `ready`: for another
+    /// run to go on from.
+    pub fn waits_to_go(&mut self, agent: &str, key: &str, ready: Option<u64>) {
+        if let Some(unsent) = self.told.unsent.get_mut(agent).filter(|unsent| unsent.key == key) {
+            unsent.ready = ready;
+        }
+    }
+
+    /// Whether what was on screen at `at` was seen by anybody: not behind
+    /// a locked screen, however short a time ago somebody was there.
     fn somebody_saw(&self, at: u64) -> bool {
-        self.used_at + AT_THE_MAC_FOR >= at
+        self.used_at + AT_THE_MAC_FOR >= at && (!self.locked || at <= self.unlocked_at)
     }
 
     /// Look at every agent, and say what there is to tell.
     pub fn look(&mut self, now: &Now) -> Vec<News> {
-        self.used_at = self.used_at.max(now.used_at.unwrap_or(0));
+        self.locked = now.used_at.is_none();
+        if let Some(used_at) = now.used_at {
+            self.used_at = self.used_at.max(used_at);
+            self.unlocked_at = now.ms;
+        }
         let alive: HashSet<String> = now
             .agents
             .values()
@@ -151,7 +204,9 @@ impl Decider {
         self.attention.set_visibility(true, open, now.ms, now.config);
         self.looked_at.retain(|id, _| now.agents.contains_key(id));
         self.told.settled.retain(|id, _| now.agents.contains_key(id));
-        self.told.unsent.retain(|id, key| now.agents.get(id).is_some_and(|a| a.key == *key));
+        let is_at = |id: &String, key: &str| now.agents.get(id).is_some_and(|a| a.key == key);
+        self.told.unsent.retain(|id, unsent| is_at(id, &unsent.key));
+        self.resumed.retain(|id, (key, _)| is_at(id, key));
         self.waiting.clear();
 
         // One that has just stopped is as it was until its turn is counted.
@@ -189,10 +244,12 @@ impl Decider {
                 title: notification.title,
                 body: notification.body,
                 worktree_id: agent.worktree_id.clone(),
+                ready: self.resumed.get(&agent.id).map(|(_, ready)| *ready),
             });
         }
         for item in &news {
-            self.told.unsent.insert(item.agent.clone(), item.key.clone());
+            let unsent = Unsent { key: item.key.clone(), ready: item.ready };
+            self.told.unsent.insert(item.agent.clone(), unsent);
         }
         // What is over and was not worth telling must not be news after a
         // restart.
@@ -241,13 +298,18 @@ impl Decider {
                 Activity::NeedsInput => NoticeKind::NeedsInput,
                 _ => NoticeKind::Finished,
             };
+            // It is decided on anew, as old as it was.
+            let unsent = self.told.unsent.remove(id);
             let known = self.begin
                 || self.told.settled.get(id) == Some(&agent.key)
-                || (self.told.unsent.get(id) != Some(&agent.key)
-                    && agent.since + matters_for(kind) < now.ms);
+                || match &unsent {
+                    Some(unsent) => unsent.is_late(kind, now.ms),
+                    None => agent.since + matters_for(kind) < now.ms,
+                };
             self.attention.found_waiting(id, known, now.ms);
-            // It is decided on anew.
-            self.told.unsent.remove(id);
+            if let Some(Unsent { key, ready: Some(ready) }) = unsent {
+                self.resumed.insert(id.to_owned(), (key, ready));
+            }
         } else if self.blind && another && activity == Activity::DoneUnseen {
             // A turn that began and ended out of sight: nobody knows how
             // long it took.
@@ -281,15 +343,16 @@ impl Decider {
         {
             return None;
         }
-        let resent = self.told.unsent.get(id) == Some(&agent.key);
+        let unsent = self.told.unsent.get(id).filter(|unsent| unsent.key == agent.key);
         let was_busy =
             before.is_some_and(|(doing, _)| matches!(doing, Doing::Working | Doing::NeedsInput));
-        let wanted = now.exited
+        let wanted = now.wants(NoticeKind::Exited, agent)
             && by_itself
-            && (error.is_some() || unseen || was_busy || resent)
-            && agent.subject.notify_on_complete
-            && !now.config.muted_worktree_paths.contains(&agent.subject.worktree_path)
-            && (resent || agent.since + matters_for(NoticeKind::Exited) >= now.ms);
+            && (error.is_some() || unseen || was_busy || unsent.is_some())
+            && match unsent {
+                Some(unsent) => !unsent.is_late(NoticeKind::Exited, now.ms),
+                None => agent.since + matters_for(NoticeKind::Exited) >= now.ms,
+            };
         wanted.then(|| News {
             agent: agent.id.clone(),
             key: agent.key.clone(),
@@ -305,6 +368,7 @@ impl Decider {
                 None => "Ended".to_owned(),
             },
             worktree_id: agent.worktree_id.clone(),
+            ready: unsent.and_then(|unsent| unsent.ready),
         })
     }
 }
@@ -562,6 +626,65 @@ mod tests {
         bench.is("a", Doing::Finished, 2);
         assert_eq!(bench.run(MINUTE), finished());
         assert_eq!(bench.restarts(8 * 60 * MINUTE).run(MINUTE), finished());
+        // It could be sent, and was not: it is as old as it was.
+        for (away, told) in [(30, finished()), (60, Vec::new())] {
+            let mut bench = working();
+            bench.is("a", Doing::Finished, 2);
+            assert_eq!(bench.run(MINUTE), finished());
+            let ready = bench.now;
+            bench.decider.waits_to_go("a", "1.turn.2", Some(ready));
+            let mut bench = bench.restarts(away * MINUTE);
+            assert_eq!(bench.run(MINUTE), told, "after {away} minutes");
+            if !told.is_empty() {
+                assert_eq!(bench.decider.told().unsent["a"].ready, Some(ready));
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_sees_what_comes_up_behind_a_locked_screen() {
+        // Seen a moment before the screen was locked, and right after.
+        for (locked_first, told) in [(false, Vec::new()), (true, needs_input())] {
+            let mut bench = working();
+            bench.used_at = Some(bench.now);
+            bench.run(1000);
+            if locked_first {
+                bench.used_at = None;
+                bench.run(1000);
+            }
+            bench.is("a", Doing::NeedsInput, 2);
+            bench.seen("a");
+            bench.run(0);
+            bench.used_at = None;
+            bench.now += 100;
+            assert_eq!(bench.run(MINUTE), told, "{locked_first}");
+            // Back at the Mac, where it is still in front.
+            bench.used_at = Some(bench.now);
+            bench.run(0);
+            assert!(!bench.waits("a"));
+        }
+    }
+
+    #[test]
+    fn what_is_wanted_is_asked_of_the_choices_now() {
+        let mut bench = working();
+        let wants = |bench: &Bench, kind| {
+            let now = Now {
+                ms: bench.now,
+                agents: &bench.agents,
+                open: &bench.open,
+                used_at: None,
+                config: &bench.config,
+                exited: bench.exited,
+            };
+            now.wants(kind, &bench.agents["a"])
+        };
+        let all = [NoticeKind::NeedsInput, NoticeKind::Finished, NoticeKind::Exited];
+        assert_eq!(all.map(|kind| wants(&bench, kind)), [true; 3]);
+        bench.agents.get_mut("a").unwrap().subject.notify_on_complete = false;
+        assert_eq!(all.map(|kind| wants(&bench, kind)), [true, false, false]);
+        bench.config.muted_worktree_paths.push("/w/a".into());
+        assert_eq!(all.map(|kind| wants(&bench, kind)), [false; 3]);
     }
 
     #[test]

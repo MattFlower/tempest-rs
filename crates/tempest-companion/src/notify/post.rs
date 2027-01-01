@@ -166,7 +166,13 @@ impl Post {
     /// earlier.
     pub fn add(&mut self, news: News) {
         self.held.retain(|item| item.news.agent != news.agent);
-        self.held.push(Item { news, ready: None });
+        self.held.push(Item { ready: news.ready, news });
+    }
+
+    /// What is not written yet, and since when it could have been.
+    pub fn unsent(&self) -> impl Iterator<Item = (About, Option<u64>)> {
+        let unwritten = self.at(Stage::ToWrite).flat_map(|kept| &kept.items);
+        self.held.iter().chain(unwritten).map(|item| (item.about(), item.ready))
     }
 
     /// Have one gone: forgotten if it cannot have been written, and taken
@@ -223,19 +229,21 @@ impl Post {
     }
 
     /// Bring everything up to date. `still` says whether an agent's wait
-    /// goes on unseen. What is returned needs no telling any more.
+    /// goes on unseen, and `wanted` whether the user still wants to be told of
+    /// what was not written yet. What is returned needs no telling any more.
     pub fn step(
         &mut self,
         now: u64,
         quiet: bool,
         stuck: bool,
         still: impl Fn(&About) -> bool,
+        wanted: impl Fn(&News) -> bool,
     ) -> Vec<About> {
         let mut over = Vec::new();
         let mut gone = Vec::new();
         self.held.retain(|item| {
             let about = item.about();
-            let keep = still(&about);
+            let keep = still(&about) && wanted(&item.news);
             if !keep {
                 over.push(about);
             }
@@ -249,12 +257,14 @@ impl Post {
             kept.about.retain(|about| still(about) || (over.push(about.clone()), false).1);
             let mut outcome = NoticeOutcome::NotNeeded;
             if kept.stage == Stage::ToWrite {
-                for item in kept.items.iter().filter(|item| item.is_late(now)) {
-                    let about = item.about();
-                    if kept.about.contains(&about) {
+                for item in &kept.items {
+                    let (about, is_late) = (item.about(), item.is_late(now));
+                    if (is_late || !wanted(&item.news)) && kept.about.contains(&about) {
                         kept.about.retain(|other| *other != about);
                         over.push(about);
-                        outcome = NoticeOutcome::TooOld;
+                        if is_late {
+                            outcome = NoticeOutcome::TooOld;
+                        }
                     }
                 }
                 kept.items.retain(|item| kept.about.contains(&item.about()));
@@ -270,6 +280,9 @@ impl Post {
 
         if quiet {
             self.unsend(true, now);
+            for item in &mut self.held {
+                item.ready = None;
+            }
             self.window = None;
             self.quiet = true;
             return over;
@@ -409,11 +422,12 @@ impl Post {
             }
             (Call::TakeBack { .. }, Ok(())) => {
                 self.book.notices.remove(at);
-                if let Some(entry) = self.logged(id)
-                    && entry.written_at.is_some()
-                {
+                if let Some(entry) = self.logged(id) {
+                    // Also of one nobody knows to have been there.
                     entry.withdrawn_at = Some(now);
-                    entry.outcome = NoticeOutcome::Withdrawn;
+                    if entry.written_at.is_some() {
+                        entry.outcome = NoticeOutcome::Withdrawn;
+                    }
                 }
                 Vec::new()
             }
@@ -436,6 +450,7 @@ mod tests {
         post: Post,
         now: u64,
         waiting: HashSet<String>,
+        unwanted: HashSet<String>,
         quiet: bool,
         stuck: bool,
         calls: Vec<Call>,
@@ -456,12 +471,20 @@ mod tests {
                 title: agent.into(),
                 body: String::new(),
                 worktree_id: None,
+                ready: None,
             });
         }
 
         fn step(&mut self) -> Vec<About> {
             let waiting = self.waiting.clone();
-            self.post.step(self.now, self.quiet, self.stuck, |about| waiting.contains(&about.agent))
+            let unwanted = self.unwanted.clone();
+            self.post.step(
+                self.now,
+                self.quiet,
+                self.stuck,
+                |about| waiting.contains(&about.agent),
+                |news| !unwanted.contains(&news.agent),
+            )
         }
 
         /// Step, and make every call there is.
@@ -712,5 +735,73 @@ mod tests {
             // Without a word of the first, it may be there all the same.
             assert_eq!((same, update), (thread, arrives));
         }
+    }
+
+    #[test]
+    fn what_is_no_longer_wanted_is_dropped_before_it_is_written() {
+        // Held over quiet hours, and waiting for iCloud.
+        for quiet in [true, false] {
+            let mut bench = Bench { quiet, stuck: !quiet, ..Default::default() };
+            bench.news("a", NoticeKind::NeedsInput);
+            bench.news("b", NoticeKind::NeedsInput);
+            bench.step();
+            bench.unwanted.insert("a".into());
+            assert_eq!(bench.step().iter().map(|about| &about.agent).collect::<Vec<_>>(), ["a"]);
+            (bench.quiet, bench.stuck) = (false, false);
+            assert_eq!(bench.run(0).iter().map(agents).collect::<Vec<_>>(), [["b"]]);
+        }
+        // One that is on the phone stays there until it is dealt with.
+        let mut bench = Bench::default();
+        bench.news("a", NoticeKind::NeedsInput);
+        bench.run(0);
+        bench.unwanted.insert("a".into());
+        assert!(bench.run(1000).is_empty());
+    }
+
+    #[test]
+    fn one_goes_on_as_old_as_it_was() {
+        let mut bench = Bench { now: 5000, stuck: true, ..Default::default() };
+        bench.news("a", NoticeKind::Finished);
+        assert_eq!(bench.post.unsent().map(|(_, ready)| ready).collect::<Vec<_>>(), [None]);
+        bench.step();
+        assert_eq!(bench.post.unsent().map(|(_, ready)| ready).collect::<Vec<_>>(), [Some(5000)]);
+        // Another run adds it with the time this one kept.
+        let mut bench = Bench { now: 60 * 60 * 1000, stuck: true, ..Default::default() };
+        bench.waiting.insert("a".into());
+        let news = |ready| News {
+            agent: "a".into(),
+            key: "k".into(),
+            kind: NoticeKind::Finished,
+            at: 0,
+            title: String::new(),
+            body: String::new(),
+            worktree_id: None,
+            ready,
+        };
+        bench.post.add(news(Some(5000)));
+        bench.step();
+        bench.now += 5000;
+        bench.step();
+        assert_eq!(bench.outcomes(), [NoticeOutcome::TooOld]);
+        // Quiet hours start it again.
+        bench.post.add(news(Some(5000)));
+        bench.quiet = true;
+        bench.step();
+        assert_eq!(bench.post.unsent().map(|(_, ready)| ready).collect::<Vec<_>>(), [None]);
+    }
+
+    #[test]
+    fn taking_back_what_nobody_knows_to_be_there_is_logged() {
+        let mut bench = Bench { stuck: true, ..Default::default() };
+        bench.news("a", NoticeKind::NeedsInput);
+        bench.step();
+        let call = bench.post.next_call(0, true).unwrap();
+        bench.post.done(&call, &Err(unreachable()), 0);
+        bench.waiting.clear();
+        bench.stuck = false;
+        assert_eq!(bench.run(700), [Call::TakeBack { id: call.id().to_owned() }]);
+        let entry = &bench.post.book().log[0];
+        assert_eq!((entry.written_at, entry.withdrawn_at), (None, Some(700)));
+        assert_eq!(entry.outcome, NoticeOutcome::NotNeeded);
     }
 }

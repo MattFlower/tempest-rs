@@ -66,6 +66,8 @@ struct Health {
     known: bool,
     checked_at: u64,
     next_check: u64,
+    /// Until when iCloud asked to be left alone, whoever wants to know.
+    not_before: u64,
     /// How many calls failed in a row.
     failures: u32,
     /// The zones are made, in this run.
@@ -84,7 +86,7 @@ pub enum Refused {
 impl Health {
     /// Whether a phone that asks at `now` is to have a newer answer.
     fn is_stale(&self, now: u64) -> bool {
-        !self.known || now >= self.checked_at + CHECK_FOR_A_PHONE
+        !self.known || (now >= self.checked_at + CHECK_FOR_A_PHONE && now >= self.not_before)
     }
 
     fn failed(&mut self, trouble: Trouble, now: u64) {
@@ -92,6 +94,7 @@ impl Health {
         let asked = trouble.again_in.map_or(0, |wait| wait.as_millis() as u64);
         self.failures += 1;
         self.next_check = now + doubled.max(asked);
+        self.not_before = now + asked;
         self.trouble = Some(trouble);
         self.known = true;
         // So that the next check goes all the way to iCloud.
@@ -111,6 +114,8 @@ struct State {
     /// settings and the clock since any of them was lost sight of or
     /// changed.
     current: bool,
+    /// The last listing of the agents that was looked at.
+    listing: u64,
     /// What is on disk.
     saved: Book,
     /// It could not be written last time.
@@ -188,6 +193,7 @@ impl Notifier {
             health,
             asked: false,
             current: false,
+            listing: 0,
             saved,
             unsaved: false,
         };
@@ -307,7 +313,7 @@ impl Notifier {
         if !self.state.lock().chosen.on {
             return LOOK_SELDOM;
         }
-        let Some(agents) = self.hub.watched() else {
+        let Some((listing, agents)) = self.hub.watched() else {
             let mut state = self.state.lock();
             state.current = false;
             if let Some(decider) = &mut state.decider {
@@ -321,23 +327,28 @@ impl Notifier {
         let config = rules(&state.chosen, muted);
         let quiet = is_quiet(&state.chosen.quiet_hours, now);
         let exited = state.chosen.exited;
-        let State { decider: Some(decider), post, health, .. } = &mut *state else {
+        let State { decider: Some(decider), post, health, listing: last, .. } = &mut *state else {
             return LOOK_SELDOM;
         };
-        let news = decider.look(&Now {
-            ms: now,
-            agents: &agents,
-            open: &open,
-            used_at,
-            config: &config,
-            exited,
-        });
-        for item in news {
+        // Listed anew: what they did meanwhile, nobody saw.
+        if std::mem::replace(last, listing) != listing {
+            decider.lost_sight();
+        }
+        let facts = Now { ms: now, agents: &agents, open: &open, used_at, config: &config, exited };
+        for item in decider.look(&facts) {
             post.add(item);
         }
         let stuck = health.trouble.is_some();
-        let over =
-            post.step(now, quiet, stuck, |about| decider.still_waits(&about.agent, &about.key));
+        let over = post.step(
+            now,
+            quiet,
+            stuck,
+            |about| decider.still_waits(&about.agent, &about.key),
+            |news| agents.get(&news.agent).is_some_and(|agent| facts.wants(news.kind, agent)),
+        );
+        for (about, ready) in post.unsent() {
+            decider.waits_to_go(&about.agent, &about.key, ready);
+        }
         let due = [decider.next_due(), post.next_due()].into_iter().flatten().min();
         let (calls, idle) = (post.has_calls(), post.is_empty());
         state.settle(over);
@@ -368,7 +379,8 @@ impl Notifier {
         }
         let health = &state.health;
         let wanted = state.chosen.on || state.post.has_calls();
-        let due = wanted && now >= health.next_check;
+        let next_check = health.next_check.max(health.not_before);
+        let due = wanted && now >= next_check;
         if due || (state.asked && health.is_stale(now)) {
             state.asked = false;
             let marker = state.chosen.on.then(|| state.chosen.marker.clone()).flatten();
@@ -389,7 +401,7 @@ impl Notifier {
             return self.make(deliver, &call);
         }
         // By the clock on the wall, which goes on while the Mac sleeps.
-        let until = state.health.next_check.saturating_sub(now).clamp(50, 1000);
+        let until = next_check.saturating_sub(now).clamp(50, 1000);
         self.changed.wait_for(&mut state, Duration::from_millis(until));
     }
 
@@ -722,6 +734,9 @@ mod tests {
         zones: Mutex<Vec<String>>,
         sent: Mutex<Vec<String>>,
         down: Mutex<Option<NotificationsUnavailable>>,
+        /// How long it asks to be left alone then, and how often it was asked.
+        again_in: Mutex<Option<Duration>>,
+        checks: Mutex<usize>,
         /// What happens while it looks at the account.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -731,7 +746,11 @@ mod tests {
             if let Some(meanwhile) = self.meanwhile.lock().take() {
                 meanwhile();
             }
-            self.down.lock().map_or(Ok(()), |why| Err(Trouble::new(why, "down")))
+            *self.checks.lock() += 1;
+            let again_in = *self.again_in.lock();
+            self.down
+                .lock()
+                .map_or(Ok(()), |why| Err(Trouble { again_in, ..Trouble::new(why, "down") }))
         }
 
         fn prepare(&self, marker: &str) -> Result<(), Trouble> {
@@ -781,8 +800,9 @@ mod tests {
             title: "one".into(),
             body: "two".into(),
             worktree_id: None,
+            ready: None,
         });
-        state.post.step(now_ms(), false, false, |_| true);
+        state.post.step(now_ms(), false, false, |_| true, |_| true);
     }
 
     #[test]
@@ -862,6 +882,28 @@ mod tests {
         (state.health.checked_at, state.health.next_check) = (now_ms() - hour, now_ms() + hour);
         drop(state);
         assert_eq!(notifier.settings().unavailable, None);
+        notifier.stop();
+    }
+
+    #[test]
+    fn a_wait_icloud_asks_for_is_kept_whoever_asks() {
+        let (_dir, cloud, notifier) = notifier();
+        *cloud.down.lock() = Some(NotificationsUnavailable::Unreachable);
+        *cloud.again_in.lock() = Some(Duration::from_secs(300));
+        notifier.start().unwrap();
+        let why = |notifier: &Notifier| notifier.settings().unavailable;
+        assert_eq!(why(&notifier), Some(NotificationsUnavailable::Unreachable));
+        *cloud.down.lock() = None;
+        notifier.state.lock().health.checked_at = 0;
+        let asked = Instant::now();
+        notifier.change(&on()).unwrap();
+        assert_eq!(why(&notifier), Some(NotificationsUnavailable::Unreachable));
+        assert!(asked.elapsed() < Duration::from_secs(1), "and nobody waits for it");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*cloud.checks.lock(), 1);
+        // It is over.
+        notifier.state.lock().health.not_before = 0;
+        assert_eq!(why(&notifier), None);
         notifier.stop();
     }
 }

@@ -20,6 +20,7 @@ pub mod cloudkit;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -141,6 +142,7 @@ pub struct Notifier {
     store: Mutex<Store>,
     read: Mutex<Read>,
     stopped: AtomicBool,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Notifier {
@@ -172,6 +174,7 @@ impl Notifier {
             store: Mutex::new(store),
             read: Mutex::default(),
             stopped: AtomicBool::new(false),
+            threads: Mutex::default(),
         })
     }
 
@@ -181,27 +184,34 @@ impl Notifier {
             return Ok(());
         };
         let notifier = self.clone();
-        std::thread::Builder::new().name("companion-notify".into()).spawn(move || {
-            let mut last = 0;
-            while !notifier.stopped.load(Ordering::Relaxed) {
-                let within = notifier.look();
-                last = notifier.hub.wait_until_stirred(last, within);
-            }
-        })?;
+        let looking =
+            std::thread::Builder::new().name("companion-notify".into()).spawn(move || {
+                let mut last = 0;
+                while !notifier.stopped.load(Ordering::Relaxed) {
+                    let within = notifier.look();
+                    last = notifier.hub.wait_until_stirred(last, within);
+                }
+            })?;
         let notifier = self.clone();
-        std::thread::Builder::new().name("companion-deliver".into()).spawn(move || {
-            while !notifier.stopped.load(Ordering::Relaxed) {
-                notifier.deliver_next(&*deliver);
-            }
-        })?;
+        self.threads.lock().push(looking);
+        let delivering =
+            std::thread::Builder::new().name("companion-deliver".into()).spawn(move || {
+                while !notifier.stopped.load(Ordering::Relaxed) {
+                    notifier.deliver_next(&*deliver);
+                }
+            })?;
+        self.threads.lock().push(delivering);
         Ok(())
     }
 
-    /// End the threads, for tests. What they are at is finished.
+    /// End the threads, for tests, and wait for what they are at.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.hub.stir();
         self.changed.notify_all();
+        for thread in std::mem::take(&mut *self.threads.lock()) {
+            let _ = thread.join();
+        }
     }
 
     /// Never says what a notification is about.

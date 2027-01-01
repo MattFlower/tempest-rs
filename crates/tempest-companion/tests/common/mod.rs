@@ -465,6 +465,7 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.notifier.stop();
     }
 }
 

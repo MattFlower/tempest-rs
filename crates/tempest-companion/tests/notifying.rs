@@ -134,7 +134,6 @@ impl Rig {
     /// The daemon ends and starts again.
     async fn restart(self) -> Rig {
         self.daemon.notifier.stop();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let daemon = daemon(&self.scratch, &self.cloud, &self.used_at);
         let token = daemon.session(&self.phone).await.unwrap();
         until("the hub connects", || daemon.hub.is_connected()).await;

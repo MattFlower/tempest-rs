@@ -503,13 +503,20 @@ fn needed_after_update(files: &Files) -> CatchUp {
         _ => return CatchUp::Nothing,
     }
     let daemon = std::env::current_exe().ok().and_then(|exe| companion::daemon_of(&exe));
-    companion::catch_up(
+    let hello = companion::probe_hello(files, files.read_settings().port, PROBE_TIMEOUT);
+    let needed = companion::catch_up(
         companion::launchd_job(companion::launchd_label()).as_ref(),
-        &companion::probe_hello(files, files.read_settings().port, PROBE_TIMEOUT),
+        &hello,
         files.read_state().as_ref(),
         daemon.and_then(|daemon| companion::modified_ms(&daemon)),
         env!("CARGO_PKG_VERSION"),
-    )
+    );
+    // It got there, though Tempest was quit before it saw that. Left
+    // behind, the file could turn on one that was turned off since.
+    if needed != CatchUp::RegisterAgain && hello.is_ok() {
+        files.forget_register_again();
+    }
+    needed
 }
 
 /// Do it, and say what was done.

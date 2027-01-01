@@ -154,14 +154,20 @@ impl Store {
     /// The key to seal with now: another one if a phone that had the last
     /// was removed. Made if there is none.
     pub fn key(&self) -> std::io::Result<[u8; KEY_BYTES]> {
+        self.key_and_given().map(|(key, _)| key)
+    }
+
+    /// The key, and who was given that one: read together, so that nobody
+    /// who has it is forgotten.
+    fn key_and_given(&self) -> std::io::Result<([u8; KEY_BYTES], BTreeSet<String>)> {
         // Who is paired cannot be told: a removed phone may have it.
         let paired = self.paired().ok_or_else(|| std::io::Error::other("phones.json"))?;
         match self.kept_key() {
-            Some((key, given)) if given.is_subset(&paired) => Ok(key),
+            Some((key, given)) if given.is_subset(&paired) => Ok((key, given)),
             _ => {
                 let key = random();
                 self.keep_key(&key, BTreeSet::new())?;
-                Ok(key)
+                Ok((key, BTreeSet::new()))
             }
         }
     }
@@ -172,8 +178,7 @@ impl Store {
         if !self.paired().is_some_and(|paired| paired.contains(phone)) {
             return Err(std::io::Error::other("this phone is not paired"));
         }
-        let key = self.key()?;
-        let mut given = self.kept_key().map(|(_, given)| given).unwrap_or_default();
+        let (key, mut given) = self.key_and_given()?;
         // Written down before it is given.
         if given.insert(phone.to_owned()) {
             self.keep_key(&key, given)?;

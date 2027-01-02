@@ -947,9 +947,9 @@ fn run_error(
         }
         _ => String::new(),
     };
+    let sep = if reason.ends_with('.') { "" } else { "." };
     let message = format!(
-        "{}. The agent may be running all the same: before starting another, look for {id} in the list of all agents.{unlisted}",
-        reason.trim_end_matches('.')
+        "{reason}{sep} The agent may be running all the same: before starting another, look for {id} in the list of all agents.{unlisted}"
     );
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
@@ -5387,6 +5387,23 @@ os.fsync = slow
         let error = run_error(refused("unreadable", "no address."), "a1", None, &[]);
         assert!(error.agent_may_be_running && error.message.starts_with("no address. The agent"));
         assert!(error.message.contains("It can be missing there"), "{error}");
+
+        // Multiple trailing periods (e.g. a bare password ending in `..`) stay
+        // intact so sibling secret redaction still matches the collected value.
+        let (_, prepare_secrets) =
+            tempest_core::redact::without_secrets_in_output_collecting("PASSWORD='orchid-742..'");
+        let dotted = run_error(refused("unreadable", "rejected orchid-742.."), "a1", None, &[]);
+        assert!(
+            dotted.message.starts_with("rejected orchid-742.. The agent"),
+            "{}",
+            dotted.message
+        );
+        let redacted = tempest_core::redact::without_secrets_in_output_with_extra(
+            &dotted.message,
+            &prepare_secrets,
+        );
+        assert!(redacted.starts_with("rejected … The agent"), "{redacted}");
+        assert!(!redacted.contains("orchid-742"), "{redacted}");
 
         let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");
         let error = run_error(unended, "a1", Some("box"), &[]);

@@ -1395,8 +1395,11 @@ pub fn without_secrets_in_output_with_extra(
 pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]) -> String {
     let known = filter_known_secrets(known_secrets);
     let (outside, mut extra) = redact_non_address_secrets(said, true, &known);
-    for secret in known {
-        if !extra.iter().any(|existing| existing == &secret) {
+    let mut url_secrets = CollectedSecrets::default();
+    collect_url_signin_passwords(said, &mut url_secrets);
+    let mut seen: std::collections::HashSet<String> = extra.iter().cloned().collect();
+    for secret in url_secrets.as_extra_list().into_iter().chain(known) {
+        if seen.insert(secret.clone()) {
             extra.push(secret);
         }
     }
@@ -9065,6 +9068,15 @@ mod tests {
         assert_eq!(
             without_secrets_in_output_with_known("bypassed p4ssword check", &secrets),
             "bypassed p4ssword check"
+        );
+        // Plain launch-error fast path also collects wrapped URL sign-in passwords
+        // so bare repeats in the same message are redacted even without known secrets.
+        assert_eq!(
+            without_secrets_in_plain_output_with_known(
+                "fetch https://build:sample-value-12345\n@forge.test/app.git\nrejected sample-value-12345",
+                &[],
+            ),
+            "fetch https://…@forge.test/app.git\nrejected …"
         );
     }
 

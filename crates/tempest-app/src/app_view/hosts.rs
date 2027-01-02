@@ -20,7 +20,10 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, Hsla, MouseButton, Pixels, Point, SharedString, WeakEntity,
+    Window, anchored, deferred, div, px,
+};
 use parking_lot::Mutex;
 use tempest_core::agents::{
     CHANGE_REVIEW_ENV, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
@@ -54,6 +57,12 @@ use super::ticket_hosts::HostDeletion;
 use super::{AppView, TerminalView, TerminalViewEvent};
 use crate::session_panel::{HostWork, PanelHost};
 use crate::{host_fs, theme};
+
+/// The menu shown by right-clicking a folder or worktree on an SSH host.
+pub(super) struct HostMenu {
+    pub position: Point<Pixels>,
+    pub path: String,
+}
 
 /// UI state of `tempest` and `tempest-hook` helper binaries on one SSH host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -940,6 +949,13 @@ impl AppCore {
 
     pub(super) fn save_host_folders(&mut self, cx: &mut Context<Self>) {
         self.save_host_folders_with_feedback(None, cx);
+    }
+
+    pub(super) fn set_host_title(&mut self, path: &str, title: &str, cx: &mut Context<Self>) {
+        if self.host_folders.set_title(path, title) {
+            self.save_host_folders(cx);
+            cx.notify();
+        }
     }
 
     /// Save `host_folders` off the main thread, and do `then` there once they
@@ -2213,8 +2229,65 @@ impl AppView {
                         .into_any_element(),
                 );
             }
-            for folder in folders.iter().filter(|f| f.machine == name && f.repo.is_none()) {
+            let (plain_hidden, plain_shown): (Vec<&HostFolder>, Vec<&HostFolder>) = folders
+                .iter()
+                .filter(|f| f.machine == name && f.repo.is_none())
+                .partition(|f| self.is_worktree_hidden(&f.worktree_path(), cx));
+            for folder in plain_shown {
                 rows.push(self.render_host_folder(folder, false, px(26.), None, false, cx));
+            }
+            if !plain_hidden.is_empty() {
+                let hidden_key = format!("host-plain-{name}");
+                let open = self.hidden_shown.contains(&hidden_key);
+                let toggle_key = hidden_key.clone();
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("hidden-{hidden_key}")))
+                        .h(px(22.))
+                        .pl(px(26.))
+                        .pr_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(theme::overlay())
+                        .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.hidden_shown.remove(&toggle_key) {
+                                this.hidden_shown.insert(toggle_key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .with_size(px(11.)),
+                        )
+                        .child(format!("Hidden  {}", plain_hidden.len()))
+                        .into_any_element(),
+                );
+                if open {
+                    for folder in plain_hidden {
+                        rows.push(
+                            div()
+                                .opacity(0.6)
+                                .child(self.render_host_folder(
+                                    folder,
+                                    false,
+                                    px(26.),
+                                    None,
+                                    false,
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                }
             }
             // A repository that is also one of this Mac's is listed there.
             for repo in host_repos.iter().filter(|repo| repo.machine == name) {
@@ -2252,33 +2325,28 @@ impl AppView {
             (Some(_), Some(branch)) => (IconName::GitBranch, branch.clone()),
             _ => (IconName::Folder, folder.path.clone()),
         };
-        let remove_tip = match &folder.repo {
-            Some(_) if self.core.read(cx).host_folders.is_main_checkout(folder) => {
-                "Remove this repository from the sidebar"
-            }
-            Some(_) => "Delete this worktree",
-            None => "Remove from the sidebar",
-        };
         let machine_tag = tagged.then(|| folder.machine.clone());
         let selected = self.selected.as_deref() == Some(path.as_str());
-        let (activity, open_prs, linked_issue) = {
+        let (activity, open_prs, linked_issue, open_in_other_window) = {
             let core = self.core.read(cx);
             (
                 core.worktree_activity(&path)
                     .filter(|activity| *activity != tempest_core::attention::Activity::Idle),
                 core.sidebar_open_prs(&path),
                 core.issue_links.get(&path).cloned(),
+                core.primary_window_for(&path).is_some_and(|w| w.id != self.window_id),
             )
         };
         let group = SharedString::from(format!("host-folder-{path}"));
-        let (select, remove) = (path.clone(), path.clone());
+        let select = path.clone();
+        let right_click_path = path.clone();
         div()
             .id(SharedString::from(format!("host-folder-{path}")))
             .debug_selector({
                 let path = path.clone();
                 move || format!("host-folder-{path}")
             })
-            .group(group.clone())
+            .group(group)
             .relative()
             .pl(indent)
             .pr_2()
@@ -2304,11 +2372,20 @@ impl AppView {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select_worktree(&select, window, cx)),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.clear_sidebar_menus();
+                    this.host_menu =
+                        Some(HostMenu { position: event.position, path: right_click_path.clone() });
+                    cx.notify();
+                }),
+            )
             .when_some(drag_group.filter(|_| manual_order), |row, group_key| {
                 let dragged = super::DraggedWorktree {
                     group_key: group_key.to_owned(),
                     worktree_path: path.clone(),
-                    label: folder.name.clone(),
+                    label: folder.label().to_owned(),
                 };
                 row.on_drag(dragged, |dragged, _, _, cx| {
                     let label = dragged.label.clone();
@@ -2353,7 +2430,14 @@ impl AppView {
                             .text_size(px(13.))
                             .gap_2()
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(folder.name.clone()))
+                            .child(div().flex_1().truncate().child(folder.label().to_owned()))
+                            .when(open_in_other_window, |row| {
+                                row.child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .with_size(px(10.))
+                                        .text_color(theme::overlay()),
+                                )
+                            })
                             .children(self.render_sidebar_pr_badge(&path, &path, &open_prs, cx))
                             .children(machine_tag.map(|machine| {
                                 // Which machine it is on, among the local ones.
@@ -2386,31 +2470,143 @@ impl AppView {
                                 self.render_sidebar_issue_tag(&path, &path, &issue, cx)
                             })),
                     )
-                    .children(self.render_sidebar_expanded_prs(&path, &path, &open_prs, cx)),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("host-folder-remove-{path}")))
-                    .size(px(18.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .text_color(theme::overlay())
-                    .invisible()
-                    .group_hover(group, |style| style.visible())
-                    .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(remove_tip).build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.remove_host_folder(&remove, window, cx);
-                    }))
-                    .child(Icon::new(IconName::X).with_size(px(11.))),
+                    .children(self.render_sidebar_expanded_prs(&path, &path, &open_prs, cx))
+                    .children(self.render_sidebar_run_badge(&path, cx)),
             )
             .into_any_element()
+    }
+
+    pub(super) fn rename_host_folder(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.core.read(cx).host_folders.find(path).cloned() else {
+            return;
+        };
+        self.open_title_host_folder(folder, window, cx);
+    }
+
+    pub(super) fn render_host_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.host_menu.as_ref()?;
+        let (folder, is_main, branch, muted) = {
+            let core = self.core.read(cx);
+            let folder = core.host_folders.find(&menu.path)?.clone();
+            let is_main = folder.repo.is_some() && core.host_folders.is_main_checkout(&folder);
+            let branch = if folder.repo.is_some() {
+                folder.branch.clone()
+            } else {
+                folder.branch.clone().or_else(|| {
+                    core.discovered_branch_heads.get(&menu.path).and_then(|b| b.clone())
+                })
+            };
+            let muted = core.is_worktree_muted(&menu.path);
+            (folder, is_main, branch, muted)
+        };
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .px_3()
+                .py_1p5()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(danger, |item| item.text_color(theme::red()))
+                .hover(|style| style.bg(theme::surface1()))
+                .child(label)
+        };
+        let line = || div().h(px(1.)).mx_2().my_1().bg(theme::surface1());
+        let mut list = div()
+            .min_w(px(180.))
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.host_menu = None;
+                cx.notify();
+            }));
+        if let Some(branch) = branch {
+            list = list.child(item("host-menu-copy-branch", "Copy Branch Name", false).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.host_menu = None;
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(branch.clone()));
+                    cx.notify();
+                }),
+            ));
+        }
+        let hide_target = menu.path.clone();
+        let is_hidden = self.is_worktree_hidden(&hide_target, cx);
+        list = list.child(
+            item(
+                "host-menu-hide",
+                if is_hidden { "Show in Sidebar" } else { "Hide in Sidebar" },
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.host_menu = None;
+                this.set_worktree_hidden(&hide_target, !is_hidden, cx);
+            })),
+        );
+        let mute_target = menu.path.clone();
+        list = list.child(
+            item(
+                "host-menu-mute",
+                if muted { "Unmute Notifications" } else { "Mute Notifications" },
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.host_menu = None;
+                this.core.update(cx, |core, cx| core.toggle_worktree_muted(&mute_target, cx));
+            })),
+        );
+        let rename_target = menu.path.clone();
+        list = list
+            .child(line())
+            .child(item("host-menu-title", "Rename…", false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.host_menu = None;
+                    this.rename_host_folder(&rename_target, window, cx);
+                },
+            )))
+            .child(line());
+        let remove_target = menu.path.clone();
+        if folder.repo.is_some() && !is_main {
+            list = list.child(item("host-menu-archive", "Archive…", true).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.host_menu = None;
+                    cx.notify();
+                    this.remove_host_worktree(&remove_target, window, cx);
+                },
+            )));
+        } else if is_main {
+            list = list.child(
+                item("host-menu-remove-repo", "Remove Repository from Sidebar…", true).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.host_menu = None;
+                        cx.notify();
+                        this.remove_host_folder(&remove_target, window, cx);
+                    }),
+                ),
+            );
+        } else {
+            list = list.child(item("host-menu-remove", "Remove from Sidebar", true).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.host_menu = None;
+                    cx.notify();
+                    this.remove_host_folder(&remove_target, window, cx);
+                }),
+            ));
+        }
+        Some(
+            deferred(anchored().position(menu.position).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
     }
 
     /// The bar above the panes of a folder on a host: what it is, where,
@@ -2429,7 +2625,7 @@ impl AppView {
                 .and_then(|local| core.repos.iter().find(|repo| repo.path == *local))
                 .cloned();
             (
-                core.host_folders.find(&path).map(|f| f.name.clone()),
+                core.host_folders.find(&path).map(|f| f.label().to_owned()),
                 core.machines.iter().find(|machine| machine.name == machine_name).cloned(),
                 core.port_forwards.for_worktree(&path).cloned().collect::<Vec<_>>(),
                 core.scripts.get(&path).cloned().unwrap_or_default(),
@@ -6690,6 +6886,362 @@ mod tests {
         });
 
         registry.stop_all_and_wait();
+    }
+
+    #[gpui_kit::test]
+    fn ssh_host_and_cloud_worktrees_share_local_context_menu_behavior(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::dialogs::{DialogState, HostArchiveProbe};
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_core::cloud_worktrees::CloudWorktree;
+        use tempest_core::hosts::HostRepo;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("menu-parity") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home =
+            host.far_home.as_ref().unwrap().path().canonicalize().unwrap().display().to_string();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo_path = scratch.worktree.clone();
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
+
+        let clone = format!("{far_home}/app");
+        git(&scratch.repo, &["clone", "-q", ".", &clone]);
+        let wt_dir = format!("{far_home}/wt-remote");
+        git(std::path::Path::new(&clone), &["worktree", "add", "-q", "-b", "feat/remote", &wt_dir]);
+        let plain_dir = format!("{far_home}/plain");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+
+        let wt_ssh = format!("ssh://box{wt_dir}");
+        let main_ssh = format!("ssh://box{clone}");
+        let plain_ssh = format!("ssh://box{plain_dir}");
+        let cloud_session = CloudWorktree {
+            session_id: "session_menu_parity_1".into(),
+            repo_path: repo_path.clone(),
+            name: "Cloud task".into(),
+            title: None,
+            branch: Some("feat/cloud".into()),
+            created_at_ms: None,
+            unseen: false,
+        };
+        let cloud_path = cloud_session.worktree_path();
+
+        let machines = host.client.machines().unwrap();
+        let machine = machines.iter().find(|m| m.name == "box").unwrap().clone();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.machines_answered(cx);
+                core.host_folders.bind_machine("box", &machine.target, &machine.id);
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: clone.clone(),
+                    name: "app".into(),
+                    local_repo: Some(repo_path.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.folders.push(HostFolder {
+                    machine: "box".into(),
+                    path: clone.clone(),
+                    name: "app".into(),
+                    title: None,
+                    repo: Some(clone.clone()),
+                    branch: Some("main".into()),
+                });
+                core.host_folders.folders.push(HostFolder {
+                    machine: "box".into(),
+                    path: wt_dir.clone(),
+                    name: "wt-remote".into(),
+                    title: None,
+                    repo: Some(clone.clone()),
+                    branch: Some("feat/remote".into()),
+                });
+                core.host_folders.add("box", &plain_dir);
+                core.cloud_worktrees.sessions.push(cloud_session);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Helper to right-click any element by debug selector.
+        let right_click = |selector: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+            let place = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("row {selector} should be drawn"))
+                .center();
+            cx.simulate_mouse_down(
+                place,
+                gpui_kit::MouseButton::Right,
+                gpui_kit::Modifiers::default(),
+            );
+            cx.simulate_mouse_up(
+                place,
+                gpui_kit::MouseButton::Right,
+                gpui_kit::Modifiers::default(),
+            );
+            cx.run_until_parked();
+        };
+
+        let wt_selector: &'static str = format!("host-folder-{wt_ssh}").leak();
+        let main_selector: &'static str = format!("host-folder-{main_ssh}").leak();
+        let plain_selector: &'static str = format!("host-folder-{plain_ssh}").leak();
+
+        // 1. Copy Branch Name on SSH host worktree.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        right_click(wt_selector, cx);
+        view.read_with(cx, |app, _| assert!(app.host_menu.is_some()));
+        assert!(cx.debug_bounds("host-menu-archive").is_some());
+        assert!(cx.debug_bounds("host-menu-remove-repo").is_none());
+        let copy = cx.debug_bounds("host-menu-copy-branch").expect("copy branch offered").center();
+        cx.simulate_click(copy, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("feat/remote")
+        );
+
+        // 2. Mute / Unmute Notifications on SSH host worktree.
+        right_click(wt_selector, cx);
+        let mute = cx.debug_bounds("host-menu-mute").expect("mute offered").center();
+        cx.simulate_click(mute, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).is_worktree_muted(&wt_ssh)));
+        right_click(wt_selector, cx);
+        let unmute = cx.debug_bounds("host-menu-mute").expect("unmute offered").center();
+        cx.simulate_click(unmute, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).is_worktree_muted(&wt_ssh)));
+
+        // 3. Rename (custom sidebar title) on SSH host worktree, persisted to hosts.json.
+        right_click(wt_selector, cx);
+        let rename = cx.debug_bounds("host-menu-title").expect("rename offered").center();
+        cx.simulate_click(rename, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::Title { title, .. }, .. }) = &app.dialog else {
+                panic!("title dialog should be open");
+            };
+            title.update(cx, |input, cx| input.set_value("  Remote billing ", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert!(app.dialog.is_none());
+            let core = app.core.read(cx);
+            assert_eq!(core.host_folders.find(&wt_ssh).unwrap().label(), "Remote billing");
+            assert_eq!(core.worktree_display_name(&wt_ssh).as_deref(), Some("Remote billing"));
+        });
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        eventually(cx, "host title saved to hosts.json", |_| {
+            tempest_core::hosts::HostFolders::load(&paths)
+                .find(&wt_ssh)
+                .is_some_and(|f| f.label() == "Remote billing")
+        });
+
+        // 4. Hide in Sidebar / Show in Sidebar on SSH host worktree under its local repo.
+        right_click(wt_selector, cx);
+        let hide = cx.debug_bounds("host-menu-hide").expect("hide offered").center();
+        cx.simulate_click(hide, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert!(app.is_worktree_hidden(&wt_ssh, cx));
+            let choices = app.collect_listed_worktrees(cx);
+            let host_choice = choices.iter().find(|c| c.path == wt_ssh).unwrap();
+            assert!(host_choice.hidden);
+            assert_eq!(host_choice.label, "Remote billing");
+        });
+        assert!(cx.debug_bounds(wt_selector).is_none(), "hidden host worktree leaves main list");
+
+        // Expand Hidden drawer under the local repo and bring it back via Show in Sidebar.
+        view.update(cx, |app, cx| {
+            app.hidden_shown.insert(repo_id.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(wt_selector).is_some(), "visible inside expanded Hidden section");
+        right_click(wt_selector, cx);
+        let show = cx.debug_bounds("host-menu-hide").expect("show offered").center();
+        cx.simulate_click(show, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| assert!(!app.is_worktree_hidden(&wt_ssh, cx)));
+
+        // 5. Main checkout offers Remove Repository from Sidebar, not Archive.
+        right_click(main_selector, cx);
+        assert!(cx.debug_bounds("host-menu-remove-repo").is_some());
+        assert!(cx.debug_bounds("host-menu-archive").is_none());
+
+        // 6. Plain host folder offers Remove from Sidebar and Hide in Sidebar.
+        right_click(plain_selector, cx);
+        assert!(cx.debug_bounds("host-menu-remove").is_some());
+        assert!(cx.debug_bounds("host-menu-archive").is_none());
+        let hide_plain = cx.debug_bounds("host-menu-hide").expect("hide plain offered").center();
+        cx.simulate_click(hide_plain, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| assert!(app.is_worktree_hidden(&plain_ssh, cx)));
+        assert!(cx.debug_bounds(plain_selector).is_none());
+
+        // 7. Cloud worktree also supports Copy Branch Name and Hide in Sidebar.
+        right_click("cloud-worktree-session_menu_parity_1", cx);
+        let copy_cloud =
+            cx.debug_bounds("cloud-menu-copy-branch").expect("cloud copy branch").center();
+        cx.simulate_click(copy_cloud, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("feat/cloud")
+        );
+        right_click("cloud-worktree-session_menu_parity_1", cx);
+        let hide_cloud = cx.debug_bounds("cloud-menu-hide").expect("cloud hide").center();
+        cx.simulate_click(hide_cloud, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| assert!(app.is_worktree_hidden(&cloud_path, cx)));
+
+        // 8a. Archiving refuses while an editor in the SSH worktree has unsaved changes.
+        let tracked = std::path::Path::new(&wt_dir).join("tracked.txt");
+        std::fs::write(&tracked, "hello\n").unwrap();
+        git(std::path::Path::new(&wt_dir), &["add", "tracked.txt"]);
+        git(
+            std::path::Path::new(&wt_dir),
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "add tracked",
+            ],
+        );
+        let remote_file = format!("{wt_ssh}/tracked.txt");
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&wt_ssh, window, cx);
+            app.open_file(&remote_file, None, None, window, cx);
+        });
+        let remote_editor = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let tab = app.current_pane(cx)?.selected_tab()?;
+                app.core.read(cx).editors.get(&tab.id).cloned()
+            })
+        };
+        eventually(cx, "remote tracked file loads in editor", |cx| {
+            remote_editor(cx)
+                .is_some_and(|ed| ed.read_with(cx, |ed, cx| ed.text_for_test(cx).is_some()))
+        });
+        let ed = remote_editor(cx).unwrap();
+        ed.update_in(cx, |ed, window, cx| ed.set_text_for_test("unsaved edit\n", window, cx));
+        cx.run_until_parked();
+        right_click(wt_selector, cx);
+        let archive = cx.debug_bounds("host-menu-archive").expect("archive offered").center();
+        cx.simulate_click(archive, gpui_kit::Modifiers::default());
+        eventually(cx, "host archive dialog finishes probing with unsaved editor", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|s| &s.dialog),
+                    Some(Dialog::ArchiveHost { probe: HostArchiveProbe::Ready { .. }, .. })
+                )
+            })
+        });
+        assert!(cx.debug_bounds("archive-unsaved-editors").is_some());
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let err = app.dialog.as_ref().and_then(|s| s.error.as_deref()).unwrap_or_default();
+            assert!(err.contains("unsaved editor changes"), "{err}");
+            assert!(app.core.read(cx).host_folders.find(&wt_ssh).is_some());
+        });
+        assert_eq!(ed.read_with(cx, |ed, cx| ed.text(cx)), "unsaved edit\n");
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        ed.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("hello\n", window, cx);
+            ed.save(window, cx).detach();
+        });
+        eventually(cx, "remote editor saved clean", |cx| !ed.read_with(cx, |ed, _| ed.is_dirty()));
+
+        // 8b. A failed archive of a hidden SSH worktree keeps it hidden.
+        view.update(cx, |app, cx| {
+            app.set_worktree_hidden(&wt_ssh, true, cx);
+            app.hidden_shown.insert(repo_id.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        right_click(wt_selector, cx);
+        let archive = cx.debug_bounds("host-menu-archive").expect("archive offered").center();
+        cx.simulate_click(archive, gpui_kit::Modifiers::default());
+        eventually(cx, "host archive dialog ready for hidden worktree", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|s| &s.dialog),
+                    Some(Dialog::ArchiveHost { probe: HostArchiveProbe::Ready { .. }, .. })
+                )
+            })
+        });
+        // Introduce an uncommitted change after the probe so git refuses unforced removal.
+        std::fs::write(&tracked, "modified after probe\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "failed archive restores hidden host worktree", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.dialog.is_none()
+                    && app.notice.clone_text().is_some_and(|t| t.contains("could not be deleted"))
+                    && app.core.read(cx).host_folders.find(&wt_ssh).is_some()
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(
+                app.is_worktree_hidden(&wt_ssh, cx),
+                "failed archive must keep worktree hidden"
+            );
+        });
+        std::fs::write(&tracked, "hello\n").unwrap();
+        view.update(cx, |app, cx| app.set_worktree_hidden(&wt_ssh, false, cx));
+        cx.run_until_parked();
+
+        // 8c. Archive… on SSH host worktree opens the GPUI Archive modal and removes worktree + branch.
+        right_click(wt_selector, cx);
+        let archive = cx.debug_bounds("host-menu-archive").expect("archive offered").center();
+        cx.simulate_click(archive, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.host_menu.is_none());
+            assert!(matches!(
+                app.dialog.as_ref().map(|s| &s.dialog),
+                Some(Dialog::ArchiveHost { .. })
+            ));
+        });
+        eventually(cx, "host archive dialog finishes probing", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|s| &s.dialog),
+                    Some(Dialog::ArchiveHost {
+                        probe: HostArchiveProbe::Ready { branch: Some(_), .. },
+                        delete_branch: true,
+                        ..
+                    })
+                )
+            })
+        });
+        assert!(cx.debug_bounds("archive-delete-branch").is_some());
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "host worktree and branch are archived", |cx| {
+            !std::path::Path::new(&wt_dir).exists()
+                && view.read_with(cx, |app, cx| {
+                    app.dialog.is_none() && app.core.read(cx).host_folders.find(&wt_ssh).is_none()
+                })
+        });
+        let branches = std::process::Command::new("git")
+            .args(["branch", "--list", "feat/remote"])
+            .current_dir(&clone)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
     }
 
     #[gpui_kit::test]

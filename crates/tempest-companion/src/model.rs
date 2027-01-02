@@ -65,7 +65,7 @@ impl KnownWorktree {
         Some(KnownWorktree {
             id: path.clone(),
             name: folder.name.clone(),
-            title: None,
+            title: folder.title.clone(),
             path,
             repo_id,
             repo_name,
@@ -1009,6 +1009,7 @@ mod tests {
                 machine: "box".into(),
                 path: "/srv/app".into(),
                 name: "app".into(),
+                title: None,
                 repo: None,
                 branch: None,
             }],
@@ -1313,6 +1314,7 @@ mod tests {
             machine: "box".into(),
             path: path.into(),
             name: path.rsplit('/').next().unwrap().into(),
+            title: None,
             repo: repo.map(str::to_owned),
             branch: None,
         };

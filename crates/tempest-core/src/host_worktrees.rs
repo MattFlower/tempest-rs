@@ -7286,6 +7286,7 @@ mod tests {
             machine: "box".into(),
             path: path.into(),
             name: "x".into(),
+            title: None,
             repo: repo.map(str::to_owned),
             branch: None,
         };

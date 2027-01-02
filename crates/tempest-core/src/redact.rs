@@ -6057,6 +6057,8 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
 
 /// A command that is known to take a password by a short option.
 struct TakesPassword {
+    /// What each name of it has in it.
+    called: &'static [&'static str],
     command: Regex,
     option: &'static str,
     apart: Apart,
@@ -6078,7 +6080,8 @@ fn find_short_password_options(text: &str, out: &mut Vec<Range<usize>>) {
             let before = r#"(?:^|[\s;&|(`'"/\\=])"#;
             Regex::new(&format!(r#"{before}((?:{name})(?:\.exe)?)['"]?(?:[ \t]|\\\r?\n)"#)).unwrap()
         };
-        let takes = |name: &str, option: &'static str, apart: Apart| TakesPassword {
+        let takes = |called, name: &str, option, apart| TakesPassword {
+            called,
             command: named(name),
             option,
             apart,
@@ -6086,19 +6089,25 @@ fn find_short_password_options(text: &str, out: &mut Vec<Range<usize>>) {
         let mysql = "mysql(?:dump|admin|import|check|show|slap|pump)?|mariadb(?:-[a-z]+)?";
         let mongo = "mongo(?:sh|dump|restore|export|import|stat|top|files)?";
         [
-            takes(mysql, "-p", Apart::Never),
-            takes(mongo, "-p", Apart::UnlessOption),
-            takes("redis-cli", "-a", Apart::Always),
-            takes("sshpass", "-p", Apart::Always),
+            takes(&["mysql", "mariadb"], mysql, "-p", Apart::Never),
+            takes(&["mongo"], mongo, "-p", Apart::UnlessOption),
+            takes(&["redis-cli"], "redis-cli", "-a", Apart::Always),
+            takes(&["sshpass"], "sshpass", "-p", Apart::Always),
         ]
     });
     for takes in COMMANDS.iter() {
-        takes.find_passwords(text, out);
+        takes.find_passwords(text, 0, out);
     }
 }
 
 impl TakesPassword {
-    fn find_passwords(&self, text: &str, out: &mut Vec<Range<usize>>) {
+    /// How many commands within the arguments of others are read.
+    const DEEPEST: usize = 4;
+
+    fn find_passwords(&self, text: &str, depth: usize, out: &mut Vec<Range<usize>>) {
+        if !self.called.iter().any(|name| text.contains(name)) {
+            return;
+        }
         let mut place = ShellPlace::new(text);
         let names: Vec<_> = self
             .command
@@ -6109,33 +6118,33 @@ impl TakesPassword {
                 (name, place.quote, place.in_backticks, &text[place.command..name.start()])
             })
             .collect();
-        if names.is_empty() {
-            return;
-        }
         place.advance_to(text.len());
-        // So that text made for it cannot take long.
+        let closes = &place.closes;
+        // So that text made for it cannot take long. Each is read this far in any case.
+        const AT_LEAST: usize = 4096;
         let mut left = text.len().saturating_mul(16);
         for (name, quote, in_backticks, before) in &names {
-            // `mysql` is a database too: `mysql -e 'select * from mysql …'`.
-            if quote.is_some() && Self::is_name_in_sql(before) {
+            // `mysql` is a database too: `mysql -e 'select * from mysql where …'`.
+            if quote.is_some() && Self::is_name_in_sql(before, &text[name.end()..]) {
                 continue;
             }
-            let closes = &place.closes;
             let (quote, in_backticks) = (*quote, *in_backticks);
             let mut shell = ShellArgs { text, at: name.end(), quote, in_backticks, closes };
             shell.leave_name();
-            while let Some(arg) = shell.next_arg(false) {
+            let mut is_next_read = false;
+            while !is_next_read && let Some(arg) = shell.next_arg() {
                 left = left.saturating_sub(arg.said.len() + 1);
-                // Each has its own turn, also one in an argument of another. What follows
-                // one that is not in quotes is read then.
+                if left == 0 && shell.at - name.end() > AT_LEAST {
+                    break;
+                }
+                // Each name has its own turn, also one in an argument of another. What
+                // follows one that is not in quotes is read then.
                 let starts = arg.said.first().map_or(shell.at, |(first, _)| first.start);
                 let next = names.partition_point(|(other, ..)| other.start() < starts);
                 let is_next = |(at, _): &(Range<usize>, char)| {
                     names.get(next).is_some_and(|(other, ..)| other.start() == at.start)
                 };
-                if left == 0 || (!arg.is_quoted && arg.said.iter().any(is_next)) {
-                    break;
-                }
+                is_next_read = arg.quoted == 0 && arg.said.iter().any(is_next);
                 let said = arg.said();
                 // Only among its own: the command it runs comes after them.
                 if name.as_str().starts_with("sshpass") {
@@ -6143,7 +6152,7 @@ impl TakesPassword {
                         break;
                     }
                     if matches!(said.as_str(), "-P" | "-f" | "-d") {
-                        shell.next_arg(false);
+                        shell.next_arg();
                         continue;
                     }
                 }
@@ -6151,8 +6160,8 @@ impl TakesPassword {
                     continue;
                 };
                 let next;
-                let value = if !joined.is_empty() {
-                    &arg.said[self.option.len()..]
+                let (value, given) = if !joined.is_empty() {
+                    (&arg, self.option.len())
                 } else if self.apart == Apart::Never {
                     continue;
                 } else {
@@ -6160,28 +6169,65 @@ impl TakesPassword {
                     let is_one = |next: &ShellArg| {
                         self.apart == Apart::Always || !next.said().starts_with('-')
                     };
-                    match shell.next_arg(true).filter(is_one) {
+                    match shell.next_arg().filter(is_one) {
                         Some(one) => next = one,
                         None => {
                             shell = here;
                             continue;
                         }
                     }
-                    &next.said[..]
+                    (&next, 0)
                 };
-                let (Some((first, _)), Some((last, _))) = (value.first(), value.last()) else {
+                let Some(range) = value.range_from(given) else {
                     continue;
                 };
-                let password = &text[first.start..last.end];
+                let password = &text[range.clone()];
                 if !password.trim_matches([',', '.', ':']).is_empty()
-                    && !value.iter().all(|(_, c)| *c == ShellArg::SUBSTITUTION)
+                    && !value.said[given..].iter().all(|(_, c)| *c == ShellArg::SUBSTITUTION)
                     && !is_benign_value(password)
                     && !is_angle_placeholder(password)
                     && !is_shell_var_reference("-p", password)
                     && !Self::is_option_of_another(password, before)
                 {
-                    out.push(first.start..last.end);
+                    out.push(range);
                 }
+            }
+        }
+        // What is given to another shell, as in `ssh box 'mysql -p'\\''…'\\'''`, is read as
+        // that one gets it.
+        let has_more = |text: &str| text.contains(['\\', '\n']);
+        if depth == Self::DEEPEST || !has_more(text) {
+            return;
+        }
+        let mut parts = vec![(0, text.len())];
+        while let Some((from, to)) = parts.pop() {
+            let mut shell = ShellArgs { text, at: from, quote: None, in_backticks: false, closes };
+            while shell.at < to {
+                let Some(arg) = shell.next_arg() else {
+                    shell.at += shell.rest().chars().next().map_or(1, char::len_utf8);
+                    continue;
+                };
+                // One without a second one begins nothing (`a 6" screen`).
+                if arg.end == shell.at && shell.rest().starts_with(['"', '\'']) {
+                    shell.at += 1;
+                }
+                let is_part = |(_, c): &&(Range<usize>, char)| *c == ShellArg::SUBSTITUTION;
+                parts.extend(arg.said.iter().filter(is_part).map(|(at, _)| (at.start + 1, at.end)));
+                let said = arg.said();
+                if arg.quoted == 0
+                    || !has_more(&text[arg.start..arg.end])
+                    || !self.command.is_match(&said)
+                {
+                    continue;
+                }
+                let mut found = Vec::new();
+                self.find_passwords(&said, depth + 1, &mut found);
+                let starts: Vec<usize> = said.char_indices().map(|(at, _)| at).collect();
+                out.extend(found.into_iter().map(|it| {
+                    let first = starts.partition_point(|at| *at < it.start);
+                    let after = starts.partition_point(|at| *at < it.end);
+                    arg.said[first].0.start..arg.said[after - 1].0.end
+                }));
             }
         }
     }
@@ -6201,12 +6247,19 @@ impl TakesPassword {
         }
     }
 
-    /// Whether what comes before a name says that it is one of a table or a database.
-    fn is_name_in_sql(before: &str) -> bool {
-        const WORDS: [&str; 8] =
-            ["from", "join", "into", "table", "update", "use", "database", "schema"];
-        let last = before.split_whitespace().next_back().unwrap_or_default();
-        WORDS.iter().any(|word| last.eq_ignore_ascii_case(word))
+    /// Whether what is around a name says that it is one of a table or a database, in a
+    /// query.
+    fn is_name_in_sql(before: &str, after: &str) -> bool {
+        const QUERIES: [&str; 9] =
+            ["select", "insert", "delete", "replace", "create", "drop", "alter", "show", "explain"];
+        const NAMED: [&str; 6] = ["from", "join", "into", "table", "database", "schema"];
+        let is_in = |words: &[&str], word: Option<&str>| {
+            word.is_some_and(|word| words.iter().any(|it| it.eq_ignore_ascii_case(word)))
+        };
+        let mut words = before.split_whitespace();
+        is_in(&QUERIES, words.next())
+            && is_in(&NAMED, words.next_back())
+            && !after.trim_start_matches(['"', '\'', ' ', '\t']).starts_with('-')
     }
 }
 
@@ -6223,10 +6276,13 @@ struct ShellPlace<'a> {
     /// The quote that is around it, as in `ssh box "mysql …"`.
     quote: Option<char>,
     /// Where each `$(` around it is, and the quote around that: it has its own inside.
-    around: Vec<(usize, Option<char>)>,
+    /// Other parentheses in one have no place here.
+    around: Vec<(Option<usize>, Option<char>)>,
     in_backticks: bool,
     /// Where the command it is in begins.
     command: usize,
+    /// And the word.
+    word: usize,
     /// Where each `$(` so far ends, if it does on its line.
     closes: HashMap<usize, usize>,
 }
@@ -6240,6 +6296,7 @@ impl<'a> ShellPlace<'a> {
             around: Vec::new(),
             in_backticks: false,
             command: 0,
+            word: 0,
             closes: HashMap::new(),
         }
     }
@@ -6259,12 +6316,17 @@ impl<'a> ShellPlace<'a> {
             }
             // Also in single quotes, which can be around what another shell is given.
             if rest.starts_with("$(") {
-                self.around.push((self.at, self.quote.take()));
+                self.around.push((Some(self.at), self.quote.take()));
                 self.at += 2;
-                self.command = self.at;
+                (self.command, self.word) = (self.at, self.at);
                 continue;
             }
-            let after_word = self.text[..self.at].ends_with(|c: char| c.is_alphanumeric());
+            // Not the one in `don't`, but that in `-p'…'` and `name='…'`.
+            let word = &self.text[self.word..self.at];
+            let is_in_word = c == '\''
+                && word.ends_with(|c: char| c.is_alphanumeric())
+                && !word.starts_with('-')
+                && !word.contains('=');
             self.at += c.len_utf8();
             match c {
                 '\r' | '\n' => {
@@ -6275,22 +6337,26 @@ impl<'a> ShellPlace<'a> {
                     self.quote = None;
                     continue;
                 }
-                // Not the one in `don't`.
-                '"' | '\'' if self.quote.is_none() && !(c == '\'' && after_word) => {
-                    self.quote = Some(c);
-                }
+                '"' | '\'' if self.quote.is_none() && !is_in_word => self.quote = Some(c),
                 ')' if self.quote.is_none() => {
                     if let Some((from, quote)) = self.around.pop() {
-                        self.closes.insert(from, self.at);
                         self.quote = quote;
+                        self.closes.extend(from.map(|from| (from, self.at)));
                     }
                     continue;
                 }
+                '(' if self.quote.is_none() && !self.around.is_empty() => {
+                    self.around.push((None, None));
+                }
                 '`' => self.in_backticks = !self.in_backticks,
+                ' ' | '\t' => {
+                    self.word = self.at;
+                    continue;
+                }
                 ';' | '&' | '|' | '(' => {}
                 _ => continue,
             }
-            self.command = self.at;
+            (self.command, self.word) = (self.at, self.at);
         }
     }
 }
@@ -6300,7 +6366,12 @@ impl<'a> ShellPlace<'a> {
 struct ShellArg {
     /// What it says, each character with where it is in the text.
     said: Vec<(Range<usize>, char)>,
-    is_quoted: bool,
+    start: usize,
+    end: usize,
+    /// How many parts of it are in quotes, and where the first begins.
+    quoted: usize,
+    first_quote: usize,
+    ends_in_quotes: bool,
 }
 
 impl ShellArg {
@@ -6309,6 +6380,28 @@ impl ShellArg {
 
     fn said(&self) -> String {
         self.said.iter().map(|(_, c)| *c).collect()
+    }
+
+    /// Whether a `'` after it is the one in `don't`, and not that in `-p'…'`, `name='…'`.
+    fn is_word(&self) -> bool {
+        self.quoted == 0
+            && self.said.last().is_some_and(|(_, c)| c.is_alphanumeric())
+            && self.said[0].1 != '-'
+            && !self.said.iter().any(|(_, c)| *c == '=')
+    }
+
+    /// Where what it says from a character on is. Within its quotes if those are around
+    /// all of that, and otherwise with them, so that none is left without the other.
+    fn range_from(&self, given: usize) -> Option<Range<usize>> {
+        let (first, last) = (&self.said.get(given)?.0, &self.said.last()?.0);
+        if self.quoted == 0
+            || (self.quoted == 1 && self.ends_in_quotes && self.first_quote < first.start)
+        {
+            return Some(first.start..last.end);
+        }
+        let option = self.said[..given].last().map(|(option, _)| option.end);
+        let begins = option.filter(|option| self.first_quote >= *option);
+        Some(begins.unwrap_or(self.start)..self.end)
     }
 }
 
@@ -6347,9 +6440,8 @@ impl<'a> ShellArgs<'a> {
             || rest.is_empty()
     }
 
-    /// The next argument, or `None` if the command ends before one. `is_value` if it is
-    /// what the option before it is given.
-    fn next_arg(&mut self, is_value: bool) -> Option<ShellArg> {
+    /// The next argument, or `None` if the command ends before one.
+    fn next_arg(&mut self) -> Option<ShellArg> {
         loop {
             let rest = self.rest();
             self.at += match rest.chars().next()? {
@@ -6364,8 +6456,9 @@ impl<'a> ShellArgs<'a> {
                 _ => break,
             };
         }
-        let mut arg = ShellArg::default();
+        let mut arg = ShellArg { start: self.at, ..Default::default() };
         loop {
+            arg.end = self.at;
             let (from, rest) = (self.at, self.rest());
             let mut chars = rest.chars();
             let Some(c) = chars.next().filter(|c| !matches!(c, ' ' | '\t' | '>')) else {
@@ -6374,8 +6467,10 @@ impl<'a> ShellArgs<'a> {
             let next = chars.next();
             let is_option = arg.said.len() == 2 && arg.said[0].1 == '-';
             // One that ends nothing here, as it begins what an option is given: another on
-            // the line has no second one.
-            if is_option && self.quote == Some(c) && next.is_some_and(char::is_alphanumeric) {
+            // the line has no second one. `'\''` is a quote for another shell, read later.
+            let is_in_it = |c: char| !c.is_whitespace() && !"\"',;&|)]}".contains(c);
+            let is_for_another = rest.starts_with(r"'\''");
+            if is_option && self.quote == Some(c) && !is_for_another && next.is_some_and(is_in_it) {
                 self.quote = None;
             }
             if let Some(skipped) = shell_continuation(rest) {
@@ -6385,6 +6480,7 @@ impl<'a> ShellArgs<'a> {
             if self.ends() {
                 break;
             }
+            arg.ends_in_quotes = false;
             match c {
                 '<' => {
                     let Some(len) = Self::placeholder(rest) else {
@@ -6400,14 +6496,17 @@ impl<'a> ShellArgs<'a> {
                     arg.said.push((from..end, ShellArg::SUBSTITUTION));
                     self.at = end;
                 }
+                '\'' if arg.is_word() => {
+                    self.at += 1;
+                    arg.said.push((from..self.at, c));
+                }
                 '"' | '\'' => {
-                    let begins_value = is_option || (is_value && arg.said.is_empty());
-                    if !self.take_quoted(&mut arg, c, 1, begins_value) {
+                    if !self.take_quoted(&mut arg, c, 1) {
                         break;
                     }
                 }
                 '\\' if next == Some('"') && self.quote == Some('"') => {
-                    if !self.take_quoted(&mut arg, '"', 2, false) {
+                    if !self.take_quoted(&mut arg, '"', 2) {
                         break;
                     }
                 }
@@ -6427,23 +6526,18 @@ impl<'a> ShellArgs<'a> {
 
     /// Take what is between two quotes, each of `mark` bytes (`\"` within others), at
     /// `at`. `false` if there is no second one and it ends the command. What an option is
-    /// given (`begins_value`) can have several lines.
-    fn take_quoted(
-        &mut self,
-        arg: &mut ShellArg,
-        quote: char,
-        mark: usize,
-        begins_value: bool,
-    ) -> bool {
+    /// given, or a whole argument, can have several lines.
+    fn take_quoted(&mut self, arg: &mut ShellArg, quote: char, mark: usize) -> bool {
         let close = &self.rest()[..mark];
         let before = arg.said.len();
         let mut at = self.at + mark;
         let mut last_line = at;
-        if begins_value && self.quote.is_none() {
+        let begins = before == 0 || (before == 2 && arg.said[0].1 == '-');
+        if (begins || arg.quoted > 0) && self.quote.is_none() {
             let end = scan_outer_quoted_end_multiline(self.text, at, quote as u8);
             // Not the one that begins something on another line, or is in a word there.
-            let after = self.text[end..].strip_prefix(quote).map(|after| after.chars().next());
-            if after.is_some_and(|c| c.is_none_or(|c| c.is_whitespace() || ";&|)`".contains(c))) {
+            let after = self.text[end..].strip_prefix(quote);
+            if after.is_some_and(|after| !after.starts_with(char::is_alphanumeric)) {
                 last_line = end;
             }
         }
@@ -6477,11 +6571,15 @@ impl<'a> ShellArgs<'a> {
         };
         // Without a second one it is the end of what is around the command, unless the
         // text was cut off in what an option is given.
-        if !is_closed && before > 2 {
+        if !is_closed && !begins {
             arg.said.truncate(before);
             return false;
         }
-        arg.is_quoted = true;
+        if arg.quoted == 0 {
+            arg.first_quote = self.at;
+        }
+        arg.quoted += 1;
+        arg.ends_in_quotes = true;
         self.at = at + if is_closed { mark } else { 0 };
         true
     }
@@ -7963,6 +8061,35 @@ mod tests {
             ("mysql -p'orchid\n4827-lilac' shop", "mysql -p'…' shop"),
             ("mysql -p'orchid 4827\nnext", "mysql -p'…\nnext"),
             ("redis-cli -a 'orchid\n4827' ping", "redis-cli -a '…' ping"),
+            ("mysql '-porchid\n4827-lilac' shop", "mysql '-p…' shop"),
+            ("mysql -p'orchid\n4827-lilac'>result", "mysql -p'…'>result"),
+            ("mysql -e 'select 1;\nselect 2' -porchid4827", "mysql -e 'select 1;\nselect 2' -p…"),
+            ("mysql -h $( (hostname) ) -porchid4827", "mysql -h $( (hostname) ) -p…"),
+            ("mysql -porchid4827/mysql shop", "mysql -p… shop"),
+            ("mysql -p'first4827!' && mysql -p'!second4827'", "mysql -p'…' && mysql -p'…'"),
+            (
+                "echo \"Then use mysql -u root -porchid4827 to log in\"",
+                "echo \"Then use mysql -u root -p… to log in\"",
+            ),
+            (
+                "ssh db 'sudo -u update mysql -porchid4827 shop'",
+                "ssh db 'sudo -u update mysql -p… shop'",
+            ),
+            // What another shell is given, with quotes of its own.
+            (
+                r"ssh db 'mysql -p'\''orchid 4827'\'' shop' && ssh -p2222 box",
+                r"ssh db 'mysql -p'\''…'\'' shop' && ssh -p2222 box",
+            ),
+            (
+                r"ssh db ''\''/usr/bin/mysql'\'' -porchid\ 4827 shop'",
+                r"ssh db ''\''/usr/bin/mysql'\'' -p… shop'",
+            ),
+            ("sh -c \"mysql -p'orchid\n\\\"4827' shop\"", "sh -c \"mysql -p'…' shop\""),
+            (
+                "a 6\" screen\nssh db 'mysql -p\"orchid\n4827\" shop'",
+                "a 6\" screen\nssh db 'mysql -p\"…\" shop'",
+            ),
+            (r"redis-cli -a 'orchid4827'\''' ; ssh -p2222 box", "redis-cli -a … ; ssh -p2222 box"),
             // One before it with a quote that is no quote, or of another command.
             (
                 "mysql as the app's user:\nmysql -u app -p'orchid4827' shop",
@@ -7997,6 +8124,8 @@ mod tests {
         }
         let long = format!("mysql -h $(printf db{}) -porchid4827", " ".repeat(9000));
         assert!(!without_secrets_in_plain_output(&long).contains("4827"));
+        let many = format!("mysql {}; mysql -porchid4827", "-u \"mysql\" ".repeat(300));
+        assert!(!without_secrets_in_plain_output(&many).contains("4827"));
         // `ssh`'s whole command can be one argument, also of more than one line.
         let nested = without_secrets_in_plain_output("ssh db \"mysql -porchid4827 shop\"\nnext");
         assert!(!nested.contains("4827") && nested.ends_with("\nnext"), "{nested}");

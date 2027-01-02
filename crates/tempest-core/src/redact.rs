@@ -6186,8 +6186,7 @@ impl TakesPassword {
                     && !value.said[given..].iter().all(|(_, c)| *c == ShellArg::SUBSTITUTION)
                     && !is_benign_value(password)
                     && !is_angle_placeholder(password)
-                    // What is in several quotes is no longer looked at with those.
-                    && (value.quotes_from(given) > 1 || !is_shell_var_reference("-p", password))
+                    && (value.is_literal(given, text) || !is_shell_var_reference("-p", password))
                     && !Self::is_option_of_another(password, before)
                 {
                     out.push(range);
@@ -6260,14 +6259,17 @@ impl TakesPassword {
         let after = after.trim_start_matches(['"', '\'', ' ', '\t']);
         let mut words = before.split_whitespace();
         let (first, last) = (words.next(), words.next_back());
-        let is_option = |word: &str| word.len() > 1 && word.starts_with('-') && word != "--";
+        let after_comment = after
+            .strip_prefix("/*")
+            .and_then(|comment| comment.split_once("*/"))
+            .map_or(after, |(_, after)| after);
         // A script can have that name too, unlike the other ones with what they are given.
         let is_update = is_in(&["update"], first)
             && last.is_none()
-            && after
+            && after_comment
                 .split_whitespace()
-                .take(64)
-                .take_while(|word| !is_option(word))
+                .take(3)
+                .take_while(|word| !word.contains(['-', ';', '&', '|']))
                 .any(|word| is_in(&["set"], Some(word)));
         (is_update || (is_in(&QUERIES, first) && is_in(&NAMED, last))) && !after.starts_with('-')
     }
@@ -6401,15 +6403,12 @@ impl ShellArg {
             && !self.said.iter().any(|(_, c)| *c == '=')
     }
 
-    /// How many parts in quotes there are from a character on, also empty ones.
-    fn quotes_from(&self, given: usize) -> usize {
-        // Not the quotes of the option alone.
-        let is_before = |quote: &&Range<usize>| {
-            given > 0
-                && quote.start < self.said[0].0.start
-                && self.said.get(given).is_none_or(|(at, _)| quote.end <= at.start)
-        };
-        self.quotes.len() - self.quotes.iter().filter(is_before).count()
+    /// Whether a part of it from a character on is in `'…'`, where a shell reads no
+    /// variables.
+    fn is_literal(&self, given: usize, text: &str) -> bool {
+        self.said.get(given).is_some_and(|(at, _)| {
+            self.quotes.iter().any(|it| it.end > at.start && text[it.clone()].starts_with('\''))
+        })
     }
 
     /// Where what it says from a character on is. Within its quotes if those are around
@@ -8132,6 +8131,11 @@ mod tests {
             (
                 "sh -c 'update() { \"$@\"; }; update mysql shop -porchid4827'",
                 "sh -c 'update() { \"$@\"; }; update mysql shop -p…'",
+            ),
+            ("mysql '-p''${ORCHID_4827}' shop", "mysql '-p''…' shop"),
+            (
+                "sh -c 'update() { \"$@\"; }; update mysql shop \"-porchid4827\"; echo set done'",
+                "sh -c 'update() { \"$@\"; }; update mysql shop \"-p…\"; echo set done'",
             ),
             // What another shell is given, with quotes of its own.
             (

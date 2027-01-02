@@ -8,7 +8,7 @@
 #
 # Usage:
 #   scripts/tart-runner.sh init-base         # one-time: pull & provision golden VM image
-#   scripts/tart-runner.sh provision-base    # update git, Rust, sccache and the runner in the existing image
+#   scripts/tart-runner.sh provision-base    # update git, jj, Rust, sccache, hc and the runner in the existing image
 #   scripts/tart-runner.sh run [--once]      # start ephemeral runner loop (Ctrl-C or Tempest's Stop)
 #   scripts/tart-runner.sh cleanup           # delete any leftover ephemeral run VMs
 #
@@ -176,7 +176,7 @@ provision_vm() {
     exit 2
   fi
 
-  echo "==> Starting $vm to install git, Rust ($RUST_CHANNEL), sccache, hc ($HC_VERSION), and actions-runner..."
+  echo "==> Starting $vm to install git, jj, Rust ($RUST_CHANNEL), sccache, hc ($HC_VERSION), and actions-runner..."
   tart run "$vm" --no-graphics &
   run_pid=$!
   # shellcheck disable=SC2064
@@ -205,9 +205,9 @@ HC_VERSION="$4"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
 # 1. Homebrew's git (the job's PATH puts /opt/homebrew/bin ahead of Apple's
-#    /usr/bin/git) and sccache, installed or upgraded to the latest.
+#    /usr/bin/git), jj and sccache, installed or upgraded to the latest.
 brew update
-for formula in git sccache; do
+for formula in git jj sccache; do
   if brew list --formula "$formula" >/dev/null 2>&1; then
     brew upgrade "$formula" || true
   else
@@ -217,6 +217,35 @@ done
 git_version="$(git --version | awk '{print $3}')"
 if [ "$(printf '%s\n%s\n' "$MIN_GIT" "$git_version" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" != "$MIN_GIT" ]; then
   echo "error: git on PATH is $git_version ($(command -v git)), need $MIN_GIT or later" >&2
+  exit 1
+fi
+jj_version_on_path() {
+  if ! command -v jj >/dev/null 2>&1; then
+    return 0
+  fi
+  local tmp=""
+  tmp="$(mktemp)"
+  if ! jj --version >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if [ "$(wc -c <"$tmp")" -ne "$(LC_ALL=C tr -d '\0' <"$tmp" | wc -c)" ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  awk '
+    NR == 1 {
+      sub(/\r$/, "")
+      if ($0 ~ /^jj [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) {
+        print $2
+      }
+    }
+  ' "$tmp"
+  rm -f "$tmp"
+}
+jj_version="$(jj_version_on_path)"
+if [ -z "$jj_version" ]; then
+  echo "error: jj on PATH ($(command -v jj 2>/dev/null || echo none)) did not report a version" >&2
   exit 1
 fi
 
@@ -276,7 +305,7 @@ curl -sSfL "$RUNNER_URL" -o runner.tar.gz
 tar -xzf runner.tar.gz
 rm -f runner.tar.gz
 
-echo "Provisioned: $(sw_vers -productName) $(sw_vers -productVersion), $(git --version), $(rustc --version), $(sccache --version), hc $hc_after, runner $(./config.sh --version)"
+echo "Provisioned: $(sw_vers -productName) $(sw_vers -productVersion), $(git --version), jj $jj_version, $(rustc --version), $(sccache --version), hc $hc_after, runner $(./config.sh --version)"
 EOF
 
   echo "==> Stopping $vm cleanly..."

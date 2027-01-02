@@ -43,11 +43,12 @@ machine. What has made it unreliable, and what to do instead:
   and a test of what only newer herdr-cores do starts with
   `tempest_hc::skipped_for_old_hc([0, 1, 22])` and returns if that is true:
   locally the test is skipped without `hc` or with an older one. CI sets
-  `TEMPEST_REQUIRE_HC=1`, which makes both helpers panic instead of skipping
-  when `hc` is missing, broken, or older than required, so skipped tests
-  cannot silently pass there. Skipped local tests still count as passed, so
-  before relying on a local run without `TEMPEST_REQUIRE_HC=1`, see that
-  `hc --version` is at least the newest version any test asks for.
+  `TEMPEST_REQUIRE_HC=1`, which makes both helpers — and the `jj` guard of
+  `hc`-dependent placement tests — panic instead of skipping when `hc` (or
+  `jj` for those placement tests) is missing, broken, or older than required,
+  so skipped tests cannot silently pass there. Skipped local tests still count
+  as passed, so before relying on a local run without `TEMPEST_REQUIRE_HC=1`,
+  see that `hc --version` is at least the newest version any test asks for.
 - **A herdr-core of a test's own is a `tempest_hc::ScratchCore`**:
   `ScratchCore::start` for one the test starts, `ScratchCore::watch` for
   one started some other way. It stops the core when dropped, also when

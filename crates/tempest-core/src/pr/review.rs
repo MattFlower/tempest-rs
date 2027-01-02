@@ -1392,7 +1392,13 @@ pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<
 
 /// Where the branch checked out in `worktree` is pushed to.
 pub fn push_target(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
-    read_push_target(tools, worktree, branch).unwrap_or(PushTarget::Unread)
+    read_push_target(tools, worktree, branch, true).unwrap_or(PushTarget::Unread)
+}
+
+/// Like [`push_target`], for exact branch or bookmark names (not display
+/// strings with trailing `*` or `?` markers).
+fn push_target_exact(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
+    read_push_target(tools, worktree, branch, false).unwrap_or(PushTarget::Unread)
 }
 
 /// Where a Git branch is pushed to, given callbacks that run `git`, `git config`
@@ -1423,9 +1429,14 @@ enum RemoteBranch {
     Unknown,
 }
 
-fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<PushTarget> {
+fn read_push_target(
+    tools: &Tools,
+    worktree: &Path,
+    branch: &str,
+    trim_display_marks: bool,
+) -> Option<PushTarget> {
     // A bookmark is shown with a mark when it has moved or is in conflict.
-    let branch = branch.trim_end_matches(['*', '?']);
+    let branch = if trim_display_marks { branch.trim_end_matches(['*', '?']) } else { branch };
     let is_git = !super::is_non_colocated_jj(worktree);
     let git = |args: &[&str]| match super::run_git_bounded(&tools.git, args, worktree) {
         Ok(output) if output.code == 0 => Some(output.stdout),
@@ -2340,22 +2351,27 @@ fn parse_jj_bookmark_lines(stdout: &str) -> Vec<String> {
 fn worktree_branches(tools: &Tools, path: &Path, vcs: VcsType) -> Vec<String> {
     match vcs {
         VcsType::Git => {
-            let Ok(output) =
-                super::run_git_bounded(&tools.git, &["symbolic-ref", "-q", "HEAD"], path)
+            let Ok((code, stdout, _)) =
+                super::run_git_bounded_raw(&tools.git, &["symbolic-ref", "-q", "HEAD"], path)
             else {
                 return Vec::new();
             };
-            if output.code != 0 {
+            if code != 0 {
                 return Vec::new();
             }
-            let head = output.stdout.trim_end_matches(['\r', '\n']);
+            let Ok(head) = std::str::from_utf8(&stdout) else {
+                return Vec::new();
+            };
+            let head = head.trim_end_matches(['\r', '\n']);
             head.strip_prefix("refs/heads/")
                 .filter(|name| !name.is_empty())
                 .map(|name| vec![name.to_owned()])
                 .unwrap_or_default()
         }
         VcsType::Jj => {
-            let template = "local_bookmarks.map(|b| json(b.name())).join(\"\\n\")";
+            // Append `\n` to every bookmark so multi-parent merge working copies
+            // (`@-` expanding to several revisions) never concatenate JSON strings.
+            let template = r#"local_bookmarks.map(|b| json(b.name()) ++ "\n").join("")"#;
             for rev in ["@", "@-"] {
                 let Ok(output) = tools.jj.output(
                     &[
@@ -2480,9 +2496,8 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                     };
                 }
             }
-            let local = branch.trim_end_matches(['*', '?']);
             if own_branch.is_some_and(|head| {
-                push_target(tools, Path::new(worktree), local).branch_in(&target, local)
+                push_target_exact(tools, Path::new(worktree), branch).branch_in(&target, branch)
                     == Some(head)
             }) {
                 return BranchMatch::OwnBranch;
@@ -7042,6 +7057,156 @@ esac
             find_local(&tools, &stale_jj_repos, &moved_upstream_pr7).unwrap().worktree_path,
             None,
             "absent saved head_oid must not match another revision even if detail.head_ref_oid matches @"
+        );
+
+        // An unbookmarked Jujutsu merge working copy with two bookmarked parents (`topic` and
+        // `base`) preserves both parent bookmarks on separate lines instead of concatenating them.
+        run(&jj_repo, "jj", &["--quiet", "bookmark", "create", "base", "-r", "main@origin"]);
+        run(&jj_repo, "jj", &["--quiet", "bookmark", "create", "topic", "-r", &pr_oid]);
+        let merge_ws = root.join("merge-ws");
+        run(
+            &jj_repo,
+            "jj",
+            &["--quiet", "workspace", "add", &merge_ws.to_string_lossy(), "--name", "merge-ws"],
+        );
+        run(&merge_ws, "jj", &["--quiet", "new", "topic", "base"]);
+        let merge_ws_str = merge_ws.to_string_lossy().into_owned();
+        // Also test a literal trailing `?` bookmark (`topic?`) against PR head `topic`.
+        let qmark_ws = root.join("qmark-ws");
+        run(
+            &jj_repo,
+            "jj",
+            &["--quiet", "workspace", "add", &qmark_ws.to_string_lossy(), "--name", "qmark-ws"],
+        );
+        run(&qmark_ws, "jj", &["--quiet", "bookmark", "create", "\"topic?\"", "-r", "@"]);
+        let qmark_ws_str = qmark_ws.to_string_lossy().into_owned();
+        // Single-remote repo so `push_target_exact` resolves unambiguously to `me/fork`.
+        run(&jj_repo, "jj", &["--quiet", "git", "remote", "remove", "upstream"]);
+
+        let topic_pr = make_detail("me", "fork", "topic");
+        let merge_repos = vec![LocalRepo {
+            id: "jj1".into(),
+            name: "jj-repo".into(),
+            path: repos[0].path.clone(),
+            vcs: VcsType::Jj,
+            worktrees: vec![("merge-ws".into(), merge_ws_str.clone(), None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &merge_repos, &topic_pr).unwrap().worktree_path.as_deref(),
+            Some(merge_ws_str.as_str()),
+            "merge working copy with two bookmarked parents must still match parent bookmark `topic`"
+        );
+
+        let qmark_repos = vec![LocalRepo {
+            id: "jj1".into(),
+            name: "jj-repo".into(),
+            path: repos[0].path.clone(),
+            vcs: VcsType::Jj,
+            worktrees: vec![("qmark-ws".into(), qmark_ws_str.clone(), None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &qmark_repos, &topic_pr).unwrap().worktree_path,
+            None,
+            "literal bookmark `topic?` must not have `?` stripped to match PR head `topic`"
+        );
+        let qmark_pr = make_detail("me", "fork", "topic?");
+        assert_eq!(
+            find_local(&tools, &qmark_repos, &qmark_pr).unwrap().worktree_path.as_deref(),
+            Some(qmark_ws_str.as_str()),
+            "literal bookmark `topic?` still matches a PR whose head is literally `topic?`"
+        );
+    }
+
+    #[test]
+    fn find_local_blocks_colon_parent_discovery_and_non_utf8_git_branch_names() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("team:alpha");
+        let child = parent.join("review");
+        std::fs::create_dir_all(&child).unwrap();
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let git_in = |cwd: &Path, args: &[&str]| {
+            let mut full = vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            full.extend_from_slice(args);
+            let output = tools.git.output(&full, cwd).unwrap();
+            assert_eq!(output.code, 0, "git {args:?}: {}", output.stderr);
+            output.stdout.trim().to_owned()
+        };
+        git_in(&parent, &["init", "-q", "-b", "tempest/pr-7"]);
+        git_in(&parent, &["remote", "add", "origin", "https://github.com/o/r.git"]);
+        std::fs::write(parent.join("a.txt"), "hi\n").unwrap();
+        git_in(&parent, &["add", "."]);
+        git_in(&parent, &["commit", "-q", "-m", "init"]);
+        let head = git_in(&parent, &["rev-parse", "HEAD"]);
+
+        let mut detail = parse_detail(&detail_json().to_string(), "o", "r").unwrap();
+        detail.head_ref_oid = head;
+
+        // 1. A non-repo directory whose parent path contains `:` must not discover the
+        //    parent repository's `tempest/pr-7` HEAD.
+        let parent_str = parent.to_string_lossy().into_owned();
+        let child_str = child.to_string_lossy().into_owned();
+        let colon_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: parent_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("review".into(), child_str, None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &colon_repos, &detail).unwrap().worktree_path,
+            None,
+            "a colon in the parent directory must not let git discover the enclosing repo's HEAD"
+        );
+
+        // 2. Non-UTF-8 raw bytes from `git symbolic-ref -q HEAD` (e.g. `topic-\xff`) must
+        //    not lossily decode to U+FFFD and match a valid UTF-8 PR head `topic-\u{FFFD}`.
+        let fake_git = dir.path().join("fake-git-non-utf8");
+        let real_git = crate::config::PathResolver::default().resolve("git", None).unwrap();
+        let sh_quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+        std::fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"symbolic-ref\" ]; then printf 'refs/heads/topic-\\377\\n'; exit 0; fi\nexec {} \"$@\"\n",
+                sh_quote(&real_git)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let non_utf8_tools = Tools::new(
+            &crate::config::AppConfig {
+                git_path: Some(fake_git.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &crate::config::PathResolver::default(),
+        );
+        detail.head_ref_name = "topic-\u{FFFD}".into();
+        let non_utf8_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: parent_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("default".into(), parent_str, None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&non_utf8_tools, &non_utf8_repos, &detail).unwrap().worktree_path,
+            None,
+            "non-UTF-8 Git branch bytes must not lossily match a U+FFFD PR head name"
         );
     }
 }

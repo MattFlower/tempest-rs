@@ -173,30 +173,53 @@ pub fn parse_github_remote(remote: &str) -> Option<String> {
     Some(format!("{owner}/{}", repo.strip_suffix(".git").unwrap_or(repo)))
 }
 
-/// Run `git` inside `repo_path` with `GIT_CEILING_DIRECTORIES` set to its
-/// parent so Git never silently discovers an enclosing repository.
+/// Pick a bounded `GIT_DIR` value for `repo_path` so Git never walks up to an
+/// enclosing repository (even when a parent path contains `:`, which splits
+/// `GIT_CEILING_DIRECTORIES`). Returns `None` when `args` already names an
+/// explicit `--git-dir`.
+fn bounded_git_dir(args: &[&str], repo_path: &Path) -> Option<&'static str> {
+    if args.iter().any(|arg| *arg == "--git-dir" || arg.starts_with("--git-dir=")) {
+        return None;
+    }
+    if std::fs::symlink_metadata(repo_path.join(".git")).is_ok() {
+        Some(".git")
+    } else if repo_path.join("HEAD").is_file() && repo_path.join("objects").is_dir() {
+        Some(".")
+    } else {
+        // Not a repository root: pinning `GIT_DIR=.git` fails closed instead of
+        // walking up to an enclosing repository.
+        Some(".git")
+    }
+}
+
+/// Run `git` inside `repo_path` pinned to that directory's own Git metadata so
+/// Git never silently discovers an enclosing repository.
 pub(crate) fn run_git_bounded(
     git: &Tool,
     args: &[&str],
     repo_path: &Path,
 ) -> Result<Output, VcsError> {
-    let mut ceilings = Vec::new();
-    if let Some(parent) = repo_path.parent() {
-        ceilings.push(parent.to_string_lossy().into_owned());
+    match bounded_git_dir(args, repo_path) {
+        Some(git_dir) => git.output_with_env(args, repo_path, &[("GIT_DIR", git_dir)]),
+        None => git.output(args, repo_path),
     }
-    if let Ok(canon) = std::fs::canonicalize(repo_path)
-        && let Some(parent) = canon.parent()
-    {
-        let s = parent.to_string_lossy().into_owned();
-        if !ceilings.contains(&s) {
-            ceilings.push(s);
-        }
-    }
-    let ceiling_env = ceilings.join(":");
-    if ceiling_env.is_empty() {
-        git.output(args, repo_path)
-    } else {
-        git.output_with_env(args, repo_path, &[("GIT_CEILING_DIRECTORIES", &ceiling_env)])
+}
+
+/// Like [`run_git_bounded`], returning raw stdout bytes without lossy UTF-8
+/// conversion.
+pub(crate) fn run_git_bounded_raw(
+    git: &Tool,
+    args: &[&str],
+    repo_path: &Path,
+) -> Result<(i32, Vec<u8>, String), VcsError> {
+    match bounded_git_dir(args, repo_path) {
+        Some(git_dir) => git.output_raw_with_os_env_and_stdin(
+            args,
+            repo_path,
+            &[("GIT_DIR", std::ffi::OsStr::new(git_dir))],
+            None,
+        ),
+        None => git.output_raw_with_os_env_and_stdin(args, repo_path, &[], None),
     }
 }
 

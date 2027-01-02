@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_companion::stream::Limits;
-use tempest_hc::{ScratchCore, find_hc};
+use tempest_hc::{ScratchCore, find_hc_for_test};
 
 use common::{Desktop, Rig, Said, Watch, wait};
 
@@ -290,7 +290,7 @@ async fn terminals_on_hosts_are_watched_and_typed_into_too() {
         eprintln!("skipped: hc is not installed");
         return;
     };
-    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let hc = find_hc_for_test().unwrap();
     let root = tempfile::Builder::new().prefix("tqs").tempdir_in("/tmp").unwrap();
     let name = format!("tqs-{}", std::process::id());
     let _far = ScratchCore::watch_far(&hc, &name, root.path(), &rig.scratch._core);

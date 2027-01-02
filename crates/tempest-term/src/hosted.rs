@@ -1382,7 +1382,7 @@ impl SessionHost {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-    use tempest_hc::find_hc;
+    use tempest_hc::find_hc_for_test;
 
     /// A core of its own in a scratch state directory, stopped at the end.
     struct Scratch {
@@ -1393,7 +1393,7 @@ mod tests {
 
     impl Scratch {
         fn start(name: &str) -> Option<Scratch> {
-            let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+            let hc = find_hc_for_test()?;
             let state = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
             let session = format!("tt-{name}-{}", std::process::id());
             let core = tempest_hc::ScratchCore::start(&hc, &session, state.path()).unwrap();
@@ -1459,7 +1459,7 @@ mod tests {
         fn new(name: &str, scratch: &Scratch) -> Far {
             let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
             let session = format!("tt-far-{name}-{}", std::process::id());
-            let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+            let hc = find_hc_for_test().unwrap();
             let _core =
                 tempest_hc::ScratchCore::watch_far(&hc, &session, state.path(), &scratch._core);
             let far = Far { _core, state, session };

@@ -4705,7 +4705,7 @@ pub mod test_support {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use tempest_hc::{HcClient, ScratchCore, find_hc};
+    use tempest_hc::{HcClient, ScratchCore, find_hc_for_test};
 
     /// A scratch local core paired with a scratch "far" core reached through a
     /// script, exactly as `AI_DOCS/ssh-hosts.md` describes.
@@ -4739,7 +4739,7 @@ pub mod test_support {
             home: Option<&Path>,
             local_core: &ScratchCore,
         ) -> Option<Self> {
-            let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+            let hc = find_hc_for_test()?;
             let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
             let core = ScratchCore::watch_far(&hc, &session, state.path(), local_core);
             let script = state.path().join("link.sh");
@@ -4783,7 +4783,7 @@ pub mod test_support {
         }
 
         fn start_inner(name: &str, isolate_home: bool) -> Option<Self> {
-            let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+            let hc = find_hc_for_test()?;
             let local_state = tempfile::Builder::new().prefix("hl").tempdir_in("/tmp").unwrap();
             let local_session = format!("t3-app-{name}-{}", std::process::id());
             let local_core = ScratchCore::start(&hc, &local_session, local_state.path()).unwrap();
@@ -6153,7 +6153,7 @@ mod tests {
         //    bytes (plaintext or base64) to `far2`'s wire log, and leave files untouched!
         let far2_state = tempfile::Builder::new().prefix("hf2").tempdir_in("/tmp").unwrap();
         let far2_session = format!("t3-far2-remrestore-{}", std::process::id());
-        let hc = tempest_hc::find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let hc = tempest_hc::find_hc_for_test().unwrap();
         let _far2_core = tempest_hc::ScratchCore::watch_far(
             &hc,
             &far2_session,

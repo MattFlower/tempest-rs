@@ -194,6 +194,33 @@ class RunnerLoop(unittest.TestCase):
         self.assertNotIn("unbound variable", rest)
         self.assertEqual(len(self.log("gh")), 1)
 
+    def test_rejects_invalid_hc_version_on_provision_without_blocking_cleanup(self):
+        tools = self.dir / "bin"
+        curl = tools / "curl"
+        curl.write_text("#!/bin/sh\nexit 1\n")
+        curl.chmod(0o755)
+        for bad in ["0.1.22 draft", "0.1.22\ndraft", "0.1.x"]:
+            env = dict(self.env, TEMPEST_RUNNER_HC_VERSION=bad)
+            prov = subprocess.run(
+                [str(SCRIPT), "provision-base"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(prov.returncode, 2, f"{bad!r}: {prov.stdout}{prov.stderr}")
+            self.assertIn("invalid TEMPEST_RUNNER_HC_VERSION", prov.stderr)
+
+            clean = subprocess.run(
+                [str(SCRIPT), "cleanup"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(clean.returncode, 0, f"{bad!r}: {clean.stdout}{clean.stderr}")
+        self.assertFalse([line for line in self.log("tart") if line.startswith("run")])
+
 
 if __name__ == "__main__":
     unittest.main()

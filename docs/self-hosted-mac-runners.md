@@ -90,7 +90,8 @@ TEMPEST_TART_CPUS=6 TEMPEST_TART_MEM_MB=12288 scripts/tart-runner.sh init-base
 This pulls `ghcr.io/cirruslabs/macos-tahoe-xcode:latest` (override with
 `TEMPEST_TART_SOURCE`), installs Homebrew's `git`, the pinned Rust toolchain
 from `rust-toolchain.toml` (plus `rustfmt`, `clippy`, and
-`x86_64-apple-darwin`), `sccache`, and the GitHub Actions ARM64 runner binary.
+`x86_64-apple-darwin`), `sccache`, the pinned `herdr-core` (`hc`, from
+`scripts/install-hc.sh --version`), and the GitHub Actions ARM64 runner binary.
 
 The host must run the same macOS as the image or a later one: Tart cannot
 boot a guest newer than its host.
@@ -174,9 +175,9 @@ those now; delete them to get the space back.
 
 ### Updating the base image
 
-When `rust-toolchain.toml` changes, or to bring git, `sccache` and the runner
-binary up to date, update the golden image in place (jobs already running keep
-their own clone; new jobs get the update):
+When `rust-toolchain.toml` or the pinned `hc` version changes, or to bring
+git, `sccache` and the runner binary up to date, update the golden image in
+place (jobs already running keep their own clone; new jobs get the update):
 
 ```sh
 scripts/tart-runner.sh provision-base

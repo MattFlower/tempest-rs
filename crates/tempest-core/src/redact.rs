@@ -233,12 +233,13 @@ fn find_multiline_sign_ins(text: &str) -> Vec<(usize, usize)> {
                         break;
                     }
                     // Continue lookahead across multi-line password fragments only
-                    // while lines look like bare continuation tokens.
+                    // while lines look like bare (optionally indented) continuation tokens.
+                    let trimmed_next = next_body.trim_matches([' ', '\t']);
                     let can_continue = tail_plain_userinfo
                         && !tail_is_valid_host
-                        && !next_body.is_empty()
-                        && !next_body.contains(char::is_whitespace)
-                        && address_starts(next_body).next().is_none();
+                        && !trimmed_next.is_empty()
+                        && !trimmed_next.contains(char::is_whitespace)
+                        && address_starts(trimmed_next).next().is_none();
                     if !can_continue {
                         break;
                     }
@@ -8773,6 +8774,17 @@ mod tests {
         assert_eq!(
             without_secrets_in_output("see http://intranet\nuser@box"),
             "see http://intranet\nuser@box"
+        );
+        let (clean_indented_mid, indented_mid_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-\n  value-\n  12345@forge.test/app.git",
+        );
+        assert_eq!(clean_indented_mid, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &indented_mid_secrets,
+            ),
+            "login failed: …"
         );
         let (clean_split, split_secrets) = without_secrets_in_output_collecting(
             "fetch https://build:sample-part1\r\n  part2@forge.test/app.git",

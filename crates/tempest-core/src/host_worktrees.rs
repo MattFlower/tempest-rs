@@ -28,13 +28,14 @@ use crate::redact::names_without_secrets;
 #[cfg(test)]
 use crate::redact::without_sign_ins;
 pub use crate::redact::{
-    CollectedSecrets, first_address_prefix_end, without_secrets, without_secrets_in_output,
-    without_secrets_in_output_collecting, without_secrets_in_path, without_sign_ins_of_path,
+    CollectedSecrets, first_address_prefix_end, shown_host_path, without_secrets,
+    without_secrets_in_output, without_secrets_in_output_collecting, without_secrets_in_path,
+    without_sign_ins_of_path,
 };
 use crate::redact::{
     has_only_a_path, host_names_without_secrets, is_over_ssh, looks_like_token, mixed_runs,
     percent_decode, percent_decode_bytes, redact_host_path_error, redact_host_paths_error,
-    shown_host_path, without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
+    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
     without_sign_in_parts,
 };
 use crate::types::VcsType;
@@ -129,6 +130,22 @@ impl RunOutput {
 /// (the machine is out of reach); a program that fails is an `Ok`.
 pub trait HostRunner {
     fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String>;
+
+    /// Like [`Self::run`], returning any secret values extracted while
+    /// redacting a transport error alongside the redacted error string.
+    ///
+    /// Runners that redact errors in [`Self::run`] should override this to
+    /// redact with [`without_secrets_in_output_collecting`] so callers that
+    /// collect secrets (such as [`run_prepare_script_collecting`]) do not lose
+    /// them to an earlier non-collecting redaction pass.
+    fn run_collecting(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        within: Duration,
+    ) -> Result<RunOutput, (String, CollectedSecrets)> {
+        self.run(argv, cwd, within).map_err(|error| without_secrets_in_output_collecting(&error))
+    }
 
     /// Like [`Self::run`], streaming raw bytes on stdin (so sensitive data never enters `argv`).
     fn run_with_stdin(
@@ -4314,6 +4331,28 @@ fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
     (!held.is_empty()).then(|| host_names_without_secrets(&held))
 }
 
+/// Why a worktree is not removed that holds the others `held`.
+fn holds_others(held: &str) -> String {
+    format!("It holds other worktrees ({held}). Those have to be deleted first")
+}
+
+/// `Err` when the worktree of `repo` that git has at `worktree` would be kept by
+/// [`remove_worktree`] for the others in it. To be asked before the user is, and
+/// before anything is closed for its removal. Also when that cannot be told, as it
+/// would not be removed then either, unless it is gone together with its repository.
+pub fn check_holds_no_others(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+) -> Result<(), String> {
+    let listed = match list_worktrees(runner, repo) {
+        Ok(listed) => listed,
+        Err(_) if is_gone_with_repo(runner, repo, worktree) => return Ok(()),
+        Err(said) => return Err(without_sign_ins_of_path(repo, &said)),
+    };
+    held_in(&listed, worktree).map_or(Ok(()), |held| Err(holds_others(&held)))
+}
+
 /// A worktree that is to be removed, and what would be lost with it
 /// ([`work_to_lose`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4439,7 +4478,7 @@ fn remove_worktree_and_say(
         ));
     }
     if let Some(held) = held_in(&listed, worktree) {
-        return Err(format!("It holds other worktrees ({held}). Those have to be deleted first"));
+        return Err(holds_others(&held));
     }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
@@ -4498,7 +4537,8 @@ fn remove_worktree_and_say(
 
 /// Run a repository's prepare script in a new worktree, through the
 /// account's login shell so that its start-up files have set `PATH`.
-/// `Some` is what went wrong, to be shown ([`without_secrets`]).
+/// `Some` is what went wrong, to be shown ([`without_secrets_in_output`]).
+/// Runner errors (`Err`) are also redacted with [`without_secrets_in_output`].
 pub fn run_prepare_script(
     runner: &dyn HostRunner,
     script: &str,
@@ -4506,20 +4546,28 @@ pub fn run_prepare_script(
 ) -> Result<Option<String>, String> {
     run_prepare_script_collecting(runner, script, worktree)
         .map(|opt| opt.map(|(message, _secrets)| message))
+        .map_err(|(error, _secrets)| error)
 }
 
 /// Like [`run_prepare_script`], also returning the extracted secret values from
-/// the script output so a sibling launch error can mask bare copies too.
+/// the script output or runner error so a sibling launch error can mask bare
+/// copies too.
 pub fn run_prepare_script_collecting(
     runner: &dyn HostRunner,
     script: &str,
     worktree: &str,
-) -> Result<Option<(String, CollectedSecrets)>, String> {
+) -> Result<Option<(String, CollectedSecrets)>, (String, CollectedSecrets)> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
     // As one, in the order it was written: an address can be written partly to
     // each, and its sign-in is only found in the whole.
     let line = format!("exec 2>&1; {line}");
-    let out = runner.run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)?;
+    let out = runner.run_collecting(&["/bin/sh", "-c", &line], Some(worktree), NETWORK).map_err(
+        |(error, mut secrets)| {
+            let (clean, extra) = without_secrets_in_output_collecting(&error);
+            secrets.merge_from(extra);
+            (clean, secrets)
+        },
+    )?;
     if out.succeeded() {
         return Ok(None);
     }
@@ -4547,9 +4595,8 @@ pub fn prepare_worktree(runner: &dyn HostRunner, script: &str, worktree: &str) -
     if script.trim().is_empty() {
         return None;
     }
-    run_prepare_script(runner, script, worktree).unwrap_or_else(|error| {
-        Some(format!("The prepare script could not be run: {}", without_secrets_in_output(&error)))
-    })
+    run_prepare_script(runner, script, worktree)
+        .unwrap_or_else(|error| Some(format!("The prepare script could not be run: {error}")))
 }
 
 /// A worktree to start on a machine, for a repository that may not be
@@ -6463,6 +6510,7 @@ mod tests {
             machine: "box".into(),
             path: path.into(),
             name: "x".into(),
+            title: None,
             repo: repo.map(str::to_owned),
             branch: None,
         };
@@ -9119,6 +9167,105 @@ mod tests {
         assert_eq!(
             run_prepare_script(&CutOff, "make", &home).unwrap().unwrap(),
             "Prepare script failed (exit 1):\ninstalling"
+        );
+    }
+
+    #[test]
+    fn a_prepare_script_runner_error_is_redacted_for_direct_callers() {
+        struct TransportErr(&'static str);
+        impl HostRunner for TransportErr {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Err(self.0.to_owned())
+            }
+        }
+
+        let runner = TransportErr(
+            "transport failed: NPM_TOKEN=sample-value-12345\n\
+             Authorization: Bearer demo-bearer-67890\n\
+             https:\\/\\/build:s3cret@forge.test\\/app.git?token=t0k3n",
+        );
+
+        let err = run_prepare_script(&runner, "make", "/tmp").unwrap_err();
+        assert_eq!(
+            err,
+            "transport failed: NPM_TOKEN=…\n\
+             Authorization: Bearer …\n\
+             https://…@forge.test/app.git?…"
+        );
+
+        let (collecting_err, secrets) =
+            run_prepare_script_collecting(&runner, "make", "/tmp").unwrap_err();
+        assert_eq!(collecting_err, err);
+        assert_eq!(
+            crate::redact::without_secrets_in_output_with_extra(
+                "launch failed: sample-value-12345 and demo-bearer-67890",
+                &secrets,
+            ),
+            "launch failed: … and …"
+        );
+
+        assert_eq!(
+            prepare_worktree(&runner, "make", "/tmp"),
+            Some(format!("The prepare script could not be run: {err}"))
+        );
+    }
+
+    #[test]
+    fn a_prepare_script_runner_that_redacts_in_run_keeps_secrets_via_run_collecting() {
+        struct PreRedactingRunner(&'static str);
+        impl HostRunner for PreRedactingRunner {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Err(without_secrets(self.0))
+            }
+
+            fn run_collecting(
+                &self,
+                _: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, (String, CollectedSecrets)> {
+                Err(without_secrets_in_output_collecting(self.0))
+            }
+        }
+
+        let runner = PreRedactingRunner("box: NPM_TOKEN=sample-value-12345");
+        let (err, secrets) = run_prepare_script_collecting(&runner, "make", "/tmp").unwrap_err();
+        assert_eq!(err, "box: NPM_TOKEN=…");
+        assert_eq!(
+            crate::redact::without_secrets_in_output_with_extra(
+                "launch failed: sample-value-12345",
+                &secrets,
+            ),
+            "launch failed: …"
+        );
+
+        // Even if a custom `run_collecting` forgets to redact its error,
+        // `run_prepare_script_collecting` still redacts it and collects secrets.
+        struct UnredactedCollecting(&'static str);
+        impl HostRunner for UnredactedCollecting {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Err(self.0.to_owned())
+            }
+
+            fn run_collecting(
+                &self,
+                _: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, (String, CollectedSecrets)> {
+                Err((self.0.to_owned(), CollectedSecrets::default()))
+            }
+        }
+
+        let raw = UnredactedCollecting("box: NPM_TOKEN=raw-secret-67890");
+        let (err, secrets) = run_prepare_script_collecting(&raw, "make", "/tmp").unwrap_err();
+        assert_eq!(err, "box: NPM_TOKEN=…");
+        assert_eq!(
+            crate::redact::without_secrets_in_output_with_extra(
+                "launch failed: raw-secret-67890",
+                &secrets,
+            ),
+            "launch failed: …"
         );
     }
 

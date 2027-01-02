@@ -209,7 +209,7 @@ fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
 }
 
 /// Why a worktree with unsaved edits in the built-in editor is not removed.
-fn unsaved_editors_error(deleting: bool) -> String {
+pub(super) fn unsaved_editors_error(deleting: bool) -> String {
     let remove = if deleting { "delete" } else { "archive" };
     format!(
         "Cannot {remove} this worktree while it has unsaved editor changes. Save or close them first."
@@ -344,6 +344,16 @@ pub(super) enum Dialog {
         /// Remaining sibling worktrees queued by "Keep this one" after this dialog.
         keep_queue: Vec<KeepDeleteCandidate>,
     },
+    /// Archive (delete) a Git worktree on an SSH host, matching [`Dialog::Archive`].
+    ArchiveHost {
+        folder: tempest_core::hosts::HostFolder,
+        worktree_path: String,
+        repo: String,
+        bound: super::host_repos::BoundHcRunner,
+        open_terminals: usize,
+        probe: HostArchiveProbe,
+        delete_branch: bool,
+    },
     /// A repository's settings, edited in a copy until saved. Two dialogs
     /// share it: Run → Manage Scripts… (`scripts`) shows only the scripts
     /// Run Script offers; Repository Settings… shows everything else.
@@ -472,6 +482,17 @@ pub(super) struct DialogState {
     pub then_edit_script_id: Option<String>,
 }
 
+/// Result of probing an SSH host worktree before archiving it.
+pub(super) enum HostArchiveProbe {
+    Pending,
+    Ready {
+        by_git: String,
+        branch: Option<tempest_core::vcs::BranchAt>,
+        dirty: Result<usize, String>,
+        work: Option<tempest_core::vcs::SubmoduleWork>,
+    },
+}
+
 /// The menu shown by right-clicking a worktree.
 pub(super) struct ContextMenu {
     pub position: Point<Pixels>,
@@ -546,7 +567,7 @@ impl AppView {
                 }
                 values.first().cloned()
             }
-            Dialog::Archive { .. } => None,
+            Dialog::Archive { .. } | Dialog::ArchiveHost { .. } => None,
             Dialog::OpenPr { bookmark, title, .. } => {
                 self.submit_on_enter(bookmark, window, cx);
                 Some(title.clone())
@@ -566,7 +587,7 @@ impl AppView {
             None if !focused_child => focus.focus(window, cx),
             None => {}
         }
-        self.context_menu = None;
+        self.clear_sidebar_menus();
         self.keep_worktree_of_dialog(cx);
         self.dialog = Some(DialogState {
             id: NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed),
@@ -815,8 +836,7 @@ impl AppView {
         let url_focus = cx.focus_handle().tab_stop(true).tab_index(1);
         let close_focus = cx.focus_handle().tab_stop(true).tab_index(2);
         close_focus.focus(window, cx);
-        self.context_menu = None;
-        self.repo_menu = None;
+        self.clear_sidebar_menus();
         self.file_menu = None;
         self.about = Some(AboutModal { previous_focus, focus, url_focus, close_focus });
         cx.notify();
@@ -925,6 +945,23 @@ impl AppView {
         let title = cx
             .new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current));
         self.open_dialog(Dialog::Title { worktree, title }, window, cx);
+    }
+
+    pub(super) fn open_title_host_folder(
+        &mut self,
+        folder: tempest_core::hosts::HostFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = folder.worktree_path();
+        let stand_in = Worktree {
+            id: path.clone(),
+            name: folder.name,
+            path,
+            repo_path: folder.repo.unwrap_or_default(),
+            title: folder.title,
+        };
+        self.open_title_worktree(stand_in, window, cx);
     }
 
     pub(super) fn open_rename_worktree(
@@ -1273,6 +1310,19 @@ impl AppView {
                 let (path, title) = (worktree.path.clone(), title.read(cx).value().to_string());
                 self.core.update(cx, |core, cx| core.set_cloud_title(&path, &title, cx));
                 return self.close_dialog(window, cx);
+            }
+            Some(DialogState { dialog: Dialog::Title { worktree, title }, .. })
+                if tempest_core::hosts::is_host_path(&worktree.path) =>
+            {
+                let (path, title) = (worktree.path.clone(), title.read(cx).value().to_string());
+                self.core.update(cx, |core, cx| core.set_host_title(&path, &title, cx));
+                return self.close_dialog(window, cx);
+            }
+            Some(DialogState { busy: false, dialog: Dialog::ArchiveHost { .. }, .. }) => {
+                return self.submit_archive_host_worktree(window, cx);
+            }
+            Some(DialogState { busy: true, dialog: Dialog::ArchiveHost { .. }, .. }) => {
+                return;
             }
             Some(DialogState {
                 busy: false,
@@ -1821,6 +1871,7 @@ impl AppView {
                 let machine = machine.clone();
                 self.submit_add_host_folder(machine, path, window, cx);
             }
+            Dialog::ArchiveHost { .. } => {}
             Dialog::ForwardHostPort { machine, worktree, port_input, open_in_browser } => {
                 let raw = port_input.read(cx).value().trim().to_owned();
                 let Some(remote_port) = tempest_core::port_forward::parse_port_input(&raw) else {
@@ -2732,6 +2783,14 @@ impl AppView {
                                 "Only what it is called here changes. Leave it empty to go by its name on claude.ai ({}).",
                                 worktree.name
                             )
+                        } else if tempest_core::hosts::is_host_path(&worktree.path)
+                            && worktree.repo_path.is_empty()
+                        {
+                            format!(
+                                "Only what it is called here changes: the folder on the host ({}) \
+                                 stays as it is. Leave it empty to go by that name.",
+                                worktree.name
+                            )
                         } else {
                             format!(
                                 "Only what it is called here changes: its directory, branch and \
@@ -2885,6 +2944,132 @@ impl AppView {
                     .children(branch_row)
                     .into_any_element();
                 (format!("{verb} {}?", worktree.label()).into(), body, confirm)
+            }
+            Dialog::ArchiveHost {
+                folder,
+                worktree_path,
+                open_terminals,
+                probe,
+                delete_branch,
+                ..
+            } => {
+                let path_display = match probe {
+                    HostArchiveProbe::Ready { by_git, .. } => by_git.as_str(),
+                    HostArchiveProbe::Pending => folder.path.as_str(),
+                };
+                let unsaved_editors =
+                    self.core.read(cx).has_unsaved_editors_in_worktree(worktree_path, cx).then(
+                        || {
+                            "It has unsaved editor changes; save or close them before archiving."
+                                .to_owned()
+                        },
+                    );
+                let (changes, commits) = match probe {
+                    HostArchiveProbe::Pending => (None, None),
+                    HostArchiveProbe::Ready { dirty, work, .. } => {
+                        let sub_dirty = work.map(|it| it.uncommitted);
+                        let submodules = work.map(|it| it.commits);
+                        let changes = match (dirty, sub_dirty) {
+                            (Ok(0), Some(false)) => None,
+                            (Ok(0), Some(true)) => Some(
+                                "A submodule or other repository in it has uncommitted changes, which will be lost."
+                                    .to_owned(),
+                            ),
+                            (Ok(count), Some(true)) => Some(format!(
+                                "{count} {} uncommitted changes there, and a submodule or other repository in it has uncommitted changes, which will be lost.",
+                                if *count == 1 { "file has" } else { "files have" }
+                            )),
+                            (Ok(count), Some(false)) if *count > 0 => Some(format!(
+                                "{count} {} uncommitted changes there, which will be lost.",
+                                if *count == 1 { "file has" } else { "files have" }
+                            )),
+                            (Ok(count), None) if *count > 0 => Some(format!(
+                                "{count} {} uncommitted changes there, which will be lost. Whether a submodule or other repository in it has uncommitted changes could not be checked; any there are lost.",
+                                if *count == 1 { "file has" } else { "files have" }
+                            )),
+                            _ => Some(
+                                "Whether it has uncommitted changes could not be checked; any there are lost."
+                                    .to_owned(),
+                            ),
+                        };
+                        let commits = match submodules {
+                            Some(false) => None,
+                            Some(true) => Some(
+                                "A submodule or other repository in it has commits or stashes that are on no remote branch, which will be lost."
+                                    .to_owned(),
+                            ),
+                            None => Some(
+                                "Whether a submodule or other repository in it has commits or stashes that are on no remote branch could not be checked; any there are lost."
+                                    .to_owned(),
+                            ),
+                        };
+                        (changes, commits)
+                    }
+                };
+                let terminals = (*open_terminals > 0).then(|| {
+                    format!(
+                        "{open_terminals} of its terminals {} still open, and will be closed.",
+                        if *open_terminals == 1 { "is" } else { "are" }
+                    )
+                });
+                let warnings = [
+                    ("archive-unsaved-editors", unsaved_editors),
+                    ("archive-uncommitted", changes),
+                    ("archive-submodules", commits),
+                    ("archive-open-terminals", terminals),
+                ]
+                .into_iter()
+                .filter_map(|(name, text)| {
+                    let text = text?;
+                    Some(
+                        div()
+                            .debug_selector(|| name.to_owned())
+                            .text_size(px(12.))
+                            .text_color(theme::yellow())
+                            .child(text),
+                    )
+                });
+                let branch_row = match probe {
+                    HostArchiveProbe::Pending => Some(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::overlay())
+                            .child("Checking branch…")
+                            .into_any_element(),
+                    ),
+                    HostArchiveProbe::Ready { branch: Some(branch), .. } => Some(
+                        Checkbox::new("archive-delete-branch")
+                            .debug_selector(|| "archive-delete-branch".to_owned())
+                            .small()
+                            .checked(*delete_branch)
+                            .disabled(state.busy)
+                            .label(format!("Also delete the branch {}", branch.name))
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(DialogState {
+                                    dialog: Dialog::ArchiveHost { delete_branch, .. },
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    *delete_branch = *checked;
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element(),
+                    ),
+                    HostArchiveProbe::Ready { branch: None, .. } => None,
+                };
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(13.)).text_color(theme::subtext()).child(format!(
+                        "This removes the worktree and its directory on {}:\n{path_display}",
+                        folder.machine
+                    )))
+                    .children(warnings)
+                    .children(branch_row)
+                    .into_any_element();
+                (format!("Archive {}?", folder.label()).into(), body, "Archive")
             }
             Dialog::RepoSettings {
                 repo,
@@ -4734,6 +4919,7 @@ impl AppView {
                 let pending = matches!(
                     &state.dialog,
                     Dialog::Archive { branch: ArchiveBranchState::Pending, .. }
+                        | Dialog::ArchiveHost { probe: HostArchiveProbe::Pending, .. }
                 ) || matches!(
                     &state.dialog,
                     Dialog::MoveToHost(move_state) if move_state.preflight_loading

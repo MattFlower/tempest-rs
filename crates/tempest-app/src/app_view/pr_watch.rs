@@ -337,6 +337,15 @@ pub(super) struct PrWork {
     /// The worktrees with a session whose transcript could not be read to its
     /// end, so that it may have opened more: `None` before the first were read.
     transcripts_behind: Option<HashSet<String>>,
+    /// Per-host worktrees whose remote transcripts could not be read to EOF
+    /// during the latest host transcript scan; absent until that host has been scanned.
+    host_transcripts_behind: HashMap<String, HashSet<String>>,
+    /// SSH machines with a host transcript scan currently in flight.
+    host_transcripts_scanning: HashSet<String>,
+    /// Host `(worktree_path, agent_kind, session_id)` triples whose transcript
+    /// has been read to EOF at least once, so a newly started session is not
+    /// cleared by an earlier idle scan before its transcript is checked.
+    scanned_host_sessions: HashSet<(String, InsightsAgentKind, String)>,
     /// Whether a background local agent-transcript PR discovery scan is in flight.
     scanning_transcripts: bool,
     /// Number of background SSH-host agent-transcript PR discovery tasks in flight.
@@ -365,6 +374,75 @@ pub(super) struct PrWork {
     /// Set when an agent finishes a turn in a worktree without a known open PR so
     /// the next tick discovers any newly opened PR promptly.
     nudge_discovery: bool,
+    /// Cached canonical `owner/repo` names from GitHub for push targets whose
+    /// fork may have been renamed while the local remote kept its old name.
+    repo_slugs: RepoSlugCache,
+}
+
+/// How long a resolved repository name from GitHub stays fresh before being
+/// re-checked on a mismatch.
+const REPO_RESOLVE_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct RepoSlugCache {
+    /// Settled canonical `owner/repo` names returned by GitHub.
+    settled: HashMap<String, (String, Instant)>,
+    /// Lookup failures (transient errors or inaccessible private repositories),
+    /// retried after [`UNREADABLE_EVERY`].
+    failed: HashMap<String, Instant>,
+    /// Lower-case `owner/repo` slugs currently being looked up via `gh`.
+    in_flight: HashSet<String>,
+}
+
+impl RepoSlugCache {
+    fn canonical(&self, slug: &str) -> Option<&str> {
+        let key = slug.to_ascii_lowercase();
+        self.settled.get(&key).map(|(canon, _)| canon.as_str())
+    }
+
+    fn is_settled(&self, slug: &str) -> bool {
+        let key = slug.to_ascii_lowercase();
+        self.settled.get(&key).is_some_and(|(_, at)| at.elapsed() < REPO_RESOLVE_TTL)
+    }
+
+    fn needs_lookup(&self, key: &str) -> bool {
+        if self.in_flight.contains(key) {
+            return false;
+        }
+        if let Some((_, at)) = self.settled.get(key)
+            && at.elapsed() < REPO_RESOLVE_TTL
+        {
+            return false;
+        }
+        if let Some(at) = self.failed.get(key)
+            && at.elapsed() < UNREADABLE_EVERY
+        {
+            return false;
+        }
+        true
+    }
+
+    fn start_lookup(&mut self, slug: &str) -> bool {
+        let key = slug.to_ascii_lowercase();
+        if !self.needs_lookup(&key) {
+            return false;
+        }
+        self.in_flight.insert(key)
+    }
+
+    fn finish_lookup(&mut self, slug: &str, result: review::RepoSlugResolution) {
+        let key = slug.to_ascii_lowercase();
+        self.in_flight.remove(&key);
+        match result {
+            review::RepoSlugResolution::Canonical(canon) => {
+                self.failed.remove(&key);
+                self.settled.insert(key, (canon, Instant::now()));
+            }
+            review::RepoSlugResolution::Unavailable => {
+                self.failed.insert(key, Instant::now());
+            }
+        }
+    }
 }
 
 /// An archive that was put off, to be tried at a later poll.
@@ -392,6 +470,10 @@ impl PrWork {
     pub(super) fn forget_worktree(&mut self, path: &str) {
         self.pr_origin_agent.retain(|_, (wt, _)| wt != path);
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != path);
+        self.scanned_host_sessions.retain(|(wt, _, _)| wt != path);
+        for behind in self.host_transcripts_behind.values_mut() {
+            behind.remove(path);
+        }
         self.remapped_remote_names.remove(path);
     }
 
@@ -449,6 +531,7 @@ impl PrWork {
             }
         }
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != old_path);
+        self.scanned_host_sessions.retain(|(wt, _, _)| wt != old_path);
     }
 
     pub(super) fn is_polling(&self, url: &str) -> bool {
@@ -557,6 +640,14 @@ struct DiscoveredBranchWorktree {
     pushed_head: Option<String>,
     prs: Vec<BranchPr>,
     is_review_checkout: bool,
+    /// True when at least one repository lookup failed during this worktree's
+    /// scan, so `prs` contains confirmed matches from surviving repositories
+    /// and should be merged into (not replace) any previously cached PRs.
+    partial: bool,
+    /// Lowercase `owner/repo` slugs completely checked for this worktree when
+    /// `!partial`, used to re-poll stale cross-repository PRs even in truncated
+    /// repositories.
+    checked_repos: Vec<String>,
     /// For Jujutsu PR checkout workspaces (which sit on bookmarkless `@`
     /// above the PR head commit, even if `@-` carries an untracked remote
     /// bookmark), the commit OID that `@` must still contain on re-verification.
@@ -828,6 +919,7 @@ impl AppCore {
         self.discovered_pr_states.remove(path);
         self.discovered_branch_prs.remove(path);
         self.discovered_branch_heads.remove(path);
+        self.pushed_branches.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
     }
@@ -868,12 +960,91 @@ impl AppCore {
         cx.notify();
     }
 
+    /// Whether `worktree_path` (on an SSH host) currently has any live or
+    /// saved agent session whose transcript has not yet been read to EOF.
+    fn has_unscanned_host_session(&self, worktree_path: &str) -> bool {
+        for hosted in self.hosted.values() {
+            if hosted.worktree != worktree_path {
+                continue;
+            }
+            let Some(kind) = background_transcript_agent_kind(&hosted.kind) else {
+                continue;
+            };
+            let Some(session_id) = hosted.session.as_ref() else {
+                return true;
+            };
+            if !self.pr_work.scanned_host_sessions.contains(&(
+                worktree_path.to_owned(),
+                kind,
+                session_id.clone(),
+            )) {
+                return true;
+            }
+        }
+        for (wt, tree) in self.all_trees() {
+            if wt != worktree_path {
+                continue;
+            }
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    let (Some(kind), Some(session_id)) =
+                        (tab_background_transcript_agent_kind(tab.kind), tab.session_id.as_ref())
+                    else {
+                        continue;
+                    };
+                    if !self.pr_work.scanned_host_sessions.contains(&(
+                        worktree_path.to_owned(),
+                        kind,
+                        session_id.clone(),
+                    )) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !self.trees.contains_key(worktree_path)
+            && let Some(state) = self.session.as_ref().and_then(|s| s.pane_state(worktree_path))
+        {
+            for tab in state.tabs() {
+                let (Some(kind), Some(session_id)) =
+                    (background_transcript_agent_kind(&tab.kind), tab.session_id.as_ref())
+                else {
+                    continue;
+                };
+                if !self.pr_work.scanned_host_sessions.contains(&(
+                    worktree_path.to_owned(),
+                    kind,
+                    session_id.clone(),
+                )) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `machine` is a connected bound SSH host with saved folders whose
+    /// first host sidebar probe has not completed yet.
+    fn host_branch_probe_pending(&self, machine: &str) -> bool {
+        self.host_folders.of(machine).next().is_some()
+            && self.machines.iter().any(|m| m.name == machine && m.is_connected())
+            && self.bound_host_runner(machine).is_ok()
+            && self.host_sidebar_applied_gen.get(machine).copied().unwrap_or(0) == 0
+    }
+
     /// Whether a pull request taken for a worktree's own can be: not one from a
     /// branch of the same name in another repository than its branch is pushed to.
     /// One the user chose or a session there opened is, wherever that goes.
     fn pr_standing(&self, worktree_path: &str, key: &str, detail: &Detail) -> PrStanding {
-        if self.live && self.sidebar_info_applied_gen == 0 {
-            return PrStanding::NotYetKnown;
+        if self.live {
+            if self.sidebar_info_applied_gen == 0 {
+                return PrStanding::NotYetKnown;
+            }
+            if let Some((machine, _)) = hosts::parse_host_path(worktree_path)
+                && self.host_branch_probe_pending(machine)
+            {
+                return PrStanding::NotYetKnown;
+            }
         }
         let branch = self.pushed_branches.get(worktree_path);
         let has_its_name = branch.is_some_and(|branch| {
@@ -888,7 +1059,9 @@ impl AppCore {
                     )
                 })
         });
-        let is_ruled_out = branch.is_some_and(|branch| branch.to.rules_out(detail));
+        let is_ruled_out = branch.is_some_and(|branch| {
+            branch.to.rules_out_resolved(detail, |slug| self.pr_work.repo_slugs.canonical(slug))
+        });
         let is_chosen = self
             .worktree_pr_state(worktree_path)
             .is_some_and(|saved| saved.linked && pr_key(&saved.pr_url) == key);
@@ -904,10 +1077,71 @@ impl AppCore {
         if !has_its_name || !is_ruled_out || is_chosen || is_opened_there {
             return PrStanding::Its;
         }
-        match &self.pr_work.transcripts_behind {
+        if branch.is_some_and(|branch| {
+            branch
+                .to
+                .renamed_fork_candidates(detail)
+                .iter()
+                .any(|slug| !self.pr_work.repo_slugs.is_settled(slug))
+        }) {
+            return PrStanding::NotYetKnown;
+        }
+        let behind = match hosts::parse_host_path(worktree_path) {
+            Some((machine, _)) => {
+                if self.pr_work.host_transcripts_scanning.contains(machine)
+                    || self.has_unscanned_host_session(worktree_path)
+                {
+                    return PrStanding::NotYetKnown;
+                }
+                self.pr_work.host_transcripts_behind.get(machine)
+            }
+            None => self.pr_work.transcripts_behind.as_ref(),
+        };
+        match behind {
             Some(behind) if !behind.contains(worktree_path) => PrStanding::Anothers,
             _ => PrStanding::NotYetKnown,
         }
+    }
+
+    fn resolve_renamed_fork_candidates_for(
+        &mut self,
+        worktree_path: &str,
+        detail: &Detail,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(candidates) = self
+            .pushed_branches
+            .get(worktree_path)
+            .map(|branch| branch.to.renamed_fork_candidates(detail))
+        else {
+            return;
+        };
+        for slug in candidates {
+            self.ensure_repo_slug_resolved(&slug, cx);
+        }
+    }
+
+    fn ensure_repo_slug_resolved(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let Some(slug) = review::repo_key(slug) else {
+            return;
+        };
+        if !self.pr_work.repo_slugs.start_lookup(&slug) {
+            return;
+        }
+        let tools = self.pr_tools();
+        cx.spawn(async move |this, cx| {
+            let slug_for_bg = slug.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { review::resolve_repo_slug(&tools, &slug_for_bg) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pr_work.repo_slugs.finish_lookup(&slug, result);
+                this.let_go_of_others_prs(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Forget the pull requests that were taken for a worktree's own and are
@@ -926,7 +1160,25 @@ impl AppCore {
             .collect();
         let mut unbound = Vec::new();
         let mut dropped = Vec::new();
+        let mut to_resolve: Vec<String> = Vec::new();
         for path in known {
+            let mut note_candidates = |url: &str| {
+                let key = pr_key(url);
+                let Some(detail) =
+                    self.pr_statuses.get(&key).and_then(|(_, detail)| detail.as_ref())
+                else {
+                    return;
+                };
+                if self.pr_standing(&path, &key, detail) == PrStanding::NotYetKnown
+                    && let Some(branch) = self.pushed_branches.get(&path)
+                {
+                    for slug in branch.to.renamed_fork_candidates(detail) {
+                        if !to_resolve.contains(&slug) {
+                            to_resolve.push(slug);
+                        }
+                    }
+                }
+            };
             let is_anothers = |url: &str| {
                 let key = pr_key(url);
                 let detail = self.pr_statuses.get(&key).and_then(|(_, detail)| detail.as_ref());
@@ -934,25 +1186,33 @@ impl AppCore {
                     self.pr_standing(&path, &key, detail) == PrStanding::Anothers
                 })
             };
-            let watched: Vec<String> = self
+            let watched_urls: Vec<String> = self
                 .pr_watch
                 .prs
                 .iter()
-                .filter(|(url, watch)| {
-                    watch.worktree_path.as_deref() == Some(path.as_str()) && is_anothers(url)
-                })
+                .filter(|(_, watch)| watch.worktree_path.as_deref() == Some(path.as_str()))
                 .map(|(url, _)| url.clone())
                 .collect();
-            let listed: Vec<String> = self
+            for url in &watched_urls {
+                note_candidates(url);
+            }
+            let watched: Vec<String> =
+                watched_urls.into_iter().filter(|url| is_anothers(url)).collect();
+            let listed_urls: Vec<String> = self
                 .discovered_branch_prs
                 .get(&path)
                 .filter(|discovered| !discovered.is_review_checkout)
                 .map(|discovered| discovered.prs.iter().map(|pr| pr.url.clone()).collect())
                 .unwrap_or_default();
-            let listed: Vec<String> = listed.into_iter().filter(|url| is_anothers(url)).collect();
+            for url in &listed_urls {
+                note_candidates(url);
+            }
+            let listed: Vec<String> =
+                listed_urls.into_iter().filter(|url| is_anothers(url)).collect();
             let saved = self.worktree_pr_state(&path).filter(|saved| !saved.linked);
             let saved = saved.map(|saved| pr_key(&saved.pr_url));
             if let Some(key) = saved {
+                note_candidates(&key);
                 if is_anothers(&key) {
                     self.discovered_pr_states.remove(&path);
                     if let Some(session) = &mut self.session {
@@ -1009,6 +1269,9 @@ impl AppCore {
             }
         }
         self.watches_were_unbound(&unbound, cx);
+        for slug in to_resolve {
+            self.ensure_repo_slug_resolved(&slug, cx);
+        }
     }
 
     /// Turn off Auto-fix for `url` (using the exact `WatchStore` key so
@@ -1083,6 +1346,9 @@ impl AppCore {
         }
         if let Some(head) = self.discovered_branch_heads.remove(old_path) {
             self.discovered_branch_heads.insert(new_path.to_owned(), head);
+        }
+        if let Some(branch) = self.pushed_branches.remove(old_path) {
+            self.pushed_branches.insert(new_path.to_owned(), branch);
         }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);
@@ -1477,6 +1743,7 @@ impl AppCore {
             request: InsightsRequest,
         }
         let mut by_machine: HashMap<String, Vec<HostTarget>> = HashMap::new();
+        let mut skipped_behind: HashMap<String, HashSet<String>> = HashMap::new();
         let mut seen: HashSet<(String, InsightsAgentKind, String)> = HashSet::new();
         let mut resumed_live: Vec<(String, InsightsAgentKind, String)> = Vec::new();
         let mut push_target = |this: &Self,
@@ -1498,6 +1765,7 @@ impl AppCore {
                 return;
             }
             let Some(host_session) = this.host_session(&worktree) else {
+                skipped_behind.entry(machine.to_owned()).or_default().insert(worktree);
                 return;
             };
             if !seen.insert(key) {
@@ -1600,26 +1868,60 @@ impl AppCore {
             self.pr_work.scanned_inactive_sessions.remove(&key);
         }
 
-        for (_, targets) in by_machine {
+        let mut idle_machines: Vec<String> = self
+            .host_folders
+            .folders
+            .iter()
+            .map(|folder| folder.machine.as_str())
+            .chain(skipped_behind.keys().map(String::as_str))
+            .filter(|machine| {
+                !by_machine.contains_key(*machine)
+                    && self.machines.iter().any(|m| m.name == *machine && m.is_connected())
+            })
+            .map(str::to_owned)
+            .collect();
+        idle_machines.sort_unstable();
+        idle_machines.dedup();
+        let mut updated_idle = false;
+        for machine in idle_machines {
+            let behind = skipped_behind.remove(&machine).unwrap_or_default();
+            self.pr_work.host_transcripts_behind.insert(machine, behind);
+            updated_idle = true;
+        }
+        if updated_idle {
+            self.let_go_of_others_prs(cx);
+        }
+
+        for (machine, targets) in by_machine {
+            let mut initial_behind = skipped_behind.remove(&machine).unwrap_or_default();
             self.pr_work.scanning_host_transcripts += 1;
+            self.pr_work.host_transcripts_scanning.insert(machine.clone());
             cx.spawn(async move |this, cx| {
-                let (found, completed_inactive) = cx
+                let (found, completed_inactive, caught_up_sessions, behind) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut results: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
                         let mut completed: Vec<(String, InsightsAgentKind, String)> = Vec::new();
+                        let mut scanned: Vec<(String, InsightsAgentKind, String)> = Vec::new();
                         for target in targets {
                             let Ok((prs, caught_up)) =
                                 target.host_session.pull_requests_checked(&target.request)
                             else {
+                                initial_behind.insert(target.worktree);
                                 continue;
                             };
-                            if !target.is_live && caught_up {
-                                completed.push((
+                            if caught_up {
+                                let key = (
                                     target.worktree.clone(),
                                     target.kind,
-                                    target.session_id,
-                                ));
+                                    target.session_id.clone(),
+                                );
+                                scanned.push(key.clone());
+                                if !target.is_live {
+                                    completed.push(key);
+                                }
+                            } else {
+                                initial_behind.insert(target.worktree.clone());
                             }
                             let mut urls: Vec<String> = Vec::new();
                             for pr in prs.iter().rev() {
@@ -1632,14 +1934,18 @@ impl AppCore {
                                 results.push((target.worktree, target.terminal_id, urls));
                             }
                         }
-                        (results, completed)
+                        (results, completed, scanned, initial_behind)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.pr_work.scanning_host_transcripts =
                         this.pr_work.scanning_host_transcripts.saturating_sub(1);
+                    this.pr_work.host_transcripts_scanning.remove(&machine);
                     for key in completed_inactive {
                         this.pr_work.scanned_inactive_sessions.insert(key);
+                    }
+                    for key in caught_up_sessions {
+                        this.pr_work.scanned_host_sessions.insert(key);
                     }
                     let mut changed = false;
                     for (worktree, terminal_id, urls) in found {
@@ -1650,6 +1956,8 @@ impl AppCore {
                             changed = true;
                         }
                     }
+                    this.pr_work.host_transcripts_behind.insert(machine, behind);
+                    this.let_go_of_others_prs(cx);
                     if changed {
                         cx.notify();
                     }
@@ -1758,7 +2066,7 @@ impl AppCore {
             self.pr_work.scanning_branches += 1;
             let tools = tools.clone();
             cx.spawn(async move |this, cx| {
-                let (discovered, repo_snapshot) = cx
+                let (discovered, repo_snapshots) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut heads: Vec<(String, String)> = Vec::new();
@@ -1803,18 +2111,17 @@ impl AppCore {
                             }
                         }
                         let needs_open = !heads.is_empty() || !jj_review_targets.is_empty();
-                        let open = if needs_open {
-                            detail::open_branch_prs(&tools, &repo_path).ok()
-                        } else {
-                            None
-                        };
-                        let repo_snapshot = open.as_ref().and_then(|open| {
-                            (!open.truncated).then(|| {
-                                let numbers: HashSet<u64> =
-                                    open.prs.values().flatten().map(|pr| pr.number).collect();
-                                (open.owner_repo.clone(), numbers)
-                            })
-                        });
+                        let origin_slug =
+                            needs_open.then(|| pr::origin_slug(&tools, &repo_path)).flatten();
+                        let origin_key = origin_slug.as_deref().map(str::to_ascii_lowercase);
+                        let mut open_by_repo: HashMap<String, Option<OpenBranchPrs>> =
+                            HashMap::new();
+                        if let Some(slug) = origin_slug.as_deref() {
+                            open_by_repo.insert(
+                                slug.to_ascii_lowercase(),
+                                detail::open_branch_prs_in(&tools, slug, &repo_path).ok(),
+                            );
+                        }
                         let mut scanned: Vec<DiscoveredBranchWorktree> = detached
                             .into_iter()
                             .map(|wt| DiscoveredBranchWorktree {
@@ -1824,13 +2131,18 @@ impl AppCore {
                                 pushed_head: None,
                                 prs: Vec::new(),
                                 is_review_checkout: false,
+                                partial: false,
+                                checked_repos: Vec::new(),
                                 jj_review_head_oid: None,
                             })
                             .collect();
                         for (wt, slug, number, head_oid) in jj_review_targets {
+                            let open_for_slug = open_by_repo
+                                .get(&slug.to_ascii_lowercase())
+                                .and_then(Option::as_ref);
                             if let Some(prs) = lookup_review_checkout_pr(
                                 &tools,
-                                open.as_ref(),
+                                open_for_slug,
                                 &slug,
                                 number,
                                 &repo_path,
@@ -1842,19 +2154,55 @@ impl AppCore {
                                     pushed_head: None,
                                     prs,
                                     is_review_checkout: true,
+                                    partial: false,
+                                    checked_repos: Vec::new(),
                                     jj_review_head_oid: Some(head_oid),
                                 });
                             }
                         }
                         let mut cached_remotes: Option<Vec<(String, String)>> = None;
+                        let lookup_in_repo =
+                            |open: &OpenBranchPrs,
+                             head: &str,
+                             pushed_to: Option<&[String]>,
+                             found: &mut Vec<BranchPr>,
+                             seen_keys: &mut HashSet<String>,
+                             any_failed: &mut bool| {
+                                let prs = if open.truncated {
+                                    match detail::open_branch_prs_for_head_matching(
+                                        &tools,
+                                        &open.owner_repo,
+                                        head,
+                                        pushed_to,
+                                        &repo_path,
+                                    ) {
+                                        Ok(prs) => prs,
+                                        Err(_) => {
+                                            *any_failed = true;
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    open.prs_for_branch(head, pushed_to)
+                                };
+                                for pr in prs {
+                                    let key = pr_key(&pr.url);
+                                    if key.is_empty() || seen_keys.insert(key) {
+                                        found.push(pr);
+                                    }
+                                }
+                            };
                         for (wt, head_before) in heads {
                             // 1. Persisted Git PR checkout link matching the current branch.
                             if let Some(link) = pr_checkouts.get(&wt)
                                 && link.branch.as_deref() == Some(head_before.as_str())
                             {
+                                let open_for_slug = open_by_repo
+                                    .get(&link.repo_slug.to_ascii_lowercase())
+                                    .and_then(Option::as_ref);
                                 if let Some(prs) = lookup_review_checkout_pr(
                                     &tools,
-                                    open.as_ref(),
+                                    open_for_slug,
                                     &link.repo_slug,
                                     link.number,
                                     &repo_path,
@@ -1866,47 +2214,130 @@ impl AppCore {
                                         pushed_head: None,
                                         prs,
                                         is_review_checkout: true,
+                                        partial: false,
+                                        checked_repos: Vec::new(),
                                         jj_review_head_oid: None,
                                     });
                                 }
                                 continue;
                             }
-                            // 2. Ordinary same-repo PR(s) whose headRefName matches the
-                            //    remote branch name this branch is pushed under in `open.owner_repo`.
-                            //    When the page is truncated, always run the per-head `--head`
-                            //    query so additional open PRs (and PRs on branches that look like
-                            //    `tempest/pr-…`) are never hidden by the 500-PR page cap.
+                            // 2. Ordinary PR(s) whose headRefName matches the remote branch
+                            //    name this branch is pushed under: check `origin` (same-repo
+                            //    PRs when pushed to `origin`, or cross-repo PRs from the
+                            //    branch's own fork into `origin`) and each repository the
+                            //    branch is pushed to (fetched at most once per repository).
+                            //    When a page is truncated, run the per-head `--head` fallback
+                            //    so older open PRs are never hidden by the 500-PR page cap.
                             let push_target = review::push_target(
                                 &tools,
                                 std::path::Path::new(&wt),
                                 &head_before,
                             );
-                            let lookup_head = open
-                                .as_ref()
-                                .and_then(|open| {
-                                    push_target.branch_in(&open.owner_repo, &head_before)
-                                })
-                                .map(str::to_owned);
-                            let ordinary_branch_prs = if let Some(open) = open.as_ref() {
-                                match lookup_head.as_deref() {
-                                    None => Some(Vec::new()),
-                                    Some(remote_head) if open.truncated => {
-                                        match detail::open_branch_prs_for_head(
-                                            &tools,
-                                            &open.owner_repo,
-                                            remote_head,
-                                            &repo_path,
-                                        ) {
-                                            Ok(prs) => Some(prs),
-                                            Err(_) => open.prs.get(remote_head).cloned(),
+                            let (
+                                ordinary_branch_prs,
+                                ordinary_scan_failed,
+                                checked_repos,
+                                lookup_head,
+                            ) = match &push_target {
+                                PushTarget::Unread => match origin_key
+                                    .as_deref()
+                                    .and_then(|key| open_by_repo.get(key).and_then(Option::as_ref))
+                                {
+                                    Some(open) => {
+                                        let mut found = Vec::new();
+                                        let mut seen_keys = HashSet::new();
+                                        let mut any_failed = false;
+                                        lookup_in_repo(
+                                            open,
+                                            &head_before,
+                                            None,
+                                            &mut found,
+                                            &mut seen_keys,
+                                            &mut any_failed,
+                                        );
+                                        let repos = if any_failed {
+                                            Vec::new()
+                                        } else {
+                                            vec![open.owner_repo.to_ascii_lowercase()]
+                                        };
+                                        (
+                                            (!found.is_empty() || !any_failed).then_some(found),
+                                            any_failed,
+                                            repos,
+                                            Some(head_before.clone()),
+                                        )
+                                    }
+                                    None => (None, origin_key.is_some(), Vec::new(), None),
+                                },
+                                PushTarget::Unknown => (Some(Vec::new()), false, Vec::new(), None),
+                                PushTarget::Known { slugs, branch } => match branch.as_deref() {
+                                    Some(remote_head) if !slugs.is_empty() => {
+                                        let mut found = Vec::new();
+                                        let mut seen_keys = HashSet::new();
+                                        let mut any_failed = false;
+                                        let mut checked_repos: HashSet<String> = HashSet::new();
+                                        let mut succeeded_repos: Vec<String> = Vec::new();
+                                        if let Some(origin_key) = origin_key.as_deref() {
+                                            checked_repos.insert(origin_key.to_owned());
+                                            if let Some(open) = open_by_repo
+                                                .get(origin_key)
+                                                .and_then(Option::as_ref)
+                                            {
+                                                let before = any_failed;
+                                                lookup_in_repo(
+                                                    open,
+                                                    remote_head,
+                                                    Some(slugs),
+                                                    &mut found,
+                                                    &mut seen_keys,
+                                                    &mut any_failed,
+                                                );
+                                                if any_failed == before {
+                                                    succeeded_repos.push(origin_key.to_owned());
+                                                }
+                                            } else {
+                                                any_failed = true;
+                                            }
                                         }
+                                        for slug in slugs {
+                                            let key = slug.to_ascii_lowercase();
+                                            if !checked_repos.insert(key.clone()) {
+                                                continue;
+                                            }
+                                            let open = open_by_repo
+                                                .entry(key.clone())
+                                                .or_insert_with(|| {
+                                                    detail::open_branch_prs_in(
+                                                        &tools, slug, &repo_path,
+                                                    )
+                                                    .ok()
+                                                });
+                                            if let Some(open) = open.as_ref() {
+                                                let before = any_failed;
+                                                lookup_in_repo(
+                                                    open,
+                                                    remote_head,
+                                                    Some(slugs),
+                                                    &mut found,
+                                                    &mut seen_keys,
+                                                    &mut any_failed,
+                                                );
+                                                if any_failed == before {
+                                                    succeeded_repos.push(key);
+                                                }
+                                            } else {
+                                                any_failed = true;
+                                            }
+                                        }
+                                        (
+                                            (!found.is_empty() || !any_failed).then_some(found),
+                                            any_failed,
+                                            succeeded_repos,
+                                            Some(remote_head.to_owned()),
+                                        )
                                     }
-                                    Some(remote_head) => {
-                                        Some(open.prs.get(remote_head).cloned().unwrap_or_default())
-                                    }
-                                }
-                            } else {
-                                None
+                                    _ => (Some(Vec::new()), false, Vec::new(), None),
+                                },
                             };
                             if let Some(prs) =
                                 ordinary_branch_prs.as_ref().filter(|prs| !prs.is_empty())
@@ -1918,22 +2349,30 @@ impl AppCore {
                                     pushed_head: lookup_head,
                                     prs: prs.clone(),
                                     is_review_checkout: false,
+                                    partial: ordinary_scan_failed,
+                                    checked_repos,
                                     jj_review_head_oid: None,
                                 });
                                 continue;
                             }
                             // 3. Unlinked Git PR checkout branch (`tempest/pr-<n>` or
                             //    `tempest/pr-<remote>-<n>`, e.g. created before
-                            //    `pr-checkouts.json` existed). If the branch does not resolve
-                            //    to a repository remote, fall through to ordinary lookup.
-                            if vcs == VcsType::Git
+                            //    `pr-checkouts.json` existed). Skip if the ordinary
+                            //    branch lookup failed partway through so an incomplete
+                            //    scan cannot misclassify an ordinary branch as a review
+                            //    checkout.
+                            if !ordinary_scan_failed
+                                && vcs == VcsType::Git
                                 && let Some((remote_hint, number)) =
                                     review::parse_review_branch(&head_before)
                             {
                                 let target = match remote_hint {
-                                    None => {
-                                        open.as_ref().map(|open| (open.owner_repo.clone(), number))
-                                    }
+                                    None => origin_key
+                                        .as_deref()
+                                        .and_then(|key| {
+                                            open_by_repo.get(key).and_then(Option::as_ref)
+                                        })
+                                        .map(|open| (open.owner_repo.clone(), number)),
                                     Some(_) => {
                                         let remotes = cached_remotes.get_or_insert_with(|| {
                                             pr::list_repo_remotes(&tools, &repo_path)
@@ -1943,9 +2382,12 @@ impl AppCore {
                                     }
                                 };
                                 if let Some((slug, number)) = target {
+                                    let open_for_slug = open_by_repo
+                                        .get(&slug.to_ascii_lowercase())
+                                        .and_then(Option::as_ref);
                                     if let Some(prs) = lookup_review_checkout_pr(
                                         &tools,
-                                        open.as_ref(),
+                                        open_for_slug,
                                         &slug,
                                         number,
                                         &repo_path,
@@ -1957,6 +2399,8 @@ impl AppCore {
                                             pushed_head: None,
                                             prs,
                                             is_review_checkout: true,
+                                            partial: false,
+                                            checked_repos: Vec::new(),
                                             jj_review_head_oid: None,
                                         });
                                     }
@@ -1971,10 +2415,22 @@ impl AppCore {
                                     pushed_head: lookup_head,
                                     prs: branch_prs,
                                     is_review_checkout: false,
+                                    partial: ordinary_scan_failed,
+                                    checked_repos,
                                     jj_review_head_oid: None,
                                 });
                             }
                         }
+                        let repo_snapshots: Vec<(String, HashSet<u64>)> = open_by_repo
+                            .into_values()
+                            .flatten()
+                            .filter(|open| !open.truncated)
+                            .map(|open| {
+                                let numbers: HashSet<u64> =
+                                    open.by_number.keys().copied().collect();
+                                (open.owner_repo, numbers)
+                            })
+                            .collect();
                         // Re-verify every scanned worktree's head right before
                         // returning so a branch switch during `gh` (including
                         // any truncated `--head` fallback) drops the entry.
@@ -2004,14 +2460,13 @@ impl AppCore {
                                 }
                             })
                             .collect();
-                        (verified, repo_snapshot)
+                        (verified, repo_snapshots)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.pr_work.scanning_branches =
                         this.pr_work.scanning_branches.saturating_sub(1);
-                    let snapshots: Vec<_> = repo_snapshot.into_iter().collect();
-                    this.apply_discovered_branch_prs(discovered, snapshots, cx);
+                    this.apply_discovered_branch_prs(discovered, repo_snapshots, cx);
                 });
             })
             .detach();
@@ -2031,11 +2486,15 @@ impl AppCore {
                             runner: BoundHcRunner,
                             folder: String,
                             head: Option<String>,
+                            pushed_head: Option<String>,
                             prs: Vec<BranchPr>,
                             is_review_checkout: bool,
                         }
                         let mut scanned: Vec<ScannedHostWorktree> = Vec::new();
                         for (wt_path, runner, folder) in candidates {
+                            if runner.is_lost() {
+                                break;
+                            }
                             let head_before =
                                 match pr_host::current_branch_checked(&runner, &folder) {
                                     Ok(head) => head,
@@ -2047,6 +2506,7 @@ impl AppCore {
                                     runner,
                                     folder,
                                     head: None,
+                                    pushed_head: None,
                                     prs: Vec::new(),
                                     is_review_checkout: false,
                                 });
@@ -2055,27 +2515,38 @@ impl AppCore {
                             let Ok(slug) = pr_host::origin_slug(&runner, &folder) else {
                                 continue;
                             };
-                            let open = host_open_cache.entry(slug.clone()).or_insert_with(|| {
+                            let cache_key = slug.to_ascii_lowercase();
+                            let open = host_open_cache.entry(cache_key).or_insert_with(|| {
                                 detail::open_branch_prs_in(&tools, &slug, &gh_cwd_here()).ok()
                             });
                             let Some(open) = open.as_ref() else {
                                 continue;
                             };
-                            let branch_prs = if open.truncated {
-                                match detail::open_branch_prs_for_head(
-                                    &tools,
-                                    &open.owner_repo,
-                                    &head_before,
-                                    &gh_cwd_here(),
-                                ) {
-                                    Ok(prs) => prs,
-                                    Err(_) => match open.prs.get(&head_before).cloned() {
-                                        Some(prs) => prs,
-                                        None => continue,
-                                    },
+                            // Match against the remote branch name this branch is pushed
+                            // under in `open.owner_repo` (empty when pushed elsewhere).
+                            let push_target = pr_host::push_target(&runner, &folder, &head_before);
+                            let lookup_head = push_target
+                                .branch_in(&open.owner_repo, &head_before)
+                                .map(str::to_owned);
+                            let branch_prs = match lookup_head.as_deref() {
+                                None => Vec::new(),
+                                Some(remote_head) if open.truncated => {
+                                    match detail::open_branch_prs_for_head(
+                                        &tools,
+                                        &open.owner_repo,
+                                        remote_head,
+                                        &gh_cwd_here(),
+                                    ) {
+                                        Ok(prs) => prs,
+                                        Err(_) => match open.prs.get(remote_head).cloned() {
+                                            Some(prs) => prs,
+                                            None => continue,
+                                        },
+                                    }
                                 }
-                            } else {
-                                open.prs.get(&head_before).cloned().unwrap_or_default()
+                                Some(remote_head) => {
+                                    open.prs.get(remote_head).cloned().unwrap_or_default()
+                                }
                             };
                             if branch_prs.is_empty()
                                 && let Some((None, number)) =
@@ -2095,6 +2566,7 @@ impl AppCore {
                                     runner,
                                     folder,
                                     head: Some(head_before),
+                                    pushed_head: None,
                                     prs,
                                     is_review_checkout: true,
                                 });
@@ -2105,6 +2577,7 @@ impl AppCore {
                                 runner,
                                 folder,
                                 head: Some(head_before),
+                                pushed_head: lookup_head,
                                 prs: branch_prs,
                                 is_review_checkout: false,
                             });
@@ -2114,8 +2587,7 @@ impl AppCore {
                             .flatten()
                             .filter(|open| !open.truncated)
                             .map(|open| {
-                                let numbers =
-                                    open.prs.values().flatten().map(|pr| pr.number).collect();
+                                let numbers = open.by_number.keys().copied().collect();
                                 (open.owner_repo, numbers)
                             })
                             .collect();
@@ -2129,9 +2601,11 @@ impl AppCore {
                                 worktree_path: item.wt_path,
                                 vcs: VcsType::Git,
                                 head: item.head,
-                                pushed_head: None,
+                                pushed_head: item.pushed_head,
                                 prs: item.prs,
                                 is_review_checkout: item.is_review_checkout,
+                                partial: false,
+                                checked_repos: Vec::new(),
                                 jj_review_head_oid: None,
                             })
                             .collect();
@@ -2157,15 +2631,24 @@ impl AppCore {
         let scanned_at = Instant::now();
         let mut changed = false;
         let mut stale_urls: Vec<String> = Vec::new();
-        for item in discovered {
+        for mut item in discovered {
             if !self.is_known_worktree(&item.worktree_path) {
                 continue;
             }
+            // Drop any PR with an unsafe or credential-bearing URL before
+            // caching or persisting it to session state.
+            item.prs.retain(|pr| {
+                let key = pr_key(&pr.url);
+                !key.is_empty() && tempest_core::pr::checks::safe_http_url(&key).is_some()
+            });
             if self.discovered_branch_heads.get(&item.worktree_path) != Some(&item.head) {
                 self.discovered_branch_heads.insert(item.worktree_path.clone(), item.head.clone());
                 changed = true;
             }
             if item.prs.is_empty() {
+                if item.partial {
+                    continue;
+                }
                 if self.discovered_branch_prs.remove(&item.worktree_path).is_some() {
                     changed = true;
                 }
@@ -2183,14 +2666,19 @@ impl AppCore {
                     changed = true;
                 }
                 // Even in truncated repositories, if the remembered PR for this
-                // worktree belongs to this exact scanned branch and is cached as
-                // open, re-poll it so merged/closed PRs clear promptly.
+                // worktree belongs to this exact scanned branch and its repository
+                // was scanned (or it is same-repository) while cached as open,
+                // re-poll it so merged/closed PRs clear promptly.
                 if let Some(head) = item.pushed_head.as_deref().or(item.head.as_deref())
                     && let Some(remembered) = self.worktree_pr_state(&item.worktree_path)
                 {
                     let key = pr_key(&remembered.pr_url);
                     if self.pr_statuses.get(&key).and_then(|(_, d)| d.as_ref()).is_some_and(|d| {
-                        !d.is_cross_repository
+                        let repo_was_checked = !d.is_cross_repository
+                            || item.checked_repos.iter().any(|slug| {
+                                slug.eq_ignore_ascii_case(&format!("{}/{}", d.owner, d.repo))
+                            });
+                        repo_was_checked
                             && d.head_ref_name == head
                             && matches!(d.state, DetailState::Open | DetailState::Draft)
                     }) && !self.pr_watch.get(&key).dismissed
@@ -2202,10 +2690,34 @@ impl AppCore {
                 }
                 continue;
             }
+            let same_head_existing = self
+                .discovered_branch_prs
+                .get(&item.worktree_path)
+                .is_some_and(|existing| existing.head == item.head && !existing.is_review_checkout);
+            let effective_prs = if item.partial
+                && same_head_existing
+                && !item.is_review_checkout
+                && let Some(existing) = self.discovered_branch_prs.get(&item.worktree_path)
+            {
+                // Merge confirmed PRs from surviving repositories into the
+                // existing list so a partial failure neither drops cached PRs
+                // from the failed repository nor hides newly discovered ones.
+                let mut merged = existing.prs.clone();
+                let mut seen: HashSet<String> = merged.iter().map(|pr| pr_key(&pr.url)).collect();
+                for pr in &item.prs {
+                    let key = pr_key(&pr.url);
+                    if seen.insert(key) {
+                        merged.push(pr.clone());
+                    }
+                }
+                merged
+            } else {
+                item.prs.clone()
+            };
             let prev = self.discovered_branch_prs.get(&item.worktree_path);
             let content_changed = prev.is_none_or(|existing| {
                 existing.head != item.head
-                    || existing.prs != item.prs
+                    || existing.prs != effective_prs
                     || existing.is_review_checkout != item.is_review_checkout
             });
             self.discovered_branch_prs.insert(
@@ -2213,7 +2725,7 @@ impl AppCore {
                 DiscoveredBranchPrs {
                     head: item.head.clone(),
                     scanned_at,
-                    prs: item.prs.clone(),
+                    prs: effective_prs.clone(),
                     is_review_checkout: item.is_review_checkout,
                 },
             );
@@ -2224,13 +2736,17 @@ impl AppCore {
             // workspace) as a pushable `OpenPrState`: offering Push PR on a
             // synthetic review checkout would push to the wrong remote/branch.
             if !item.is_review_checkout {
-                let primary = &item.prs[0];
+                let primary = &effective_prs[0];
                 let primary_key = pr_key(&primary.url);
                 let known = self.worktree_pr_state(&item.worktree_path).map(|k| pr_key(&k.pr_url));
+                let keep_known_on_partial = item.partial
+                    && same_head_existing
+                    && known.as_deref().is_some_and(|k| !self.pr_is_done(k));
                 // This open PR belongs to the worktree's current branch; update
                 // whenever no PR is remembered yet or the remembered PR differs
-                // (for example after an earlier PR merged or after switching branches).
-                if known.as_deref() != Some(primary_key.as_str()) {
+                // (for example after an earlier PR merged or after switching branches),
+                // without overwriting a live remembered PR on a partial scan.
+                if !keep_known_on_partial && known.as_deref() != Some(primary_key.as_str()) {
                     let bookmark_name =
                         (item.vcs == VcsType::Jj).then(|| item.head.clone()).flatten();
                     self.pr_details.remove(&item.worktree_path);
@@ -2242,7 +2758,7 @@ impl AppCore {
                     changed = true;
                 }
             }
-            for pr in &item.prs {
+            for pr in &effective_prs {
                 let key = pr_key(&pr.url);
                 if !self.pr_watch.get(&key).dismissed
                     && (!self.pr_statuses.contains_key(&key) || self.pr_is_done(&key))
@@ -2253,16 +2769,15 @@ impl AppCore {
             }
         }
         // When a repository's non-truncated open-PR list succeeded, re-poll any
-        // same-repository PR cached as open in `pr_statuses` that is no longer
-        // in the open list so merged/closed PRs leave the sidebar promptly.
+        // PR cached as open in `pr_statuses` that is no longer in the open list
+        // so merged/closed PRs (including cross-repository fork PRs) leave the
+        // sidebar promptly.
         if !repo_snapshots.is_empty() {
             for (url, (_, detail)) in &self.pr_statuses {
                 let Some(detail) = detail.as_ref() else {
                     continue;
                 };
-                if detail.is_cross_repository
-                    || !matches!(detail.state, DetailState::Open | DetailState::Draft)
-                {
+                if !matches!(detail.state, DetailState::Open | DetailState::Draft) {
                     continue;
                 }
                 let Some((owner, repo, number)) = review::parse_pr_reference(url) else {
@@ -2358,12 +2873,19 @@ impl AppCore {
             }
         });
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BranchCheck {
+            None,
+            SameRepoOnly,
+            Always,
+        }
+
         let mut push_pr = |raw_url: &str,
                            fallback_number: u64,
                            fallback_title: &str,
                            fallback_state: Option<PrState>,
                            fallback_at: Option<Instant>,
-                           check_branch: bool| {
+                           check_branch: BranchCheck| {
             let key = pr_key(raw_url);
             if key.is_empty()
                 || tempest_core::pr::checks::safe_http_url(&key).is_none()
@@ -2373,12 +2895,21 @@ impl AppCore {
                 return;
             }
             if let Some((polled_at, Some(detail))) = self.pr_statuses.get(&key) {
-                if check_branch
-                    && has_branch_info
-                    && !detail.is_cross_repository
-                    && !detail.head_ref_name.is_empty()
-                    && expected_remote_branch != Some(detail.head_ref_name.as_str())
-                {
+                let branch_mismatch = match check_branch {
+                    BranchCheck::None => false,
+                    BranchCheck::SameRepoOnly => {
+                        has_branch_info
+                            && !detail.is_cross_repository
+                            && !detail.head_ref_name.is_empty()
+                            && expected_remote_branch != Some(detail.head_ref_name.as_str())
+                    }
+                    BranchCheck::Always => {
+                        has_branch_info
+                            && !detail.head_ref_name.is_empty()
+                            && expected_remote_branch != Some(detail.head_ref_name.as_str())
+                    }
+                };
+                if branch_mismatch {
                     return;
                 }
                 let fallback_is_fresher = fallback_at.is_some_and(|at| at > *polled_at);
@@ -2459,7 +2990,7 @@ impl AppCore {
                         &pr.title,
                         Some(pr.state),
                         Some(discovered.scanned_at),
-                        false,
+                        BranchCheck::None,
                     );
                 }
             }
@@ -2479,7 +3010,7 @@ impl AppCore {
                     &detail.title,
                     Some(detail.state),
                     Some(*fetched_at),
-                    true,
+                    BranchCheck::SameRepoOnly,
                 );
             }
         }
@@ -2488,10 +3019,12 @@ impl AppCore {
         //    and PRs discovered from agent transcripts / Session panel whose
         //    GitHub status in `pr_statuses` is confirmed open or draft.
         if let Some(remembered) = self.worktree_pr_state(worktree_path) {
-            push_pr(&remembered.pr_url, 0, "", None, None, true);
+            let check =
+                if remembered.linked { BranchCheck::SameRepoOnly } else { BranchCheck::Always };
+            push_pr(&remembered.pr_url, 0, "", None, None, check);
         }
         for raw in self.panel_prs.get(worktree_path).into_iter().flatten().map(String::as_str) {
-            push_pr(raw, 0, "", None, None, false);
+            push_pr(raw, 0, "", None, None, BranchCheck::None);
         }
 
         out
@@ -3021,8 +3554,13 @@ impl AppCore {
         };
         let key = pr_key(url);
         // Nor one that is, or may turn out to be, another repository's.
-        if self.pr_standing(&worktree, &key, detail) != PrStanding::Its {
-            return false;
+        match self.pr_standing(&worktree, &key, detail) {
+            PrStanding::Its => {}
+            PrStanding::NotYetKnown => {
+                self.resolve_renamed_fork_candidates_for(&worktree, detail, cx);
+                return false;
+            }
+            PrStanding::Anothers => return false,
         }
         let has_origin_for_worktree = self
             .pr_work
@@ -3144,46 +3682,53 @@ impl AppCore {
         }
 
         // 2. If GitHub's detail gives a same-repository head branch and a
-        // single known worktree of that repository pushes to that exact remote
-        // branch, prefer it ahead of any transcript mention from another
-        // worktree. Another repository can have a branch of the same name, also
-        // one this has as a remote: the original of a fork.
+        // single known worktree (local or on an SSH host) of that repository
+        // pushes to that exact remote branch, prefer it ahead of any transcript
+        // mention from another worktree. Another repository can have a branch
+        // of the same name, also one this has as a remote: the original of a
+        // fork. Wait while any connected host has not completed its initial
+        // branch probe so a local worktree is not prematurely chosen as unique.
         if let Some(detail) = detail
             && !detail.is_cross_repository
             && !detail.head_ref_name.is_empty()
         {
-            let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-            let mut branch_matches: Vec<&str> = self
-                .pushed_branches
+            let any_host_probe_pending = self
+                .host_folders
+                .folders
                 .iter()
-                .filter(|(path, pushed)| {
-                    if !self.is_known_worktree(path) {
-                        return false;
-                    }
-                    if !pushed.to.matches_branch(&slug, &detail.head_ref_name) {
-                        return false;
-                    }
-                    // If sidebar_info has a bookmark name, make sure it still
-                    // agrees with the local branch `pushed` was read for.
-                    match (
-                        self.sidebar_info
-                            .get(path.as_str())
-                            .and_then(|i| i.bookmark_name.as_deref()),
-                        pushed.name.as_deref(),
-                    ) {
-                        (Some(shown), Some(local)) => {
-                            is_bookmark_named(shown, local.trim_end_matches(['*', '?']))
+                .any(|folder| self.host_branch_probe_pending(&folder.machine));
+            if !any_host_probe_pending {
+                let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
+                let branch_matches: Vec<&str> = self
+                    .pushed_branches
+                    .iter()
+                    .filter(|(path, pushed)| {
+                        if !self.is_known_worktree(path) {
+                            return false;
                         }
-                        (None, Some(_)) => true,
-                        _ => false,
-                    }
-                })
-                .map(|(path, _)| path.as_str())
-                .collect();
-            branch_matches.sort_unstable();
-            branch_matches.dedup();
-            if branch_matches.len() == 1 {
-                return Some(branch_matches[0].to_owned());
+                        if !pushed.to.matches_branch(&slug, &detail.head_ref_name) {
+                            return false;
+                        }
+                        // If sidebar_info has a bookmark name, make sure it still
+                        // agrees with the local branch `pushed` was read for.
+                        match (
+                            self.sidebar_info
+                                .get(path.as_str())
+                                .and_then(|i| i.bookmark_name.as_deref()),
+                            pushed.name.as_deref(),
+                        ) {
+                            (Some(shown), Some(local)) => {
+                                is_bookmark_named(shown, local.trim_end_matches(['*', '?']))
+                            }
+                            (None, Some(_)) => true,
+                            _ => false,
+                        }
+                    })
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                if branch_matches.len() == 1 {
+                    return Some(branch_matches[0].to_owned());
+                }
             }
         }
 
@@ -3389,9 +3934,10 @@ impl AppCore {
         }
         // Whose it is comes first: what is said to an agent cannot be taken back.
         // It is asked about again shortly.
-        if let Some(path) = self.pr_watch.get(url).worktree_path.as_deref()
-            && self.pr_standing(path, url, detail) == PrStanding::NotYetKnown
+        if let Some(path) = self.pr_watch.get(url).worktree_path.clone()
+            && self.pr_standing(&path, url, detail) == PrStanding::NotYetKnown
         {
+            self.resolve_renamed_fork_candidates_for(&path, detail, cx);
             return;
         }
         if detail.mergeable == Mergeable::Conflicting {
@@ -4047,7 +4593,10 @@ impl AppCore {
         if let Some(wt) = resolved_worktree.as_deref() {
             match self.pr_standing(wt, &url, detail) {
                 PrStanding::Its => {}
-                PrStanding::NotYetKnown => return,
+                PrStanding::NotYetKnown => {
+                    self.resolve_renamed_fork_candidates_for(wt, detail, cx);
+                    return;
+                }
                 PrStanding::Anothers => {
                     self.complete_merge_notification(&url, detail, false, cx);
                     return;
@@ -6163,6 +6712,304 @@ esac
         });
     }
 
+    /// Host worktrees are included in branch lookup and ambiguity counting even
+    /// before `discover_branch_prs` has run (or when it failed).
+    #[gpui_kit::test]
+    fn a_host_worktree_is_matched_and_counted_by_its_branch_without_branch_scan(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::core::PushedBranch;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let branch = "feature/login";
+        let host_a = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app-a").unwrap());
+        let host_b = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app-b").unwrap());
+        let pushed = |slug: &str| PushedBranch {
+            name: Some(branch.into()),
+            to: PushTarget::Known { slugs: vec![slug.to_owned()], branch: Some(branch.into()) },
+        };
+        let lookup = |core: &super::AppCore, owner: &str, repo: &str| {
+            let mut detail = pr(11, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = (owner.to_owned(), repo.to_owned());
+            detail.head_ref_name = branch.to_owned();
+            let url = format!("https://github.com/{owner}/{repo}/pull/11");
+            core.pr_worktree_path_for_detail(&url, Some(&detail))
+        };
+
+        core.update(cx, |core, _| {
+            // Host worktree alone on `acme/demo` is matched even with no branch scan.
+            core.pushed_branches.insert(host_a.clone(), pushed("acme/demo"));
+            assert_eq!(lookup(core, "acme", "demo").as_deref(), Some(host_a.as_str()));
+            assert_eq!(lookup(core, "me", "demo"), None);
+
+            // Adding a local worktree on the same branch of the same repository
+            // makes the match ambiguous so the local worktree is not wrongly chosen.
+            core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                Some(branch.into());
+            core.pushed_branches.insert(scratch.worktree.clone(), pushed("acme/demo"));
+            assert_eq!(lookup(core, "acme", "demo"), None);
+
+            // When the host branch is pushed to a fork, each repository has one match.
+            core.pushed_branches.insert(host_a.clone(), pushed("me/demo"));
+            assert_eq!(lookup(core, "acme", "demo").as_deref(), Some(scratch.worktree.as_str()));
+            assert_eq!(lookup(core, "me", "demo").as_deref(), Some(host_a.as_str()));
+
+            // Two host worktrees on the same branch of the same fork are ambiguous.
+            core.pushed_branches.insert(host_b.clone(), pushed("me/demo"));
+            assert_eq!(lookup(core, "me", "demo"), None);
+
+            // Forgetting the removed host worktree clears its pushed-branch state.
+            core.forget_pr_worktree_state(&host_b);
+            assert_eq!(lookup(core, "me", "demo").as_deref(), Some(host_a.as_str()));
+        });
+    }
+
+    /// Wrong pull requests saved for a host worktree wait for that host's
+    /// transcripts (not local transcripts alone) before being let go.
+    #[gpui_kit::test]
+    fn a_host_worktrees_wrong_pull_request_waits_for_host_transcripts_then_is_let_go(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::core::PushedBranch;
+        use tempest_core::session_state::OpenPrState;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let host_wt = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app").unwrap());
+        let url = "https://github.com/acme/demo/pull/42";
+        core.update(cx, |core, cx| {
+            let mut detail = pr(42, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = ("acme".into(), "demo".into());
+            detail.head_ref_name = "topic".into();
+            core.pr_statuses.insert(url.into(), (std::time::Instant::now(), Some(detail)));
+            core.pushed_branches.insert(
+                host_wt.clone(),
+                PushedBranch {
+                    name: Some("topic".into()),
+                    to: PushTarget::Known {
+                        slugs: vec!["me/demo".into()],
+                        branch: Some("topic".into()),
+                    },
+                },
+            );
+            core.remember_pr(
+                &host_wt,
+                OpenPrState { bookmark_name: None, pr_url: url.into(), linked: false },
+                cx,
+            );
+            let watch = core.pr_watch.entry(url);
+            watch.auto_fix = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(host_wt.clone());
+
+            // Local transcripts caught up, but host transcripts not read yet: keep it.
+            core.pr_work.transcripts_behind = Some(Default::default());
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_some());
+            assert!(core.pr_watch.get(url).auto_fix);
+
+            // Host transcript scan still behind on this worktree: still keep it.
+            core.pr_work.host_transcripts_behind.insert("box".into(), [host_wt.clone()].into());
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_some());
+            assert!(core.pr_watch.get(url).auto_fix);
+
+            // An earlier idle scan must not clear the PR once a new unscanned
+            // host session is running in that worktree.
+            core.pr_work.host_transcripts_behind.insert("box".into(), Default::default());
+            core.hosted.insert(
+                "box/t1".into(),
+                crate::app_view::agents::Hosted {
+                    address: "box/t1".into(),
+                    kind: "claude".into(),
+                    worktree: host_wt.clone(),
+                    pid: None,
+                    state: None,
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: Some("sess-new".into()),
+                    instance: None,
+                    created_ms: 0,
+                    notify_on_complete: false,
+                },
+            );
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_some());
+            assert!(core.pr_watch.get(url).auto_fix);
+
+            // Once that host session's transcript has been read to EOF without
+            // opening the PR, let go of the other repository's PR.
+            core.pr_work.scanned_host_sessions.insert((
+                host_wt.clone(),
+                super::InsightsAgentKind::Claude,
+                "sess-new".into(),
+            ));
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&host_wt).is_none());
+            assert!(!core.pr_watch.get(url).auto_fix);
+            assert!(!core.pr_watch.get(url).merge_when_ready);
+        });
+    }
+
+    /// End-to-end host branch reading, counting, and fork-aware `discover_branch_prs`
+    /// over a real `ScratchHost`.
+    #[gpui_kit::test]
+    fn host_worktree_branch_matching_and_fork_scan_over_scratch_host(cx: &mut TestAppContext) {
+        use super::super::test_support::git;
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("pr-watch") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // Local worktree on `topic` pushed to `acme/demo`.
+        git(&scratch.repo, &["checkout", "-q", "-b", "topic"]);
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+
+        // Host worktree on `topic` initially pushed to `acme/demo`.
+        let far = tempfile::tempdir().unwrap();
+        let host_repo = far.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        git(&host_repo, &["init", "-q", "-b", "topic"]);
+        git(
+            &host_repo,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(&host_repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        let host_dir = host_repo.to_string_lossy().into_owned();
+
+        let gh = scratch.config.join("fake-gh-host-branch-scan");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  *"pr list"*"--repo acme/demo"*)
+    printf '[{"number":7,"url":"https://github.com/acme/demo/pull/7","title":"Upstream","state":"OPEN","isDraft":false,"headRefName":"topic","isCrossRepository":false}]\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#,
+        );
+
+        let machines = host.client.machines().unwrap();
+        let machine_name = host.machine.clone();
+        let host_wt = core.update(cx, |core, _| {
+            core.host = Some(SessionHost::from_client(host.client.clone()));
+            core.machines = machines;
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.host_folders.add(&host.machine, &host_dir).unwrap()
+        });
+
+        let refresh_and_wait = |cx: &mut gpui_kit::VisualTestContext| {
+            let (local_gen, host_gen) = core.update(cx, |core, cx| {
+                core.refresh_sidebar_info(cx);
+                (
+                    core.sidebar_info_gen,
+                    core.host_sidebar_gen.get(&machine_name).copied().unwrap_or(0),
+                )
+            });
+            eventually(cx, "sidebar refresh reads local and host branches", |cx| {
+                core.read_with(cx, |core, _| {
+                    core.sidebar_info_applied_gen >= local_gen
+                        && core.host_sidebar_applied_gen.get(&machine_name).copied().unwrap_or(0)
+                            >= host_gen
+                })
+            });
+        };
+        let lookup = |core: &super::AppCore, owner: &str| {
+            let mut detail = pr(7, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = (owner.to_owned(), "demo".to_owned());
+            detail.head_ref_name = "topic".to_owned();
+            let url = format!("https://github.com/{owner}/demo/pull/7");
+            core.pr_worktree_path_for_detail(&url, Some(&detail))
+        };
+
+        // Before the connected host's first probe has applied, even if the local
+        // worktree's branch is already populated, lookup must not claim the local
+        // worktree as unique.
+        core.update(cx, |core, _| {
+            core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                Some("topic".into());
+            core.pushed_branches.insert(
+                scratch.worktree.clone(),
+                crate::app_view::core::PushedBranch {
+                    name: Some("topic".into()),
+                    to: PushTarget::Known {
+                        slugs: vec!["acme/demo".into()],
+                        branch: Some("topic".into()),
+                    },
+                },
+            );
+            assert_eq!(lookup(core, "acme"), None);
+        });
+
+        // Both local and host are on `topic` of `acme/demo`: ambiguous without branch scan.
+        refresh_and_wait(cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(lookup(core, "acme"), None);
+        });
+
+        // Switch local off `topic`: host worktree is matched alone without `discover_branch_prs`.
+        git(&scratch.repo, &["checkout", "-q", "-b", "other"]);
+        refresh_and_wait(cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(lookup(core, "acme").as_deref(), Some(host_wt.as_str()));
+        });
+
+        // Push host branch to a fork: no longer matches `acme/demo`, matches `me/demo`,
+        // and `discover_branch_prs` does not pick up `acme/demo`'s PR #7.
+        git(&host_repo, &["remote", "add", "fork", "https://github.com/me/demo.git"]);
+        git(&host_repo, &["config", "branch.topic.pushRemote", "fork"]);
+        refresh_and_wait(cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(lookup(core, "acme"), None);
+            assert_eq!(lookup(core, "me").as_deref(), Some(host_wt.as_str()));
+        });
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "host branch scan settles on fork", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.scanning_branches == 0
+                    && core.discovered_branch_heads.get(&host_wt) == Some(&Some("topic".into()))
+            })
+        });
+        core.read_with(cx, |core, _| {
+            assert!(core.sidebar_open_prs(&host_wt).is_empty());
+        });
+
+        // Point the host branch back to `origin`: `discover_branch_prs` now matches PR #7.
+        git(&host_repo, &["config", "branch.topic.pushRemote", "origin"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "host branch scan matches origin PR", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&host_wt).iter().any(|pr| pr.number == 7)
+            })
+        });
+    }
+
     /// One saved for a worktree before it was known where its branch goes is let
     /// go of, with its feedback, unless the user chose it or a session opened it.
     #[gpui_kit::test]
@@ -6308,6 +7155,173 @@ esac
                 core.let_go_of_others_prs(cx);
                 assert_eq!(core.pr_work.is_polling(&url(1)), is_asked);
             }
+        });
+    }
+
+    /// Fork matching compares the full `owner/repo` while still keeping a fork
+    /// that was renamed on GitHub (and holding off on transient lookup errors).
+    #[gpui_kit::test]
+    fn fork_matching_distinguishes_same_account_repos_and_keeps_renamed_forks(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::core::PushedBranch;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::session_state::OpenPrState;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let gh = scratch.config.join("fake-gh-fork-rename");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case "$1 $2 $3" in
+  "repo view me/demo")
+    echo '{"nameWithOwner": "Me/demo"}'
+    ;;
+  "repo view me/old-demo")
+    echo '{"nameWithOwner": "Me/new-demo"}'
+    ;;
+  "repo view me/flaky-demo")
+    echo "HTTP 500: Internal Server Error" >&2
+    exit 1
+    ;;
+  "repo view me/private-demo")
+    echo "GraphQL: Could not resolve to a Repository with the name 'me/private-demo'. (repository)" >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wt = scratch.worktree.clone();
+        let pr_url = "https://github.com/acme/demo/pull/42".to_owned();
+        let seed_fork_pr = |core: &mut super::AppCore,
+                            push_slug: &str,
+                            head_repo: Option<&str>,
+                            cx: &mut gpui_kit::Context<super::AppCore>| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pr_work.transcripts_behind = Some(Default::default());
+            core.panel_prs.clear();
+            core.pushed_branches.insert(
+                wt.clone(),
+                PushedBranch {
+                    name: Some("topic".into()),
+                    to: PushTarget::Known {
+                        slugs: vec![push_slug.to_owned()],
+                        branch: Some("topic".into()),
+                    },
+                },
+            );
+            let mut detail = pr(42, "me", "2026-12-04T10:05:00Z");
+            (detail.owner, detail.repo) = ("acme".into(), "demo".into());
+            detail.head_ref_name = "topic".into();
+            detail.is_cross_repository = true;
+            detail.head_owner = "Me".into();
+            detail.head_repo = head_repo.map(str::to_owned);
+            core.pr_statuses.insert(pr_url.clone(), (std::time::Instant::now(), Some(detail)));
+            core.remember_pr(
+                &wt,
+                OpenPrState { bookmark_name: None, pr_url: pr_url.clone(), linked: false },
+                cx,
+            );
+            let watch = core.pr_watch.entry(&pr_url);
+            (watch.auto_fix, watch.agent_id) = (true, Some("t-1".into()));
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(wt.clone());
+        };
+
+        // 1. Another repository of the same account (`me/other-demo` vs `me/demo`):
+        // held while checking for a rename, then dropped once GitHub confirms `me/demo`.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/demo", Some("me/other-demo"), cx);
+            core.let_go_of_others_prs(cx);
+            assert!(
+                core.worktree_pr_state(&wt).is_some(),
+                "held as NotYetKnown while checking if fork was renamed"
+            );
+        });
+        eventually(cx, "same-account other repo is let go of after resolution", |cx| {
+            core.read_with(cx, |core, _| {
+                core.worktree_pr_state(&wt).is_none()
+                    && core.pr_watch.get(&pr_url).agent_id.is_none()
+            })
+        });
+
+        // 2. Fork renamed on GitHub (`me/old-demo` -> `me/new-demo`): kept once resolved.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/old-demo", Some("me/new-demo"), cx);
+            core.let_go_of_others_prs(cx);
+        });
+        eventually(cx, "renamed fork resolves to canonical slug", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.repo_slugs.canonical("me/old-demo") == Some("me/new-demo")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::Its);
+            assert!(core.worktree_pr_state(&wt).is_some());
+            assert_eq!(core.pr_watch.get(&pr_url).agent_id.as_deref(), Some("t-1"));
+        });
+
+        // 3. Transient `gh` error keeps the PR held (`NotYetKnown`) instead of dropping it.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/flaky-demo", Some("me/other-demo"), cx);
+            core.let_go_of_others_prs(cx);
+        });
+        eventually(cx, "transient lookup failure recorded", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.repo_slugs.failed.contains_key("me/flaky-demo")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::NotYetKnown);
+            assert!(core.worktree_pr_state(&wt).is_some());
+        });
+
+        // 4. Inaccessible private fork ("Could not resolve to a Repository") also stays
+        // held (`NotYetKnown`) instead of dropping a saved watch on lost visibility.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/private-demo", Some("me/new-demo"), cx);
+            core.let_go_of_others_prs(cx);
+        });
+        eventually(cx, "inaccessible private lookup recorded", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.repo_slugs.failed.contains_key("me/private-demo")
+            })
+        });
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::NotYetKnown);
+            assert!(core.worktree_pr_state(&wt).is_some());
+        });
+
+        // 5. Invalid push-target slug (extra path segment) is ruled out immediately
+        // instead of waiting forever for a lookup that cannot run.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/old/extra", Some("me/new-demo"), cx);
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::Anothers);
+            core.let_go_of_others_prs(cx);
+            assert!(core.worktree_pr_state(&wt).is_none());
+        });
+
+        // 6. Deleted fork (`head_repo: None`) falls back to owner matching immediately.
+        core.update(cx, |core, cx| {
+            seed_fork_pr(core, "me/deleted-demo", None, cx);
+            core.let_go_of_others_prs(cx);
+            let detail = core.pr_statuses[&pr_url].1.as_ref().unwrap();
+            assert_eq!(core.pr_standing(&wt, &pr_url, detail), super::PrStanding::Its);
+            assert!(core.worktree_pr_state(&wt).is_some());
         });
     }
 
@@ -6752,8 +7766,11 @@ esac
             &format!(
                 r#"#!/bin/sh
 case "$*" in
-  "pr list "*)
+  "pr list --repo acme/demo "*)
     cat '{}'
+    ;;
+  "pr list --repo me/demo "*)
+    printf '[]\n'
     ;;
   "pr view "*)
     exit 1
@@ -6837,6 +7854,378 @@ esac
         core.update(cx, |core, cx| core.discover_branch_prs(cx));
         eventually(cx, "closed branch PRs cleared from sidebar", |cx| {
             core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree).is_empty())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn discover_branch_prs_scans_fork_once_per_repo_and_matches_fork_to_origin_prs(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::test_support::git;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let root = scratch._dir.path().canonicalize().unwrap();
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/Acme/Demo.git"]);
+        git(&scratch.repo, &["remote", "add", "fork", "https://github.com/Me/Demo.git"]);
+
+        let add_wt = |dir_name: &str, branch: &str, push_remote: &str| {
+            let wt_dir = root.join(dir_name);
+            git(&scratch.repo, &["worktree", "add", "-q", "-b", branch, &wt_dir.to_string_lossy()]);
+            git(&scratch.repo, &["config", &format!("branch.{branch}.pushRemote"), push_remote]);
+            wt_dir.canonicalize().unwrap().to_string_lossy().into_owned()
+        };
+
+        let wt_in_fork = add_wt("wt-in-fork", "feat/in-fork", "fork");
+        let wt_to_origin = add_wt("wt-to-origin", "feat/to-origin", "fork");
+        let wt_both = add_wt("wt-both", "feat/both", "fork");
+        let wt_on_origin = add_wt("wt-on-origin", "feat/on-origin", "origin");
+
+        let origin_file = scratch.config.join("gh-origin-fork-test.json");
+        let fork_file = scratch.config.join("gh-fork-fork-test.json");
+        let gh_log = scratch.config.join("gh-fork-test.log");
+        let view_state = scratch.config.join("gh-view-state.txt");
+        let fail_repo = scratch.config.join("gh-fail-repo.txt");
+        std::fs::write(&view_state, "OPEN").unwrap();
+        std::fs::write(&fail_repo, "").unwrap();
+
+        std::fs::write(
+            &origin_file,
+            r#"[
+  {"number": 10, "url": "https://github.com/acme/demo/pull/10", "title": "Origin same-name", "state": "OPEN", "isDraft": false, "headRefName": "feat/in-fork", "headRepositoryOwner": {"login": "acme"}, "isCrossRepository": false},
+  {"number": 11, "url": "https://github.com/acme/demo/pull/11", "title": "Alice fork PR", "state": "OPEN", "isDraft": false, "headRefName": "feat/in-fork", "headRepositoryOwner": {"login": "alice"}, "isCrossRepository": true},
+  {"number": 12, "url": "https://github.com/acme/demo/pull/12", "title": "My fork to origin", "state": "OPEN", "isDraft": false, "headRefName": "feat/to-origin", "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": true},
+  {"number": 13, "url": "https://github.com/acme/demo/pull/13", "title": "Origin branch PR", "state": "OPEN", "isDraft": false, "headRefName": "feat/on-origin", "headRepositoryOwner": {"login": "acme"}, "isCrossRepository": false},
+  {"number": 14, "url": "https://github.com/acme/demo/pull/14", "title": "Both: into origin", "state": "OPEN", "isDraft": false, "headRefName": "feat/both", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": true},
+  {"number": 15, "url": "https://github.com/acme/demo/pull/15", "title": "My fork PR on origin branch name", "state": "OPEN", "isDraft": false, "headRefName": "feat/on-origin", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": true}
+]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &fork_file,
+            r#"[
+  {"number": 101, "url": "https://github.com/me/demo/pull/101", "title": "In fork PR", "state": "OPEN", "isDraft": true, "headRefName": "feat/in-fork", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": false},
+  {"number": 102, "url": "https://github.com/me/demo/pull/102", "title": "Both: in fork", "state": "OPEN", "isDraft": false, "headRefName": "feat/both", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": false},
+  {"number": 103, "url": "https://github.com/me/demo/pull/103", "title": "Fork same-name for origin branch", "state": "OPEN", "isDraft": false, "headRefName": "feat/on-origin", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": false},
+  {"number": 104, "url": "https://github.com/me/demo/pull/104", "title": "Bob PR into my fork", "state": "OPEN", "isDraft": false, "headRefName": "feat/in-fork", "headRepositoryOwner": {"login": "bob"}, "isCrossRepository": true}
+]"#,
+        )
+        .unwrap();
+
+        let gh = scratch.config.join("fake-gh-fork-scan");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+fail=$(cat '{}')
+case "$*" in
+  "pr list --repo Acme/Demo "*|"pr list --repo acme/demo "*)
+    [ "$fail" = "origin" ] && exit 1
+    cat '{}'
+    ;;
+  "pr list --repo Me/Demo "*|"pr list --repo me/demo "*)
+    [ "$fail" = "fork" ] && exit 1
+    cat '{}'
+    ;;
+  "pr view 12 --repo acme/demo "*)
+    state=$(cat '{}')
+    printf '{{"number":12,"title":"My fork to origin","body":"","state":"%s","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/acme/demo/pull/12","headRefName":"feat/to-origin","headRepositoryOwner":{{"login":"Me"}},"headRefOid":"1212121212121212121212121212121212121212","baseRefName":"main","isCrossRepository":true,"createdAt":"2026-12-04T10:05:00Z","updatedAt":"2026-12-04T10:05:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n' "$state"
+    ;;
+  "pr view 101 --repo me/demo "*)
+    state=$(cat '{}')
+    printf '{{"number":101,"title":"In fork PR","body":"","state":"%s","isDraft":true,"author":{{"login":"me"}},"url":"https://github.com/me/demo/pull/101","headRefName":"feat/in-fork","headRepositoryOwner":{{"login":"me"}},"headRefOid":"1010101010101010101010101010101010101010","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-04T10:05:00Z","updatedAt":"2026-12-04T10:05:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n' "$state"
+    ;;
+  "api graphql "*)
+    printf '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"nodes":[]}},"comments":{{"nodes":[]}},"reviews":{{"nodes":[]}}}}}}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                gh_log.display(),
+                fail_repo.display(),
+                origin_file.display(),
+                fork_file.display(),
+                view_state.display(),
+                view_state.display(),
+            ),
+        );
+
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            let list = core.worktrees.entry(repo_id).or_default();
+            for (id, path) in [
+                ("wt-in-fork", &wt_in_fork),
+                ("wt-to-origin", &wt_to_origin),
+                ("wt-both", &wt_both),
+                ("wt-on-origin", &wt_on_origin),
+            ] {
+                list.push(Worktree {
+                    id: id.into(),
+                    name: id.into(),
+                    path: path.clone(),
+                    repo_path: repo_path.clone(),
+                    title: None,
+                });
+            }
+        });
+
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "fork and cross-repo PRs discovered across all worktrees", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.scanning_branches == 0
+                    && core.sidebar_open_prs(&wt_in_fork).len() == 1
+                    && core.sidebar_open_prs(&wt_to_origin).len() == 1
+                    && core.sidebar_open_prs(&wt_both).len() == 2
+                    && core.sidebar_open_prs(&wt_on_origin).len() == 1
+            })
+        });
+
+        core.read_with(cx, |core, _| {
+            let in_fork = core.sidebar_open_prs(&wt_in_fork);
+            assert_eq!(in_fork[0].url, "https://github.com/me/demo/pull/101");
+            assert!(in_fork[0].is_draft);
+
+            let to_origin = core.sidebar_open_prs(&wt_to_origin);
+            assert_eq!(to_origin[0].url, "https://github.com/acme/demo/pull/12");
+
+            let both = core.sidebar_open_prs(&wt_both);
+            assert_eq!(both[0].url, "https://github.com/acme/demo/pull/14");
+            assert_eq!(both[1].url, "https://github.com/me/demo/pull/102");
+
+            let on_origin = core.sidebar_open_prs(&wt_on_origin);
+            assert_eq!(on_origin[0].url, "https://github.com/acme/demo/pull/13");
+        });
+
+        // Each repository (`origin` and `fork`) must be queried once per scan,
+        // even though three worktrees push to `fork`.
+        let log = std::fs::read_to_string(&gh_log).unwrap();
+        let origin_lists =
+            log.lines().filter(|line| line.starts_with("pr list --repo Acme/Demo ")).count();
+        let fork_lists =
+            log.lines().filter(|line| line.starts_with("pr list --repo me/demo ")).count();
+        assert_eq!(origin_lists, 1, "origin should be listed once per scan: {log}");
+        assert_eq!(fork_lists, 1, "fork should be listed once per scan: {log}");
+
+        // A partial scan failure (origin fails while fork succeeds, or fork fails
+        // while origin succeeds) must preserve the previously cached PR list.
+        for failed in ["origin", "fork"] {
+            std::fs::write(&fail_repo, failed).unwrap();
+            core.update(cx, |core, cx| core.discover_branch_prs(cx));
+            eventually(cx, "partial scan finished", |cx| {
+                core.read_with(cx, |core, _| core.pr_work.scanning_branches == 0)
+            });
+            core.read_with(cx, |core, _| {
+                let both = core.sidebar_open_prs(&wt_both);
+                assert_eq!(both.len(), 2, "partial failure ({failed}) must not drop PRs: {both:?}");
+                assert_eq!(both[0].url, "https://github.com/acme/demo/pull/14");
+                assert_eq!(both[1].url, "https://github.com/me/demo/pull/102");
+                assert_eq!(
+                    core.worktree_pr_state(&wt_both).map(|s| s.pr_url.as_str()),
+                    Some("https://github.com/acme/demo/pull/14"),
+                    "partial failure ({failed}) must not overwrite primary PR"
+                );
+            });
+        }
+        // A partial scan failure on an ordinary branch named `tempest/pr-10`
+        // must not fall through to the review-checkout fallback and attach
+        // unrelated origin PR #10.
+        let wt_pr_named = add_wt("wt-pr-named", "tempest/pr-10", "fork");
+        core.update(cx, |core, _| {
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-pr-named".into(),
+                name: "wt-pr-named".into(),
+                path: wt_pr_named.clone(),
+                repo_path,
+                title: None,
+            });
+        });
+        std::fs::write(&fail_repo, "fork").unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "incomplete scan for tempest/pr-10 finished", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.scanning_branches == 0)
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.sidebar_open_prs(&wt_pr_named).is_empty(),
+                "incomplete scan must not misclassify tempest/pr-10 as unrelated origin #10"
+            );
+        });
+        std::fs::write(&fail_repo, "").unwrap();
+
+        // Wait until initial polls populate `pr_statuses` for both #12 and #101,
+        // then close them on GitHub and verify the next scan clears both promptly.
+        eventually(cx, "initial status polls populated for fork and cross-repo PRs", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_statuses.contains_key("https://github.com/acme/demo/pull/12")
+                    && core.pr_statuses.contains_key("https://github.com/me/demo/pull/101")
+                    && !core.pr_work.is_polling("https://github.com/acme/demo/pull/12")
+                    && !core.pr_work.is_polling("https://github.com/me/demo/pull/101")
+            })
+        });
+
+        std::fs::write(&view_state, "MERGED").unwrap();
+        std::fs::write(&origin_file, "[]").unwrap();
+        std::fs::write(&fork_file, "[]").unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "merged fork and cross-repo PRs cleared from sidebar", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&wt_in_fork).is_empty()
+                    && core.sidebar_open_prs(&wt_to_origin).is_empty()
+                    && core.sidebar_open_prs(&wt_both).is_empty()
+                    && core.sidebar_open_prs(&wt_on_origin).is_empty()
+            })
+        });
+
+        // Even when `origin` is not a GitHub remote, a branch pushed to a GitHub
+        // fork still discovers its PR in that fork.
+        git(
+            &scratch.repo,
+            &["remote", "set-url", "origin", "https://git.example.com/acme/demo.git"],
+        );
+        std::fs::write(
+            &fork_file,
+            r#"[{"number": 105, "url": "https://github.com/me/demo/pull/105", "title": "Non-GH origin fork PR", "state": "OPEN", "isDraft": false, "headRefName": "feat/in-fork", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": false}]"#,
+        )
+        .unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "fork PR discovered even when origin is not on GitHub", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&wt_in_fork)
+                    .first()
+                    .is_some_and(|p| p.url == "https://github.com/me/demo/pull/105")
+            })
+        });
+
+        // F7/F13: On a first scan where `origin` fails (inaccessible) and `fork`
+        // succeeds, the newly discovered fork PR is still surfaced immediately.
+        git(&scratch.repo, &["remote", "set-url", "origin", "https://github.com/Acme/Demo.git"]);
+        let wt_first_fail = add_wt("wt-first-fail", "feat/first-fail", "fork");
+        core.update(cx, |core, _| {
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-first-fail".into(),
+                name: "wt-first-fail".into(),
+                path: wt_first_fail.clone(),
+                repo_path,
+                title: None,
+            });
+        });
+        std::fs::write(&fail_repo, "origin").unwrap();
+        std::fs::write(
+            &fork_file,
+            r#"[
+  {"number": 106, "url": "https://github.com/me/demo/pull/106", "title": "First scan fork PR", "state": "OPEN", "isDraft": false, "headRefName": "feat/first-fail", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": false},
+  {"number": 107, "url": "https://user:secret-token@github.com/me/demo/pull/107", "title": "Credential URL", "state": "OPEN", "isDraft": false, "headRefName": "feat/in-fork", "headRepositoryOwner": {"login": "me"}, "isCrossRepository": false}
+]"#,
+        )
+        .unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "first scan fork PR shown despite failing origin", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_work.scanning_branches == 0
+                    && core
+                        .sidebar_open_prs(&wt_first_fail)
+                        .first()
+                        .is_some_and(|p| p.url == "https://github.com/me/demo/pull/106")
+            })
+        });
+        // F6: Credential-bearing PR URL must never be saved into session or discovered state.
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.worktree_pr_state(&wt_in_fork)
+                    .is_none_or(|s| !s.pr_url.contains("secret-token")),
+                "credential-bearing URL must not be remembered"
+            );
+            assert!(
+                core.discovered_branch_prs
+                    .get(&wt_in_fork)
+                    .is_none_or(|d| d.prs.iter().all(|p| !p.url.contains("secret-token"))),
+                "credential-bearing URL must not be cached"
+            );
+        });
+        std::fs::write(&fail_repo, "").unwrap();
+
+        // F11/F14: Switching a worktree from a branch with a remembered unlinked
+        // fork-to-origin PR to another branch (or detached HEAD) hides that PR.
+        core.update(cx, |core, cx| {
+            let mut detail = review::parse_detail(
+                &serde_json::json!({
+                    "number": 12,
+                    "title": "My fork to origin",
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "url": "https://github.com/acme/demo/pull/12",
+                    "headRefName": "feat/to-origin",
+                    "headRepositoryOwner": {"login": "Me"},
+                    "baseRefName": "main",
+                    "isCrossRepository": true,
+                })
+                .to_string(),
+                "acme",
+                "demo",
+            )
+            .unwrap();
+            detail.is_cross_repository = true;
+            core.pr_statuses.insert(
+                "https://github.com/acme/demo/pull/12".into(),
+                (std::time::Instant::now(), Some(detail)),
+            );
+            core.discovered_branch_prs.remove(&wt_to_origin);
+            core.remember_pr(
+                &wt_to_origin,
+                tempest_core::session_state::OpenPrState {
+                    bookmark_name: None,
+                    pr_url: "https://github.com/acme/demo/pull/12".into(),
+                    linked: false,
+                },
+                cx,
+            );
+            core.sidebar_info.entry(wt_to_origin.clone()).or_default().bookmark_name =
+                Some("feat/other".into());
+        });
+        assert!(
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&wt_to_origin).is_empty()),
+            "switching branch must hide unlinked remembered fork-to-origin PR"
+        );
+
+        // F10: Even without a repository snapshot (e.g. truncated origin), an
+        // empty scan that checked `acme/demo` re-polls an open remembered
+        // fork-to-origin PR for that branch.
+        core.update(cx, |core, cx| {
+            core.sidebar_info.entry(wt_to_origin.clone()).or_default().bookmark_name =
+                Some("feat/to-origin".into());
+            core.apply_discovered_branch_prs(
+                vec![super::DiscoveredBranchWorktree {
+                    worktree_path: wt_to_origin.clone(),
+                    vcs: tempest_core::types::VcsType::Git,
+                    head: Some("feat/to-origin".into()),
+                    pushed_head: Some("feat/to-origin".into()),
+                    prs: Vec::new(),
+                    is_review_checkout: false,
+                    partial: false,
+                    checked_repos: vec!["acme/demo".into(), "me/demo".into()],
+                    jj_review_head_oid: None,
+                }],
+                Vec::new(),
+                cx,
+            );
+            assert!(
+                core.pr_work.is_polling("https://github.com/acme/demo/pull/12"),
+                "empty scan of checked truncated origin must re-poll open fork-to-origin PR"
+            );
         });
     }
 

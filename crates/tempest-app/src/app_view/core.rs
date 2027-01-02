@@ -170,32 +170,54 @@ impl tempest_core::host_worktrees::HostRunner for RefusedHostRunner {
     }
 }
 
-pub(super) struct HostTimestampBatches {
-    by_machine: Vec<(super::host_repos::BoundHcRunner, Vec<String>)>,
+/// Fetch creation and last-modified timestamps for worktrees on one connected
+/// SSH host in a single batched invocation.
+fn collect_host_machine_timestamps(
+    runner: &super::host_repos::BoundHcRunner,
+    dirs: &[String],
+) -> Vec<(String, SidebarInfoUpdate)> {
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let machine = runner.runner.machine.clone();
+    let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let mut updates = Vec::new();
+    for (dir, created_at_ms, last_modified_at_ms) in
+        tempest_core::host_worktrees::worktree_timestamps(runner, &dir_refs)
+    {
+        if let Some(wt_path) = tempest_core::hosts::host_path(&machine, &dir) {
+            updates.push((
+                wt_path,
+                SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms },
+            ));
+        }
+    }
+    updates
 }
 
-/// Fetch creation and last-modified timestamps for worktrees on connected SSH
-/// hosts in one batched invocation per machine.
-fn collect_host_worktree_timestamps(
-    batches: Option<HostTimestampBatches>,
+/// Read the checked-out branch and push target for each folder on one connected
+/// SSH host so pull-request branch matching includes host worktrees.
+fn collect_host_machine_pushed_branches(
+    runner: &super::host_repos::BoundHcRunner,
+    dirs: &[String],
 ) -> Vec<(String, SidebarInfoUpdate)> {
-    let Some(HostTimestampBatches { by_machine }) = batches else {
-        return Vec::new();
-    };
+    let machine = runner.runner.machine.clone();
     let mut updates = Vec::new();
-    for (runner, dirs) in by_machine {
-        let machine = runner.runner.machine.clone();
-        let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
-        for (dir, created_at_ms, last_modified_at_ms) in
-            tempest_core::host_worktrees::worktree_timestamps(&runner, &dir_refs)
-        {
-            if let Some(wt_path) = tempest_core::hosts::host_path(&machine, &dir) {
-                updates.push((
-                    wt_path,
-                    SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms },
-                ));
-            }
+    for dir in dirs {
+        if runner.is_lost() {
+            break;
         }
+        let Some(wt_path) = tempest_core::hosts::host_path(&machine, dir) else {
+            continue;
+        };
+        let branch = match tempest_core::pr::read_host_branch_and_push_target(runner, dir) {
+            tempest_core::pr::HostBranchState::OnBranch { name, to } => {
+                PushedBranch { name: Some(name), to }
+            }
+            tempest_core::pr::HostBranchState::Unread => PushedBranch::UNREAD,
+            tempest_core::pr::HostBranchState::Unreachable => break,
+        };
+        updates.push((wt_path, SidebarInfoUpdate::PushedBranch(branch)));
     }
     updates
 }
@@ -555,9 +577,20 @@ pub(crate) struct AppCore {
     pub(super) sidebar_info_gen: u64,
     /// Generation of the newest sidebar info scan applied so far; older scans are dropped.
     pub(super) sidebar_info_applied_gen: u64,
+    /// Monotonic generation per SSH host for independent host sidebar probes.
+    pub(super) host_sidebar_gen: HashMap<String, u64>,
+    /// Generation of the newest host sidebar probe applied per SSH host.
+    pub(super) host_sidebar_applied_gen: HashMap<String, u64>,
+    /// SSH hosts currently running a sidebar probe.
+    host_sidebar_scanning: HashSet<String>,
+    /// SSH hosts queued for one follow-up sidebar probe when their in-flight probe ends.
+    host_sidebar_pending: HashSet<String>,
     pub(super) titles_read: HashMap<String, String>,
     /// The last request to archive its worktree seen from each terminal.
     pub(super) archives_asked: HashMap<String, u64>,
+    /// By terminal, held while an answer is written there: whether a newer request is
+    /// there is asked first, and its answer is not to come in between.
+    pub(super) archive_answering: HashMap<String, Arc<Mutex<()>>>,
     /// What each of those terminals has been told is in the way of that, as of
     /// its last answer. If that was read, its next request can confirm this.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
@@ -1372,8 +1405,13 @@ impl AppCore {
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
+            host_sidebar_gen: HashMap::new(),
+            host_sidebar_applied_gen: HashMap::new(),
+            host_sidebar_scanning: HashSet::new(),
+            host_sidebar_pending: HashSet::new(),
             titles_read: HashMap::new(),
             archives_asked: HashMap::new(),
+            archive_answering: HashMap::new(),
             archives_told: HashMap::new(),
             set_aside: HashMap::new(),
             #[cfg(test)]
@@ -2591,10 +2629,10 @@ impl AppCore {
             );
         }
         if let Some(folder) = self.host_folders.find(path) {
-            return Some(folder.name.clone());
+            return Some(folder.label().to_owned());
         }
         if let Some(cloud) = self.cloud_worktrees.find(path) {
-            return Some(cloud.name.clone());
+            return Some(cloud.label().to_owned());
         }
         None
     }
@@ -3760,9 +3798,9 @@ impl AppCore {
         let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((scan_gen, host_batches, tools)) = this.update(cx, |this, _| {
-                    let batches = this.host_worktree_timestamp_batches();
-                    (this.next_sidebar_info_gen(), batches, this.pr_tools())
+                let Ok((scan_gen, tools)) = this.update(cx, |this, cx| {
+                    this.refresh_all_host_sidebar_infos(false, cx);
+                    (this.next_sidebar_info_gen(), this.pr_tools())
                 }) else {
                     break;
                 };
@@ -3778,8 +3816,7 @@ impl AppCore {
                                 let changes = manager.check_for_worktree_changes();
                                 (changes, manager.repos(), manager.sidebar_targets())
                             };
-                            let mut infos = read_sidebar_targets(&tools, targets);
-                            infos.extend(collect_host_worktree_timestamps(host_batches));
+                            let infos = read_sidebar_targets(&tools, targets);
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                             let issue_links = IssueLinksOnDisk::read(&paths);
@@ -4684,6 +4721,10 @@ impl AppCore {
             return;
         }
         self.sidebar_info_applied_gen = scan_gen;
+        self.apply_sidebar_info_updates(infos);
+    }
+
+    fn apply_sidebar_info_updates(&mut self, infos: Vec<(String, SidebarInfoUpdate)>) {
         let max_opt = |a: Option<i64>, b: Option<i64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.max(y)),
             (Some(x), None) | (None, Some(x)) => Some(x),
@@ -4723,7 +4764,10 @@ impl AppCore {
     }
 
     /// Connected SSH hosts and the worktree directories on each to probe for timestamps.
-    pub(super) fn host_worktree_timestamp_batches(&self) -> Option<HostTimestampBatches> {
+    #[cfg(test)]
+    pub(super) fn host_worktree_timestamp_batches(
+        &self,
+    ) -> Option<Vec<(super::host_repos::BoundHcRunner, Vec<String>)>> {
         let mut by_machine: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for folder in &self.host_folders.folders {
             if folder.repo.is_none() {
@@ -4744,7 +4788,101 @@ impl AppCore {
         if bound.is_empty() {
             return None;
         }
-        Some(HostTimestampBatches { by_machine: bound })
+        Some(bound)
+    }
+
+    /// Probe timestamps and pushed branches for every connected bound SSH host,
+    /// each in its own coalesced background task so slow hosts never delay
+    /// local sidebar updates or other hosts. When `queue_if_busy` is false
+    /// (periodic ticks), a host with a probe already in flight is skipped rather
+    /// than immediately re-probed upon completion.
+    pub(super) fn refresh_all_host_sidebar_infos(
+        &mut self,
+        queue_if_busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut machines: Vec<String> = self
+            .host_folders
+            .folders
+            .iter()
+            .map(|folder| folder.machine.as_str())
+            .filter(|machine| self.machines.iter().any(|m| m.name == *machine && m.is_connected()))
+            .map(str::to_owned)
+            .collect();
+        machines.sort_unstable();
+        machines.dedup();
+        for machine in machines {
+            self.refresh_host_sidebar_info_inner(&machine, queue_if_busy, cx);
+        }
+    }
+
+    /// Probe timestamps and pushed branches for one connected SSH host in a
+    /// coalesced background task, queueing one follow-up probe if busy.
+    pub(super) fn refresh_host_sidebar_info(&mut self, machine: &str, cx: &mut Context<Self>) {
+        self.refresh_host_sidebar_info_inner(machine, true, cx);
+    }
+
+    fn refresh_host_sidebar_info_inner(
+        &mut self,
+        machine: &str,
+        queue_if_busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.machines.iter().any(|m| m.name == machine && m.is_connected()) {
+            return;
+        }
+        let mut timestamp_dirs: Vec<String> = Vec::new();
+        let mut branch_dirs: Vec<String> = Vec::new();
+        for folder in self.host_folders.of(machine) {
+            if folder.repo.is_some() {
+                timestamp_dirs.push(folder.path.clone());
+            }
+            branch_dirs.push(folder.path.clone());
+        }
+        if branch_dirs.is_empty() {
+            return;
+        }
+        let Ok(runner) = self.bound_host_runner(machine) else {
+            return;
+        };
+        if self.host_sidebar_scanning.contains(machine) {
+            if queue_if_busy {
+                self.host_sidebar_pending.insert(machine.to_owned());
+            }
+            return;
+        }
+        self.host_sidebar_scanning.insert(machine.to_owned());
+        let scan_gen = {
+            let entry = self.host_sidebar_gen.entry(machine.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let machine_owned = machine.to_owned();
+        cx.spawn(async move |this, cx| {
+            let infos = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut infos = collect_host_machine_timestamps(&runner, &timestamp_dirs);
+                    infos.extend(collect_host_machine_pushed_branches(&runner, &branch_dirs));
+                    infos
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.host_sidebar_scanning.remove(&machine_owned);
+                let applied =
+                    this.host_sidebar_applied_gen.get(&machine_owned).copied().unwrap_or(0);
+                if scan_gen >= applied {
+                    this.host_sidebar_applied_gen.insert(machine_owned.clone(), scan_gen);
+                    this.apply_sidebar_info_updates(infos);
+                    this.let_go_of_others_prs(cx);
+                    cx.notify();
+                }
+                if this.host_sidebar_pending.remove(&machine_owned) {
+                    this.refresh_host_sidebar_info_inner(&machine_owned, false, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Re-read branch, diff and timestamp info for every worktree off the main thread.
@@ -4790,20 +4928,18 @@ impl AppCore {
 
     pub(super) fn refresh_sidebar_info(&mut self, cx: &mut Context<Self>) {
         self.refresh_gardening(cx);
+        self.refresh_all_host_sidebar_infos(true, cx);
         let Some(manager) = self.manager.clone() else {
             return;
         };
         let scan_gen = self.next_sidebar_info_gen();
-        let host_batches = self.host_worktree_timestamp_batches();
         let tools = self.pr_tools();
         cx.spawn(async move |this, cx| {
             let infos = cx
                 .background_executor()
                 .spawn(async move {
                     let targets = manager.lock().sidebar_targets();
-                    let mut infos = read_sidebar_targets(&tools, targets);
-                    infos.extend(collect_host_worktree_timestamps(host_batches));
-                    infos
+                    read_sidebar_targets(&tools, targets)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -4842,6 +4978,7 @@ impl AppCore {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn ordered_worktrees_for<'a>(
         &self,
         repo_path: &str,

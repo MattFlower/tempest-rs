@@ -27,14 +27,22 @@ pub struct HcRunner {
     pub machine: String,
 }
 
-impl HostRunner for HcRunner {
-    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+impl HcRunner {
+    fn run_inner(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        within: Duration,
+    ) -> Result<RunOutput, (String, tempest_core::redact::CollectedSecrets)> {
         let out = self
             .client
             .exec_argv(Some(&self.machine), argv, cwd, &BTreeMap::new(), None, within)
             // It can name the folder, whose path can have an address in it.
             .map_err(|error| {
-                host_worktrees::without_secrets(&format!("{}: {error}", self.machine))
+                host_worktrees::without_secrets_in_output_collecting(&format!(
+                    "{}: {error}",
+                    self.machine
+                ))
             })?;
         let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
@@ -44,6 +52,21 @@ impl HostRunner for HcRunner {
             truncated: out.truncated,
             stdout_lossy,
         })
+    }
+}
+
+impl HostRunner for HcRunner {
+    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+        self.run_inner(argv, cwd, within).map_err(|(error, _)| error)
+    }
+
+    fn run_collecting(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        within: Duration,
+    ) -> Result<RunOutput, (String, tempest_core::redact::CollectedSecrets)> {
+        self.run_inner(argv, cwd, within)
     }
 }
 
@@ -536,9 +559,9 @@ impl<'a> ContestantPlacer<'a> {
                     secrets,
                 ),
                 Ok(None) => (None, tempest_core::redact::CollectedSecrets::default()),
-                Err(err) => (
+                Err((err, secrets)) => (
                     Some(tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &err)),
-                    tempest_core::redact::CollectedSecrets::default(),
+                    secrets,
                 ),
             }
         };
@@ -698,5 +721,73 @@ mod tests {
         let clean_query = sanitize_host_error(query_repo, query_error);
         assert!(!clean_query.contains("topsecret"), "{clean_query}");
         assert!(!clean_query.contains("?a=1"), "{clean_query}");
+    }
+
+    #[test]
+    fn hc_runner_collects_prepare_error_secrets_for_fan_out_launch_redaction() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::Builder::new().prefix("hc-prep").tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+
+            let mut header = [0u8; 9];
+            reader.read_exact(&mut header).unwrap();
+            let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).unwrap();
+            let call: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let reply = serde_json::json!({
+                "id": call["id"],
+                "error": {
+                    "code": 1,
+                    "message": "NPM_TOKEN=sample-value-12345"
+                }
+            });
+            let bytes = reply.to_string().into_bytes();
+            let mut frame = Vec::with_capacity(9 + bytes.len());
+            frame.extend_from_slice(&0u32.to_le_bytes());
+            frame.push(0u8);
+            frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&bytes);
+            let _ = stream.write_all(&frame);
+        });
+
+        let client = HcClient::connect_socket(&socket).unwrap();
+        let runner = HcRunner { client, machine: "box".to_owned() };
+        let (prepare_err, prepare_secrets) =
+            host_worktrees::run_prepare_script_collecting(&runner, "make", "/srv/wt").unwrap_err();
+        drop(runner);
+        server.join().unwrap();
+
+        assert_eq!(prepare_err, "box: NPM_TOKEN=…");
+
+        let mut contestant = tempest_core::fan_out::FanOutContestant {
+            id: "c1".into(),
+            agent: AgentKind::Claude,
+            model: None,
+            effort: None,
+            worktree_id: "ssh://box/srv/wt".into(),
+            worktree_name: "wt".into(),
+            worktree_path: "ssh://box/srv/wt".into(),
+            branch_name: "wt".into(),
+            worktree_identity: None,
+            host_repo: Some("/srv/repo".into()),
+            agent_id: None,
+            prepare_error: Some(prepare_err),
+            launch_error: Some("launch failed: sample-value-12345".into()),
+            worktree_include: None,
+        };
+        contestant.redact_secrets_with_extra(&prepare_secrets);
+        assert_eq!(contestant.prepare_error.as_deref(), Some("box: NPM_TOKEN=…"));
+        assert_eq!(contestant.launch_error.as_deref(), Some("launch failed: …"));
     }
 }

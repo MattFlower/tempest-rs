@@ -38,7 +38,7 @@ use tempest_term::hosted::SessionHost;
 
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
-use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
+use super::dialogs::{Dialog, DialogState, HostArchiveProbe, NewWorktreeMode};
 use super::linear_auto::LaunchesOnRecord;
 use super::ticket_hosts::{HostDeleted, HostDeletion, place_to_clone, usable_clone};
 use crate::{host_fs, theme};
@@ -1987,8 +1987,9 @@ impl AppView {
             })
     }
 
-    /// Delete a worktree on a host, after asking: its folder there, and
-    /// its branch if the user says so.
+    /// Open the Archive confirmation dialog for a worktree on a host, matching
+    /// local worktrees: checks its branch, uncommitted changes, and submodules
+    /// off the main thread before enabling confirmation.
     pub(super) fn remove_host_worktree(
         &mut self,
         path: &str,
@@ -2031,12 +2032,26 @@ impl AppView {
                 return;
             }
         };
-        let open = self.host_terminals_open(path, cx);
-        let path = path.to_owned();
+        let open_terminals = self.host_terminals_open(path, cx);
+        let kept = folder.path.clone();
+        let folder_branch = folder.branch.clone();
+        let runner = bound.clone();
+        let main = repo.clone();
+        self.open_dialog(
+            Dialog::ArchiveHost {
+                folder,
+                worktree_path: path.to_owned(),
+                repo,
+                bound,
+                open_terminals,
+                probe: HostArchiveProbe::Pending,
+                delete_branch: true,
+            },
+            window,
+            cx,
+        );
+        let dialog_id = self.dialog.as_ref().expect("archive host dialog was just opened").id;
         cx.spawn_in(window, async move |this, cx| {
-            let runner = bound.clone();
-            let (main, kept, folder_branch) =
-                (repo.clone(), folder.path.clone(), folder.branch.clone());
             // What is deleted is what the user is asked about, wherever a link in
             // its path leads by then.
             let asked = cx
@@ -2045,10 +2060,16 @@ impl AppView {
                     let found = match host_worktrees::worktree_at(&runner, &main, &kept) {
                         Ok(FoundAt::Worktree(found)) => Some(found),
                         // Nothing is closed for one that would not be deleted then.
-                        Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
+                        Ok(FoundAt::Unsure) => {
+                            let said = host_worktrees::not_told(&kept);
+                            return Err(format!("{said}. Try again in a moment"));
+                        }
                         Ok(FoundAt::Nothing) | Err(_) => None,
                     };
                     let by_git = found.as_ref().map_or(&kept, |found| &found.path).clone();
+                    // Also when it was not found, as it is looked for again once it
+                    // is to be deleted.
+                    host_worktrees::check_holds_no_others(&runner, &main, &by_git)?;
                     let branch_name = match &found {
                         Some(found) => found.branch.as_deref(),
                         None => folder_branch.as_deref(),
@@ -2070,104 +2091,81 @@ impl AppView {
                     Ok((by_git, branch, dirty, work))
                 })
                 .await;
-            let (by_git, branch, dirty, work) = match asked {
-                Ok(asked) => asked,
+            let _ = this.update_in(cx, |this, window, cx| match asked {
+                Ok((by_git, branch, dirty, work)) => {
+                    if let Some(DialogState {
+                        id, dialog: Dialog::ArchiveHost { probe, .. }, ..
+                    }) = &mut this.dialog
+                        && *id == dialog_id
+                    {
+                        *probe = HostArchiveProbe::Ready { by_git, branch, dirty, work };
+                        cx.notify();
+                    }
+                }
                 Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
+                    if this.dialog.as_ref().is_some_and(|s| s.id == dialog_id) {
+                        this.close_dialog(window, cx);
                         this.notice.set(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}. Try again \
-                             in a moment."
+                            "The worktree could not be deleted on {machine}:\n{error}."
                         ));
                         cx.notify();
-                    });
-                    return;
+                    }
                 }
-            };
-            let mut detail = vec![format!("Its folder on {machine} is removed: {by_git}.")];
-            let sub_dirty = work.map(|it| it.uncommitted);
-            let submodules = work.map(|it| it.commits);
-            match (&dirty, sub_dirty) {
-                (Ok(0), Some(false)) => {}
-                (Ok(0), Some(true)) => detail.push(
-                    "A submodule or other repository in it has uncommitted changes, which will be \
-                     lost."
-                        .to_owned(),
-                ),
-                (Ok(count), Some(true)) => detail.push(format!(
-                    "{count} {} uncommitted changes there, and a submodule or other repository in \
-                     it has uncommitted changes, which will be lost.",
-                    if *count == 1 { "file has" } else { "files have" }
-                )),
-                (Ok(count), Some(false)) if *count > 0 => detail.push(format!(
-                    "{count} {} uncommitted changes there, which will be lost.",
-                    if *count == 1 { "file has" } else { "files have" }
-                )),
-                (Ok(count), None) if *count > 0 => detail.push(format!(
-                    "{count} {} uncommitted changes there, which will be lost. Whether a \
-                     submodule or other repository in it has uncommitted changes could not be \
-                     checked; any there are lost.",
-                    if *count == 1 { "file has" } else { "files have" }
-                )),
-                _ => detail.push(
-                    "Whether it has uncommitted changes could not be checked; any there are lost."
-                        .to_owned(),
-                ),
-            }
-            match submodules {
-                Some(false) => {}
-                Some(true) => detail.push(
-                    "A submodule or other repository in it has commits or stashes that are on no \
-                     remote branch, which will be lost."
-                        .to_owned(),
-                ),
-                None => detail.push(
-                    "Whether a submodule or other repository in it has commits or stashes that are \
-                     on no remote branch could not be checked; any there are lost."
-                        .to_owned(),
-                ),
-            }
-            if open > 0 {
-                detail.push(format!(
-                    "{open} of its terminals {} still open, and will be closed.",
-                    if open == 1 { "is" } else { "are" }
-                ));
-            }
-            let with_branch =
-                branch.as_ref().map(|branch| format!("Delete with Branch {}", branch.name));
-            let mut answers: Vec<&str> = Vec::new();
-            if let Some(with_branch) = &with_branch {
-                answers.push(with_branch);
-            }
-            answers.extend(["Delete Worktree", "Cancel"]);
-            let Ok(answer) = this.update_in(cx, |_, window, cx| {
-                window.prompt(
-                    gpui_kit::PromptLevel::Warning,
-                    &format!("Delete the worktree {} on {machine}?", folder.name),
-                    Some(&detail.join(" ")),
-                    &answers,
-                    cx,
-                )
-            }) else {
-                return;
-            };
-            let Ok(answer) = answer.await else {
-                return;
-            };
-            let delete_branch = match (answer, with_branch.is_some()) {
-                (0, true) => branch.clone(),
-                (0, false) | (1, true) => None,
-                _ => return,
-            };
-            // Its tabs first, which ends what runs in them.
-            let _ =
-                this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
-            let Ok(deletion) =
-                this.update(cx, |this, cx| this.core.read(cx).host_deletion(folder, repo, by_git))
-            else {
-                return;
-            };
-            let changes = SubmoduleWork::uncommitted_with(work, dirty.ok().map(|count| count > 0));
-            let removal = HostRemoval::agreed(changes, submodules);
+            });
+        })
+        .detach();
+    }
+
+    /// Carry out the confirmed [`Dialog::ArchiveHost`] removal on the host.
+    pub(super) fn submit_archive_host_worktree(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &mut self.dialog else {
+            return;
+        };
+        if state.busy {
+            return;
+        }
+        let dialog_id = state.id;
+        let Dialog::ArchiveHost {
+            folder, worktree_path, repo, bound, probe, delete_branch, ..
+        } = &state.dialog
+        else {
+            return;
+        };
+        let HostArchiveProbe::Ready { by_git, branch, dirty, work } = probe else {
+            // Do not archive before the branch and dirty-state lookup completes.
+            return;
+        };
+        let folder = folder.clone();
+        let machine = folder.machine.clone();
+        let path = worktree_path.clone();
+        let repo = repo.clone();
+        let bound = bound.clone();
+        let by_git = by_git.clone();
+        let delete_branch = (*delete_branch).then(|| branch.clone()).flatten();
+        let dirty_count = dirty.as_ref().ok().copied();
+        let work = *work;
+        let submodules = work.map(|it| it.commits);
+        // Its editors go with its tabs, and cannot be given back.
+        if self.core.read(cx).has_unsaved_editors_in_worktree(&path, cx) {
+            return self.fail_dialog(super::dialogs::unsaved_editors_error(false), cx);
+        }
+        let was_hidden = self.is_worktree_hidden(&path, cx);
+        if let Some(state) = &mut self.dialog {
+            state.busy = true;
+            state.error = None;
+        }
+        cx.notify();
+
+        // Its tabs first, which ends what runs in them.
+        self.forget_host_folder(&path, window, cx);
+        let deletion = self.core.read(cx).host_deletion(folder, repo, by_git);
+        let changes = SubmoduleWork::uncommitted_with(work, dirty_count.map(|count| count > 0));
+        let removal = HostRemoval::agreed(changes, submodules);
+        cx.spawn_in(window, async move |this, cx| {
             let (deletion, deleted) = cx
                 .background_executor()
                 .spawn(async move {
@@ -2176,10 +2174,14 @@ impl AppView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.dialog.as_ref().is_some_and(|s| s.id == dialog_id) {
+                    this.close_dialog(window, cx);
+                }
                 let failed = format!("The worktree could not be deleted on {machine}");
                 let is_gone = deleted.is_gone;
-                let said =
-                    this.host_deletion_ended(deletion, deleted, is_gone, &failed, window, cx);
+                let said = this.host_deletion_ended(
+                    deletion, deleted, is_gone, was_hidden, &failed, window, cx,
+                );
                 if !said.is_empty() {
                     this.notice.set(said.join("\n"));
                 }
@@ -2190,11 +2192,13 @@ impl AppView {
 
     /// Show how deleting a worktree on a host ended, and return what the user is
     /// to be told. `is_gone` says that it is gone although that `failed`.
+    #[allow(clippy::too_many_arguments)]
     fn host_deletion_ended(
         &mut self,
         deletion: HostDeletion,
         deleted: HostDeleted,
         is_gone: bool,
+        was_hidden: bool,
         failed: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2226,7 +2230,11 @@ impl AppView {
                 // finds out if the worktree is gone after all.
                 self.core.update(cx, |core, cx| match is_gone {
                     true => core.forget_host_issues(std::slice::from_ref(&path), cx),
-                    false => core.host_folders.put_back(folder.clone(), &by_git),
+                    false => {
+                        if core.host_folders.put_back(folder.clone(), &by_git) && was_hidden {
+                            core.set_worktree_hidden(&path, true, cx);
+                        }
+                    }
                 });
             }
         }
@@ -2271,7 +2279,7 @@ impl AppView {
             true => format!("{name} is archived, but not all of it could be deleted"),
             false => format!("{name} was not archived after all"),
         };
-        let said = self.host_deletion_ended(deletion, deleted, is_gone, &failed, window, cx);
+        let said = self.host_deletion_ended(deletion, deleted, is_gone, false, &failed, window, cx);
         if !said.is_empty() {
             self.core.update(cx, |core, cx| core.show_notice(said.join("\n"), cx));
         }
@@ -2425,7 +2433,9 @@ impl AppView {
             };
             (ordered, core.worktree_order() == tempest_core::config::WorktreeOrder::Manual)
         };
-        for folder in &folders {
+        let (hidden_folders, shown_folders): (Vec<&hosts::HostFolder>, Vec<&hosts::HostFolder>) =
+            folders.iter().partition(|folder| self.is_worktree_hidden(&folder.worktree_path(), cx));
+        for folder in shown_folders {
             rows.push(self.render_host_folder(
                 folder,
                 false,
@@ -2434,6 +2444,59 @@ impl AppView {
                 manual_order,
                 cx,
             ));
+        }
+        if !hidden_folders.is_empty() {
+            let hidden_key = format!("host-repo-{}-{}", repo.machine, repo.path);
+            let open = self.hidden_shown.contains(&hidden_key);
+            let toggle_key = hidden_key.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("hidden-{hidden_key}")))
+                    .h(px(22.))
+                    .pl(px(38.))
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.hidden_shown.remove(&toggle_key) {
+                            this.hidden_shown.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .with_size(px(11.)),
+                    )
+                    .child(format!("Hidden  {}", hidden_folders.len()))
+                    .into_any_element(),
+            );
+            if open {
+                for folder in hidden_folders {
+                    rows.push(
+                        div()
+                            .opacity(0.6)
+                            .child(self.render_host_folder(
+                                folder,
+                                false,
+                                px(38.),
+                                group_key.as_deref(),
+                                manual_order,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    );
+                }
+            }
         }
         rows
     }
@@ -4622,10 +4685,17 @@ mod tests {
             view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&by_hand).is_none())
         });
 
-        // 5. Deleting a worktree removes it there, with its branch.
+        // 5. Archiving a worktree removes it there, with its branch.
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&second, window, cx));
-        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Delete with Branch far-two");
+        eventually(cx, "the archive dialog is ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|state| &state.dialog),
+                    Some(Dialog::ArchiveHost { probe: HostArchiveProbe::Ready { .. }, .. })
+                )
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the worktree is gone from the host", |cx| {
             !std::path::Path::new(&format!("{far_home}/tempest/worktrees/repos-app/far-two"))
                 .exists()
@@ -4639,8 +4709,9 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
 
-        //    One that is gone together with its repository leaves the sidebar,
-        //    one that is still there does not.
+        //    One that is gone together with its repository leaves the sidebar. One
+        //    that is still there does not, and is not asked about: its tabs would be
+        //    closed for nothing.
         git(
             std::path::Path::new(&clone),
             &["worktree", "add", "-q", "-b", "lost", &format!("{far_home}/lost")],
@@ -4666,12 +4737,31 @@ mod tests {
                 app.notice.set(String::new());
                 app.remove_host_folder(&lost, window, cx);
             });
-            eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-            cx.simulate_prompt_answer("Delete Worktree");
+            if !is_there {
+                eventually(cx, "the archive dialog is ready", |cx| {
+                    view.read_with(cx, |app, _| {
+                        matches!(
+                            app.dialog.as_ref().map(|state| &state.dialog),
+                            Some(Dialog::ArchiveHost { probe: HostArchiveProbe::Ready { .. }, .. })
+                        )
+                    })
+                });
+                view.update_in(cx, |app, window, cx| {
+                    if let Some(DialogState {
+                        dialog: Dialog::ArchiveHost { delete_branch, .. },
+                        ..
+                    }) = &mut app.dialog
+                    {
+                        *delete_branch = false;
+                    }
+                    app.submit_dialog(window, cx);
+                });
+            }
             eventually(cx, "it says that it was not deleted", |cx| {
+                assert!(!cx.has_pending_prompt());
                 view.read_with(cx, |app, _| {
                     let said = app.notice.clone_text().unwrap_or_default();
-                    said.contains("could not be deleted")
+                    app.dialog.is_none() && said.contains("could not be deleted")
                 })
             });
             assert_eq!(view.read_with(cx, is_kept), is_there);
@@ -5697,9 +5787,16 @@ mod tests {
             view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&wt_ssh).is_some())
         });
 
-        // 1. Delete with Branch: a new commit made while the prompt is open keeps the branch.
+        // 1. Archive with Branch: a new commit made while the dialog is open keeps the branch.
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&wt_ssh, window, cx));
-        eventually(cx, "delete prompt is shown", |cx| cx.has_pending_prompt());
+        eventually(cx, "archive dialog is ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|state| &state.dialog),
+                    Some(Dialog::ArchiveHost { probe: HostArchiveProbe::Ready { .. }, .. })
+                )
+            })
+        });
         git(std::path::Path::new(&wt_dir), &["commit", "-q", "--allow-empty", "-m", "late commit"]);
         let late_oid = String::from_utf8(
             std::process::Command::new("git")
@@ -5712,7 +5809,7 @@ mod tests {
         .unwrap()
         .trim()
         .to_owned();
-        cx.simulate_prompt_answer("Delete with Branch late");
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "worktree is deleted and branch-kept notice is shown", |cx| {
             !std::path::Path::new(&wt_dir).exists()
                 && view.read_with(cx, |app, _| {

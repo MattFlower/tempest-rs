@@ -735,6 +735,7 @@ pub struct AppView {
     about: Option<dialogs::AboutModal>,
     context_menu: Option<dialogs::ContextMenu>,
     cloud_menu: Option<cloud_worktrees::CloudMenu>,
+    host_menu: Option<hosts::HostMenu>,
     /// The menu shown by right-clicking a repository, and where.
     repo_menu: Option<(gpui_kit::Point<Pixels>, SourceRepo)>,
     /// The menu shown by right-clicking a tab, and where.
@@ -1019,6 +1020,7 @@ impl AppView {
             about: None,
             context_menu: None,
             cloud_menu: None,
+            host_menu: None,
             repo_menu: None,
             tab_menu: None,
             notice: core::NoticeSlot::default(),
@@ -2788,6 +2790,7 @@ impl AppView {
         repo_id: Option<String>,
         repo_name: &str,
         folder: &tempest_core::hosts::HostFolder,
+        hidden: bool,
         selected: Option<&str>,
     ) -> WorktreeChoice {
         let wt_path = folder.worktree_path();
@@ -2813,7 +2816,7 @@ impl AppView {
         WorktreeChoice {
             is_current: selected == Some(wt_path.as_str()),
             path: wt_path,
-            label: folder.name.clone(),
+            label: folder.label().to_owned(),
             name: folder.name.clone(),
             repo_id,
             repo_name: repo_name.to_owned(),
@@ -2823,7 +2826,7 @@ impl AppView {
             issue_label: linked_issue.map(tempest_core::issue::LinkedIssue::label),
             issue_number: linked_issue.map(|issue| issue.number),
             host_machine: Some(folder.machine.clone()),
-            hidden: false,
+            hidden,
             activity,
         }
     }
@@ -2833,6 +2836,7 @@ impl AppView {
         repo: &SourceRepo,
         repo_name: &str,
         session: &tempest_core::cloud_worktrees::CloudWorktree,
+        hidden: bool,
         selected: Option<&str>,
     ) -> WorktreeChoice {
         let path = session.worktree_path();
@@ -2848,7 +2852,7 @@ impl AppView {
             issue_label: None,
             issue_number: None,
             host_machine: Some("Claude Cloud".to_owned()),
-            hidden: false,
+            hidden,
             activity: core
                 .cloud_activity(&path)
                 .filter(|activity| *activity != tempest_core::attention::Activity::Idle),
@@ -2911,8 +2915,6 @@ impl AppView {
 
         for (repo, repo_display_name) in core.repos.iter().zip(&repo_display_names) {
             let worktrees = core.worktrees.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
-            let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
-                worktrees.iter().partition(|wt| core.is_worktree_hidden(&wt.path));
             let on_hosts: Vec<tempest_core::hosts::HostFolder> = core
                 .host_folders
                 .repos_linked_to(&repo.path)
@@ -2920,74 +2922,77 @@ impl AppView {
                 .cloned()
                 .collect();
 
-            let mut visible_items: Vec<(String, SidebarWorktreeItem)> =
-                Vec::with_capacity(local_shown.len() + on_hosts.len());
-            for worktree in local_shown {
-                visible_items
-                    .push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
+            let mut visible_items: Vec<(String, SidebarWorktreeItem)> = Vec::new();
+            let mut hidden_items: Vec<(String, SidebarWorktreeItem)> = Vec::new();
+            for worktree in worktrees {
+                let target = if core.is_worktree_hidden(&worktree.path) {
+                    &mut hidden_items
+                } else {
+                    &mut visible_items
+                };
+                target.push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
             }
             for folder in on_hosts {
-                visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
+                let path = folder.worktree_path();
+                let target = if core.is_worktree_hidden(&path) {
+                    &mut hidden_items
+                } else {
+                    &mut visible_items
+                };
+                target.push((path, SidebarWorktreeItem::Host(folder)));
             }
             for session in core.cloud_worktrees.of_repo(&repo.path) {
-                visible_items
-                    .push((session.worktree_path(), SidebarWorktreeItem::Cloud(session.clone())));
+                let path = session.worktree_path();
+                let target = if core.is_worktree_hidden(&path) {
+                    &mut hidden_items
+                } else {
+                    &mut visible_items
+                };
+                target.push((path, SidebarWorktreeItem::Cloud(session.clone())));
             }
-            let ordered_visible =
-                core.ordered_worktree_items_for(&repo.path, &visible_items, |(path, _)| {
-                    path.as_str()
-                });
-            for (_, item) in ordered_visible {
-                match item {
-                    SidebarWorktreeItem::Local(worktree) => {
-                        if seen_paths.insert(worktree.path.clone()) {
-                            out.push(Self::local_worktree_choice(
-                                core,
-                                repo,
-                                repo_display_name,
-                                worktree,
-                                false,
-                                selected,
-                            ));
+            for (items, is_hidden) in [(&visible_items, false), (&hidden_items, true)] {
+                let ordered =
+                    core.ordered_worktree_items_for(&repo.path, items, |(path, _)| path.as_str());
+                for (_, item) in ordered {
+                    match item {
+                        SidebarWorktreeItem::Local(worktree) => {
+                            if seen_paths.insert(worktree.path.clone()) {
+                                out.push(Self::local_worktree_choice(
+                                    core,
+                                    repo,
+                                    repo_display_name,
+                                    worktree,
+                                    is_hidden,
+                                    selected,
+                                ));
+                            }
+                        }
+                        SidebarWorktreeItem::Host(folder) => {
+                            let wt_path = folder.worktree_path();
+                            if !wt_path.is_empty() && seen_paths.insert(wt_path) {
+                                out.push(Self::host_worktree_choice(
+                                    core,
+                                    Some(repo.id.clone()),
+                                    repo_display_name,
+                                    folder,
+                                    is_hidden,
+                                    selected,
+                                ));
+                            }
+                        }
+                        SidebarWorktreeItem::Cloud(session) => {
+                            if seen_paths.insert(session.worktree_path()) {
+                                out.push(Self::cloud_worktree_choice(
+                                    core,
+                                    repo,
+                                    repo_display_name,
+                                    session,
+                                    is_hidden,
+                                    selected,
+                                ));
+                            }
                         }
                     }
-                    SidebarWorktreeItem::Host(folder) => {
-                        let wt_path = folder.worktree_path();
-                        if !wt_path.is_empty() && seen_paths.insert(wt_path) {
-                            out.push(Self::host_worktree_choice(
-                                core,
-                                Some(repo.id.clone()),
-                                repo_display_name,
-                                folder,
-                                selected,
-                            ));
-                        }
-                    }
-                    SidebarWorktreeItem::Cloud(session) => {
-                        if seen_paths.insert(session.worktree_path()) {
-                            out.push(Self::cloud_worktree_choice(
-                                core,
-                                repo,
-                                repo_display_name,
-                                session,
-                                selected,
-                            ));
-                        }
-                    }
-                }
-            }
-
-            let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
-            for worktree in core.ordered_worktrees_for(&repo.path, &raw_hidden) {
-                if seen_paths.insert(worktree.path.clone()) {
-                    out.push(Self::local_worktree_choice(
-                        core,
-                        repo,
-                        repo_display_name,
-                        worktree,
-                        true,
-                        selected,
-                    ));
                 }
             }
         }
@@ -3000,21 +3005,28 @@ impl AppView {
             }
         }
         for name in machine_names {
-            for folder in core
+            let (plain_hidden, plain_shown): (
+                Vec<&tempest_core::hosts::HostFolder>,
+                Vec<&tempest_core::hosts::HostFolder>,
+            ) = core
                 .host_folders
                 .folders
                 .iter()
                 .filter(|folder| folder.machine == name && folder.repo.is_none())
-            {
-                let wt_path = folder.worktree_path();
-                if !wt_path.is_empty() && seen_paths.insert(wt_path) {
-                    out.push(Self::host_worktree_choice(
-                        core,
-                        None,
-                        &folder.machine,
-                        folder,
-                        selected,
-                    ));
+                .partition(|folder| core.is_worktree_hidden(&folder.worktree_path()));
+            for (folders, is_hidden) in [(plain_shown, false), (plain_hidden, true)] {
+                for folder in folders {
+                    let wt_path = folder.worktree_path();
+                    if !wt_path.is_empty() && seen_paths.insert(wt_path) {
+                        out.push(Self::host_worktree_choice(
+                            core,
+                            None,
+                            &folder.machine,
+                            folder,
+                            is_hidden,
+                            selected,
+                        ));
+                    }
                 }
             }
             for host_repo in
@@ -3038,16 +3050,25 @@ impl AppView {
                         .collect(),
                     None => paired.into_iter().map(|(_, folder)| folder).collect(),
                 };
-                for folder in ordered {
-                    let wt_path = folder.worktree_path();
-                    if !wt_path.is_empty() && seen_paths.insert(wt_path) {
-                        out.push(Self::host_worktree_choice(
-                            core,
-                            None,
-                            &host_repo.name,
-                            folder,
-                            selected,
-                        ));
+                let (repo_hidden, repo_shown): (
+                    Vec<&tempest_core::hosts::HostFolder>,
+                    Vec<&tempest_core::hosts::HostFolder>,
+                ) = ordered
+                    .into_iter()
+                    .partition(|folder| core.is_worktree_hidden(&folder.worktree_path()));
+                for (folders, is_hidden) in [(repo_shown, false), (repo_hidden, true)] {
+                    for folder in folders {
+                        let wt_path = folder.worktree_path();
+                        if !wt_path.is_empty() && seen_paths.insert(wt_path) {
+                            out.push(Self::host_worktree_choice(
+                                core,
+                                None,
+                                &host_repo.name,
+                                folder,
+                                is_hidden,
+                                selected,
+                            ));
+                        }
                     }
                 }
             }
@@ -3122,6 +3143,10 @@ impl AppView {
             if self.is_worktree_hidden(&choice.path, cx) {
                 self.hidden_shown.insert(repo_id.clone());
             }
+        } else if self.is_worktree_hidden(&choice.path, cx)
+            && let Some(hidden_key) = self.host_hidden_section_key(&choice.path, cx)
+        {
+            self.hidden_shown.insert(hidden_key);
         }
         self.select_worktree(&choice.path, window, cx);
     }
@@ -3152,9 +3177,18 @@ impl AppView {
             if !core.is_listed_worktree(worktree_path) {
                 return;
             }
-            core.worktrees.iter().find_map(|(repo_id, wts)| {
-                wts.iter().any(|wt| wt.path == worktree_path).then(|| repo_id.clone())
-            })
+            core.worktrees
+                .iter()
+                .find_map(|(repo_id, wts)| {
+                    wts.iter().any(|wt| wt.path == worktree_path).then(|| repo_id.clone())
+                })
+                .or_else(|| {
+                    core.host_folders
+                        .repo_of(worktree_path)
+                        .and_then(|host_repo| host_repo.local_repo.as_deref())
+                        .and_then(|local| core.repos.iter().find(|r| r.path == local))
+                        .map(|repo| repo.id.clone())
+                })
         };
         let owner = self
             .core
@@ -3182,6 +3216,10 @@ impl AppView {
             if self.is_worktree_hidden(worktree_path, cx) {
                 self.hidden_shown.insert(repo_id);
             }
+        } else if self.is_worktree_hidden(worktree_path, cx)
+            && let Some(hidden_key) = self.host_hidden_section_key(worktree_path, cx)
+        {
+            self.hidden_shown.insert(hidden_key);
         }
         self.select_worktree(worktree_path, window, cx);
     }
@@ -5432,8 +5470,15 @@ impl AppView {
         for (index, repo) in repos.iter().enumerate() {
             let repo_id = repo.id.clone();
             let worktrees = worktrees_map.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
-            let listed =
-                worktrees.len() + self.core.read(cx).cloud_worktrees.of_repo(&repo.path).count();
+            let listed = {
+                let core = self.core.read(cx);
+                let host_count: usize = core
+                    .host_folders
+                    .repos_linked_to(&repo.path)
+                    .map(|there| core.host_folders.worktrees_of(there).len())
+                    .sum();
+                worktrees.len() + host_count + core.cloud_worktrees.of_repo(&repo.path).count()
+            };
             let (linear_auto_badge, linear_toggle) = {
                 let core = self.core.read(cx);
                 let badge =
@@ -5476,7 +5521,7 @@ impl AppView {
                     .on_mouse_down(MouseButton::Right, {
                         let repo = repo.clone();
                         cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                            this.context_menu = None;
+                            this.clear_sidebar_menus();
                             this.repo_menu = Some((event.position, repo.clone()));
                             cx.notify();
                         })
@@ -5559,8 +5604,7 @@ impl AppView {
                                 MouseButton::Right,
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.context_menu = None;
-                                    this.repo_menu = None;
+                                    this.clear_sidebar_menus();
                                     this.open_repo_settings_tracker(
                                         repo_for_right_click.clone(),
                                         window,
@@ -5606,9 +5650,9 @@ impl AppView {
             if !repo.is_expanded {
                 continue;
             }
-            // Partition local worktrees into visible and hidden, then order the
-            // visible local worktrees together with linked SSH host worktrees
-            // under the same repository heading.
+            // Partition all worktree types under this repository into visible
+            // and hidden, ordering local, linked SSH host, and cloud worktrees
+            // together in each section.
             let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
                 worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
             // The Gardener's worktrees get a group of their own below the rest.
@@ -5625,16 +5669,33 @@ impl AppView {
             };
             let mut visible_items: Vec<(String, SidebarWorktreeItem)> =
                 Vec::with_capacity(local_shown.len() + on_hosts.len());
+            let mut hidden_items: Vec<(String, SidebarWorktreeItem)> =
+                Vec::with_capacity(local_hidden.len());
             for worktree in local_shown {
                 visible_items
                     .push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
             }
+            for worktree in local_hidden {
+                hidden_items
+                    .push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
+            }
             for folder in on_hosts {
-                visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
+                let path = folder.worktree_path();
+                let target = if self.is_worktree_hidden(&path, cx) {
+                    &mut hidden_items
+                } else {
+                    &mut visible_items
+                };
+                target.push((path, SidebarWorktreeItem::Host(folder)));
             }
             for session in self.core.read(cx).cloud_worktrees.of_repo(&repo.path) {
-                visible_items
-                    .push((session.worktree_path(), SidebarWorktreeItem::Cloud(session.clone())));
+                let path = session.worktree_path();
+                let target = if self.is_worktree_hidden(&path, cx) {
+                    &mut hidden_items
+                } else {
+                    &mut visible_items
+                };
+                target.push((path, SidebarWorktreeItem::Cloud(session.clone())));
             }
             let ordered_visible: Vec<SidebarWorktreeItem> = {
                 let core = self.core.read(cx);
@@ -5678,12 +5739,16 @@ impl AppView {
             if !gardening.is_empty() {
                 list = list.child(self.render_gardening_group(&repo.path, &gardening, cx));
             }
-            let hidden: Vec<Worktree> = {
-                let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
+            let ordered_hidden: Vec<SidebarWorktreeItem> = {
                 let core = self.core.read(cx);
-                core.ordered_worktrees_for(&repo.path, &raw_hidden).into_iter().cloned().collect()
+                core.ordered_worktree_items_for(&repo.path, &hidden_items, |(path, _)| {
+                    path.as_str()
+                })
+                .into_iter()
+                .map(|(_, item)| item.clone())
+                .collect()
             };
-            if hidden.is_empty() {
+            if ordered_hidden.is_empty() {
                 continue;
             }
             let open = self.hidden_shown.contains(&repo.id);
@@ -5716,22 +5781,52 @@ impl AppView {
                         })
                         .with_size(px(11.)),
                     )
-                    .child(format!("Hidden  {}", hidden.len())),
+                    .child(format!("Hidden  {}", ordered_hidden.len())),
             );
             if open {
-                for worktree in &hidden {
-                    list = list.child(div().opacity(0.6).child(self.render_worktree_row(
-                        worktree,
-                        &repo.path,
-                        manual_order,
-                        cx,
-                    )));
+                for item in &ordered_hidden {
+                    let row = match item {
+                        SidebarWorktreeItem::Local(worktree) => self
+                            .render_worktree_row(worktree, &repo.path, manual_order, cx)
+                            .into_any_element(),
+                        SidebarWorktreeItem::Host(folder) => self.render_host_folder(
+                            folder,
+                            true,
+                            px(26.),
+                            Some(&repo.path),
+                            manual_order,
+                            cx,
+                        ),
+                        SidebarWorktreeItem::Cloud(session) => {
+                            self.render_cloud_worktree(session, &repo.path, manual_order, cx)
+                        }
+                    };
+                    list = list.child(div().opacity(0.6).child(row));
                 }
             }
         }
 
         let list = list.children(self.render_hosts(cx));
         div().size_full().flex().flex_col().child(list).into_any_element()
+    }
+
+    /// Dismiss any open sidebar context menu so only one can show at a time.
+    pub(super) fn clear_sidebar_menus(&mut self) {
+        self.context_menu = None;
+        self.cloud_menu = None;
+        self.host_menu = None;
+        self.repo_menu = None;
+    }
+
+    /// Key used in `hidden_shown` for an unlinked SSH host repo or plain host
+    /// folder section when revealing a hidden host worktree.
+    fn host_hidden_section_key(&self, worktree_path: &str, cx: &App) -> Option<String> {
+        let core = self.core.read(cx);
+        let folder = core.host_folders.find(worktree_path)?;
+        match &folder.repo {
+            Some(repo) => Some(format!("host-repo-{}-{repo}", folder.machine)),
+            None => Some(format!("host-plain-{}", folder.machine)),
+        }
     }
 
     /// Whether a worktree has been put out of the way in the sidebar.
@@ -6224,7 +6319,7 @@ impl AppView {
             .on_mouse_down(MouseButton::Right, {
                 let worktree = worktree.clone();
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    this.repo_menu = None;
+                    this.clear_sidebar_menus();
                     this.context_menu = Some(dialogs::ContextMenu {
                         position: event.position,
                         worktree: worktree.clone(),
@@ -6585,8 +6680,7 @@ impl AppView {
                         let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
                         cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.context_menu = None;
-                            this.repo_menu = None;
+                            this.clear_sidebar_menus();
                             this.file_menu = None;
                             this.tab_menu = Some(TabMenu {
                                 position: event.position,
@@ -7548,6 +7642,7 @@ impl Render for AppView {
             .children(find)
             .children(self.render_context_menu(cx))
             .children(self.render_cloud_menu(cx))
+            .children(self.render_host_menu(cx))
             .children(self.render_repo_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.render_tab_menu(cx))
@@ -8621,6 +8716,7 @@ mod tests {
                     machine: "box".into(),
                     path: path.into(),
                     name: name.into(),
+                    title: None,
                     repo: Some("/srv/app".into()),
                     branch: Some(branch.into()),
                 });
@@ -8640,6 +8736,7 @@ mod tests {
                     machine: "box".into(),
                     path: path.into(),
                     name: name.into(),
+                    title: None,
                     repo: Some("/srv/other".into()),
                     branch: Some(branch.into()),
                 });
@@ -9457,6 +9554,7 @@ mod tests {
             machine: "buildbox".into(),
             path: "/srv/remote-wt".into(),
             name: "remote-wt".into(),
+            title: None,
             repo: Some("/srv/remote-repo".into()),
             branch: Some("fix/remote-cache".into()),
         };
@@ -9530,6 +9628,7 @@ mod tests {
             machine: "buildbox".into(),
             path: "/srv/client/api".into(),
             name: "api".into(),
+            title: None,
             repo: None,
             branch: None,
         };
@@ -9537,6 +9636,7 @@ mod tests {
             machine: "buildbox".into(),
             path: "/srv/internal/api".into(),
             name: "api".into(),
+            title: None,
             repo: None,
             branch: None,
         };

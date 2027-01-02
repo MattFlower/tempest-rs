@@ -580,6 +580,7 @@ impl SessionStateStore {
         if let Some(recent) = &mut state.recent_files_by_worktree {
             changed |= recent.remove(worktree_path).is_some();
         }
+        changed |= Self::set_membership(&mut state.hidden_worktree_paths, worktree_path, false);
         changed |= Self::remove_from_order_map(&mut state.worktree_order_by_repo, worktree_path);
         if state.selected_worktree_path.as_deref() == Some(worktree_path) {
             state.selected_worktree_path = None;
@@ -1404,9 +1405,22 @@ mod tests {
             Some(&vec![w1.clone()])
         );
 
-        // Forget removes a single worktree; forget_repo clears the whole repo.
+        // Forget removes a single worktree (including its hidden state); forget_repo clears the whole repo.
+        reloaded.set_worktree_hidden(&w2_renamed, true);
+        assert!(
+            reloaded
+                .state()
+                .and_then(|s| s.hidden_worktree_paths.as_ref())
+                .is_some_and(|h| h.contains(&w2_renamed))
+        );
         reloaded.forget_worktree(&w2_renamed);
         assert_eq!(reloaded.worktree_order(&repo), std::slice::from_ref(&w1));
+        assert!(
+            !reloaded
+                .state()
+                .and_then(|s| s.hidden_worktree_paths.as_ref())
+                .is_some_and(|h| h.contains(&w2_renamed))
+        );
         reloaded.forget_repo_worktree_order(&repo);
         assert!(reloaded.worktree_order(&repo).is_empty());
 

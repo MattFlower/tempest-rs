@@ -493,7 +493,9 @@ impl AppCore {
             .flatten()
             .find(|ws| ws.path == worktree_path)
             .map(|worktree| worktree.label().to_owned())
-            .or_else(|| self.host_folders.find(worktree_path).map(|folder| folder.name.clone()));
+            .or_else(|| {
+                self.host_folders.find(worktree_path).map(|folder| folder.label().to_owned())
+            });
         Some(tempest_core::attention::Subject {
             worktree_path: worktree_path.to_owned(),
             worktree_name,

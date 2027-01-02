@@ -11,9 +11,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) use super::is_name;
+pub use super::repo_key;
 use super::understanding::CritiqueFinding;
 use super::unified_diff::DiffFile;
-use super::{Tools, parse_github_remote};
+use super::{Tools, is_safe_slug, parse_github_remote, parse_head_repo};
 use crate::config::home_dir;
 use crate::diff::{Row, RowKind};
 use crate::time::{iso8601, parse_iso8601};
@@ -324,6 +326,8 @@ pub struct Detail {
     pub is_cross_repository: bool,
     /// Who has the repository its branch is in. Empty when that is not known.
     pub head_owner: String,
+    /// The repository its branch is in (`owner/repo`, lower case), when GitHub gives it.
+    pub head_repo: Option<String>,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: u64,
@@ -407,14 +411,6 @@ pub fn filter_prs<'a>(prs: &'a [ListedPr], query: &str) -> Vec<&'a ListedPr> {
 }
 
 // --- Checking what goes into gh's arguments ---
-
-/// An owner or repository name: letters, digits, `.`, `_`, `-`, not
-/// starting with punctuation.
-pub(super) fn is_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
 
 /// A commit id: 7 to 64 hex digits.
 pub fn is_commit_oid(text: &str) -> bool {
@@ -606,14 +602,6 @@ impl ListScope {
     }
 }
 
-/// `owner/repo` in lower case, if `slug` is a repository's name. A
-/// repository's name may start with `.`, as `.github` does.
-pub fn repo_key(slug: &str) -> Option<String> {
-    let (owner, repo) = slug.trim().split_once('/')?;
-    (is_name(owner) && is_safe_slug(repo) && repo != "." && repo != "..")
-        .then(|| format!("{owner}/{repo}").to_ascii_lowercase())
-}
-
 pub(crate) fn search(
     tools: &Tools,
     query: &[&str],
@@ -673,11 +661,6 @@ impl Lists {
             list.retain(|pr| scope.admits(pr));
         }
     }
-}
-
-fn is_safe_slug(part: &str) -> bool {
-    !part.is_empty()
-        && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Build one batched GraphQL query fetching CI rollup, mergeability, and
@@ -821,7 +804,7 @@ pub fn fetch_triage_batch(
 // --- One pull request ---
 
 const DETAIL_FIELDS: &str = "number,title,body,url,state,isDraft,author,createdAt,updatedAt,headRefName,\
-headRepositoryOwner,baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
+headRepository,headRepositoryOwner,baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
 reviewRequests,latestReviews,statusCheckRollup,labels";
 
 /// Combine GitHub's GraphQL `mergeable` (`MergeableState`) and
@@ -1076,6 +1059,7 @@ pub fn parse_detail(stdout: &str, owner: &str, repo: &str) -> Option<Detail> {
     };
     let mergeable =
         parse_mergeable_fields(raw["mergeable"].as_str(), raw["mergeStateStatus"].as_str());
+    let (head_owner, head_repo) = parse_head_repo(&raw);
     Some(Detail {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -1091,7 +1075,8 @@ pub fn parse_detail(stdout: &str, owner: &str, repo: &str) -> Option<Detail> {
         base_ref_name: text("baseRefName"),
         head_ref_oid: text("headRefOid"),
         is_cross_repository: raw["isCrossRepository"].as_bool() == Some(true),
-        head_owner: raw["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
+        head_owner,
+        head_repo,
         additions: raw["additions"].as_u64().unwrap_or(0),
         deletions: raw["deletions"].as_u64().unwrap_or(0),
         changed_files: raw["changedFiles"].as_u64().unwrap_or(0),
@@ -1213,12 +1198,53 @@ pub enum PushTarget {
     Unread,
 }
 
+/// What GitHub says a repository name currently resolves to (following renames).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoSlugResolution {
+    /// The repository's current `owner/repo` in lower case.
+    Canonical(String),
+    /// GitHub could not be asked, could not see the repository (including an
+    /// inaccessible private repository), or answered something unreadable.
+    Unavailable,
+}
+
+fn parse_resolved_repo_slug(stdout: &str) -> Option<String> {
+    let raw: Value = serde_json::from_str(stdout).ok()?;
+    raw["nameWithOwner"].as_str().and_then(repo_key)
+}
+
+/// Ask GitHub for the current `owner/repo` (lower case) of `slug`, following
+/// repository renames.
+pub fn resolve_repo_slug(tools: &Tools, slug: &str) -> RepoSlugResolution {
+    let Some(slug) = repo_key(slug) else {
+        return RepoSlugResolution::Unavailable;
+    };
+    let Ok(output) = gh(tools, &["repo", "view", &slug, "--json", "nameWithOwner"]) else {
+        return RepoSlugResolution::Unavailable;
+    };
+    if output.code == 0 {
+        return parse_resolved_repo_slug(&output.stdout)
+            .map_or(RepoSlugResolution::Unavailable, RepoSlugResolution::Canonical);
+    }
+    RepoSlugResolution::Unavailable
+}
+
 impl PushTarget {
     /// The remote branch name this branch is pushed under, when known.
     pub fn branch(&self) -> Option<&str> {
         match self {
             Self::Known { branch, .. } => branch.as_deref(),
             Self::Unknown | Self::Unread => None,
+        }
+    }
+
+    /// The GitHub repositories this branch is pushed to, in lower case.
+    /// Empty when that is not known; `None` when it could not be read.
+    pub fn slugs(self) -> Option<Vec<String>> {
+        match self {
+            Self::Known { slugs, .. } => Some(slugs),
+            Self::Unknown => Some(Vec::new()),
+            Self::Unread => None,
         }
     }
 
@@ -1254,6 +1280,17 @@ impl PushTarget {
     /// Whether a pull request into `detail`'s repository is known to be from
     /// another repository or another remote branch name than this branch goes to.
     pub fn rules_out(&self, detail: &Detail) -> bool {
+        self.rules_out_resolved(detail, |_| None)
+    }
+
+    /// Like [`Self::rules_out`], using `canonical` to resolve any push target
+    /// whose repository may have been renamed on GitHub to its current
+    /// `owner/repo` (lower case).
+    pub fn rules_out_resolved<'a>(
+        &self,
+        detail: &Detail,
+        canonical: impl Fn(&str) -> Option<&'a str>,
+    ) -> bool {
         let Self::Known { slugs, branch } = self else {
             return false;
         };
@@ -1262,9 +1299,18 @@ impl PushTarget {
         {
             return true;
         }
+        let base = format!("{}/{}", detail.owner, detail.repo).to_ascii_lowercase();
         if !detail.is_cross_repository {
-            let base = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-            return !slugs.contains(&base);
+            return !slugs.iter().any(|slug| slug.eq_ignore_ascii_case(&base));
+        }
+        if let Some(head_repo) = detail.head_repo.as_deref().and_then(repo_key) {
+            return !slugs.iter().any(|slug| {
+                slug.eq_ignore_ascii_case(&head_repo)
+                    || (!slug.eq_ignore_ascii_case(&base)
+                        && canonical(slug)
+                            .and_then(repo_key)
+                            .is_some_and(|resolved| resolved == head_repo))
+            });
         }
         !detail.head_owner.is_empty()
             && !slugs
@@ -1272,21 +1318,97 @@ impl PushTarget {
                 .filter_map(|slug| slug.split_once('/'))
                 .any(|(owner, _)| owner.eq_ignore_ascii_case(&detail.head_owner))
     }
+
+    /// Push-target slugs that share the head repository's owner with a
+    /// cross-repository pull request, are not the base repository, and do not
+    /// directly match `detail.head_repo`. Such a slug may be a fork whose
+    /// repository was renamed on GitHub while the local remote kept its old name.
+    pub fn renamed_fork_candidates(&self, detail: &Detail) -> Vec<String> {
+        let Self::Known { slugs, branch } = self else {
+            return Vec::new();
+        };
+        if !detail.is_cross_repository {
+            return Vec::new();
+        }
+        if !detail.head_ref_name.is_empty()
+            && branch.as_deref() != Some(detail.head_ref_name.as_str())
+        {
+            return Vec::new();
+        }
+        let Some(head_repo) = detail.head_repo.as_deref().and_then(repo_key) else {
+            return Vec::new();
+        };
+        if slugs.iter().any(|slug| slug.eq_ignore_ascii_case(&head_repo)) {
+            return Vec::new();
+        }
+        let Some((head_owner, _)) = head_repo.split_once('/') else {
+            return Vec::new();
+        };
+        let base = format!("{}/{}", detail.owner, detail.repo).to_ascii_lowercase();
+        slugs
+            .iter()
+            .filter_map(|slug| repo_key(slug))
+            .filter(|slug| {
+                !slug.eq_ignore_ascii_case(&base)
+                    && slug
+                        .split_once('/')
+                        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
+            })
+            .collect()
+    }
+}
+
+/// Escape POSIX Extended Regular Expression metacharacters in `literal` so
+/// `git config -z --get-regexp` matches only that exact branch name.
+fn escape_posix_ere(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '[' | ']' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '(' | ')' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The `git config -z --get-regexp` pattern for `branch`'s push settings plus
+/// remote push/fetch specs and `push.default`, scoped to `branch` so unrelated
+/// branches cannot pollute or truncate the response.
+pub(super) fn push_config_keys_for(branch: &str) -> String {
+    format!(
+        r"^(branch\.{}\.(pushremote|remote|merge)|remote\.(pushdefault|.*\.(push|fetch))|push\.default)$",
+        escape_posix_ere(branch)
+    )
 }
 
 /// The GitHub repositories the branch checked out in `worktree` is pushed to, in
 /// lower case. Empty when that is not known; `None` when it could not be read.
 pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<String>> {
-    match push_target(tools, worktree, branch) {
-        PushTarget::Known { slugs, .. } => Some(slugs),
-        PushTarget::Unknown => Some(Vec::new()),
-        PushTarget::Unread => None,
-    }
+    push_target(tools, worktree, branch).slugs()
 }
 
 /// Where the branch checked out in `worktree` is pushed to.
 pub fn push_target(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
     read_push_target(tools, worktree, branch).unwrap_or(PushTarget::Unread)
+}
+
+/// Where a Git branch is pushed to, given callbacks that run `git`, `git config`
+/// (returning empty output on exit status 1), and `ssh -G` on the target machine.
+pub(super) fn push_target_from_git(
+    branch: &str,
+    git: &impl Fn(&[&str]) -> Option<String>,
+    git_config: &impl Fn(&[&str]) -> Option<String>,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Option<PushTarget> {
+    // A bookmark is shown with a mark when it has moved or is in conflict.
+    let branch = branch.trim_end_matches(['*', '?']);
+    let listed = git(&["remote", "-v"])?;
+    let keys = push_config_keys_for(branch);
+    let config = git_config(&["config", "-z", "--get-regexp", &keys])?;
+    resolve_push_target_from_config(branch, &listed, &config, true, None, git, ssh_host)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1318,12 +1440,8 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     } else {
         jj(&["--no-pager", "--color=never", "git", "remote", "list"])?
     };
-    let remotes = parse_pushed_to(&listed);
-    if remotes.is_empty() {
-        return None;
-    }
-    let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.(pushdefault|.*\.(push|fetch))|push\.default)$";
-    let mut args = vec!["config", "-z", "--get-regexp", keys];
+    let keys = push_config_keys_for(branch);
+    let mut args = vec!["config", "-z", "--get-regexp", &keys];
     // A Jujutsu workspace can have its Git repository elsewhere.
     let git_dir = super::repo_git_dir(tools, worktree).ok()?;
     let git_dir = git_dir.map(|dir| format!("--git-dir={}", dir.display()));
@@ -1334,6 +1452,36 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         output if output.code == 1 => String::new(),
         _ => return None,
     };
+    let jj_lookup = worktree.join(".jj").is_dir().then_some(&jj);
+    resolve_push_target_from_config(
+        branch,
+        &listed,
+        &config,
+        is_git,
+        jj_lookup.map(|jj| {
+            let jj_fn: &dyn Fn(&[&str]) -> Option<String> = jj;
+            jj_fn
+        }),
+        &git,
+        &ssh_host_name,
+    )
+}
+
+type CommandRunnerFn<'a> = &'a dyn Fn(&[&str]) -> Option<String>;
+
+fn resolve_push_target_from_config(
+    branch: &str,
+    listed: &str,
+    config: &str,
+    is_git: bool,
+    jj: Option<CommandRunnerFn<'_>>,
+    git: &impl Fn(&[&str]) -> Option<String>,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Option<PushTarget> {
+    let remotes = parse_pushed_to_with(listed, ssh_host);
+    if remotes.is_empty() {
+        return None;
+    }
     let head_is_branch = std::cell::OnceCell::new();
     let is_head_branch = || {
         *head_is_branch.get_or_init(|| {
@@ -1345,10 +1493,10 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             })
         })
     };
-    let push_default = config_value(&config, "push.default").map(str::to_ascii_lowercase);
+    let push_default = config_value(config, "push.default").map(str::to_ascii_lowercase);
     let upstream_remote =
-        config_value(&config, &format!("branch.{branch}.remote")).filter(|remote| *remote != ".");
-    let upstream_merge = config_value(&config, &format!("branch.{branch}.merge"));
+        config_value(config, &format!("branch.{branch}.remote")).filter(|remote| *remote != ".");
+    let upstream_merge = config_value(config, &format!("branch.{branch}.merge"));
     let upstream_branch = upstream_merge.and_then(|merge| merge.strip_prefix("refs/heads/"));
 
     // Lazily determine whether a tracked branch on `upstream_remote` with a
@@ -1359,7 +1507,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         if let Some(cached) = upstream_is_trunk.get() {
             return Some(*cached);
         }
-        let trunk = is_remote_trunk(&git, remote, other)?;
+        let trunk = is_remote_trunk(git, remote, other)?;
         let _ = upstream_is_trunk.set(trunk);
         Some(trunk)
     };
@@ -1372,15 +1520,18 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             if let Some(cached) = upstream_push_times.get() {
                 return Some(*cached);
             }
-            let times = branch_push_times(&git, &config, branch, remote, other)?;
+            let times = branch_push_times(git, config, branch, remote, other)?;
             let _ = upstream_push_times.set(times);
             Some(times)
         };
 
     // Said of this very branch, it goes ahead of what Jujutsu tracks.
-    let chosen = config_value(&config, &format!("branch.{branch}.pushremote"));
+    let chosen = config_value(config, &format!("branch.{branch}.pushremote"));
     let mut home = chosen.map_or(BranchHome::Unknown, |it| BranchHome::Remote(it.to_owned()));
-    if home == BranchHome::Unknown && remotes.len() > 1 && worktree.join(".jj").is_dir() {
+    if home == BranchHome::Unknown
+        && remotes.len() > 1
+        && let Some(jj) = jj
+    {
         let name = format!("exact:{branch}");
         let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
         args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
@@ -1388,7 +1539,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         home = bookmark_home(&jj(&args)?, branch);
     }
     if is_git && home == BranchHome::Unknown {
-        home = branch_home_in_config(&config, branch);
+        home = branch_home_in_config(config, branch);
         if home == BranchHome::Unknown
             && let (Some(remote), Some(other)) = (upstream_remote, upstream_branch)
             && other != branch
@@ -1408,7 +1559,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             let candidates: Vec<(&str, Option<String>)> = remotes
                 .iter()
                 .map(|(remote, _)| {
-                    let specs = config_values(&config, &format!("remote.{remote}.push"));
+                    let specs = config_values(config, &format!("remote.{remote}.push"));
                     let target_name = match match_push_refspecs(&specs, branch, &is_head_branch) {
                         PushRefspecMatch::Branch { name, .. } => Some(name),
                         PushRefspecMatch::NonBranch { .. } | PushRefspecMatch::Ambiguous => None,
@@ -1417,13 +1568,13 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
                     (remote.as_str(), target_name)
                 })
                 .collect();
-            home = pushed_home(&git, &config, &candidates, branch)?;
+            home = pushed_home(git, config, &candidates, branch)?;
         }
         if home == BranchHome::Unknown {
             let explicit_remotes: Vec<String> = remotes
                 .iter()
                 .filter(|(remote, _)| {
-                    let specs = config_values(&config, &format!("remote.{remote}.push"));
+                    let specs = config_values(config, &format!("remote.{remote}.push"));
                     matches!(
                         match_push_refspecs(&specs, branch, &is_head_branch),
                         PushRefspecMatch::Branch { explicit: true, .. }
@@ -1443,7 +1594,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         if !is_git {
             return Some(RemoteBranch::Name(branch.to_owned()));
         }
-        let specs = config_values(&config, &format!("remote.{remote}.push"));
+        let specs = config_values(config, &format!("remote.{remote}.push"));
         match match_push_refspecs(&specs, branch, &is_head_branch) {
             PushRefspecMatch::Branch { name, .. } => return Some(RemoteBranch::Name(name)),
             PushRefspecMatch::NonBranch { .. } => return Some(RemoteBranch::NonBranch),
@@ -1489,7 +1640,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
             }
         };
         if slugs.is_empty() {
-            return Some(if is_on_another_server(&listed, remote, &ssh_host_name) {
+            return Some(if is_on_another_server(listed, remote, ssh_host) {
                 PushTarget::Known { slugs, branch: None }
             } else {
                 PushTarget::Unknown
@@ -1519,36 +1670,57 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     }
 }
 
-/// Whether `remote`, by its name in `listed` or its address, is plainly on another
-/// server than GitHub. A name from the SSH settings may stand for GitHub, so
-/// `ssh_host` is asked which server one is.
+/// Whether `address` is plainly on another server than GitHub. A name from the
+/// SSH settings may stand for GitHub, so `ssh_host` is asked which server one is.
+fn is_other_server_address(address: &str, ssh_host: &impl Fn(&str) -> Option<String>) -> bool {
+    let (scheme, rest) = address.split_once("://").unwrap_or(("ssh", address));
+    let authority = rest.split('/').next().unwrap_or_default();
+    if !address.contains("://") && !authority.contains(':') {
+        return false;
+    }
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let host = if scheme.contains("ssh") { ssh_host(host) } else { Some(host.to_owned()) };
+    host.map(|host| host.to_lowercase()).is_some_and(|host| {
+        host.contains('.') && host != "github.com" && !host.ends_with(".github.com")
+    })
+}
+
+/// Whether `remote`, by its push address(es) in `listed` or its direct address,
+/// is plainly on another server than GitHub.
 fn is_on_another_server(
     listed: &str,
     remote: &str,
     ssh_host: &impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let is_other = |address: &str| {
-        let (scheme, rest) = address.split_once("://").unwrap_or(("ssh", address));
-        let authority = rest.split('/').next().unwrap_or_default();
-        if !address.contains("://") && !authority.contains(':') {
-            return false;
+    let mut push_addresses = Vec::new();
+    let mut all_addresses = Vec::new();
+    for line in listed.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(address)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name != remote {
+            continue;
         }
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        let host = host.split(':').next().unwrap_or_default();
-        let host = if scheme.contains("ssh") { ssh_host(host) } else { Some(host.to_owned()) };
-        host.map(|host| host.to_lowercase()).is_some_and(|host| {
-            host.contains('.') && host != "github.com" && !host.ends_with(".github.com")
-        })
-    };
-    let mut addresses = listed
-        .lines()
-        .filter_map(|line| line.strip_prefix(remote).filter(|rest| rest.starts_with([' ', '\t'])))
-        .flat_map(|rest| rest.split_whitespace().filter(|part| !part.starts_with('(')))
-        .peekable();
-    if addresses.peek().is_none() {
-        return is_other(remote);
+        match (parts.next(), parts.next()) {
+            (Some("(fetch)"), _) => all_addresses.push(address),
+            (Some("(push:"), Some(pushed)) => {
+                let pushed = pushed.trim_end_matches(')');
+                push_addresses.push(pushed);
+                all_addresses.push(pushed);
+            }
+            _ => {
+                push_addresses.push(address);
+                all_addresses.push(address);
+            }
+        }
     }
-    addresses.all(|address| is_other(address.trim_end_matches(')')))
+    let addresses = if !push_addresses.is_empty() { &push_addresses } else { &all_addresses };
+    if addresses.is_empty() {
+        return is_other_server_address(remote, ssh_host);
+    }
+    addresses.iter().all(|address| is_other_server_address(address, ssh_host))
 }
 
 /// The server that `name` stands for in the user's SSH settings, or `name` itself.
@@ -2035,8 +2207,16 @@ const BOOKMARK_REMOTES_TEMPLATE: &str = r#"if(present, name ++ "\x00" ++ if(remo
 
 /// The remotes in `git remote -v` or `jj git remote list` output, each with the
 /// GitHub repositories pushed to by it, in lower case: none of one elsewhere.
+#[cfg(test)]
 fn parse_pushed_to(output: &str) -> Vec<(String, Vec<String>)> {
-    let mut remotes: Vec<(String, Vec<String>)> = Vec::new();
+    parse_pushed_to_with(output, &ssh_host_name)
+}
+
+fn parse_pushed_to_with(
+    output: &str,
+    ssh_host: &impl Fn(&str) -> Option<String>,
+) -> Vec<(String, Vec<String>)> {
+    let mut remotes: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     for line in output.lines() {
         let mut parts = line.split_whitespace();
         let (Some(name), Some(address)) = (parts.next(), parts.next()) else {
@@ -2048,20 +2228,31 @@ fn parse_pushed_to(output: &str) -> Vec<(String, Vec<String>)> {
             _ => address,
         };
         let slug = parse_github_remote(address).map(|slug| slug.to_lowercase());
-        match remotes.iter_mut().find(|(known, _)| known == name) {
-            Some((_, slugs)) => slugs.extend(slug),
-            None => remotes.push((name.to_owned(), slug.into_iter().collect())),
+        match remotes.iter_mut().find(|(known, _, _)| known == name) {
+            Some((_, slugs, pushed)) => {
+                slugs.extend(slug);
+                pushed.push(address.to_owned());
+            }
+            None => remotes.push((
+                name.to_owned(),
+                slug.into_iter().collect(),
+                vec![address.to_owned()],
+            )),
         }
     }
     // Pushed to by an address that is not plainly GitHub's, such as one with a
-    // name from the SSH settings: taken for the one it is read from.
-    for (name, slugs) in remotes.iter_mut().filter(|(_, slugs)| slugs.is_empty()) {
+    // name from the SSH settings (and not plainly another server): taken for the
+    // one it is read from.
+    for (name, slugs, pushed) in remotes.iter_mut().filter(|(_, slugs, _)| slugs.is_empty()) {
+        if !pushed.is_empty() && pushed.iter().all(|addr| is_other_server_address(addr, ssh_host)) {
+            continue;
+        }
         let read = output.lines().map(|line| line.split_whitespace()).find_map(|mut parts| {
             (parts.next() == Some(name.as_str())).then(|| parts.next()).flatten()
         });
         slugs.extend(read.and_then(parse_github_remote).map(|slug| slug.to_lowercase()));
     }
-    remotes
+    remotes.into_iter().map(|(name, slugs, _)| (name, slugs)).collect()
 }
 
 /// Where `branch` goes according to `git config -z --get-regexp` output, in the
@@ -2145,13 +2336,13 @@ fn parse_jj_bookmark_lines(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// A worktree's exact current branch (git) or local bookmark names (jj), when
-/// `sidebar_info` has not supplied a matching branch yet (or holds a display
-/// string for jj).
+/// A worktree's exact current branch (git) or local bookmark names (jj).
 fn worktree_branches(tools: &Tools, path: &Path, vcs: VcsType) -> Vec<String> {
     match vcs {
         VcsType::Git => {
-            let Ok(output) = tools.git.output(&["symbolic-ref", "-q", "HEAD"], path) else {
+            let Ok(output) =
+                super::run_git_bounded(&tools.git, &["symbolic-ref", "-q", "HEAD"], path)
+            else {
                 return Vec::new();
             };
             if output.code != 0 {
@@ -2220,35 +2411,23 @@ fn jj_checkout_link_match(
     link: &LocalPrCheckout,
     target: &str,
     number: u64,
-    detail_head_oid: &str,
 ) -> CheckoutLinkMatch {
     match jj_working_copy_has_bookmarks(tools, path) {
         Some(false) => {}
         Some(true) => return CheckoutLinkMatch::NotApplicable,
         // Indeterminate (transient jj error): fail closed so a linked workspace
-        // cannot fall through to cached sidebar bookmarks for another PR.
+        // cannot fall through to bookmark matching for another PR.
         None => return CheckoutLinkMatch::Blocked,
     }
-    let matches_target = link.number == number && link.repo_slug.eq_ignore_ascii_case(target);
     match worktree_contains_commit(tools, path, VcsType::Jj, &link.head_oid) {
         Some(true) => {
-            if matches_target {
+            if link.number == number && link.repo_slug.eq_ignore_ascii_case(target) {
                 CheckoutLinkMatch::Matches
             } else {
                 CheckoutLinkMatch::Blocked
             }
         }
-        Some(false) => {
-            if matches_target
-                && !detail_head_oid.is_empty()
-                && !detail_head_oid.eq_ignore_ascii_case(&link.head_oid)
-                && worktree_contains_commit(tools, path, VcsType::Jj, detail_head_oid) == Some(true)
-            {
-                CheckoutLinkMatch::Matches
-            } else {
-                CheckoutLinkMatch::NotApplicable
-            }
-        }
+        Some(false) => CheckoutLinkMatch::NotApplicable,
         // Indeterminate (transient jj error or invalid head_oid): fail closed.
         None => CheckoutLinkMatch::Blocked,
     }
@@ -2293,11 +2472,12 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                 let remotes = cached_remotes.get_or_insert_with(|| {
                     super::list_repo_remotes(tools, Path::new(&repo.path)).unwrap_or_default()
                 });
-                if let Some((slug, number)) = resolve_review_branch_target(remotes, branch)
-                    && number == detail.number
-                    && slug.eq_ignore_ascii_case(&target)
-                {
-                    return BranchMatch::ReviewCheckout;
+                if let Some((slug, number)) = resolve_review_branch_target(remotes, branch) {
+                    return if number == detail.number && slug.eq_ignore_ascii_case(&target) {
+                        BranchMatch::ReviewCheckout
+                    } else {
+                        BranchMatch::None
+                    };
                 }
             }
             let local = branch.trim_end_matches(['*', '?']);
@@ -2328,23 +2508,11 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
             }
         };
 
-        let mut blocked_jj = vec![false; repo.worktrees.len()];
-        let mut queried_vcs = vec![false; repo.worktrees.len()];
-
-        // Pass 1: check saved Jujutsu checkout links, sidebar branches, and
-        // live VCS branches for worktrees whose sidebar branch is not loaded yet.
-        for (idx, (name, path, branch)) in repo.worktrees.iter().enumerate() {
+        for (idx, (name, path, _)) in repo.worktrees.iter().enumerate() {
             if repo.vcs == VcsType::Jj
                 && let Some(link) = valid_checkout_link(repo, path)
             {
-                match jj_checkout_link_match(
-                    tools,
-                    Path::new(path),
-                    link,
-                    &target,
-                    detail.number,
-                    &detail.head_ref_oid,
-                ) {
+                match jj_checkout_link_match(tools, Path::new(path), link, &target, detail.number) {
                     CheckoutLinkMatch::Matches => {
                         if let Some(rank) = rank_of(name, BranchMatch::ReviewCheckout) {
                             update_best(&mut best, rank, idx);
@@ -2354,60 +2522,24 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                         }
                         continue;
                     }
-                    CheckoutLinkMatch::Blocked => {
-                        blocked_jj[idx] = true;
-                        continue;
-                    }
+                    CheckoutLinkMatch::Blocked => continue,
                     CheckoutLinkMatch::NotApplicable => {}
                 }
             }
 
-            if let Some(branch) = branch.as_deref() {
-                if let Some(rank) = rank_of(name, classify_branch(path, branch)) {
+            // Always read live VCS branches/bookmarks rather than trusting the
+            // cached sidebar label, which can be stale after a branch switch or
+            // hold a Jujutsu display string.
+            for live in worktree_branches(tools, Path::new(path), repo.vcs) {
+                if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
                     update_best(&mut best, rank, idx);
                     if rank == 0 {
                         break;
                     }
                 }
-            } else {
-                queried_vcs[idx] = true;
-                for live in worktree_branches(tools, Path::new(path), repo.vcs) {
-                    if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
-                        update_best(&mut best, rank, idx);
-                        if rank == 0 {
-                            break;
-                        }
-                    }
-                }
-                if best.is_some_and(|(rank, _)| rank == 0) {
-                    break;
-                }
             }
-        }
-
-        // Pass 2: if we have not found a top-ranked match yet, query exact VCS
-        // branch/bookmark names for worktrees whose cached sidebar branch may
-        // be stale or a Jujutsu display string so a dedicated review checkout
-        // still wins over an ordinary branch worktree.
-        if best.is_none_or(|(rank, _)| rank > 0) {
-            for (idx, (name, path, _)) in repo.worktrees.iter().enumerate() {
-                if blocked_jj[idx] || queried_vcs[idx] {
-                    continue;
-                }
-                if best.is_some_and(|(rank, _)| rank == 1) && !name.starts_with(&prefix) {
-                    continue;
-                }
-                for live in worktree_branches(tools, Path::new(path), repo.vcs) {
-                    if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
-                        update_best(&mut best, rank, idx);
-                        if rank == 0 {
-                            break;
-                        }
-                    }
-                }
-                if best.is_some_and(|(rank, _)| rank == 0) {
-                    break;
-                }
+            if best.is_some_and(|(rank, _)| rank == 0) {
+                break;
             }
         }
 
@@ -4492,6 +4624,7 @@ mod tests {
         let review_wt = dir.path().join("pr-7-fix-it");
         git(&["worktree", "add", "-q", "-b", "tempest/pr-7", &review_wt.to_string_lossy()]);
         let review_path = review_wt.to_string_lossy().into_owned();
+        git(&["checkout", "-q", "-b", "fix-it"]);
         let found = find_local(
             &tools,
             &[LocalRepo {
@@ -4512,23 +4645,38 @@ mod tests {
             (found.repo_id.as_str(), found.worktree_path.as_deref(), found.up_to_date),
             ("repo-id", Some(review_path.as_str()), Some(true))
         );
-        // A folder merely named `pr-7-…` without a matching checkout link or branch is ignored.
-        let unnamed = find_local(&tools, &[repo(vec![("pr-7-fix-it", None)])], &detail).unwrap();
-        assert_eq!((unnamed.worktree_path, unnamed.up_to_date), (None, None));
-        // The review branch, or the pull request's own branch.
-        assert!(
-            find_local(&tools, &[repo(vec![("x", Some("tempest/pr-7"))])], &detail)
-                .unwrap()
-                .worktree_path
-                .is_some()
+        // The review branch (even in a custom-named folder), or the pull request's own branch.
+        assert_eq!(
+            find_local(
+                &tools,
+                &[LocalRepo {
+                    id: "repo-id".into(),
+                    name: "r".into(),
+                    path: path.clone(),
+                    vcs: VcsType::Git,
+                    worktrees: vec![("x".into(), review_path.clone(), Some("tempest/pr-7".into()))],
+                    pr_checkouts: BTreeMap::new(),
+                }],
+                &detail
+            )
+            .unwrap()
+            .worktree_path
+            .as_deref(),
+            Some(review_path.as_str())
         );
-        assert!(
+        assert_eq!(
             find_local(&tools, &[repo(vec![("x", Some("fix-it"))])], &detail)
                 .unwrap()
                 .worktree_path
-                .is_some()
+                .as_deref(),
+            Some(path.as_str())
         );
+        // A folder merely named `pr-7-…` on an unrelated branch without a matching checkout link is ignored.
+        git(&["checkout", "-q", "main"]);
+        let unnamed = find_local(&tools, &[repo(vec![("pr-7-fix-it", None)])], &detail).unwrap();
+        assert_eq!((unnamed.worktree_path, unnamed.up_to_date), (None, None));
         // A fork's branch name means nothing here.
+        git(&["checkout", "-q", "fix-it"]);
         detail.is_cross_repository = true;
         let none = find_local(&tools, &[repo(vec![("x", Some("fix-it"))])], &detail).unwrap();
         assert_eq!((none.worktree_path, none.up_to_date), (None, None));
@@ -4670,6 +4818,7 @@ mod tests {
         git(&["remote", "remove", "origin"]);
         assert_eq!(home("unpushed"), Some(Vec::new()));
         git(&["remote", "add", "origin", "git@github.com:Me/App.git"]);
+        git(&["checkout", "-q", "-b", "topic"]);
         is_on("origin", "topic", PUSHED);
 
         // PR Review looks for where one is checked out in the same way.
@@ -4737,16 +4886,160 @@ mod tests {
         detail.is_cross_repository = true;
         assert!(!known("me/app").rules_out(&detail), "whose fork is not known");
         detail.head_owner = "Me".into();
+        // When GitHub omits `headRepository` (e.g. deleted fork), fall back to owner.
         assert!(!known("me/app").rules_out(&detail));
         assert!(known("another/app").rules_out(&detail));
         assert!(known("acme/app").rules_out(&detail));
-        assert!(
-            PushTarget::Known {
-                slugs: vec!["me/app".to_owned()],
-                branch: Some("alice-fix-it".to_owned()),
-            }
-            .rules_out(&detail)
+        assert!(known("me/app").renamed_fork_candidates(&detail).is_empty());
+
+        // When GitHub gives the full head repository, compare `owner/repo`.
+        detail.head_repo = Some("me/app".into());
+        assert!(!known("me/app").rules_out(&detail));
+        assert!(known("me/app").renamed_fork_candidates(&detail).is_empty());
+        assert!(known("me/other-app").rules_out(&detail), "another repo of the same account");
+        assert_eq!(known("me/other-app").renamed_fork_candidates(&detail), vec!["me/other-app"]);
+        assert!(known("another/app").rules_out(&detail));
+        assert!(known("another/app").renamed_fork_candidates(&detail).is_empty());
+
+        // A fork named differently from the base repository still matches when pushed there.
+        detail.head_repo = Some("me/my-fork".into());
+        assert!(!known("me/my-fork").rules_out(&detail));
+        assert!(known("me/my-fork").renamed_fork_candidates(&detail).is_empty());
+        // A fork renamed on GitHub while the local remote kept its old name matches once resolved.
+        assert!(known("me/old-fork").rules_out(&detail));
+        assert_eq!(known("me/old-fork").renamed_fork_candidates(&detail), vec!["me/old-fork"]);
+        assert!(!known("me/old-fork").rules_out_resolved(&detail, |slug| {
+            (slug == "me/old-fork").then_some("me/my-fork")
+        }));
+        assert!(known("me/other-fork").rules_out_resolved(&detail, |slug| {
+            (slug == "me/other-fork").then_some("me/other-fork")
+        }));
+        // Invalid push-target slugs (such as an extra path segment) are never rename candidates.
+        detail.head_owner = "Me".into();
+        detail.head_repo = Some("me/my-fork".into());
+        assert!(known("me/old/extra").rules_out(&detail));
+        assert!(known("me/old/extra").renamed_fork_candidates(&detail).is_empty());
+
+        // Different remote branch name is ruled out and produces no rename candidates.
+        let other_branch = PushTarget::Known {
+            slugs: vec!["me/old-fork".to_owned()],
+            branch: Some("alice-fix-it".to_owned()),
+        };
+        assert!(other_branch.rules_out(&detail));
+        assert!(other_branch.renamed_fork_candidates(&detail).is_empty());
+
+        // The base repository itself is never a renamed fork of a cross-repo PR into it.
+        detail.head_owner = "Acme".into();
+        detail.head_repo = Some("acme/app-fork".into());
+        assert!(known("acme/app").rules_out(&detail));
+        assert!(known("acme/app").renamed_fork_candidates(&detail).is_empty());
+        assert!(known("acme/app").rules_out_resolved(&detail, |_| Some("acme/app-fork")));
+    }
+
+    #[test]
+    fn parse_detail_reads_head_repository_with_fallbacks() {
+        // Modern `gh`: `headRepository.nameWithOwner` + `headRepositoryOwner.login`.
+        let mut raw = detail_json();
+        raw["isCrossRepository"] = json!(true);
+        raw["headRepositoryOwner"] = json!({"login": "Me"});
+        raw["headRepository"] = json!({"name": "My-Fork", "nameWithOwner": "Me/My-Fork"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "Me");
+        assert_eq!(detail.head_repo.as_deref(), Some("me/my-fork"));
+
+        // Older `gh`: `headRepository` only provides `name`, combined with owner login.
+        raw["headRepository"] = json!({"name": "My-Fork"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "Me");
+        assert_eq!(detail.head_repo.as_deref(), Some("me/my-fork"));
+
+        // `nameWithOwner` alone still populates both fields.
+        raw["headRepositoryOwner"] = Value::Null;
+        raw["headRepository"] = json!({"nameWithOwner": "Me/Solo"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "me");
+        assert_eq!(detail.head_repo.as_deref(), Some("me/solo"));
+
+        // Deleted fork: `headRepository` is null, owner remains available.
+        raw["headRepositoryOwner"] = json!({"login": "Me"});
+        raw["headRepository"] = Value::Null;
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_owner, "Me");
+        assert_eq!(detail.head_repo, None);
+
+        // Malformed `nameWithOwner` is ignored.
+        raw["headRepository"] = json!({"nameWithOwner": "not/a/valid/slug"});
+        let detail = parse_detail(&raw.to_string(), "Acme", "App").unwrap();
+        assert_eq!(detail.head_repo, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_repo_slug_follows_renames_and_classifies_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("fake-gh");
+        let log = dir.path().join("gh.log");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$3" in
+  "me/old-fork")
+    echo '{{"nameWithOwner": "Me/New-Fork"}}'
+    ;;
+  "me/same")
+    echo '{{"nameWithOwner": "Me/Same"}}'
+    ;;
+  "me/gone")
+    echo "GraphQL: Could not resolve to a Repository with the name 'me/gone'. (repository)" >&2
+    exit 1
+    ;;
+  "me/flaky")
+    echo "HTTP 500: Internal Server Error" >&2
+    exit 1
+    ;;
+  *)
+    echo "not json"
+    ;;
+esac
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = Tools {
+            git: crate::vcs::Tool::new("git", None, Default::default()),
+            jj: crate::vcs::Tool::new("jj", None, Default::default()),
+            gh: crate::vcs::Tool::new(
+                "gh",
+                Some(gh.to_string_lossy().into_owned()),
+                Default::default(),
+            ),
+        };
+
+        assert_eq!(
+            resolve_repo_slug(&tools, "Me/Old-Fork"),
+            RepoSlugResolution::Canonical("me/new-fork".into())
         );
+        assert_eq!(
+            resolve_repo_slug(&tools, "me/same"),
+            RepoSlugResolution::Canonical("me/same".into())
+        );
+        assert_eq!(resolve_repo_slug(&tools, "me/gone"), RepoSlugResolution::Unavailable);
+        assert_eq!(resolve_repo_slug(&tools, "me/flaky"), RepoSlugResolution::Unavailable);
+        assert_eq!(resolve_repo_slug(&tools, "me/garbage"), RepoSlugResolution::Unavailable);
+
+        // Invalid slugs are rejected before invoking `gh`.
+        for bad in ["-flag/repo", "me/..", "https://github.com/me/repo", "noslash", ""] {
+            assert_eq!(resolve_repo_slug(&tools, bad), RepoSlugResolution::Unavailable);
+        }
+        let called = std::fs::read_to_string(&log).unwrap();
+        assert!(!called.contains("-flag") && !called.contains("https://"), "{called}");
     }
 
     #[test]
@@ -5100,6 +5393,19 @@ esac
         let listed = "origin\thttps://github.com/Me/App (fetch)\n\
                       origin\tgit@github-work:Me/App.git (push)\n";
         assert_eq!(parse_pushed_to(listed), [("origin".to_owned(), vec!["me/app".to_owned()])]);
+
+        // Pushing to a plainly non-GitHub server does not inherit the GitHub fetch URL.
+        let other = "origin\thttps://github.com/acme/demo.git (fetch)\n\
+                     origin\thttps://git.example.org/team/demo.git (push)\n";
+        let remotes = parse_pushed_to(other);
+        assert_eq!(remotes, [("origin".to_owned(), Vec::new())]);
+        assert!(is_on_another_server(other, "origin", &|host| Some(host.to_owned())));
+        assert_eq!(
+            resolve_push_target_from_config("topic", other, "", true, None, &|_| None, &|host| {
+                Some(host.to_owned())
+            },),
+            Some(PushTarget::Known { slugs: Vec::new(), branch: None })
+        );
     }
 
     #[test]
@@ -6420,6 +6726,7 @@ esac
 
         // 4b. A dedicated PR checkout whose cached sidebar branch is stale still beats
         //     an ordinary worktree on the PR's source branch.
+        git_in(&repo_path, &["checkout", "-q", "-b", "upstream-branch"]);
         git_in(&repo_path, &["config", "branch.upstream-branch.pushRemote", "canonical"]);
         let stale_sidebar_repos = vec![LocalRepo {
             id: "r1".into(),
@@ -6440,11 +6747,61 @@ esac
             Some(upstream_wt_str.as_str()),
             "live lookup must still promote a stale-sidebar review checkout over an ordinary branch match"
         );
+        git_in(&repo_path, &["checkout", "-q", "main"]);
 
-        // 5. Switching the linked worktree away from its checked-out branch deactivates the link.
+        // 4c. An unlinked review branch resolving unambiguously to `org/repo#7` must not
+        //     fall through to match a different PR whose headRefName happens to share that name.
+        git_in(&repo_path, &["remote", "set-url", "upstream", "git@github.com:Org/Repo.git"]);
+        git_in(&repo_path, &["config", "branch.tempest/pr-upstream-7.pushRemote", "origin"]);
+        let pr91_colliding = make_detail("me", "fork", 91, "tempest/pr-upstream-7");
+        let colliding_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("pr-7-upstream-fix".into(), upstream_wt_str.clone(), None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &colliding_repos, &pr91_colliding).unwrap().worktree_path,
+            None,
+            "a branch resolved to org/repo#7 must not match me/fork#91 as its head branch"
+        );
+
+        // 5. Switching the linked worktree away from its checked-out branch deactivates the link,
+        //    even when the cached sidebar label still holds the old branch name.
         git_in(&upstream_wt, &["checkout", "-q", "-b", "unrelated"]);
-        assert_eq!(find_local(&tools, &linked_repos, &upstream_pr7).unwrap().worktree_path, None);
-        assert_eq!(find_local(&tools, &linked_repos, &fork_pr7).unwrap().worktree_path, None);
+        let stale_linked_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![(
+                "pr-7-upstream-fix".into(),
+                upstream_wt_str.clone(),
+                Some("tempest/pr-upstream-7".into()),
+            )],
+            pr_checkouts: links.clone(),
+        }];
+        assert_eq!(
+            find_local(&tools, &stale_linked_repos, &upstream_pr7).unwrap().worktree_path,
+            None,
+            "stale sidebar label must not keep a switched-away checkout active"
+        );
+        assert_eq!(find_local(&tools, &stale_linked_repos, &fork_pr7).unwrap().worktree_path, None);
+
+        // 5b. Switching a worktree from `tempest/pr-upstream-7` to `tempest/pr-7` while
+        //     the cached sidebar still reports `tempest/pr-upstream-7` matches fork #7, not upstream #7.
+        git_in(&fork_wt, &["checkout", "-q", "--detach", "HEAD"]);
+        git_in(&upstream_wt, &["checkout", "-q", "tempest/pr-7"]);
+        assert_eq!(
+            find_local(&tools, &stale_linked_repos, &upstream_pr7).unwrap().worktree_path,
+            None
+        );
+        assert_eq!(
+            find_local(&tools, &stale_linked_repos, &fork_pr7).unwrap().worktree_path.as_deref(),
+            Some(upstream_wt_str.as_str())
+        );
 
         // 6. Ordinary branch `tempest/pr-fix-7` (no `fix` remote) does not match PR #7,
         //    but matches same-repo PR #91 whose headRefName is `tempest/pr-fix-7`.
@@ -6661,8 +7018,30 @@ esac
             "transient jj log failure must fail closed rather than blindly matching"
         );
 
-        // Moving `@` away from `pr_oid` clears the match for `org/repo#7`.
+        // Moving `@` away from `pr_oid` clears the match for `org/repo#7`, even if a stale
+        // sidebar bookmark matches the PR's head branch or `detail.head_ref_oid` moved to
+        // the new revision.
         run(&upstream_ws, "jj", &["--quiet", "new", "main@origin"]);
-        assert_eq!(find_local(&tools, &repos, &upstream_pr7).unwrap().worktree_path, None);
+        let main_oid = run(&seed, "git", &["rev-parse", "main"]);
+        let mut moved_upstream_pr7 = upstream_pr7.clone();
+        moved_upstream_pr7.head_ref_oid = main_oid;
+        let stale_jj_repos = vec![LocalRepo {
+            id: "jj1".into(),
+            name: "jj-repo".into(),
+            path: repos[0].path.clone(),
+            vcs: VcsType::Jj,
+            worktrees: vec![(
+                "pr-7-upstream".into(),
+                upstream_ws_str,
+                Some("upstream-branch".into()),
+            )],
+            pr_checkouts: repos[0].pr_checkouts.clone(),
+        }];
+        assert_eq!(find_local(&tools, &stale_jj_repos, &upstream_pr7).unwrap().worktree_path, None);
+        assert_eq!(
+            find_local(&tools, &stale_jj_repos, &moved_upstream_pr7).unwrap().worktree_path,
+            None,
+            "absent saved head_oid must not match another revision even if detail.head_ref_oid matches @"
+        );
     }
 }

@@ -583,6 +583,8 @@ impl SessionHost {
     /// Remote terminals whose `worktree` label does not match their own SSH
     /// machine are excluded, and local terminals always take precedence over
     /// remote duplicates on an id collision.
+    ///
+    /// For those of one machine ask [`Self::hosted_on`], which leaves none out.
     pub fn hosted(&self) -> Result<BTreeMap<String, HcTerminal>, HcError> {
         let mut map: BTreeMap<String, HcTerminal> = BTreeMap::new();
         for terminal in self.client.list(&Self::ours())? {
@@ -602,6 +604,21 @@ impl SessionHost {
             map.insert(id, terminal);
         }
         Ok(map)
+    }
+
+    /// Tempest's live terminals on one machine (this one when `None`), by the
+    /// terminal id their tab uses: also one with the id of a terminal elsewhere.
+    pub fn hosted_on(
+        &self,
+        machine: Option<&str>,
+    ) -> Result<BTreeMap<String, HcTerminal>, HcError> {
+        let terminals = self.client.list(&Self::ours())?.into_iter().filter(|terminal| {
+            Self::valid_remote_ownership(terminal)
+                && Self::matches_target(terminal, machine, None, None)
+        });
+        Ok(terminals
+            .filter_map(|terminal| Some((terminal.labels.get(LABEL_TERMINAL)?.clone(), terminal)))
+            .collect())
     }
 
     /// Whether `terminal` belongs to the requested machine (local when `None`,

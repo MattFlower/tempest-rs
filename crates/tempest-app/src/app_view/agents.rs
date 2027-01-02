@@ -524,6 +524,7 @@ impl AppCore {
                 self.titles_read.remove(&id);
                 self.archives_asked.remove(&id);
                 self.archives_told.remove(&id);
+                self.archive_answering.remove(&id);
             }
             "status" => {
                 let mut finished_turn = false;
@@ -997,7 +998,7 @@ impl AppCore {
                 let folder = self
                     .host_folders
                     .find(&hosted.worktree)
-                    .map(|folder| folder.name.as_str())
+                    .map(|folder| folder.label())
                     .or_else(|| path.rsplit('/').find(|part| !part.is_empty()))
                     .unwrap_or("/");
                 Some(format!("{folder} ({machine})"))

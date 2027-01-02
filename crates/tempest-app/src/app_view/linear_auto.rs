@@ -1687,6 +1687,67 @@ fn forget_claim_link(paths: &Paths, worktree_path: &str, claim: &PendingLinearCl
     });
 }
 
+/// Redact a stored claim's issue identifier against the tracker's saved key,
+/// matching [`PendingLinearLaunch::shown_label`] so an 8+ char alphanumeric
+/// prefix holding the key cannot appear in a recovery notice.
+fn shown_claim_label(trackers: &Providers, tracker: IssueTracker, issue_label: &str) -> String {
+    let client = trackers[tracker].client();
+    if !is_safe_legacy_identifier(issue_label) && client.is_secret_in_name(issue_label) {
+        return "[REDACTED]".to_owned();
+    }
+    one_line(&client.without_secret(issue_label))
+}
+
+/// Redact the tracker key (including slugged pieces in the branch or worktree
+/// name and keys split across diagnostic lines) from a kept-branch notice, then
+/// flatten onto one line.
+fn redact_kept_branch_notice(
+    trackers: &Providers,
+    tracker: IssueTracker,
+    worktree_path: &str,
+    branch_name: Option<&str>,
+    message: &str,
+) -> String {
+    let client = trackers[tracker].client();
+    // Redact the full tracker key (including folded across lines) FIRST so
+    // replacing a shorter branch/folder needle cannot break a full key in a
+    // diagnostic into an unredacted remainder.
+    let mut out = client.redact_kept_secret_folded(message);
+    let mut needles = Vec::new();
+    if let Some(branch) = branch_name
+        && client.is_secret_in_name(branch)
+    {
+        let shown = tempest_core::host_worktrees::shown_host_path(branch);
+        needles.extend([branch.to_owned(), one_line(branch), shown]);
+    }
+    let folder = tempest_core::hosts::parse_host_path(worktree_path)
+        .map(|(_, folder)| folder)
+        .unwrap_or(worktree_path);
+    let folder_name = folder.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(folder);
+    if client.is_secret_in_name(folder_name) {
+        let shown_path = tempest_core::host_worktrees::shown_host_path(worktree_path);
+        let shown_folder = tempest_core::host_worktrees::shown_host_path(folder);
+        needles.extend([
+            worktree_path.to_owned(),
+            one_line(worktree_path),
+            shown_path,
+            folder.to_owned(),
+            one_line(folder),
+            shown_folder,
+            folder_name.to_owned(),
+            one_line(folder_name),
+        ]);
+    }
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    for needle in needles {
+        if !needle.is_empty() {
+            out = out.replace(&needle, "[REDACTED]");
+        }
+    }
+    one_line_error(&out)
+}
+
 #[derive(Default)]
 struct SettledClaimResult {
     adopted_clones: Vec<AdoptedClone>,
@@ -1821,7 +1882,18 @@ fn settle_one_interrupted_claim(
                     claim.worktree = None;
                     claim.ticket_settled = true;
                 }
-                Ok(PendingWorktreeOutcome::Cleared) => {
+                Ok(PendingWorktreeOutcome::Cleared { kept_branch }) => {
+                    if let Some(warning) = kept_branch {
+                        let warning = redact_kept_branch_notice(
+                            trackers,
+                            claim.tracker,
+                            &wt.path,
+                            Some(&wt.branch),
+                            &warning,
+                        );
+                        let label = shown_claim_label(trackers, claim.tracker, &claim.issue_label);
+                        out.notices.push(format!("{} issue {label}: {warning}", claim.tracker));
+                    }
                     forget_claim_link(paths, &wt.path, &claim);
                     claim.worktree = None;
                 }
@@ -2075,6 +2147,15 @@ impl Drop for InProcessClaimGuard {
     }
 }
 
+/// Result of taking back a worktree whose agent could not be started.
+enum DiscardOutcome {
+    /// The worktree was removed. `kept_branch` is set when its branch could
+    /// not be deleted (for instance, because a new commit arrived on it).
+    Removed { kept_branch: Option<String> },
+    /// The worktree could not be removed (or a live agent is running in it).
+    Kept,
+}
+
 /// A worktree made for a ticket.
 enum TicketWorktree {
     Here(Box<tempest_core::worktree::CreatedWorktree>),
@@ -2105,25 +2186,36 @@ impl TicketWorktree {
         }
     }
 
-    /// Take it back, as its agent is not started. Whether it is gone.
+    /// The branch created for this worktree on a host, if known.
+    fn branch_name(&self) -> Option<&str> {
+        match self {
+            Self::Here(_) => None,
+            Self::OnHost(made) => made.branch_name(),
+        }
+    }
+
+    /// Take it back, as its agent is not started.
     fn discard(
         &self,
         paths: &Paths,
         manager: &parking_lot::Mutex<WorktreeManager>,
         hosts: &TicketHosts,
         control: Option<&Control>,
-    ) -> bool {
+    ) -> DiscardOutcome {
         match self {
             Self::Here(created) => {
                 let ok = manager.lock().archive_worktree(&created.worktree.id, true).is_ok();
                 if ok {
                     tempest_core::placement::release_worktree(paths, &created.worktree.path);
+                    DiscardOutcome::Removed { kept_branch: None }
+                } else {
+                    DiscardOutcome::Kept
                 }
-                ok
             }
-            Self::OnHost(made) => {
-                control.is_some_and(|control| hosts.discard(made, control).is_ok())
-            }
+            Self::OnHost(made) => match control.map(|control| hosts.discard(made, control)) {
+                Some(Ok(kept_branch)) => DiscardOutcome::Removed { kept_branch },
+                Some(Err(_)) | None => DiscardOutcome::Kept,
+            },
         }
     }
 }
@@ -2719,6 +2811,8 @@ impl AppCore {
                 .filter(|p| p.is_file());
             let mut next_errors = HashMap::new();
             let mut wake_repos = Vec::new();
+            let mut batch_notices = Vec::new();
+            let mut last_notice_id: Option<super::core::NoticeId> = None;
             for claim in claims {
                 let Some(_guard) =
                     InFlightClaimIdGuard::acquire(&in_flight_claim_ids, claim.claim_id.clone())
@@ -2790,7 +2884,15 @@ impl AppCore {
                         next_errors.insert(claim_id, error);
                     }
                     if !notices.is_empty() {
-                        this.show_notice(notices.join("\n"), cx);
+                        let still_showing = last_notice_id.is_some_and(|id| {
+                            this.notice.current().is_some_and(|(_, current)| current == id)
+                        });
+                        if !still_showing {
+                            batch_notices.clear();
+                        }
+                        batch_notices.extend(notices);
+                        this.show_notice(batch_notices.join("\n"), cx);
+                        last_notice_id = this.notice.current().map(|(_, id)| id);
                     }
                     if settled.released_ticket {
                         wake_repos.push(repo_path);
@@ -4267,7 +4369,8 @@ impl AppCore {
                         // If Tempest ended now, nothing would start its agent.
                         // So the ticket is given back.
                         if let Some(why) = &unrecorded
-                            && created.discard(&paths, &manager, &ticket_hosts, control.as_ref())
+                            && let DiscardOutcome::Removed { kept_branch } =
+                                created.discard(&paths, &manager, &ticket_hosts, control.as_ref())
                         {
                             let rb_errs = rollback_linear_claim(
                                 &client,
@@ -4277,9 +4380,21 @@ impl AppCore {
                             );
                             drop_pending_claim(&paths, &claim_id);
                             let why = format!("Could not start agent: {why}");
-                            failed_issues.push(FailedTicket::given_back(
+                            let mut failed = FailedTicket::given_back(
                                 id_upper, tracker, why, restorable, rb_errs,
-                            ));
+                            );
+                            if let Some(left) = kept_branch {
+                                let left = redact_kept_branch_notice(
+                                    &trackers,
+                                    tracker,
+                                    &worktree_path,
+                                    created.branch_name(),
+                                    &left,
+                                );
+                                failed.why.push('\n');
+                                failed.why.push_str(&left);
+                            }
+                            failed_issues.push(failed);
                             continue;
                         }
                         // The launch is now on record (or its worktree could not
@@ -4401,7 +4516,7 @@ impl AppCore {
                                         &ticket_hosts,
                                         Some(control),
                                     );
-                                    if cleaned {
+                                    if let DiscardOutcome::Removed { kept_branch } = cleaned {
                                         drop_launch(&paths, &worktree_path);
                                         let rb_errs = rollback_linear_claim(
                                             &client,
@@ -4411,9 +4526,21 @@ impl AppCore {
                                         );
                                         let why =
                                             format!("Could not start agent: {}", err.message);
-                                        failed_issues.push(FailedTicket::given_back(
+                                        let mut failed = FailedTicket::given_back(
                                             id_upper, tracker, why, restorable, rb_errs,
-                                        ));
+                                        );
+                                        if let Some(left) = kept_branch {
+                                            let left = redact_kept_branch_notice(
+                                                &trackers,
+                                                tracker,
+                                                &worktree_path,
+                                                created.branch_name(),
+                                                &left,
+                                            );
+                                            failed.why.push('\n');
+                                            failed.why.push_str(&left);
+                                        }
+                                        failed_issues.push(failed);
                                         continue;
                                     }
                                     // Retry recording if the initial save
@@ -9058,14 +9185,21 @@ mod tests {
         eventually(cx, "its launch is over", |_| !launches.exists());
         assert!(is_saved(&paths, &path));
 
-        // 3. Deleting the worktree moves the ticket to Done, and its place
+        // 3. Archiving the worktree moves the ticket to Done, and its place
         //    goes to the next one.
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
-        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-        let branch = view.read_with(cx, |app, cx| {
-            app.core.read(cx).host_folders.find(&path).unwrap().branch.clone().unwrap()
+        eventually(cx, "the archive dialog is ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|state| &state.dialog),
+                    Some(super::super::dialogs::Dialog::ArchiveHost {
+                        probe: super::super::dialogs::HostArchiveProbe::Ready { .. },
+                        ..
+                    })
+                )
+            })
         });
-        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the ticket is done", |_| state(&fake, "TEM-1") == "Done");
         eventually(cx, "the next one is taken", |_| state(&fake, "TEM-2") == "In Progress");
         wait_for_poll(&view, &repo, cx);
@@ -9118,11 +9252,18 @@ mod tests {
             late
         });
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
-        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-        let branch = core.read_with(cx, |core, _| {
-            core.host_folders.find(&path).unwrap().branch.clone().unwrap()
+        eventually(cx, "the archive dialog is ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|state| &state.dialog),
+                    Some(super::super::dialogs::Dialog::ArchiveHost {
+                        probe: super::super::dialogs::HostArchiveProbe::Ready { .. },
+                        ..
+                    })
+                )
+            })
         });
-        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the ticket is done", |_| state(&fake, "TEM-2") == "Done");
         cx.run_until_parked();
         core.update(cx, |core, _| {
@@ -9221,11 +9362,12 @@ mod tests {
         };
         let control =
             tempest_control::service::Control::new(host.client.clone(), paths.clone(), caller);
-        hosts.discard(&first, &control).unwrap();
+        assert_eq!(hosts.discard(&first, &control), Ok(None));
         assert!(!Path::new(&folder_of(&first.path)).exists() && !hosts.keeps(&first.path));
         assert_eq!(IssueLinkStore::load(&paths).get(&first.path), None);
         // Taking back a worktree whose branch got a new commit removes the
-        // worktree but preserves the branch at the new commit.
+        // worktree, preserves the branch at the new commit, and returns a
+        // notice explaining why the branch was kept.
         let moved_wt = make("TEM-1");
         let moved_folder = folder_of(&moved_wt.path);
         git(Path::new(&moved_folder), &["commit", "-q", "--allow-empty", "-m", "late work"]);
@@ -9240,7 +9382,13 @@ mod tests {
         .unwrap()
         .trim()
         .to_owned();
-        hosts.discard(&moved_wt, &control).unwrap();
+        let kept_notice = hosts.discard(&moved_wt, &control).unwrap().expect("kept branch notice");
+        assert!(
+            kept_notice.contains("me/task")
+                && kept_notice.contains("box")
+                && kept_notice.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+            "{kept_notice}"
+        );
         assert!(!Path::new(&moved_folder).exists() && !hosts.keeps(&moved_wt.path));
         let clone_dir = &moved_wt.kept.repo.path;
         let kept_oid = String::from_utf8(
@@ -13222,10 +13370,12 @@ mod tests {
                 core.poll_linear_auto(cx);
             });
         });
-        eventually(cx, "both pending claims settled", |_| {
+        eventually(cx, "both pending claims settled", |cx| {
             !super::pending_claims_path(&paths).exists()
                 && !Path::new(&wt_same_folder).exists()
                 && !Path::new(&wt_moved_folder).exists()
+                && view
+                    .read_with(cx, |app, cx| app.core.read(cx).linear_auto.settled_claims.is_some())
         });
         let same_exists = std::process::Command::new("git")
             .args(["show-ref", "--verify", "--quiet", "refs/heads/me/tem-1-same"])
@@ -13246,6 +13396,20 @@ mod tests {
         .trim()
         .to_owned();
         assert_eq!(kept_moved, after_move, "pending branch with new commit must be preserved");
+        view.read_with(cx, |app, cx| {
+            let notice = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("TEM-98")
+                    && notice.contains("me/tem-1-moved")
+                    && notice.contains("box")
+                    && notice.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+                "startup recovery must surface kept moved branch: {notice:?}"
+            );
+            assert!(
+                !notice.contains("me/tem-1-same"),
+                "deleted unchanged branch should not be reported: {notice:?}"
+            );
+        });
 
         // 4. With pickup ENABLED, an interrupted claim is returned AND picked
         //    back up in the very same poll.
@@ -13287,6 +13451,309 @@ mod tests {
                 "re-picked up on the host in the same poll"
             );
         });
+    }
+
+    /// Keeping a moved branch on an SSH host during ticket rollback (agent
+    /// launch failure or unrecordable launch) or poll-time interrupted-claim
+    /// recovery surfaces a notice naming the kept branch and why it was kept.
+    #[gpui_kit::test]
+    fn a_kept_host_branch_is_reported_on_ticket_rollback_and_poll_recovery(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::ticket_hosts::PendingWorktree;
+        use tempest_core::host_worktrees;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("kb", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                (core.manager.clone().unwrap(), core.paths.clone())
+            })
+        });
+        let far = |name: &str| Path::new(&home).join(name);
+
+        // 1. Prepare script commits on the ticket branch, then configures an
+        //    unspawnable agent arg (NUL byte) so agent launch fails while the
+        //    worktree and host remain intact: rollback removes the worktree,
+        //    keeps the moved branch with its commit, and surfaces a notice.
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        let config_file = paths.config_file();
+        let saved_config = std::fs::read(&config_file).ok();
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: format!(
+                "git commit -q --allow-empty -m 'prepare work' && printf '%s' '{{\"claudeArgs\":[\"\\u0000\"]}}' > '{}'",
+                config_file.display()
+            ),
+            ..Default::default()
+        };
+        manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("rollback error");
+        assert!(
+            error.contains("TEM-1: Could not start agent:")
+                && error.contains("me/tem-1")
+                && error.contains("box")
+                && error.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+            "launch rollback error must report kept branch: {error}"
+        );
+        view.read_with(cx, |app, cx| {
+            let notice = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("me/tem-1")
+                    && notice.contains("box")
+                    && notice.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+                "launch rollback notice must report kept branch: {notice:?}"
+            );
+        });
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+        let clone = far("tempest/repos/app");
+        let subject = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["log", "-1", "--format=%s", "refs/heads/me/tem-1"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(subject.trim(), "prepare work", "branch with prepare commit must be preserved");
+        // Restore config and clear prepare script for the next scenarios.
+        match saved_config {
+            Some(bytes) => std::fs::write(&config_file, bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&config_file);
+            }
+        }
+        let mode: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        manager
+            .lock()
+            .save_repo_settings(&repo.path, &tempest_core::config::RepoSettings::default())
+            .unwrap();
+
+        // 2. Unrecordable pending launch rollback (`unrecorded` path): a
+        //    post-checkout hook commits on the new worktree's branch before
+        //    recording fails, so rollback keeps the branch and reports it.
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let hook_script = "#!/bin/sh\ncase \"$(pwd)\" in\n*/tempest/worktrees/*) \
+                           git commit -q --allow-empty -m 'hook commit';;\nesac\n";
+        std::fs::write(&hook, hook_script).unwrap();
+        std::fs::set_permissions(&hook, mode).unwrap();
+        block_launches(&paths);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("unrecordable launch error");
+        assert!(
+            error.contains("TEM-1: Could not start agent: Tempest could not save the launch")
+                && error.contains("me/tem-1-2")
+                && error.contains("box")
+                && error.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+            "unrecordable launch rollback must report kept branch: {error}"
+        );
+        view.read_with(cx, |app, cx| {
+            let notice = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("me/tem-1-2")
+                    && notice.contains("box")
+                    && notice.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+                "unrecordable launch notice must report kept branch: {notice:?}"
+            );
+        });
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+        std::fs::remove_file(&hook).unwrap();
+        std::fs::remove_dir_all(super::pending_launches_path(&paths)).unwrap();
+
+        // 3. Poll-time interrupted-claim recovery with pickup enabled: a
+        //    pending host worktree whose branch moved is removed, the branch
+        //    is preserved, and its kept-branch notice is surfaced alongside
+        //    re-picking up the ticket in the same poll.
+        let box_machine =
+            host.client.machine_list().unwrap().named("box").unwrap().unwrap().clone();
+        let wt_folder = far("tempest/worktrees/repos-app/tem-1-recovered").display().to_string();
+        git(&clone, &["worktree", "add", "-q", "-b", "me/tem-1-recovered", &wt_folder]);
+        let before_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-recovered"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        git(Path::new(&wt_folder), &["commit", "-q", "--allow-empty", "-m", "recovered work"]);
+        let after_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-recovered"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let origin_url = manager.lock().origin_url(&repo.path).unwrap();
+        let claim = super::PendingLinearClaim {
+            claim_id: "claim-poll-moved".into(),
+            tracker: IssueTracker::Linear,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            issue_id: "claim-poll-moved".into(),
+            issue_label: "TEM-77".into(),
+            issue_url: "https://linear.app/acme/issue/TEM-77".into(),
+            confirmed: true,
+            moved: false,
+            available_status: "Todo".into(),
+            in_progress_status: "In Progress".into(),
+            previous_state_id: None,
+            claim_attachment_id: None,
+            ticket_settled: true,
+            clones: Vec::new(),
+            worktree: Some(PendingWorktree {
+                path: format!("ssh://box{wt_folder}"),
+                branch: "me/tem-1-recovered".into(),
+                branch_at: Some(before_oid),
+                host_repo: Some(clone.display().to_string()),
+                machine_target: Some(box_machine.target.clone()),
+                machine_id: Some(box_machine.id.clone()),
+                made_from: MadeFrom {
+                    remote: Some(host_worktrees::remote_fingerprint(&origin_url)),
+                    commit: None,
+                    new_clone: None,
+                },
+            }),
+        };
+        super::record_pending_claim(&paths, &claim).unwrap();
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert!(!Path::new(&wt_folder).exists(), "interrupted worktree should be removed");
+        assert!(!super::pending_claims_path(&paths).exists());
+        let kept_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "refs/heads/me/tem-1-recovered"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(kept_oid, after_oid, "moved pending branch must be preserved");
+        view.read_with(cx, |app, cx| {
+            let notice = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("TEM-77")
+                    && notice.contains("me/tem-1-recovered")
+                    && notice.contains("box")
+                    && notice.contains(tempest_core::vcs::BRANCH_MOVED_ERROR),
+                "poll recovery notice must report kept branch: {notice:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn kept_branch_recovery_redacts_slugged_and_split_tracker_keys_and_sensitive_labels() {
+        let fake = FakeLinear::start();
+        let secret = "lin_api_orchidfalconraven";
+        fake.accept_api_key(secret);
+        let store = MemoryStore::with(Saved {
+            credentials: Credentials::ApiKey { key: secret.into() },
+            account: None,
+        });
+        let auth = Auth::new(Arc::new(store), fake.endpoints.clone());
+        let trackers = tempest_linear::Providers {
+            linear: LinearIssueProvider::new(LinearClient::new(auth)),
+            ..Default::default()
+        };
+
+        // 1. A slugged piece of the tracker key in the branch name is redacted.
+        let branch = "me/tem-1-lin-api-orchidfalcon";
+        let raw = format!(
+            "The branch {branch} on box could not be deleted: {}",
+            tempest_core::vcs::BRANCH_MOVED_ERROR
+        );
+        let redacted = super::redact_kept_branch_notice(
+            &trackers,
+            IssueTracker::Linear,
+            "ssh://box/srv/wt",
+            Some(branch),
+            &raw,
+        );
+        assert!(
+            !redacted.contains("orchidfalcon") && redacted.contains("[REDACTED]"),
+            "{redacted:?}"
+        );
+
+        // 2. A tracker key split across two diagnostic lines is redacted before
+        //    flattening with ` · `.
+        let split_msg = "The branch me/tem-1 on box could not be deleted: lin_api_orchid\nfalconraven\nmore info";
+        let redacted_split = super::redact_kept_branch_notice(
+            &trackers,
+            IssueTracker::Linear,
+            "ssh://box/srv/wt",
+            Some("me/tem-1"),
+            split_msg,
+        );
+        for leaked in ["orchidfalcon", "falconraven", "\n"] {
+            assert!(!redacted_split.contains(leaked), "{redacted_split:?}");
+        }
+        assert!(redacted_split.contains(" · more info"), "{redacted_split:?}");
+
+        // 3. Replacing a 12-char branch or folder prefix must not break a full
+        //    tracker key in the diagnostic and leave its suffix visible.
+        let prefix_branch_msg = format!(
+            "Problem deleting branch orchidfalcon on box: it is checked out at /other/{secret}"
+        );
+        let redacted_prefix_branch = super::redact_kept_branch_notice(
+            &trackers,
+            IssueTracker::Linear,
+            "ssh://box/srv/wt",
+            Some("orchidfalcon"),
+            &prefix_branch_msg,
+        );
+        for leaked in ["orchidfalcon", "raven"] {
+            assert!(!redacted_prefix_branch.contains(leaked), "{redacted_prefix_branch:?}");
+        }
+        let prefix_folder_msg = format!(
+            "Problem deleting branch me/tem-1 on box: it is checked out at /other/{secret}"
+        );
+        let redacted_prefix_folder = super::redact_kept_branch_notice(
+            &trackers,
+            IssueTracker::Linear,
+            "ssh://box/srv/orchidfalcon",
+            Some("me/tem-1"),
+            &prefix_folder_msg,
+        );
+        for leaked in ["orchidfalcon", "raven"] {
+            assert!(!redacted_prefix_folder.contains(leaked), "{redacted_prefix_folder:?}");
+        }
+
+        // 4. A stored claim label whose prefix holds the tracker key is redacted,
+        //    while a normal identifier stays visible.
+        let short_fake = FakeLinear::start();
+        short_fake.accept_api_key("DEMO1234");
+        let short_store = MemoryStore::with(Saved {
+            credentials: Credentials::ApiKey { key: "DEMO1234".into() },
+            account: None,
+        });
+        let short_auth = Auth::new(Arc::new(short_store), short_fake.endpoints.clone());
+        let short_trackers = tempest_linear::Providers {
+            linear: LinearIssueProvider::new(LinearClient::new(short_auth)),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::shown_claim_label(&short_trackers, IssueTracker::Linear, "DEMO1234-7"),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            super::shown_claim_label(&short_trackers, IssueTracker::Linear, "TEM-98"),
+            "TEM-98"
+        );
     }
 
     /// Blocking `linear-pending-claims.json` prevents claiming any ticket in
@@ -13663,6 +14130,7 @@ mod tests {
                     machine: "box".into(),
                     path: "/home/me/wt-host-listed".into(),
                     name: "wt-host-listed".into(),
+                    title: None,
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/tem-7".into()),
                 });
@@ -13723,6 +14191,7 @@ mod tests {
                     machine: "box".into(),
                     path: "/server/share/task".into(),
                     name: "task-single".into(),
+                    title: None,
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/tem-10".into()),
                 });
@@ -13730,6 +14199,7 @@ mod tests {
                     machine: "box".into(),
                     path: "//server/share/task".into(),
                     name: "task-double".into(),
+                    title: None,
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/other".into()),
                 });

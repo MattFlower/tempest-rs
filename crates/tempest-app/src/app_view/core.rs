@@ -588,6 +588,9 @@ pub(crate) struct AppCore {
     pub(super) titles_read: HashMap<String, String>,
     /// The last request to archive its worktree seen from each terminal.
     pub(super) archives_asked: HashMap<String, u64>,
+    /// By terminal, held while an answer is written there: whether a newer request is
+    /// there is asked first, and its answer is not to come in between.
+    pub(super) archive_answering: HashMap<String, Arc<Mutex<()>>>,
     /// What each of those terminals has been told is in the way of that, as of
     /// its last answer. If that was read, its next request can confirm this.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
@@ -1408,6 +1411,7 @@ impl AppCore {
             host_sidebar_pending: HashSet::new(),
             titles_read: HashMap::new(),
             archives_asked: HashMap::new(),
+            archive_answering: HashMap::new(),
             archives_told: HashMap::new(),
             set_aside: HashMap::new(),
             #[cfg(test)]

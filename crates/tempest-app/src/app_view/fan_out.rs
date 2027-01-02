@@ -650,10 +650,12 @@ impl AppCore {
             Ok((worktree, asked))
         });
         let (terminal_id, label) = (terminal_id.to_owned(), label.to_owned());
+        let answering = self.archive_answering.entry(terminal_id.clone()).or_default().clone();
         cx.spawn(async move |this, cx| {
             let looked = match worktree {
                 Ok((worktree, asked)) => {
                     let host = host.clone();
+                    let machine = machine_of(&asked_from).map(str::to_owned);
                     cx.background_executor()
                         .spawn(async move {
                             let looked = match (worktree, asked) {
@@ -662,16 +664,18 @@ impl AppCore {
                                 }
                                 (worktree, _) => Looked::here(&manager, &worktree.path())?,
                             };
-                            // Last, so that it is as fresh as can be.
-                            let terminals = host.hosted().map_err(|error| {
-                                format!(
-                                    "what its tabs are doing could not be told ({}).",
-                                    tempest_core::redact::without_secrets_in_plain_output(
-                                        &error.to_string()
+                            // Last, so that it is as fresh as can be. Only those on
+                            // its machine: one elsewhere can have the same ID.
+                            let terminals =
+                                host.hosted_on(machine.as_deref()).map_err(|error| {
+                                    format!(
+                                        "what its tabs are doing could not be told ({}).",
+                                        tempest_core::redact::without_secrets_in_plain_output(
+                                            &error.to_string()
+                                        )
+                                        .trim()
                                     )
-                                    .trim()
-                                )
-                            })?;
+                                })?;
                             Ok((terminals, looked))
                         })
                         .await
@@ -687,14 +691,19 @@ impl AppCore {
             // Decided and begun in one go: a tab that got busy in between
             // would be ended unasked. The answer follows. The asking terminal
             // may end before it is there, which says the same.
-            let decided = this.update(cx, |this, cx| {
+            let decide = |this: &mut AppCore, cx: &mut Context<AppCore>| {
+                // It has asked again since, and this answer would take the place of
+                // that one's. Also when this is that it could not be looked at, which
+                // can take a while to turn out on a host.
+                if this.archives_asked.get(&terminal_id).is_some_and(|last| *last != request.id) {
+                    return None;
+                }
                 let refused =
                     |reason: String| Some((ArchiveVerdict::refused(reason), None, Vec::new()));
                 let (terminals, looked) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
                 };
-                // One here can have the same ID as one on a host.
                 let asking = terminals
                     .get(&terminal_id)
                     .filter(|terminal| terminal.address == asked_from)
@@ -763,6 +772,16 @@ impl AppCore {
                 };
                 this.show_notice(format!("Archiving {name}, as an agent in it asked."), cx);
                 Some((verdict, None, there))
+            };
+            let decided = this.update(cx, |this, cx| {
+                let decided = decide(this, cx);
+                // Only the report of the last answer counts, and a refusal has none.
+                // From here on: it can ask again before this answer is known to be
+                // there.
+                if decided.is_some() {
+                    this.archives_told.remove(&terminal_id);
+                }
+                decided
             });
             let Ok(Some((verdict, report, there))) = decided else {
                 return;
@@ -770,9 +789,20 @@ impl AppCore {
             let answered = cx
                 .background_executor()
                 .spawn(async move {
+                    // Once more: it can have asked again, and been answered, since
+                    // this was decided. Every answer to it is written under this
+                    // lock, so that of a newer request comes after this one or is
+                    // seen here.
+                    let writing = answering.lock();
+                    let still_asks = host.client().get(&address).is_ok_and(|now| {
+                        let now = now.labels.get(labels::ARCHIVE);
+                        let now = now.and_then(|label| from_label::<ArchiveRequest>(label));
+                        now.is_none_or(|now| now.id == request.id)
+                    });
                     let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
                     let answer = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), answer)]);
-                    let answered = host.client().label(&address, &answer).is_ok();
+                    let answered = still_asks && host.client().label(&address, &answer).is_ok();
+                    drop(writing);
                     // Archiving ends the terminals of open tabs. One whose
                     // worktree has not been shown since the app started has no
                     // tab yet, and one from before a rename is not found by the
@@ -784,19 +814,22 @@ impl AppCore {
                     answered && !has_lapsed()
                 })
                 .await;
-            // Only the report of the last answer counts. This answer took the
-            // place of the one before, read or not, and a refusal has no
-            // report. An agent that has ended asks nothing more.
-            let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
-                Some(report) if this.archives_asked.contains_key(&terminal_id) => {
-                    this.archives_told.insert(terminal_id, report);
-                }
-                _ => {
-                    this.archives_told.remove(&terminal_id);
-                }
-            });
+            if let Some(report) = report.filter(|_| answered) {
+                let _ =
+                    this.update(cx, |this, _| this.archive_told(&terminal_id, request.id, report));
+            }
         })
         .detach();
+    }
+
+    /// The answer to `request` is on its terminal, with `report`. That does not count
+    /// if it has asked again by now: the terminal may have been looked at for that
+    /// before this answer was there, and so not show that it was never read. An agent
+    /// that has ended asks nothing more.
+    fn archive_told(&mut self, terminal_id: &str, request: u64, report: ArchiveReport) {
+        if self.archives_asked.get(terminal_id) == Some(&request) {
+            self.archives_told.insert(terminal_id.to_owned(), report);
+        }
     }
 
     /// The worktree a terminal is in, if it is one that can be archived;
@@ -920,7 +953,7 @@ impl AppCore {
         cx: &App,
     ) -> Vec<(String, BusyTab)> {
         let scripts = self.running_scripts(path, cx);
-        let mut busy: Vec<(String, BusyTab)> = self
+        let mut busy: Vec<(String, String, Option<String>, String)> = self
             .terminals_in(path, terminals)
             .into_iter()
             .filter(|(id, _, _)| *id != asking)
@@ -929,16 +962,20 @@ impl AppCore {
             .filter_map(|(id, name, terminal)| {
                 let kind = terminal.labels.get(labels::KIND).map(String::as_str);
                 let agent = kind.and_then(AgentKind::parse).map(|_| id.to_owned());
-                Some((id.to_owned(), BusyTab::new(&name, agent, busy_doing(terminal)?)))
+                Some((id.to_owned(), name, agent, busy_doing(terminal)?))
             })
             .collect();
         let named = |doing: &'static str| {
-            move |(id, name): (String, String)| (id, BusyTab::new(&name, None, doing))
+            move |(id, name): (String, String)| (id, name, None, doing.to_owned())
         };
         busy.extend(scripts.into_iter().map(named("running a script")));
         let unsaved = self.unsaved_editors_in_worktree(path, cx);
         busy.extend(unsaved.into_iter().map(named("holding unsaved changes")));
-        busy
+        // Together: a password in the name of one can be repeated in another's.
+        let names: Vec<&str> = busy.iter().map(|(_, name, _, _)| name.as_str()).collect();
+        let names = tempest_core::redact::each_without_secrets(&names);
+        let busy = busy.into_iter().zip(names);
+        busy.map(|((id, _, agent, doing), name)| (id, BusyTab::new(&name, agent, doing))).collect()
     }
 }
 
@@ -6266,9 +6303,10 @@ mod archive_tests {
         let helper = start("helper", &done, "working");
         let elsewhere = start("elsewhere", &other, "working");
         let in_main = start("in-main", &format!("{home}/app"), "working");
-        // One here with the same ID as one there is another terminal.
+        // One here with the same ID as one there is another terminal, and does not
+        // hide that the one there is busy.
         let same_id =
-            terminal(client, "helper-here", "claude", &scratch.worktree, agent_that_is("working"));
+            terminal(client, "helper", "claude", &scratch.worktree, agent_that_is("idle"));
         eventually(cx, "each agent has said what it is doing", |_| {
             [&asking, &helper, &elsewhere, &in_main, &same_id]
                 .iter()
@@ -6342,6 +6380,142 @@ mod archive_tests {
         // Its branch is kept.
         git(Path::new(&format!("{home}/app")), &["rev-parse", "--verify", "-q", "done-with"]);
         view.read_with(cx, |app, cx| assert!(app.core.read(cx).set_aside.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_on_a_host_that_holds_another_is_not_closed_for_nothing(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start_with_isolated_home("far-nested") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let home = far_repo(&host, &scratch, &["outer"], &view, cx);
+        let outer = format!("{home}/outer");
+        let path = format!("ssh://box{outer}");
+        let inner = format!("{outer}/.claude/worktrees/inner");
+        git(Path::new(&outer), &["worktree", "add", "-q", "--detach", &inner]);
+        let agent = far_terminal(&host.client, "agent", &outer, agent_that_is("working"));
+        list(&host, &view, cx);
+
+        // As the sidebar's × does.
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        let mut notice = String::new();
+        eventually(cx, "it is refused or asked about", |cx| {
+            notice = view.read_with(cx, |app, _| app.notice.clone_text()).unwrap_or_default();
+            !notice.is_empty() || cx.has_pending_prompt()
+        });
+        assert!(!cx.has_pending_prompt(), "there is nothing to agree to");
+        assert!(notice.contains("holds other worktrees (inner)"), "{notice}");
+        assert!(live(&host, &agent) && Path::new(&inner).exists());
+        assert!(kept_on_host(&view, &path, cx));
+
+        // Nor is it asked about when its repository cannot be looked at just now.
+        let clear = |cx: &mut VisualTestContext| {
+            view.update(cx, |app, _| app.notice.set(String::new()));
+        };
+        clear(cx);
+        let (git_dir, away) = (format!("{home}/app/.git"), format!("{home}/app/away"));
+        std::fs::rename(&git_dir, &away).unwrap();
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        eventually(cx, "it is refused or asked about", |cx| {
+            notice = view.read_with(cx, |app, _| app.notice.clone_text()).unwrap_or_default();
+            !notice.is_empty() || cx.has_pending_prompt()
+        });
+        std::fs::rename(&away, &git_dir).unwrap();
+        assert!(!cx.has_pending_prompt(), "it cannot be told what it holds");
+        assert!(notice.contains("could not be deleted on box"), "{notice}");
+        assert!(live(&host, &agent));
+    }
+
+    #[gpui_kit::test]
+    fn the_name_of_one_busy_tab_does_not_give_away_the_password_in_another(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start("archive-names") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "named", &view, cx);
+        connect(&host, &view, cx);
+        for id in ["PASSWORD=orchid-4827", "retry orchid-4827"] {
+            let address = terminal(&host.client, id, "claude", &worktree, agent_that_is("working"));
+            eventually(cx, "the agent has said what it is doing", |_| {
+                host.client.get(&address).unwrap().status.is_some()
+            });
+        }
+        list(&host, &view, cx);
+        let terminals = SessionHost::from_client(host.client.clone()).hosted_on(None).unwrap();
+        let busy = view.read_with(cx, |app, cx| {
+            app.core.read(cx).busy_tabs(&worktree, "asking", &terminals, cx)
+        });
+        let names: Vec<&str> = busy.iter().map(|(_, tab)| tab.label.as_str()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().all(|name| name.starts_with("The ")), "{names:?}");
+        assert!(names.iter().all(|name| !name.contains("4827")), "{names:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_late_refusal_does_not_take_the_place_of_a_newer_answer(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-late") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "asked-twice", &view, cx);
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        list(&host, &view, cx);
+
+        // The second request has its answer when the first one fails, which the app
+        // may not have heard of when it makes up its mind.
+        let first = ArchiveRequest::new(false, false, now_ms());
+        let second = ArchiveRequest::new(false, false, now_ms());
+        let answered = ArchiveAnswer { id: second.id, verdict: ArchiveVerdict::refused("busy") };
+        let now = [
+            (labels::ARCHIVE.to_owned(), to_label(&second)),
+            (labels::ARCHIVE_ANSWER.to_owned(), to_label(&answered)),
+        ];
+        host.client.label(&asking, &now.into()).unwrap();
+        for has_heard in [true, false] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.archives_asked.clear();
+                    core.archives_told.insert("asking".to_owned(), ArchiveReport::default());
+                    let hosted = core.hosted.get_mut("asking").unwrap();
+                    let kept = std::mem::replace(&mut hosted.worktree, "/none".to_owned());
+                    core.archive_asked("asking", &to_label(&first), cx);
+                    core.hosted.get_mut("asking").unwrap().worktree = kept;
+                    if has_heard {
+                        core.archive_asked("asking", &to_label(&second), cx);
+                    }
+                });
+            });
+            for _ in 0..5 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let labels = host.client.get(&asking).unwrap().labels;
+            let answer = from_label::<ArchiveAnswer>(&labels[labels::ARCHIVE_ANSWER]).unwrap();
+            assert_eq!(answer.id, second.id, "{has_heard}: {:?}", answer.verdict);
+            // Once a refusal is decided on, what an earlier answer told is not
+            // there to be confirmed, also by a request that comes right after.
+            view.read_with(cx, |app, cx| {
+                let told = &app.core.read(cx).archives_told;
+                assert_eq!(told.contains_key("asking"), has_heard);
+            });
+        }
+        // Nor does what an older answer told count once it has asked again.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.archives_asked.insert("asking".to_owned(), second.id);
+                core.archive_told("asking", first.id, ArchiveReport::default());
+                assert!(!core.archives_told.contains_key("asking"));
+                core.archive_told("asking", second.id, ArchiveReport::default());
+                assert!(core.archives_told.contains_key("asking"));
+            })
+        });
     }
 
     #[gpui_kit::test]

@@ -1395,6 +1395,315 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
 
 type CommandRunnerFn<'a> = &'a dyn Fn(&[&str]) -> Option<String>;
 
+/// Git push destination resolved for a local branch (independent of whether the
+/// remote is on GitHub), used when pushing updates to an existing pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GitPushDestination {
+    /// Push to `refs/heads/<branch>` on `<remote>`.
+    Branch { remote: String, branch: String, slugs: Vec<String>, on_another_server: bool },
+    /// Explicitly configured to push to a non-branch ref (e.g. `refs/for/main`).
+    NonBranch,
+    /// A push remote was selected, but the remote branch name is ambiguous or
+    /// unresolved (for example conflicting `remote.<name>.push` refspecs).
+    Ambiguous { remote: String },
+    /// Git push configuration could not be read completely.
+    Unread,
+    /// No single push remote could be resolved.
+    Unknown { origin_slugs: Vec<String>, origin_on_another_server: bool },
+}
+
+/// Resolve the Git remote and remote branch name `branch` is pushed to in `worktree`.
+pub(crate) fn git_push_destination(
+    tools: &Tools,
+    worktree: &Path,
+    branch: &str,
+) -> GitPushDestination {
+    read_git_push_destination(tools, worktree, branch)
+}
+
+fn read_git_push_destination(tools: &Tools, worktree: &Path, branch: &str) -> GitPushDestination {
+    let branch = branch.trim_end_matches(['*', '?']);
+    let unknown_empty = || GitPushDestination::Unknown {
+        origin_slugs: Vec::new(),
+        origin_on_another_server: false,
+    };
+    if branch.is_empty() || super::is_non_colocated_jj(worktree) {
+        return unknown_empty();
+    }
+    let git = |args: &[&str]| match super::run_git_bounded(&tools.git, args, worktree) {
+        Ok(output) if output.code == 0 => Some(output.stdout),
+        _ => None,
+    };
+    let Some(listed) = git(&["remote", "-v"]) else {
+        return GitPushDestination::Unread;
+    };
+    let remotes = parse_pushed_to_with(&listed, &ssh_host_name);
+    if remotes.is_empty() {
+        return unknown_empty();
+    }
+    let keys = push_config_keys_for(branch);
+    let mut args = vec!["config", "-z", "--get-regexp", &keys];
+    let Ok(git_dir) = super::repo_git_dir(tools, worktree) else {
+        return GitPushDestination::Unread;
+    };
+    let git_dir = git_dir.map(|dir| format!("--git-dir={}", dir.display()));
+    args.splice(0..0, git_dir.as_deref());
+    let config = match super::run_git_bounded(&tools.git, &args, worktree) {
+        Ok(output) if output.code == 0 => output.stdout,
+        Ok(output) if output.code == 1 => String::new(),
+        _ => return GitPushDestination::Unread,
+    };
+    let remote_info = |remote: &str| -> (Vec<String>, bool) {
+        let slugs = match remotes.iter().find(|(name, _)| name == remote) {
+            Some((_, slugs)) => slugs.clone(),
+            None => {
+                parse_github_remote(remote).map(|slug| slug.to_lowercase()).into_iter().collect()
+            }
+        };
+        let on_another_server =
+            slugs.is_empty() && is_on_another_server(&listed, remote, &ssh_host_name);
+        (slugs, on_another_server)
+    };
+    let Some(resolved) = resolve_branch_push(branch, &remotes, &config, true, None, &git) else {
+        return GitPushDestination::Unread;
+    };
+    let chosen_remote = match &resolved.home {
+        BranchHome::Remote(remote) => remote.clone(),
+        BranchHome::Unknown if remotes.len() == 1 => remotes[0].0.clone(),
+        BranchHome::Several(_) | BranchHome::PullRequest | BranchHome::Unknown => {
+            let (origin_slugs, origin_on_another_server) = remote_info("origin");
+            return GitPushDestination::Unknown { origin_slugs, origin_on_another_server };
+        }
+    };
+    if chosen_remote.is_empty() {
+        let (origin_slugs, origin_on_another_server) = remote_info("origin");
+        return GitPushDestination::Unknown { origin_slugs, origin_on_another_server };
+    }
+    let Some(remote_branch) = resolved.remote_branch_for(&chosen_remote, &git) else {
+        return GitPushDestination::Unread;
+    };
+    match remote_branch {
+        RemoteBranch::Name(name) if !name.is_empty() => {
+            let (slugs, on_another_server) = remote_info(&chosen_remote);
+            GitPushDestination::Branch {
+                remote: chosen_remote,
+                branch: name,
+                slugs,
+                on_another_server,
+            }
+        }
+        RemoteBranch::NonBranch => GitPushDestination::NonBranch,
+        RemoteBranch::Name(_) | RemoteBranch::Unknown => {
+            GitPushDestination::Ambiguous { remote: chosen_remote }
+        }
+    }
+}
+
+struct ResolvedBranchPush<'a> {
+    branch: &'a str,
+    config: &'a str,
+    is_git: bool,
+    push_default: Option<String>,
+    upstream_remote: Option<&'a str>,
+    upstream_branch: Option<&'a str>,
+    head_is_branch: std::cell::OnceCell<bool>,
+    upstream_is_trunk: std::cell::OnceCell<bool>,
+    upstream_push_times: std::cell::OnceCell<(Option<i64>, Option<i64>)>,
+    home: BranchHome,
+}
+
+impl<'a> ResolvedBranchPush<'a> {
+    fn is_head_branch(&self, git: &impl Fn(&[&str]) -> Option<String>) -> bool {
+        *self.head_is_branch.get_or_init(|| {
+            if !self.is_git {
+                return false;
+            }
+            git(&["symbolic-ref", "-q", "HEAD"]).is_some_and(|head| {
+                head.trim_end_matches(['\r', '\n']) == format!("refs/heads/{}", self.branch)
+            })
+        })
+    }
+
+    fn is_upstream_trunk(
+        &self,
+        git: &impl Fn(&[&str]) -> Option<String>,
+        remote: &str,
+        other: &str,
+    ) -> Option<bool> {
+        if let Some(cached) = self.upstream_is_trunk.get() {
+            return Some(*cached);
+        }
+        let trunk = is_remote_trunk(git, remote, other)?;
+        let _ = self.upstream_is_trunk.set(trunk);
+        Some(trunk)
+    }
+
+    fn push_times_on_upstream(
+        &self,
+        git: &impl Fn(&[&str]) -> Option<String>,
+        remote: &str,
+        other: &str,
+    ) -> Option<(Option<i64>, Option<i64>)> {
+        if let Some(cached) = self.upstream_push_times.get() {
+            return Some(*cached);
+        }
+        let times = branch_push_times(git, self.config, self.branch, remote, other)?;
+        let _ = self.upstream_push_times.set(times);
+        Some(times)
+    }
+
+    fn remote_branch_for(
+        &self,
+        remote: &str,
+        git: &impl Fn(&[&str]) -> Option<String>,
+    ) -> Option<RemoteBranch> {
+        if !self.is_git {
+            return Some(RemoteBranch::Name(self.branch.to_owned()));
+        }
+        let specs = config_values(self.config, &format!("remote.{remote}.push"));
+        match match_push_refspecs(&specs, self.branch, &|| self.is_head_branch(git)) {
+            PushRefspecMatch::Branch { name, .. } => return Some(RemoteBranch::Name(name)),
+            PushRefspecMatch::NonBranch { .. } => return Some(RemoteBranch::NonBranch),
+            PushRefspecMatch::Ambiguous => return Some(RemoteBranch::Unknown),
+            PushRefspecMatch::NoMatch => {}
+        }
+        if self.upstream_remote == Some(remote)
+            && let Some(other) = self.upstream_branch
+            && other != self.branch
+            && !self.is_upstream_trunk(git, remote, other)?
+        {
+            return Some(match self.push_default.as_deref() {
+                Some("upstream" | "tracking") => RemoteBranch::Name(other.to_owned()),
+                Some("current" | "matching") => {
+                    let (other_at, local_at) = self.push_times_on_upstream(git, remote, other)?;
+                    if other_at.is_some_and(|at| local_at.is_none_or(|local| at > local)) {
+                        RemoteBranch::Name(other.to_owned())
+                    } else {
+                        RemoteBranch::Name(self.branch.to_owned())
+                    }
+                }
+                _ => {
+                    let (other_at, local_at) = self.push_times_on_upstream(git, remote, other)?;
+                    match (other_at, local_at) {
+                        (Some(_), None) => RemoteBranch::Name(other.to_owned()),
+                        (Some(at), Some(local)) if at >= local => {
+                            RemoteBranch::Name(other.to_owned())
+                        }
+                        (_, Some(_)) => RemoteBranch::Name(self.branch.to_owned()),
+                        (None, None) => RemoteBranch::Unknown,
+                    }
+                }
+            });
+        }
+        Some(RemoteBranch::Name(self.branch.to_owned()))
+    }
+}
+
+fn resolve_branch_push<'a>(
+    branch: &'a str,
+    remotes: &[(String, Vec<String>)],
+    config: &'a str,
+    is_git: bool,
+    jj: Option<CommandRunnerFn<'_>>,
+    git: &impl Fn(&[&str]) -> Option<String>,
+) -> Option<ResolvedBranchPush<'a>> {
+    let push_default = config_value(config, "push.default").map(str::to_ascii_lowercase);
+    let upstream_remote =
+        config_value(config, &format!("branch.{branch}.remote")).filter(|remote| *remote != ".");
+    let upstream_merge = config_value(config, &format!("branch.{branch}.merge"));
+    let upstream_branch = upstream_merge.and_then(|merge| merge.strip_prefix("refs/heads/"));
+    let mut state = ResolvedBranchPush {
+        branch,
+        config,
+        is_git,
+        push_default,
+        upstream_remote,
+        upstream_branch,
+        head_is_branch: std::cell::OnceCell::new(),
+        upstream_is_trunk: std::cell::OnceCell::new(),
+        upstream_push_times: std::cell::OnceCell::new(),
+        home: BranchHome::Unknown,
+    };
+
+    // Said of this very branch, it goes ahead of what Jujutsu tracks.
+    let chosen = config_value(config, &format!("branch.{branch}.pushremote"));
+    state.home = chosen.map_or(BranchHome::Unknown, |it| BranchHome::Remote(it.to_owned()));
+    if state.home == BranchHome::Unknown
+        && remotes.len() > 1
+        && let Some(jj) = jj
+    {
+        let name = format!("exact:{branch}");
+        let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
+        args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
+        args.extend(["--", &name]);
+        state.home = bookmark_home(&jj(&args)?, branch);
+    }
+    if is_git && state.home == BranchHome::Unknown {
+        state.home = branch_home_in_config(config, branch);
+        if state.home == BranchHome::Unknown
+            && let (Some(remote), Some(other)) = (upstream_remote, upstream_branch)
+            && other != branch
+            && !state.is_upstream_trunk(git, remote, other)?
+        {
+            let pushes_upstream =
+                matches!(state.push_default.as_deref(), Some("upstream" | "tracking"));
+            if pushes_upstream {
+                state.home = BranchHome::Remote(remote.to_owned());
+            } else {
+                let (other_at, local_at) = state.push_times_on_upstream(git, remote, other)?;
+                let prefers_local_tie =
+                    matches!(state.push_default.as_deref(), Some("current" | "matching"));
+                let other_wins =
+                    other_at.is_some_and(|at| {
+                        local_at.is_none_or(|local| {
+                            if prefers_local_tie { at > local } else { at >= local }
+                        })
+                    });
+                if other_wins {
+                    state.home = BranchHome::Remote(remote.to_owned());
+                }
+            }
+        }
+        if state.home == BranchHome::Unknown && remotes.len() > 1 {
+            let candidates: Vec<(&str, Option<String>)> = remotes
+                .iter()
+                .map(|(remote, _)| {
+                    let specs = config_values(config, &format!("remote.{remote}.push"));
+                    let target_name = match match_push_refspecs(&specs, branch, &|| {
+                        state.is_head_branch(git)
+                    }) {
+                        PushRefspecMatch::Branch { name, .. } => Some(name),
+                        PushRefspecMatch::NonBranch { .. } | PushRefspecMatch::Ambiguous => None,
+                        PushRefspecMatch::NoMatch => Some(branch.to_owned()),
+                    };
+                    (remote.as_str(), target_name)
+                })
+                .collect();
+            state.home = pushed_home(git, config, &candidates, branch)?;
+        }
+        if state.home == BranchHome::Unknown {
+            let explicit_remotes: Vec<String> = remotes
+                .iter()
+                .filter(|(remote, _)| {
+                    let specs = config_values(config, &format!("remote.{remote}.push"));
+                    matches!(
+                        match_push_refspecs(&specs, branch, &|| state.is_head_branch(git)),
+                        PushRefspecMatch::Branch { explicit: true, .. }
+                            | PushRefspecMatch::NonBranch { explicit: true }
+                    )
+                })
+                .map(|(remote, _)| remote.clone())
+                .collect();
+            state.home = match explicit_remotes.as_slice() {
+                [] => BranchHome::Unknown,
+                [one] => BranchHome::Remote(one.clone()),
+                several => BranchHome::Several(several.to_vec()),
+            };
+        }
+    }
+    Some(state)
+}
+
 fn resolve_push_target_from_config(
     branch: &str,
     listed: &str,
@@ -1408,155 +1717,7 @@ fn resolve_push_target_from_config(
     if remotes.is_empty() {
         return None;
     }
-    let head_is_branch = std::cell::OnceCell::new();
-    let is_head_branch = || {
-        *head_is_branch.get_or_init(|| {
-            if !is_git {
-                return false;
-            }
-            git(&["symbolic-ref", "-q", "HEAD"]).is_some_and(|head| {
-                head.trim_end_matches(['\r', '\n']) == format!("refs/heads/{branch}")
-            })
-        })
-    };
-    let push_default = config_value(config, "push.default").map(str::to_ascii_lowercase);
-    let upstream_remote =
-        config_value(config, &format!("branch.{branch}.remote")).filter(|remote| *remote != ".");
-    let upstream_merge = config_value(config, &format!("branch.{branch}.merge"));
-    let upstream_branch = upstream_merge.and_then(|merge| merge.strip_prefix("refs/heads/"));
-
-    // Lazily determine whether a tracked branch on `upstream_remote` with a
-    // different name is the trunk this branch was made from, and whether
-    // `branch` was pushed to `upstream_remote/<upstream>` or `<branch>`.
-    let upstream_is_trunk = std::cell::OnceCell::new();
-    let is_upstream_trunk = |remote: &str, other: &str| -> Option<bool> {
-        if let Some(cached) = upstream_is_trunk.get() {
-            return Some(*cached);
-        }
-        let trunk = is_remote_trunk(git, remote, other)?;
-        let _ = upstream_is_trunk.set(trunk);
-        Some(trunk)
-    };
-    // Latest push timestamps for `(upstream_remote, upstream_branch)` and
-    // `(upstream_remote, branch)` when tracking a non-trunk branch under
-    // another name.
-    let upstream_push_times = std::cell::OnceCell::new();
-    let push_times_on_upstream =
-        |remote: &str, other: &str| -> Option<(Option<i64>, Option<i64>)> {
-            if let Some(cached) = upstream_push_times.get() {
-                return Some(*cached);
-            }
-            let times = branch_push_times(git, config, branch, remote, other)?;
-            let _ = upstream_push_times.set(times);
-            Some(times)
-        };
-
-    // Said of this very branch, it goes ahead of what Jujutsu tracks.
-    let chosen = config_value(config, &format!("branch.{branch}.pushremote"));
-    let mut home = chosen.map_or(BranchHome::Unknown, |it| BranchHome::Remote(it.to_owned()));
-    if home == BranchHome::Unknown
-        && remotes.len() > 1
-        && let Some(jj) = jj
-    {
-        let name = format!("exact:{branch}");
-        let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
-        args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
-        args.extend(["--", &name]);
-        home = bookmark_home(&jj(&args)?, branch);
-    }
-    if is_git && home == BranchHome::Unknown {
-        home = branch_home_in_config(config, branch);
-        if home == BranchHome::Unknown
-            && let (Some(remote), Some(other)) = (upstream_remote, upstream_branch)
-            && other != branch
-            && !is_upstream_trunk(remote, other)?
-        {
-            let pushes_upstream = matches!(push_default.as_deref(), Some("upstream" | "tracking"));
-            if pushes_upstream {
-                home = BranchHome::Remote(remote.to_owned());
-            } else {
-                let (other_at, local_at) = push_times_on_upstream(remote, other)?;
-                if other_at.is_some_and(|at| local_at.is_none_or(|local| at >= local)) {
-                    home = BranchHome::Remote(remote.to_owned());
-                }
-            }
-        }
-        if home == BranchHome::Unknown && remotes.len() > 1 {
-            let candidates: Vec<(&str, Option<String>)> = remotes
-                .iter()
-                .map(|(remote, _)| {
-                    let specs = config_values(config, &format!("remote.{remote}.push"));
-                    let target_name = match match_push_refspecs(&specs, branch, &is_head_branch) {
-                        PushRefspecMatch::Branch { name, .. } => Some(name),
-                        PushRefspecMatch::NonBranch { .. } | PushRefspecMatch::Ambiguous => None,
-                        PushRefspecMatch::NoMatch => Some(branch.to_owned()),
-                    };
-                    (remote.as_str(), target_name)
-                })
-                .collect();
-            home = pushed_home(git, config, &candidates, branch)?;
-        }
-        if home == BranchHome::Unknown {
-            let explicit_remotes: Vec<String> = remotes
-                .iter()
-                .filter(|(remote, _)| {
-                    let specs = config_values(config, &format!("remote.{remote}.push"));
-                    matches!(
-                        match_push_refspecs(&specs, branch, &is_head_branch),
-                        PushRefspecMatch::Branch { explicit: true, .. }
-                            | PushRefspecMatch::NonBranch { explicit: true }
-                    )
-                })
-                .map(|(remote, _)| remote.clone())
-                .collect();
-            home = match explicit_remotes.as_slice() {
-                [] => BranchHome::Unknown,
-                [one] => BranchHome::Remote(one.clone()),
-                several => BranchHome::Several(several.to_vec()),
-            };
-        }
-    }
-    let remote_branch_for = |remote: &str| -> Option<RemoteBranch> {
-        if !is_git {
-            return Some(RemoteBranch::Name(branch.to_owned()));
-        }
-        let specs = config_values(config, &format!("remote.{remote}.push"));
-        match match_push_refspecs(&specs, branch, &is_head_branch) {
-            PushRefspecMatch::Branch { name, .. } => return Some(RemoteBranch::Name(name)),
-            PushRefspecMatch::NonBranch { .. } => return Some(RemoteBranch::NonBranch),
-            PushRefspecMatch::Ambiguous => return Some(RemoteBranch::Unknown),
-            PushRefspecMatch::NoMatch => {}
-        }
-        if upstream_remote == Some(remote)
-            && let Some(other) = upstream_branch
-            && other != branch
-            && !is_upstream_trunk(remote, other)?
-        {
-            return Some(match push_default.as_deref() {
-                Some("upstream" | "tracking") => RemoteBranch::Name(other.to_owned()),
-                Some("current" | "matching") => {
-                    let (other_at, local_at) = push_times_on_upstream(remote, other)?;
-                    if other_at.is_some_and(|at| local_at.is_none_or(|local| at >= local)) {
-                        RemoteBranch::Name(other.to_owned())
-                    } else {
-                        RemoteBranch::Name(branch.to_owned())
-                    }
-                }
-                _ => {
-                    let (other_at, local_at) = push_times_on_upstream(remote, other)?;
-                    match (other_at, local_at) {
-                        (Some(_), None) => RemoteBranch::Name(other.to_owned()),
-                        (Some(at), Some(local)) if at >= local => {
-                            RemoteBranch::Name(other.to_owned())
-                        }
-                        (_, Some(_)) => RemoteBranch::Name(branch.to_owned()),
-                        (None, None) => RemoteBranch::Unknown,
-                    }
-                }
-            });
-        }
-        Some(RemoteBranch::Name(branch.to_owned()))
-    };
+    let resolved = resolve_branch_push(branch, &remotes, config, is_git, jj, git)?;
     let target_of = |remote: &str| -> Option<PushTarget> {
         let slugs = match remotes.iter().find(|(name, _)| name == remote) {
             Some((_, slugs)) => slugs.clone(),
@@ -1572,18 +1733,18 @@ fn resolve_push_target_from_config(
                 PushTarget::Unknown
             });
         }
-        Some(match remote_branch_for(remote)? {
+        Some(match resolved.remote_branch_for(remote, git)? {
             RemoteBranch::Name(name) => PushTarget::Known { slugs, branch: Some(name) },
             RemoteBranch::NonBranch => PushTarget::Known { slugs, branch: None },
             RemoteBranch::Unknown => PushTarget::Unknown,
         })
     };
-    match home {
-        BranchHome::Remote(remote) => target_of(&remote),
+    match &resolved.home {
+        BranchHome::Remote(remote) => target_of(remote),
         BranchHome::Several(names) => {
             // Two names of one repository are no reason for doubt.
             let mut targets = Vec::with_capacity(names.len());
-            for name in &names {
+            for name in names {
                 targets.push(target_of(name)?);
             }
             let mut each = targets.into_iter();
@@ -1975,16 +2136,20 @@ fn pushed_ref_timestamps(
     let made = entries.iter().filter(|(_, name, ..)| *name == local).map(|(_, _, at, _)| *at).min();
     let local_oids: HashSet<&str> =
         entries.iter().filter(|(_, name, ..)| *name == local).map(|(oid, ..)| *oid).collect();
-    let mut sibling_oids: HashMap<&str, HashSet<&str>> = HashMap::new();
+    // For each sibling local branch, track the earliest reflog timestamp at
+    // which it pointed to each commit OID (or its current tip when it has no
+    // reflog). A push at `at` is only attributed to the sibling branch if that
+    // sibling already held `oid` at or before `at` — creating a local branch
+    // later at an already-pushed commit does not invalidate the earlier push.
+    let mut sibling_earliest: HashMap<&str, HashMap<&str, i64>> = HashMap::new();
+    let mut sibling_has_reflog: HashSet<&str> = HashSet::new();
     for (_, sibling_ref) in &sibling_refs {
-        let set = sibling_oids.entry(sibling_ref.as_str()).or_default();
-        if let Some(tip) = ref_tips.get(sibling_ref.as_str()) {
-            set.insert(*tip);
-        }
+        sibling_earliest.entry(sibling_ref.as_str()).or_default();
     }
-    for (oid, name, ..) in &entries {
-        if let Some(set) = sibling_oids.get_mut(*name) {
-            set.insert(*oid);
+    for (oid, name, at, _) in &entries {
+        if let Some(by_oid) = sibling_earliest.get_mut(*name) {
+            sibling_has_reflog.insert(*name);
+            by_oid.entry(*oid).and_modify(|prev| *prev = (*prev).min(*at)).or_insert(*at);
         }
     }
     let sibling_for_tracking: HashMap<&str, &str> =
@@ -2002,7 +2167,15 @@ fn pushed_ref_timestamps(
             if !local_oids.is_empty() && !local_oids.contains(oid) {
                 continue;
             }
-            if sibling_oids.get(sibling_ref).is_some_and(|oids| oids.contains(oid)) {
+            let sibling_held_oid = if sibling_has_reflog.contains(sibling_ref) {
+                sibling_earliest
+                    .get(sibling_ref)
+                    .and_then(|by_oid| by_oid.get(oid))
+                    .is_some_and(|earliest| *earliest <= at)
+            } else {
+                ref_tips.get(sibling_ref).is_some_and(|tip| *tip == oid)
+            };
+            if sibling_held_oid {
                 continue;
             }
         }
@@ -5020,6 +5193,47 @@ mod tests {
             "HEAD",
         ]);
         assert_eq!(push_target(&tools, root, "topic"), known("acme/app", "alice-topic"));
+
+        // Creating a local branch named `alice-topic` AFTER `topic` already pushed
+        // to `origin/alice-topic` does not invalidate that earlier push.
+        let post_branch = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "branch", "alice-topic"])
+            .env("GIT_COMMITTER_DATE", "2090-01-01T00:00:00Z")
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(post_branch.success());
+        assert_eq!(push_target(&tools, root, "topic"), known("acme/app", "alice-topic"));
+        git(&["config", "push.default", "current"]);
+        assert_eq!(push_target(&tools, root, "topic"), known("acme/app", "alice-topic"));
+        // Same-second push to `origin/topic` under `push.default = current` breaks ties
+        // in favor of the local branch name `topic`.
+        let push_same_sec = |remote_ref: &str| {
+            let status = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.com",
+                    "update-ref",
+                    "--create-reflog",
+                    "-m",
+                    "update by push",
+                    remote_ref,
+                    "HEAD",
+                ])
+                .env("GIT_COMMITTER_DATE", "2080-01-01T00:00:00Z")
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        push_same_sec("refs/remotes/origin/alice-topic");
+        push_same_sec("refs/remotes/origin/topic");
+        assert_eq!(push_target(&tools, root, "topic"), known("acme/app", "topic"));
+        git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
+        git(&["branch", "-D", "alice-topic"]);
+        git(&["config", "push.default", "simple"]);
 
         // A push to a parent branch (even at the exact shared creation commit A) is not
         // attributed to a child branch tracking `origin/parent`.

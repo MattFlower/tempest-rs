@@ -312,6 +312,40 @@ impl AppCore {
         })
     }
 
+    /// Why a losing contestant on an SSH host must be skipped right before its
+    /// tabs are closed: a live coding agent (seen in the app or in a fresh
+    /// herdr-core listing for its machine) or an editor with unsaved changes.
+    fn host_loser_skip_reason(
+        &self,
+        loser: &HostLoser,
+        terminals: Option<&[HcTerminal]>,
+        cx: &App,
+    ) -> Option<&'static str> {
+        let by_git = tempest_core::hosts::host_path(&loser.machine, &loser.there);
+        let by_git = by_git.as_deref().filter(|path| *path != loser.path);
+        let mut paths = std::iter::once(loser.path.as_str()).chain(by_git);
+        let agent_busy = paths.any(|path| {
+            self.is_worktree_agent_busy(path)
+                || terminals.is_some_and(|terminals| {
+                    self.terminals_in(path, terminals).into_iter().any(|wt| {
+                        wt.terminal
+                            .labels
+                            .get(labels::KIND)
+                            .and_then(|kind| AgentKind::parse(kind))
+                            .is_some()
+                    })
+                })
+        });
+        if agent_busy {
+            return Some("its agent is running or busy.");
+        }
+        let mut paths = std::iter::once(loser.path.as_str()).chain(by_git);
+        if paths.any(|path| self.has_unsaved_editors_in_worktree(path, cx)) {
+            return Some("it has unsaved editor changes.");
+        }
+        None
+    }
+
     /// The files with unsaved edits in memory in built-in editors belonging to
     /// `worktree_path` (in its primary tree, any detached window, or any open
     /// editor under that root): `(tab_id, path)`.
@@ -2606,9 +2640,39 @@ impl AppView {
                 });
                 return;
             }
+            enum PreRemoval {
+                WinnerFailed(String),
+                Checked { check: Result<(), String>, terminals: Result<Vec<HcTerminal>, String> },
+            }
+            enum GateDecision {
+                Proceed,
+                Skip(&'static str),
+                KeepWithError(String),
+            }
+            enum HostLoserOutcome {
+                Skipped(&'static str),
+                Tried {
+                    removed: Result<Option<String>, String>,
+                    listed: Result<tempest_core::hosts::HostListing, String>,
+                    is_gone: bool,
+                },
+            }
             let mut folders = HashMap::new();
             let mut results = Vec::new();
             for loser in losers {
+                // Skip immediately if the app already sees a busy agent or
+                // unsaved editor before touching the host.
+                let pre_skip = this.read_with(cx, |this, cx| {
+                    this.core.read(cx).host_loser_skip_reason(&loser, None, cx)
+                });
+                match pre_skip {
+                    Ok(Some(reason)) => {
+                        results.push((loser, HostLoserOutcome::Skipped(reason)));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
                 let runner = tempest_control::placement::HcRunner {
                     client: host.client().clone(),
                     machine: loser.machine.clone(),
@@ -2617,23 +2681,65 @@ impl AppView {
                 let removal = HostRemoval::agreed(loser.has_uncommitted, loser.submodules);
                 // Again for each: the ones before can take a while. Its tabs stay open
                 // if it would be kept.
-                let (looked_at, checked, there) = (loser.clone(), keep_ctx.clone(), runner.clone());
-                let removable = cx
+                let (looked_at, checked, there, host_check) =
+                    (loser.clone(), keep_ctx.clone(), runner.clone(), host.clone());
+                let pre = cx
                     .background_executor()
                     .spawn(async move {
-                        checked.check_winner(Some(&there.client))?;
-                        let HostLoser { repo, there: at, .. } = &looked_at;
-                        host_worktrees::check_removal(&*there, repo, at, removal)
+                        if let Err(error) = checked.check_winner(Some(&there.client)) {
+                            return PreRemoval::WinnerFailed(error);
+                        }
+                        let HostLoser { repo, there: at, machine, .. } = &looked_at;
+                        let check = host_worktrees::check_removal(&*there, repo, at, removal);
+                        // Last, so that it is as fresh as can be.
+                        let terminals = host_check.hosted_on(Some(machine)).map_err(|error| {
+                            format!(
+                                "whether an agent is running could not be told ({})",
+                                tempest_core::redact::without_secrets_in_plain_output(
+                                    &error.to_string()
+                                )
+                                .trim()
+                            )
+                        });
+                        PreRemoval::Checked { check, terminals }
                     })
                     .await;
-                // Its tabs first, which ends what runs in them.
-                if removable.is_ok() {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        let folder = this.core.read(cx).host_folders.find(&loser.path).cloned();
-                        folders.extend(folder.map(|folder| (loser.path.clone(), folder)));
-                        this.forget_host_folder(&loser.path, window, cx);
-                    });
-                }
+                // Its tabs first, which ends what runs in them — but only after
+                // checking again that no agent or unsaved editor appeared meanwhile.
+                let removable = match pre {
+                    PreRemoval::WinnerFailed(error) => Err(error),
+                    PreRemoval::Checked { check, terminals } => {
+                        let decision = this.update_in(cx, |this, window, cx| {
+                            if let Some(reason) = this.core.read(cx).host_loser_skip_reason(
+                                &loser,
+                                terminals.as_deref().ok(),
+                                cx,
+                            ) {
+                                return GateDecision::Skip(reason);
+                            }
+                            match check.and_then(|()| terminals.map(|_| ())) {
+                                Ok(()) => {
+                                    let folder =
+                                        this.core.read(cx).host_folders.find(&loser.path).cloned();
+                                    folders
+                                        .extend(folder.map(|folder| (loser.path.clone(), folder)));
+                                    this.forget_host_folder(&loser.path, window, cx);
+                                    GateDecision::Proceed
+                                }
+                                Err(error) => GateDecision::KeepWithError(error),
+                            }
+                        });
+                        match decision {
+                            Ok(GateDecision::Proceed) => Ok(()),
+                            Ok(GateDecision::Skip(reason)) => {
+                                results.push((loser, HostLoserOutcome::Skipped(reason)));
+                                continue;
+                            }
+                            Ok(GateDecision::KeepWithError(error)) => Err(error),
+                            Err(_) => return,
+                        }
+                    }
+                };
                 let result = cx.background_executor().spawn(async move {
                     let HostLoser { repo, there, branch, .. } = &loser;
                     let removed = removable.and_then(|()| {
@@ -2659,13 +2765,25 @@ impl AppView {
                     let is_gone = removed.is_err()
                         && listed.is_err()
                         && host_worktrees::is_gone_with_repo(&*runner, repo, there);
-                    (loser, removed, listed, is_gone)
+                    (loser, HostLoserOutcome::Tried { removed, listed, is_gone })
                 });
                 results.push(result.await);
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut problems = Vec::new();
-                for (loser, removed, listed, is_gone) in results {
+                for (loser, outcome) in results {
+                    let (removed, listed, is_gone) = match outcome {
+                        HostLoserOutcome::Skipped(reason) => {
+                            problems.push(format!(
+                                "Skipped {} on {}: {reason}",
+                                loser.name, loser.machine
+                            ));
+                            continue;
+                        }
+                        HostLoserOutcome::Tried { removed, listed, is_gone } => {
+                            (removed, listed, is_gone)
+                        }
+                    };
                     let deleted = removed.is_ok().then(|| loser.path.clone());
                     match removed {
                         Ok(None) => {}
@@ -6873,6 +6991,333 @@ mod archive_tests {
             assert!(live(&host, address) && has_tab(name, cx), "{name}");
             assert!(kept_on_host(&view, &format!("ssh://box{home}/{name}"), cx), "{name}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_losing_contestant_on_a_host_that_gets_an_agent_or_unsaved_editor_while_asked_keeps_its_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start_with_isolated_home("far-busy-prompt") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let names = ["win", "agent", "hc_agent", "edited", "gone"];
+        let home = far_repo(&host, &scratch, &names, &view, cx);
+        let edited_dir = format!("{home}/edited");
+        std::fs::write(format!("{edited_dir}/tracked.txt"), "clean\n").unwrap();
+        git(Path::new(&edited_dir), &["add", "tracked.txt"]);
+        git(
+            Path::new(&edited_dir),
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "add tracked",
+            ],
+        );
+
+        let sleep = || ["/bin/sleep", "600"].map(str::to_owned).to_vec();
+        let [agent_shell, hc_agent_shell, edited_shell, gone_shell] =
+            ["agent", "hc_agent", "edited", "gone"].map(|name| {
+                let shell = far_terminal(&host.client, name, &format!("{home}/{name}"), sleep());
+                let kind = BTreeMap::from([(labels::KIND.to_owned(), "shell".to_owned())]);
+                host.client.label(&shell, &kind).unwrap();
+                shell
+            });
+        list(&host, &view, cx);
+
+        let has_tab = |name: &str, cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let tree = app.core.read(cx).trees.get(&format!("ssh://box{home}/{name}"));
+                let panes = tree.map(|tree| tree.all_panes()).unwrap_or_default();
+                panes
+                    .iter()
+                    .flat_map(|pane| &pane.tabs)
+                    .any(|tab| tab.terminal_id.as_deref() == Some(name))
+            })
+        };
+        for name in ["agent", "hc_agent", "edited", "gone"] {
+            let path = format!("ssh://box{home}/{name}");
+            view.update_in(cx, |app, window, cx| {
+                app.select_worktree(&path, window, cx);
+                let pane = app.current_pane(cx).unwrap().id.clone();
+                let mut tab = PaneTab::new(PaneTabKind::Shell, name);
+                tab.terminal_id = Some(name.to_owned());
+                app.add_tab(&pane, tab, window, cx);
+            });
+        }
+
+        // Open a clean editor in `edited` before Keep asks.
+        let edited_ssh = format!("ssh://box{home}/edited");
+        let remote_file = format!("{edited_ssh}/tracked.txt");
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&edited_ssh, window, cx);
+            app.open_file(
+                &remote_file,
+                None,
+                Some(tempest_core::pane::EditorType::BuiltIn),
+                window,
+                cx,
+            );
+        });
+        let find_editor = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .editors
+                    .values()
+                    .find(|ed| ed.read(cx).path() == Path::new(&remote_file))
+                    .cloned()
+            })
+        };
+        eventually(cx, "remote tracked file loads cleanly in editor", |cx| {
+            find_editor(cx)
+                .is_some_and(|ed| ed.read_with(cx, |ed, cx| ed.text_for_test(cx).is_some()))
+        });
+        let ed = find_editor(cx).unwrap();
+
+        let contestants = names.map(|name| {
+            let path = format!("ssh://box{home}/{name}");
+            json!({
+                "id": name, "agent": "claude", "worktreeId": path, "worktreeName": name,
+                "worktreePath": path, "branchName": name, "hostRepo": format!("{home}/app"),
+            })
+        });
+        let run = json!({
+            "id": "run", "name": "run", "repoId": "app", "repoPath": "/app", "repoName": "app",
+            "prompt": "", "baseLabel": "main", "baseCommit": "c0", "createdAtMs": 1,
+            "contestants": contestants,
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.record_run(run));
+            app.notice.set(String::new());
+            app.keep_contestant("run".into(), format!("ssh://box{home}/win"), window, cx);
+        });
+        let said = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, _| app.notice.clone_text()).unwrap_or_default()
+        };
+        eventually(cx, "host losers are asked about", |cx| {
+            let said = said(cx);
+            assert!(cx.has_pending_prompt() || said.is_empty(), "{said}");
+            cx.has_pending_prompt()
+        });
+        let (_, asked) = cx.pending_prompt().unwrap();
+        for name in ["agent", "hc_agent", "edited", "gone"] {
+            assert!(asked.contains(&format!("{name} on box")), "{asked}");
+        }
+
+        // While the confirmation prompt is open:
+        // 1. An agent starts in `agent` and is known to the app.
+        let started_agent =
+            far_terminal(&host.client, "agent-run", &format!("{home}/agent"), sleep());
+        list(&host, &view, cx);
+        // 2. An agent starts in `hc_agent` on herdr-core without the app having synced it yet.
+        let started_hc_agent =
+            far_terminal(&host.client, "hc-agent-run", &format!("{home}/hc_agent"), sleep());
+        // 3. The clean editor in `edited` gains unsaved text.
+        ed.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("unsaved while asked\n", window, cx)
+        });
+
+        cx.simulate_prompt_answer("Delete with Branches");
+        eventually(cx, "the untouched loser is deleted", |_| {
+            !Path::new(&format!("{home}/gone")).exists() && !live(&host, &gone_shell)
+        });
+        eventually(cx, "notice explains every skipped host loser", |cx| {
+            let why = said(cx);
+            why.contains("Skipped agent on box: its agent is running or busy.")
+                && why.contains("Skipped hc_agent on box: its agent is running or busy.")
+                && why.contains("Skipped edited on box: it has unsaved editor changes.")
+        });
+        for (name, address) in
+            [("agent", &agent_shell), ("hc_agent", &hc_agent_shell), ("edited", &edited_shell)]
+        {
+            assert!(Path::new(&format!("{home}/{name}")).is_dir(), "{name}");
+            assert!(live(&host, address) && has_tab(name, cx), "{name}");
+            assert!(kept_on_host(&view, &format!("ssh://box{home}/{name}"), cx), "{name}");
+        }
+        assert!(live(&host, &started_agent), "started agent must not be killed");
+        assert!(live(&host, &started_hc_agent), "herdr-core-only agent must not be killed");
+        assert_eq!(ed.read_with(cx, |ed, cx| ed.text(cx)), "unsaved while asked\n");
+        assert!(find_editor(cx).is_some(), "unsaved editor tab must remain open");
+    }
+
+    #[gpui_kit::test]
+    fn a_losing_contestant_on_a_host_that_becomes_busy_while_earlier_losers_delete_keeps_its_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start_with_isolated_home("far-busy-mid") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let names = ["win", "first", "mid_agent", "mid_edited"];
+        let home = far_repo(&host, &scratch, &names, &view, cx);
+        let mid_edited_dir = format!("{home}/mid_edited");
+        std::fs::write(format!("{mid_edited_dir}/tracked.txt"), "clean\n").unwrap();
+        git(Path::new(&mid_edited_dir), &["add", "tracked.txt"]);
+        git(
+            Path::new(&mid_edited_dir),
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "add tracked",
+            ],
+        );
+
+        let sleep = || ["/bin/sleep", "600"].map(str::to_owned).to_vec();
+        let [first_shell, mid_agent_shell, mid_edited_shell] = ["first", "mid_agent", "mid_edited"]
+            .map(|name| {
+                let shell = far_terminal(&host.client, name, &format!("{home}/{name}"), sleep());
+                let kind = BTreeMap::from([(labels::KIND.to_owned(), "shell".to_owned())]);
+                host.client.label(&shell, &kind).unwrap();
+                shell
+            });
+        list(&host, &view, cx);
+
+        let has_tab = |name: &str, cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let tree = app.core.read(cx).trees.get(&format!("ssh://box{home}/{name}"));
+                let panes = tree.map(|tree| tree.all_panes()).unwrap_or_default();
+                panes
+                    .iter()
+                    .flat_map(|pane| &pane.tabs)
+                    .any(|tab| tab.terminal_id.as_deref() == Some(name))
+            })
+        };
+        for name in ["first", "mid_agent", "mid_edited"] {
+            let path = format!("ssh://box{home}/{name}");
+            view.update_in(cx, |app, window, cx| {
+                app.select_worktree(&path, window, cx);
+                let pane = app.current_pane(cx).unwrap().id.clone();
+                let mut tab = PaneTab::new(PaneTabKind::Shell, name);
+                tab.terminal_id = Some(name.to_owned());
+                app.add_tab(&pane, tab, window, cx);
+            });
+        }
+
+        let mid_edited_ssh = format!("ssh://box{home}/mid_edited");
+        let remote_file = format!("{mid_edited_ssh}/tracked.txt");
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&mid_edited_ssh, window, cx);
+            app.open_file(
+                &remote_file,
+                None,
+                Some(tempest_core::pane::EditorType::BuiltIn),
+                window,
+                cx,
+            );
+        });
+        let find_editor = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .editors
+                    .values()
+                    .find(|ed| ed.read(cx).path() == Path::new(&remote_file))
+                    .cloned()
+            })
+        };
+        eventually(cx, "remote tracked file loads cleanly in editor", |cx| {
+            find_editor(cx)
+                .is_some_and(|ed| ed.read_with(cx, |ed, cx| ed.text_for_test(cx).is_some()))
+        });
+        let ed = find_editor(cx).unwrap();
+
+        // Trigger right as `first` is forgotten (before `mid_agent` and `mid_edited` are deleted).
+        let first_ssh = format!("ssh://box{home}/first");
+        let mid_agent_dir = format!("{home}/mid_agent");
+        let triggered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let started_mid_agent: std::sync::Arc<parking_lot::Mutex<Option<String>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(None));
+        {
+            let triggered = triggered.clone();
+            let started_mid_agent = started_mid_agent.clone();
+            let client = host.client.clone();
+            let ed = ed.clone();
+            view.update_in(cx, |app, window, cx| {
+                cx.observe_in(&app.core, window, move |_, core, window, cx| {
+                    if triggered.get() || core.read(cx).host_folders.find(&first_ssh).is_some() {
+                        return;
+                    }
+                    triggered.set(true);
+                    ed.update(cx, |ed, cx| {
+                        ed.set_text_for_test("unsaved while deleting earlier loser\n", window, cx);
+                    });
+                    let addr = far_terminal(
+                        &client,
+                        "mid-agent-run",
+                        &mid_agent_dir,
+                        ["/bin/sleep", "600"].map(str::to_owned).to_vec(),
+                    );
+                    *started_mid_agent.lock() = Some(addr);
+                })
+                .detach();
+            });
+        }
+
+        let contestants = names.map(|name| {
+            let path = format!("ssh://box{home}/{name}");
+            json!({
+                "id": name, "agent": "claude", "worktreeId": path, "worktreeName": name,
+                "worktreePath": path, "branchName": name, "hostRepo": format!("{home}/app"),
+            })
+        });
+        let run = json!({
+            "id": "run", "name": "run", "repoId": "app", "repoPath": "/app", "repoName": "app",
+            "prompt": "", "baseLabel": "main", "baseCommit": "c0", "createdAtMs": 1,
+            "contestants": contestants,
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.record_run(run));
+            app.notice.set(String::new());
+            app.keep_contestant("run".into(), format!("ssh://box{home}/win"), window, cx);
+        });
+        let said = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, _| app.notice.clone_text()).unwrap_or_default()
+        };
+        eventually(cx, "host losers are asked about", |cx| {
+            let said = said(cx);
+            assert!(cx.has_pending_prompt() || said.is_empty(), "{said}");
+            cx.has_pending_prompt()
+        });
+        cx.simulate_prompt_answer("Delete with Branches");
+        eventually(cx, "first loser is deleted", |_| {
+            !Path::new(&format!("{home}/first")).exists() && !live(&host, &first_shell)
+        });
+        eventually(cx, "notice explains both mid-deletion skips", |cx| {
+            let why = said(cx);
+            why.contains("Skipped mid_agent on box: its agent is running or busy.")
+                && why.contains("Skipped mid_edited on box: it has unsaved editor changes.")
+        });
+        assert!(triggered.get(), "mid-deletion mutation should have triggered");
+        for (name, address) in [("mid_agent", &mid_agent_shell), ("mid_edited", &mid_edited_shell)]
+        {
+            assert!(Path::new(&format!("{home}/{name}")).is_dir(), "{name}");
+            assert!(live(&host, address) && has_tab(name, cx), "{name}");
+            assert!(kept_on_host(&view, &format!("ssh://box{home}/{name}"), cx), "{name}");
+        }
+        let mid_agent_addr = started_mid_agent.lock().clone().expect("mid agent started");
+        assert!(live(&host, &mid_agent_addr), "agent started mid-deletion must stay live");
+        assert_eq!(
+            ed.read_with(cx, |ed, cx| ed.text(cx)),
+            "unsaved while deleting earlier loser\n"
+        );
+        assert!(find_editor(cx).is_some(), "unsaved editor tab must remain open");
     }
 
     #[gpui_kit::test]

@@ -6186,7 +6186,9 @@ impl TakesPassword {
                     && !value.said[given..].iter().all(|(_, c)| *c == ShellArg::SUBSTITUTION)
                     && !is_benign_value(password)
                     && !is_angle_placeholder(password)
-                    && (value.is_literal(given, text) || !is_shell_var_reference("-p", password))
+                    // The shell around it reads those in `"mysql -p'$PASSWORD'"`.
+                    && ((quote != Some('"') && value.is_literal(given, text))
+                        || !is_shell_var_reference("-p", password))
                     && !Self::is_option_of_another(password, before)
                 {
                     out.push(range);
@@ -8215,6 +8217,7 @@ mod tests {
             "psql -c 'UPDATE mysql SET balance = -price WHERE id = 1'",
             "psql -c 'UPDATE mysql /* once - a month */ SET balance = -price WHERE id = 1'",
             "mysql '-p'\"${DB_PASS}\" shop",
+            "ssh db \"mysql -p'${DB_PASS}' shop\"",
             "run `mysql -u me`, then `ssh -p2222 box`",
             "[\"mysql -p\", \"x\"]",
             "I don't use mysql -p, as it asks",

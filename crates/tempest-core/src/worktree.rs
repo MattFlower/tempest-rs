@@ -27,8 +27,8 @@ use crate::config::{
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::redact::{
-    CollectedSecrets, without_secrets_in_output, without_secrets_in_output_collecting,
-    without_secrets_in_path,
+    CollectedSecrets, redact_path_preserving_breaks, without_secrets_in_output,
+    without_secrets_in_output_collecting, without_secrets_in_plain_path,
 };
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
@@ -2581,11 +2581,11 @@ impl WorktreeManager {
         // or with a line break. Redact the full path before stripping the outer
         // folder so an address scheme that starts above the nested worktree is
         // still recognised.
-        let folder_hidden = without_secrets_in_path(&folder.display().to_string());
+        let folder_hidden = redact_path_preserving_breaks(&folder.display().to_string());
         let shown = |within: &PathBuf| {
             let full = folder.join(within);
             let full_name = full.display().to_string();
-            let full_hidden = without_secrets_in_path(&full_name);
+            let full_hidden = redact_path_preserving_breaks(&full_name);
             if full_hidden == full_name {
                 return format!("{within:?}");
             }
@@ -2655,7 +2655,7 @@ impl WorktreeManager {
         if !expected_identity.matches(path) {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: a different directory now exists at that path.",
-                worktree.name
+                display_worktree_name(worktree)
             ))
             .into());
         }
@@ -2665,7 +2665,7 @@ impl WorktreeManager {
             return Err(NotArchived::new(
                 VcsError::new(format!(
                     "Refused to remove {}: directory identity changed before removal.",
-                    worktree.name
+                    display_worktree_name(worktree)
                 )),
                 script_ran,
             ));
@@ -2736,7 +2736,7 @@ impl WorktreeManager {
         {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: a different directory now exists at that path.",
-                worktree.name
+                display_worktree_name(&worktree)
             )));
         }
 
@@ -2775,7 +2775,7 @@ impl WorktreeManager {
         {
             return Err(kept(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
-                worktree.name
+                display_worktree_name(&worktree)
             ))));
         }
         // Nothing is left to lose of a directory that is gone, and nothing
@@ -2801,7 +2801,8 @@ impl WorktreeManager {
                         None,
                         Some(format!(
                             "Archived {}, but kept {kind} “{}” because the worktree is no longer exclusively on it (or it is now protected).",
-                            worktree.name, expected.name
+                            display_worktree_name(&worktree),
+                            display_branch_name(&expected.name)
                         )),
                     )
                 }
@@ -2888,7 +2889,8 @@ impl WorktreeManager {
             .map(|error| {
                 format!(
                     "Archived {}, but could not remove its issue link for {}: {error}",
-                    worktree.name, worktree.path
+                    display_worktree_name(&worktree),
+                    display_worktree_path(&worktree.path)
                 )
             });
         // Before its branch is deleted, which can take a while.
@@ -2907,8 +2909,8 @@ impl WorktreeManager {
             Some(branch) => provider.delete_branch(&branch).err().map(|error| {
                 format!(
                     "Archived {}, but could not delete {kind} “{}”: {}",
-                    worktree.name,
-                    branch.name,
+                    display_worktree_name(&worktree),
+                    display_branch_name(&branch.name),
                     error.0.trim()
                 )
             }),
@@ -3183,34 +3185,43 @@ impl WorktreeManager {
     }
 }
 
+/// Format a branch or bookmark name for a single-line notice: hides standalone
+/// tokens and address credentials without treating ordinary `@` branch names
+/// (such as `release@nightly`) as host path sign-ins.
+fn display_branch_name(name: &str) -> String {
+    let hidden = without_secrets_in_plain_path(name);
+    if crate::issue::one_line(&hidden) == hidden { hidden } else { format!("{hidden:?}") }
+}
+
 /// Format a worktree's path for a single-line notice: credentials hidden,
 /// and quoted/escaped if it contains a line break, control character, or
 /// leading/trailing space.
 fn display_worktree_path(path: &str) -> String {
-    let hidden = without_secrets_in_path(path);
+    let hidden = redact_path_preserving_breaks(path);
     if crate::issue::one_line(&hidden) == hidden { hidden } else { format!("{hidden:?}") }
 }
 
 /// Format a worktree's name for a single-line notice, also hiding any
-/// credential that [`without_secrets_in_path`] hid in `worktree.path` (for
-/// instance when an address scheme starts in the parent directory).
-fn display_worktree_name(worktree: &Worktree) -> String {
+/// credential hidden in `worktree.path` (for instance when an address scheme
+/// starts in the parent directory, or a standalone token or scheme-less sign-in
+/// appears in the worktree's name).
+pub fn display_worktree_name(worktree: &Worktree) -> String {
     let path = Path::new(&worktree.path);
-    let path_hidden = without_secrets_in_path(&worktree.path);
+    let path_hidden = redact_path_preserving_breaks(&worktree.path);
     let hidden = if path_hidden != worktree.path {
         let same_leaf =
             path.file_name().and_then(|leaf| leaf.to_str()) == Some(worktree.name.as_str());
         if same_leaf {
             let parent_hidden = path
                 .parent()
-                .map(|parent| without_secrets_in_path(&parent.display().to_string()))
+                .map(|parent| redact_path_preserving_breaks(&parent.display().to_string()))
                 .unwrap_or_default();
             Path::new(&path_hidden)
                 .strip_prefix(&parent_hidden)
                 .ok()
                 .and_then(|rel| rel.to_str())
                 .filter(|rel| !rel.is_empty())
-                .map(without_secrets_in_path)
+                .map(redact_path_preserving_breaks)
                 .unwrap_or_else(|| "…".to_owned())
         } else if !worktree.name.is_empty()
             && worktree.path.contains(&worktree.name)
@@ -3218,10 +3229,10 @@ fn display_worktree_name(worktree: &Worktree) -> String {
         {
             "…".to_owned()
         } else {
-            without_secrets_in_path(&worktree.name)
+            redact_path_preserving_breaks(&worktree.name)
         }
     } else {
-        without_secrets_in_path(&worktree.name)
+        redact_path_preserving_breaks(&worktree.name)
     };
     if crate::issue::one_line(&hidden) == hidden { hidden } else { format!("{hidden:?}") }
 }
@@ -4697,6 +4708,35 @@ mod tests {
         let nl_path = display_worktree_path("/tmp/review\ncopies/done");
         assert!(!nl_path.contains('\n'), "{nl_path}");
         assert_eq!(nl_path, r#""/tmp/review\ncopies/done""#);
+
+        // Standalone tokens and scheme-less sign-ins in worktree names and paths
+        // are hidden by `display_worktree_name` and `display_worktree_path`.
+        let token = "ghp_0123456789abcdef0123456789abcdef0123";
+        let token_wt = Worktree {
+            id: "id4".into(),
+            name: token.into(),
+            path: format!("/tmp/worktrees/{token}"),
+            repo_path: "/tmp/repo".into(),
+            title: None,
+        };
+        assert_eq!(display_worktree_name(&token_wt), "…");
+        assert_eq!(display_worktree_path(&token_wt.path), "/tmp/worktrees/…");
+        assert_eq!(
+            display_worktree_path(&format!("/srv/worktrees/{token}/topic")),
+            "/srv/worktrees/…/topic"
+        );
+        let signed_wt = Worktree {
+            id: "id5".into(),
+            name: "alice:orchid-7429@forge.test".into(),
+            path: "/tmp/worktrees/alice:orchid-7429@forge.test".into(),
+            repo_path: "/tmp/repo".into(),
+            title: None,
+        };
+        let shown_signed_name = display_worktree_name(&signed_wt);
+        assert!(
+            !shown_signed_name.contains("alice") && !shown_signed_name.contains("orchid-7429"),
+            "{shown_signed_name}"
+        );
 
         // End-to-end Jujutsu post-forget leftover notices (both `Some(inside)` and
         // `None` on a transient listing error) keep credentials hidden and stay on one line.
@@ -6695,5 +6735,105 @@ exit 0
         .expect("non-zero exit produces a warning");
         assert!(!warning.contains("sample-password"), "credential leaked in warning: {warning}");
         assert!(warning.contains("git.example/repo"), "useful context kept: {warning}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_notices_redact_standalone_credentials_in_names_and_paths() {
+        let f = Fixture::new();
+        let repo_path = git_repo(&f.root, "app");
+        let token = "ghp_0123456789abcdef0123456789abcdef0123";
+        let other_token = "ghp_fedcba9876543210fedcba9876543210fedc";
+        let branch_token = "ghp_111122223333444455556666777788889999";
+
+        // 1. Nested worktree named after a standalone credential is redacted
+        //    in the holds-others refusal.
+        let outer = f.root.join(token);
+        let nested = outer.join(".claude/worktrees").join(other_token);
+        sh(&repo_path, &format!("git worktree add -q -b outer '{}'", outer.display()));
+        sh(&repo_path, &format!("git worktree add -q -b nested '{}'", nested.display()));
+
+        let mut mgr = f.manager();
+        let repo = mgr.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let outer_wt = mgr
+            .worktrees(&repo.id)
+            .into_iter()
+            .find(|wt| Path::new(&wt.path) == outer)
+            .expect("outer worktree listed");
+        let why = mgr.archive_worktree(&outer_wt.id, false).unwrap_err().0;
+        assert!(!why.contains(token), "outer token leaked: {why}");
+        assert!(!why.contains(other_token), "nested token leaked: {why}");
+        assert!(why.contains(".claude/worktrees/…"), "expected redacted relative path: {why}");
+
+        // Clean up nested worktree so outer can be tested for identity/branch notices.
+        let nested_wt = mgr
+            .worktrees(&repo.id)
+            .into_iter()
+            .find(|wt| Path::new(&wt.path) == nested)
+            .expect("nested worktree listed");
+        mgr.archive_worktree(&nested_wt.id, true).unwrap();
+
+        // 2. Directory-identity mismatch refusal hides the worktree's token name.
+        let wrong_identity = crate::fan_out::WorktreeIdentity::capture(&repo_path).unwrap();
+        let id_err = mgr
+            .prepare_archive_worktree_checked(&outer_wt.id, &wrong_identity, ArchiveScript::Run)
+            .unwrap_err();
+        let id_msg = VcsError::from(id_err).0;
+        assert!(!id_msg.contains(token), "identity error leaked token: {id_msg}");
+
+        // 3. Branch-deletion error hides worktree token and branch token, and
+        //    issue-link cleanup error hides both worktree name and path tokens.
+        let wt3_path = f.root.join(format!("{token}-branch"));
+        sh(&repo_path, &format!("git worktree add -q -b {branch_token} '{}'", wt3_path.display()));
+        mgr.refresh_worktrees(&repo.id);
+        let wt3 = mgr
+            .worktrees(&repo.id)
+            .into_iter()
+            .find(|wt| Path::new(&wt.path) == wt3_path)
+            .expect("wt3 listed");
+        // Make the issue-links store path a directory so updating it fails.
+        std::fs::create_dir_all(f.paths.issue_links_file()).unwrap();
+        // Pass a mismatched expected commit so `provider.delete_branch` fails
+        // with `BRANCH_MOVED_ERROR` and formats `branch_delete_error`.
+        let archived = mgr
+            .archive_worktree_checked(
+                &wt3.id,
+                Some(&BranchAt {
+                    name: branch_token.into(),
+                    at: "0123456789abcdef0123456789abcdef01234567".into(),
+                }),
+                false,
+                None,
+            )
+            .unwrap();
+        let branch_err = archived.branch_delete_error.expect("expected branch delete error");
+        assert!(branch_err.contains("could not delete"), "{branch_err}");
+        assert!(!branch_err.contains(token), "worktree token leaked: {branch_err}");
+        assert!(!branch_err.contains(branch_token), "branch token leaked: {branch_err}");
+        let link_err = archived.issue_link_error.expect("expected issue link error");
+        assert!(!link_err.contains(token), "issue link error leaked token: {link_err}");
+
+        // 4. Stale-branch notice hides both worktree and branch tokens.
+        sh(&outer, "git checkout -q --detach");
+        let archived = mgr
+            .archive_worktree_checked(
+                &outer_wt.id,
+                Some(&BranchAt {
+                    name: branch_token.into(),
+                    at: "0123456789abcdef0123456789abcdef01234567".into(),
+                }),
+                true,
+                None,
+            )
+            .unwrap();
+        let stale_err = archived.branch_delete_error.expect("expected stale branch notice");
+        assert!(stale_err.contains("no longer exclusively on it"), "{stale_err}");
+        assert!(!stale_err.contains(token), "stale notice leaked worktree token: {stale_err}");
+        assert!(!stale_err.contains(branch_token), "stale notice leaked branch token: {stale_err}");
+
+        // 5. Ordinary `@` branch names (such as `release@nightly`) are preserved
+        //    verbatim rather than treated as path sign-ins.
+        assert_eq!(display_branch_name("release@nightly"), "release@nightly");
+        assert_eq!(display_branch_name(branch_token), "…");
     }
 }

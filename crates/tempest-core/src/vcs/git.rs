@@ -15,7 +15,9 @@ use super::{
     DiffStats, ResolvedBase, SUBMODULE_COMMITS_ERROR, SubmoduleWork, Tool, VcsError, VcsProvider,
     WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms, symlink_modified_ms,
 };
-use crate::redact::{without_secrets_in_output, without_secrets_in_path};
+use crate::redact::{
+    redact_host_paths_error, shown_host_path, without_secrets_in_output, without_secrets_in_path,
+};
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
 pub struct GitProvider {
@@ -570,7 +572,11 @@ impl GitProvider {
         let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
         removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
             Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),
-            _ => refused,
+            _ => {
+                let repo = self.repo_path.to_string_lossy();
+                let wt = path.to_string_lossy();
+                VcsError::new(redact_host_paths_error(&[repo.as_ref(), wt.as_ref()], &refused.0))
+            }
         })
     }
 
@@ -1773,7 +1779,13 @@ impl VcsProvider for GitProvider {
         if path == self.repo_path {
             return Err(VcsError::new("Cannot archive main worktree"));
         }
-        self.run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path).map(drop)
+        let repo = self.repo_path.to_string_lossy();
+        let wt = path.to_string_lossy();
+        self.run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path)
+            .map(drop)
+            .map_err(|error| {
+                VcsError::new(redact_host_paths_error(&[repo.as_ref(), wt.as_ref()], &error.0))
+            })
     }
 
     fn archive_worktree_before(
@@ -1911,7 +1923,7 @@ impl VcsProvider for GitProvider {
         if !used_at.trim().is_empty() {
             return Err(VcsError::new(format!(
                 "it is checked out at {}",
-                without_secrets_in_path(used_at.trim())
+                shown_host_path(used_at.trim())
             )));
         }
         if self.is_rebased_or_bisected(name)? {
@@ -2980,10 +2992,39 @@ mod tests {
         let seen =
             BranchAt { name: "topic".into(), at: git.branch_target("topic").unwrap().unwrap() };
 
-        let elsewhere = root.join("elsewhere");
-        git.create_worktree("elsewhere", &elsewhere, Some("topic"), true).unwrap();
+        let token = "ghp_0123456789abcdef0123456789abcdef0123";
+        let elsewhere = root.join(token);
+        git.create_worktree(token, &elsewhere, Some("topic"), true).unwrap();
         let error = git.delete_branch(&seen).unwrap_err();
         assert!(error.0.contains("checked out at"), "{error}");
+        assert!(!error.0.contains(token), "standalone token leaked: {error}");
+        assert!(error.0.contains("…"), "expected redaction ellipsis: {error}");
+
+        // Scheme-less sign-in in a local checkout path is also hidden in both
+        // 'checked out at' and locked-worktree removal errors.
+        let signed_parent = root.join("alice:violet7391@forge.test");
+        std::fs::create_dir_all(&signed_parent).unwrap();
+        let signed_wt = signed_parent.join("wt");
+        git.create_worktree("wt", &signed_wt, Some("signed-topic"), false).unwrap();
+        let signed_seen = BranchAt {
+            name: "signed-topic".into(),
+            at: git.branch_target("signed-topic").unwrap().unwrap(),
+        };
+        let signed_err = git.delete_branch(&signed_seen).unwrap_err();
+        assert!(signed_err.0.contains("checked out at"), "{signed_err}");
+        assert!(
+            !signed_err.0.contains("alice") && !signed_err.0.contains("violet7391"),
+            "scheme-less sign-in leaked in checked-out error: {signed_err}"
+        );
+        sh(&repo, &format!("git worktree lock '{}'", signed_wt.display()));
+        let locked_err = git.archive_worktree("wt", &signed_wt).unwrap_err();
+        assert!(
+            !locked_err.0.contains("alice") && !locked_err.0.contains("violet7391"),
+            "scheme-less sign-in leaked in removal error: {locked_err}"
+        );
+        sh(&repo, &format!("git worktree unlock '{}'", signed_wt.display()));
+        git.archive_worktree("wt", &signed_wt).unwrap();
+        delete(&git, "signed-topic").unwrap();
 
         // In the middle of either, no worktree has it checked out.
         for (start, stop) in [
@@ -3000,7 +3041,7 @@ mod tests {
 
         sh(&elsewhere, "git commit -q --allow-empty -m late");
         let late = git.branch_target("topic").unwrap();
-        git.archive_worktree("elsewhere", &elsewhere).unwrap();
+        git.archive_worktree(token, &elsewhere).unwrap();
         assert_eq!(git.delete_branch(&seen), Err(VcsError::new(BRANCH_MOVED_ERROR)));
         assert_eq!(git.branch_target("topic").unwrap(), late);
         sh(&repo, "git config branch.topic.remote");

@@ -131,7 +131,7 @@ impl<'de> Deserialize<'de> for ExitCode {
 /// A request that could not be carried out. `status` follows HTTP's
 /// numbering (404 not found, 403 not an agent, 400 bad request), which
 /// Tempest 2's `--json` errors exposed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]
 #[serde(rename_all = "camelCase")]
 pub struct ControlError {
@@ -143,7 +143,24 @@ pub struct ControlError {
     /// running all the same. The message says so too, and which to look for.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_may_be_running: bool,
+    /// Secret values extracted while redacting `message` (in-memory only,
+    /// never serialized) so callers such as fan-out can mask bare copies of
+    /// those secrets in sibling errors too. Boxed to keep `ControlError` small.
+    #[serde(skip)]
+    pub collected_secrets: Option<Box<tempest_core::redact::CollectedSecrets>>,
 }
+
+impl PartialEq for ControlError {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.code == other.code
+            && self.message == other.message
+            && self.exit_code == other.exit_code
+            && self.agent_may_be_running == other.agent_may_be_running
+    }
+}
+
+impl Eq for ControlError {}
 
 impl ControlError {
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
@@ -153,7 +170,22 @@ impl ControlError {
             message: message.into(),
             exit_code: ExitCode::Error,
             agent_may_be_running: false,
+            collected_secrets: None,
         }
+    }
+
+    pub fn with_collected_secrets(
+        mut self,
+        secrets: tempest_core::redact::CollectedSecrets,
+    ) -> Self {
+        if !secrets.is_empty() {
+            self.collected_secrets = Some(Box::new(secrets));
+        }
+        self
+    }
+
+    pub fn take_collected_secrets(&mut self) -> tempest_core::redact::CollectedSecrets {
+        self.collected_secrets.take().map(|b| *b).unwrap_or_default()
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {

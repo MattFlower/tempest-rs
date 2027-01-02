@@ -3436,7 +3436,7 @@ impl AppCore {
         }
         let cached = self.pr_statuses.get(&url).and_then(|(_, d)| d.as_ref());
         let needs_poll = match cached {
-            None => true,
+            None => !self.pr_work.is_polling(&url),
             Some(prev) => {
                 let new_conflict = detail.mergeable == Mergeable::Conflicting
                     && !(prev.mergeable == Mergeable::Conflicting

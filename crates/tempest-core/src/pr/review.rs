@@ -1440,9 +1440,17 @@ fn read_push_target(
     // A bookmark is shown with a mark when it has moved or is in conflict.
     let branch = if trim_display_marks { branch.trim_end_matches(['*', '?']) } else { branch };
     let is_git = !super::is_non_colocated_jj(worktree);
-    let git = |args: &[&str]| match super::run_git_bounded(&tools.git, args, worktree) {
-        Ok(output) if output.code == 0 => Some(output.stdout),
-        _ => None,
+    let git = |args: &[&str]| {
+        if args.first() == Some(&"symbolic-ref") {
+            let (code, stdout, _) = super::run_git_bounded_raw(&tools.git, args, worktree).ok()?;
+            return (code == 0)
+                .then(|| std::str::from_utf8(&stdout).ok().map(str::to_owned))
+                .flatten();
+        }
+        match super::run_git_bounded(&tools.git, args, worktree) {
+            Ok(output) if output.code == 0 => Some(output.stdout),
+            _ => None,
+        }
     };
     let jj = |args: &[&str]| match tools.jj.output(args, worktree) {
         Ok(output) if output.code == 0 => Some(output.stdout),
@@ -1459,10 +1467,18 @@ fn read_push_target(
     let git_dir = super::repo_git_dir(tools, worktree).ok()?;
     let git_dir = git_dir.map(|dir| format!("--git-dir={}", dir.display()));
     args.splice(0..0, git_dir.as_deref());
-    let config = match super::run_git_bounded(&tools.git, &args, worktree).ok()? {
-        output if output.code == 0 => output.stdout,
+    let (config_code, config_bytes, _) =
+        super::run_git_bounded_raw(&tools.git, &args, worktree).ok()?;
+    let config = match config_code {
+        0 => match std::str::from_utf8(&config_bytes) {
+            Ok(valid) => valid.to_owned(),
+            // Non-UTF-8 push config bytes (such as a push refspec destination
+            // containing raw 0xFF) must not lossily decode to U+FFFD and match
+            // a valid UTF-8 PR branch, nor fall back to `Unread` / local name.
+            Err(_) => return Some(PushTarget::Unknown),
+        },
         // Git says so when there are none.
-        output if output.code == 1 => String::new(),
+        1 => String::new(),
         _ => return None,
     };
     let jj_lookup = worktree.join(".jj").is_dir().then_some(&jj);
@@ -7438,6 +7454,34 @@ esac
             find_local(&non_utf8_tools, &non_utf8_repos, &detail).unwrap().worktree_path,
             None,
             "non-UTF-8 Git branch bytes must not lossily match a U+FFFD PR head name"
+        );
+
+        // 3. A non-UTF-8 push destination refspec (`remote.origin.push` with raw 0xFF)
+        //    must not lossily decode to U+FFFD and match PR head `topic-\u{FFFD}`, nor
+        //    fall back to matching the ASCII local branch `topic`.
+        git_in(&parent, &["checkout", "-q", "-b", "topic"]);
+        let config_path = parent.join(".git/config");
+        let mut raw_cfg = std::fs::read(&config_path).unwrap();
+        raw_cfg.extend_from_slice(
+            b"\n[remote \"origin\"]\n\tpush = refs/heads/topic:refs/heads/topic-\xff\n",
+        );
+        std::fs::write(&config_path, raw_cfg).unwrap();
+        assert_eq!(
+            push_target_exact(&tools, &parent, "topic"),
+            PushTarget::Unknown,
+            "non-UTF-8 push refspec must resolve to PushTarget::Unknown"
+        );
+        detail.head_ref_name = "topic-\u{FFFD}".into();
+        assert_eq!(
+            find_local(&tools, &non_utf8_repos, &detail).unwrap().worktree_path,
+            None,
+            "non-UTF-8 push destination must not match U+FFFD PR head"
+        );
+        detail.head_ref_name = "topic".into();
+        assert_eq!(
+            find_local(&tools, &non_utf8_repos, &detail).unwrap().worktree_path,
+            None,
+            "non-UTF-8 push destination must not fall back to matching local branch `topic`"
         );
     }
 }

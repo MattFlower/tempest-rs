@@ -26,7 +26,7 @@ use crate::browser::{
 };
 use crate::old_names;
 use crate::review::{self, Reviews};
-use crate::service::Control;
+use crate::service::{Control, clean_message};
 use crate::types::{
     AgentKind, BaseSpec, ContestantSpec, ControlError, CreateWorktreeParams, FanOutParams,
     LaunchAgentParams, SendMessageParams, WaitTarget,
@@ -1309,7 +1309,8 @@ impl Server<'_> {
                     }
                     false => "",
                 };
-                let instructions = match &self.host_machine {
+                let host_machine = self.host_machine.as_deref().map(clean_message);
+                let instructions = match &host_machine {
                     // Served for Change Review alone: the other tools are
                     // all off, so nothing is said about them.
                     _ if !McpToolConfig::any_enabled(self.config.as_ref()) => {
@@ -1873,6 +1874,12 @@ mod tests {
         let unavailable = instructions.split(". ").find(|it| it.contains("are not available"));
         assert!(!unavailable.unwrap().contains("archive_worktree"), "{instructions}");
         assert!(instructions.contains("archive_worktree deletes your worktree on this host"));
+        // A host can be called as a token is.
+        server.host_machine = Some("ghp_0123456789abcdef0123456789abcdef0123".into());
+        let answer = server.handle(&init).unwrap();
+        let named = answer["result"]["instructions"].as_str().unwrap();
+        assert!(named.contains("You are running on SSH host '…'"), "{named}");
+        server.host_machine = Some("buildbox".into());
         server.config = Some(McpToolConfig { agent_control: Some(false), ..Default::default() });
         let answer = server.handle(&init).unwrap();
         let instructions = answer["result"]["instructions"].as_str().unwrap();

@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::redact::{without_secrets_in_plain_output, without_secrets_in_plain_path};
+use crate::redact::{SharedSecrets, without_secrets_in_plain_output};
 
 /// How long a request stands. The label outlives an app that never saw it,
 /// so one found later than this is not acted on.
@@ -98,10 +98,32 @@ pub struct BusyTab {
 }
 
 impl BusyTab {
-    /// Without secrets in `label`, as another tab's agent is told of it.
+    /// One on its own, as another tab's agent is told of it ([`Self::without_secrets`]).
     pub fn new(label: &str, agent_id: Option<String>, doing: impl Into<String>) -> BusyTab {
-        let label = without_secrets_in_plain_path(label).chars().take(NAME_CHARS).collect();
-        BusyTab { label, agent_id, doing: doing.into() }
+        let tab = BusyTab { label: label.to_owned(), agent_id, doing: doing.into() };
+        tab.without(&SharedSecrets::told_in(&tab.texts().collect::<Vec<_>>()))
+    }
+
+    /// Busy tabs as another tab's agent is told of them: without secrets, also those
+    /// that only another of them gives away, or what is `beside` them.
+    pub fn without_secrets(tabs: Vec<BusyTab>, beside: &[&str]) -> Vec<BusyTab> {
+        let texts = tabs.iter().flat_map(BusyTab::texts).chain(beside.iter().copied());
+        let told = SharedSecrets::told_in(&texts.collect::<Vec<_>>());
+        tabs.iter().map(|tab| tab.without(&told)).collect()
+    }
+
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        [self.label.as_str(), &self.doing].into_iter().chain(self.agent_id.as_deref())
+    }
+
+    fn without(&self, told: &SharedSecrets) -> BusyTab {
+        let shown = |text: &str| told.hide_in_name(text).chars().take(NAME_CHARS).collect();
+        BusyTab {
+            label: shown(&self.label),
+            // Of no use with something left out.
+            agent_id: self.agent_id.clone().filter(|id| told.hide_in_name(id) == *id),
+            doing: shown(&self.doing),
+        }
     }
 }
 
@@ -498,6 +520,12 @@ mod tests {
         let named = BusyTab::new("deploy PASSWORD=orchid-4827", None, "working");
         assert!(named.label.starts_with("deploy PASSWORD="), "{}", named.label);
         assert!(!named.label.contains("4827"), "{}", named.label);
+        let joined = BusyTab::new("deploy_ptk_example4827", None, "working");
+        assert_eq!(joined.label, "deploy_…");
+        // Nor do the program in it and its ID tell one.
+        let id = Some("ptk_example4827".to_owned());
+        let program = BusyTab::new("orchid-4827", id, "running PASSWORD=orchid-4827");
+        assert!(!format!("{program:?}").contains("4827"), "{program:?}");
         let after = format!("{} PASSWORD=orchid-4827", "x".repeat(NAME_CHARS - 12));
         assert!(!BusyTab::new(&after, None, "working").label.contains("or"));
         tabs[0].1 = BusyTab::new(&"é".repeat(500), Some("a-1".into()), "working");

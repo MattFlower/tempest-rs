@@ -22,7 +22,8 @@ use tempest_core::agents::{
     terminal_context_env,
 };
 use tempest_core::archive_request::{
-    self, ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
+    self, ArchiveAnswer, ArchiveRequest, ArchiveVerdict, BusyTab, REPORT_LIFETIME, from_label,
+    to_label,
 };
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{
@@ -967,7 +968,7 @@ fn cannot_check_on_host() -> ControlError {
 /// stripping escape sequences and control characters, and hide secrets again
 /// before converting bare `\r` into `\n` so neither escape sequences inside a
 /// scheme nor a carriage return inside a sign-in can bypass redaction.
-fn clean_message(text: &str) -> String {
+pub(crate) fn clean_message(text: &str) -> String {
     clean_message_with_secrets(text, &[])
 }
 
@@ -2598,7 +2599,8 @@ impl Control {
                 );
                 Ok(ArchiveWorktreeResult {
                     archiving: false,
-                    busy_tabs,
+                    // An app from before secrets were hidden there can have answered.
+                    busy_tabs: BusyTab::without_secrets(busy_tabs, &[]),
                     uncommitted_changes,
                     submodule_commits,
                     note,
@@ -2636,7 +2638,10 @@ impl Control {
             return Err(ControlError::new(
                 400,
                 "unsupported_on_host",
-                format!("{action} is not supported on SSH host '{}' folders.", host.machine),
+                format!(
+                    "{action} is not supported on SSH host '{}' folders.",
+                    clean_message(&host.machine)
+                ),
             ));
         }
         if self.caller.worktree_path.as_deref().is_some_and(hosts::is_host_path) {

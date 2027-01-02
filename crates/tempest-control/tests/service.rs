@@ -4413,6 +4413,25 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 ),
                 submodule_commits: false,
             },
+            // As an app from before these were hidden there answers.
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![
+                    BusyTab {
+                        label: "deploy PASSWORD=orchid-4827".into(),
+                        agent_id: Some("agent-2".into()),
+                        doing: "working".into(),
+                    },
+                    BusyTab {
+                        label: "retry orchid-4827".into(),
+                        agent_id: None,
+                        doing: "running orchid-4827".into(),
+                    },
+                ],
+                more_busy_tabs: 0,
+                uncommitted_changes: false,
+                changes_unknown: None,
+                submodule_commits: false,
+            },
             ArchiveVerdict::Refused {
                 reason: "it is the repository's own folder (Bearer refused-secret).".into(),
             },
@@ -4450,6 +4469,11 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     );
     assert!(early.note.contains("discard_changes did not count"), "{}", early.note);
 
+    let older = inside.archive_worktree(false, false).unwrap().busy_tabs;
+    assert!(!format!("{older:?}").contains("4827"), "{older:?}");
+    assert!(older[0].label.starts_with("deploy ") && older[1].label.starts_with("retry "));
+    assert_eq!(older[0].agent_id.as_deref(), Some("agent-2"));
+
     let refused = inside.archive_worktree(true, false).unwrap_err();
     assert_eq!(refused.code, "cannot_archive");
     assert!(!refused.message.contains("refused-secret"), "{}", refused.message);
@@ -4465,7 +4489,10 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
         .into_iter()
         .map(|request| (request.confirm_busy, request.discard_changes))
         .collect();
-    assert_eq!(flags, [(false, false), (false, true), (true, true), (true, false), (true, true)]);
+    assert_eq!(
+        flags,
+        [(false, false), (false, true), (true, true), (false, false), (true, false), (true, true)]
+    );
 
     // Its own terminal ending is an answer too: that is how archiving ends.
     let client = HcClient::connect_socket(&scratch.socket).unwrap();

@@ -1784,34 +1784,57 @@ pub fn without_secrets_in_plain_path(path: &str) -> String {
 /// before a name can tell that it is a secret. One that a path gives away is hidden
 /// in the other names too.
 pub fn names_without_secrets(paths: &[&str]) -> String {
-    let shared = secrets_told_in(paths);
-    let shown = paths.iter().map(|path| {
-        let path = without_secrets_in_plain_path(path);
-        // On the name alone, which can be all that shows a secret in it to be one.
-        let name = path.rsplit('/').next().unwrap_or_default();
-        without_secrets_in_plain_output_with_known(name, &shared)
-    });
-    shown.collect::<Vec<_>>().join(", ")
+    let told = SharedSecrets::told_in(paths);
+    paths.iter().map(|path| told.hide_in_name_of(path)).collect::<Vec<_>>().join(", ")
 }
 
-fn secrets_told_in(names: &[&str]) -> Vec<String> {
-    let mut shared = CollectedSecrets::default();
-    for name in names {
-        shared.merge_from(without_secrets_in_output_collecting(name).1);
+/// The secrets that names or paths shown beside each other give away, each of which
+/// can be in another one that does not tell it to be one.
+pub struct SharedSecrets(Vec<String>);
+
+impl SharedSecrets {
+    pub fn told_in(texts: &[&str]) -> SharedSecrets {
+        let mut shared = CollectedSecrets::default();
+        for text in texts {
+            shared.merge_from(without_secrets_in_output_collecting(text).1);
+            // A flag or a key counts at the start of a text, which a name can be.
+            let can_tell = |part: &&str| part.contains([' ', '\t', '=', ':']);
+            for part in text.split('/').filter(can_tell).filter(|part| part != text) {
+                shared.merge_from(without_secrets_in_output_collecting(part).1);
+            }
+        }
+        SharedSecrets(shared.as_extra_list())
     }
-    shared.as_extra_list()
-}
 
-/// Several names that are shown beside each other, each as
-/// [`without_secrets_in_plain_path`] has it, and without a secret that only another
-/// of them tells to be one.
-pub fn each_without_secrets(names: &[&str]) -> Vec<String> {
-    let shared = secrets_told_in(names);
-    let shown = names.iter().map(|name| {
+    /// A whole name, as [`without_secrets_in_plain_path`] has it and without these.
+    pub fn hide_in_name(&self, name: &str) -> String {
         let name = without_secrets_in_plain_path(name);
-        without_secrets_in_plain_output_with_known(&name, &shared)
-    });
-    shown.collect()
+        let name = without_secrets_in_plain_output_with_known(&name, &self.0);
+        let mut tokens = Vec::new();
+        find_known_tokens_in(&name, true, &mut tokens);
+        let mut shown = name.clone();
+        for token in tokens.into_iter().rev() {
+            shown.replace_range(token, "…");
+        }
+        shown
+    }
+
+    /// The name of the file or folder at `path`.
+    pub fn hide_in_name_of(&self, path: &str) -> String {
+        let at = path.rfind('/').map_or(0, |slash| slash + 1);
+        // One with a `/` in it can begin in the folders above and end in the name.
+        let ends = self.0.iter().filter(|secret| secret.contains('/')).flat_map(|secret| {
+            path.match_indices(secret.as_str()).map(|(start, secret)| (start, start + secret.len()))
+        });
+        match ends.filter(|(start, end)| *start < at && *end > at).map(|(_, end)| end).max() {
+            Some(end) => format!("…{}", self.hide_in_name(&path[end..])),
+            None => {
+                let path = without_secrets_in_plain_path(path);
+                // On the name alone, which can be all that shows a secret in it to be one.
+                self.hide_in_name(path.rsplit('/').next().unwrap_or_default())
+            }
+        }
+    }
 }
 
 /// Like [`without_secrets_in_output`], and also redacts header-form secrets
@@ -5953,6 +5976,7 @@ fn curl_option_takes_separate_value(flag: &str) -> bool {
 /// - `npm config set <secret-key> <value>` / `:_authToken <value>`
 /// - `curl ... -u <user:pass>` / `curl ... --user <user:pass>`
 /// - `docker|podman|helm|oras|skopeo|gh ... login ... -p <pw>`
+/// - `mysql -p<pw>` and the like ([`find_short_password_options`])
 fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
     // 1. `--<secret-flag> <value>` and `.npmrc` `:_authToken <value>` / `:_auth <value>` / `:_password <value>`.
     static CLI_SECRET: LazyLock<Regex> = LazyLock::new(|| {
@@ -5999,7 +6023,7 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
     // 2. Container/registry `login -p`.
     static LOGIN_PASS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?(?:docker|podman|helm|oras|skopeo|gh)\b[^\r\n]*?\blogin\b[^\r\n]*?\s-p[ \t]+",
+            r"(?m)(?:^|[;&|]\s*|[+>]+\s*)(?:\S*/)?(?:docker|podman|helm|oras|skopeo|gh)\b[^\r\n]*?\blogin\b[^\r\n]*?\s-p[ \t]*",
         )
         .unwrap()
     });
@@ -6011,6 +6035,89 @@ fn find_cli_flag_secrets(text: &str, out: &mut Vec<Range<usize>>) {
         let (redact_start, redact_end) = scan_assignment_value(text, val_start);
         if redact_start < redact_end && !is_benign_value(&text[redact_start..redact_end]) {
             out.push(redact_start..redact_end);
+        }
+    }
+
+    find_short_password_options(text, out);
+}
+
+/// Passwords given by a short option of a command that is known to take one by it.
+fn find_short_password_options(text: &str, out: &mut Vec<Range<usize>>) {
+    struct Takes {
+        /// The command, up to the space before its first argument.
+        command: Regex,
+        /// The option, after a space or the quote around it.
+        option: Regex,
+        /// Whether the password can also be the next argument.
+        apart: bool,
+    }
+    static COMMANDS: LazyLock<[Takes; 4]> = LazyLock::new(|| {
+        let takes = |command: &str, option: &str, apart: bool| Takes {
+            command: Regex::new(&format!(r#"(?:^|[\s;&|(`'"/\\=])(?:{command})[ \t]"#)).unwrap(),
+            option: Regex::new(&format!(r#"[ \t'"]{option}"#)).unwrap(),
+            apart,
+        };
+        let servers = "(?:dump|admin|import|check|show|slap|pump)?";
+        [
+            // `-p name` asks for the password, and names a database.
+            takes(&format!(r"mysql{servers}(?:\.exe)?|mariadb(?:-[a-z]+)?"), "-p", false),
+            takes(r"mongo(?:sh|dump|restore|export|import|stat|top|files)?", "-p", true),
+            takes("redis-cli", "-a", true),
+            // Only among its own: the command it runs comes after them.
+            takes(r"sshpass(?:[ \t]+(?:-P[ \t]*[^\s-]\S*|-[^\spP]\S*))*", "-p", true),
+        ]
+    });
+    // `3306:3306`, as in `docker run --name mysql -p3306:3306`.
+    let is_port_mapping = |value: &str| {
+        value.contains(':') && value.bytes().all(|b| b.is_ascii_digit() || b":.-".contains(&b))
+    };
+    for (index, takes) in COMMANDS.iter().enumerate() {
+        let is_sshpass = index == 3;
+        let mut line_end = 0;
+        for found in takes.command.find_iter(text) {
+            if found.start() < line_end {
+                continue;
+            }
+            let mut from = found.end() - 1;
+            line_end = text[from..].find(['\r', '\n']).map_or(text.len(), |at| from + at);
+            while let Some(option) = takes.option.find(&text[from..line_end]) {
+                if is_sshpass && option.start() != 0 {
+                    break;
+                }
+                let quote = match text.as_bytes()[from + option.start()] {
+                    b'\'' => Some("'"),
+                    b'"' => Some("\""),
+                    _ => None,
+                };
+                let after = from + option.end();
+                let rest = &text[after..line_end];
+                let value = after + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+                from = after;
+                if value == line_end
+                    || (value > after && (!takes.apart || text[value..].starts_with('-')))
+                {
+                    continue;
+                }
+                let (start, end) = match quote.filter(|_| value == after) {
+                    Some(quote) => scan_in_quoted_arg(text, value, quote),
+                    None => scan_curl_value_span(text, value),
+                };
+                let password = &text[start..end];
+                if start < end
+                    && !is_benign_value(password)
+                    && !is_angle_placeholder(password)
+                    && !is_shell_var_reference("-p", password)
+                    && !is_port_mapping(password)
+                    // `-pthread`, for a compiler given a folder called `mysql`.
+                    && password != "thread"
+                {
+                    out.push(start..end);
+                }
+                from = end.clamp(after, line_end);
+                if is_sshpass {
+                    break;
+                }
+            }
         }
     }
 }
@@ -6307,6 +6414,12 @@ fn scan_unquoted_assignment_end(text: &str, start: usize) -> usize {
 
 /// Detector 5: well-known provider token prefixes and JWTs.
 fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
+    find_known_tokens_in(text, false, out);
+}
+
+/// [`find_known_tokens`]. In the name of something (`is_name`) one can also follow a
+/// `_` or `-` (`deploy_ptk_…`), which in other text makes it a part of an identifier.
+fn find_known_tokens_in(text: &str, is_name: bool, out: &mut Vec<Range<usize>>) {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:",
@@ -6341,7 +6454,7 @@ fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
         // Enforce token boundaries so prefixes inside larger words or
         // identifiers (`my_ghp_...`, `npm_foo_bar`, `AKIA...extra`) are ignored.
         if let Some(prev) = m.start().checked_sub(1).map(|i| text.as_bytes()[i])
-            && (prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+            && (prev.is_ascii_alphanumeric() || (!is_name && matches!(prev, b'_' | b'-')))
         {
             continue;
         }
@@ -7420,10 +7533,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_password_given_by_a_short_option_is_hidden() {
+        for (said, shown) in [
+            ("mysql -u deploy -porchid4827", "mysql -u deploy -p…"),
+            ("mysql -porchid4827 shop -e 'select 1'", "mysql -p… shop -e 'select 1'"),
+            ("+ /usr/bin/mysqldump -p'orchid 4827' shop", "+ /usr/bin/mysqldump -p'…' shop"),
+            ("$ mariadb-dump '-porchid 4827' shop", "$ mariadb-dump '-p…' shop"),
+            ("docker exec -it db mysql -uroot -porchid4827", "docker exec -it db mysql -uroot -p…"),
+            ("sshpass -p orchid4827 ssh -p 22 box", "sshpass -p … ssh -p 22 box"),
+            ("sshpass -v -porchid4827 ssh box", "sshpass -v -p… ssh box"),
+            ("mongosh -u me -p orchid4827 shop", "mongosh -u me -p … shop"),
+            ("redis-cli -h db -a orchid4827 ping", "redis-cli -h db -a … ping"),
+            ("docker login -u me -porchid4827 forge.test", "docker login -u me -p… forge.test"),
+        ] {
+            assert_eq!(without_secrets_in_plain_output(said), shown);
+        }
+        // `ssh`'s whole command can be one argument, also of more than one line.
+        let nested = without_secrets_in_plain_output("ssh db \"mysql -porchid4827 shop\"\nnext");
+        assert!(!nested.contains("4827") && nested.ends_with("\nnext"), "{nested}");
+        for kept in [
+            // With a space it names a database, and asks for the password.
+            "mysql -u deploy -p shop",
+            "mysql -u deploy -p",
+            "mysql -u deploy -p<password> shop",
+            "mysql -p${MYSQL_PASSWORD} shop",
+            "docker run --name mysql -p3306:3306 mysql",
+            "docker run --name mongo -p 127.0.0.1:27017:27017 mongo",
+            "sshpass -e ssh -p 2222 box",
+            "cc main.c -L /usr/lib/mysql -pthread -lmysqlclient",
+            "redis-cli -p 6379 ping",
+            "mongosh -p",
+            "mkdir -parents mysql",
+        ] {
+            assert_eq!(without_secrets_in_plain_output(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_secret_is_not_in_part_of_a_name_or_in_the_name_beside_it() {
+        for (paths, what) in [
+            (
+                ["/srv/outer/--password orchid-4827", "/srv/outer/retry-orchid-4827"],
+                "told by a name",
+            ),
+            (["/srv/job --password 'stage/orchid-4827'", "/srv/stage/orchid-4827"], "cut in two"),
+            (["/srv/outer/deploy_ptk_example4827", "/srv/outer/x-ptk_example4827"], "joined"),
+        ] {
+            let names = names_without_secrets(&paths);
+            assert!(!names.contains("4827"), "{what}: {names}");
+        }
+        assert_eq!(names_without_secrets(&["/srv/my_task", "/srv/a-b_c/x_y-z"]), "my_task, x_y-z");
+    }
+
+    #[test]
     fn names_shown_together_do_not_give_each_other_away() {
         let both = ["/srv/PASSWORD=orchid-4827", "/srv/orchid-4827"];
         assert!(!names_without_secrets(&both).contains("4827"));
-        let each = each_without_secrets(&["PASSWORD=orchid-4827", "retry orchid-4827", "a/b"]);
+        let named = ["PASSWORD=orchid-4827", "retry orchid-4827", "a/b"];
+        let told = SharedSecrets::told_in(&named);
+        let each = named.map(|name| told.hide_in_name(name));
         assert!(each.iter().all(|name| !name.contains("4827")), "{each:?}");
         assert!(each[1].starts_with("retry ") && each[2] == "a/b", "{each:?}");
         // The start of a name is the start of what is shown.

@@ -30,6 +30,7 @@ use crate::redact::without_sign_ins;
 pub use crate::redact::{
     CollectedSecrets, first_address_prefix_end, without_secrets, without_secrets_in_output,
     without_secrets_in_output_collecting, without_secrets_in_path,
+    without_secrets_in_plain_output_with_known,
 };
 use crate::redact::{
     has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
@@ -2327,8 +2328,9 @@ fn sign_in_of_part<'a>(before: &str, part: &'a str) -> Option<&'a str> {
     is_one.then(|| &part[..at_end])
 }
 
-/// What was said of a clone on a machine, without the sign-ins in its path. Git can
-/// give that path with links resolved, so each is looked for alone.
+/// What was said of a clone on a machine, without the sign-ins in its path, and
+/// without what else that path tells to be a secret. Git can give that path with links
+/// resolved, so each is looked for alone.
 pub fn without_sign_ins_of_path(repo_path: &str, said: &str) -> String {
     let mut before = "";
     let mut sign_ins: Vec<&str> = Vec::new();
@@ -2341,7 +2343,13 @@ pub fn without_sign_ins_of_path(repo_path: &str, said: &str) -> String {
     }
     // One can be the end of a longer one.
     sign_ins.sort_by_key(|sign_in| std::cmp::Reverse(sign_in.len()));
-    sign_ins.iter().fold(said.to_owned(), |said, sign_in| said.replace(sign_in, ""))
+    let said = sign_ins.iter().fold(said.to_owned(), |said, sign_in| said.replace(sign_in, ""));
+    match extract_path_secrets(repo_path).known_values {
+        known if known.iter().any(|value| said.contains(value.as_str())) => {
+            without_secrets_in_plain_output_with_known(&said, &known)
+        }
+        _ => said,
+    }
 }
 
 /// Where Tempest clones a repository it was not shown a checkout of.
@@ -7569,6 +7577,10 @@ mod tests {
         let nested = "/srv/x@mirror/me:s3cret@x@git.example/app";
         assert_eq!(without_sign_ins_of_path(nested, nested), "/srv/mirror/git.example/app");
         assert!(worktree_dest(home, "C:/app@2", "fix").ends_with("/C-app@2/fix"));
+        // What its path tells to be a password is one wherever git names it.
+        let said = "fatal: cannot access '/mnt/orchid-4827/app'";
+        let shown = without_sign_ins_of_path("/srv/PASSWORD=orchid-4827/app", said);
+        assert_eq!(shown, "fatal: cannot access '/mnt/…'");
     }
 
     #[test]

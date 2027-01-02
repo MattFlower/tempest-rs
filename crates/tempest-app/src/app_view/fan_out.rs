@@ -3042,10 +3042,10 @@ mod tests {
     #[gpui_kit::test]
     fn a_fan_out_that_ends_early_tells_of_an_agent_that_may_be_running(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt as _;
-        use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc, labels};
+        use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc_for_test, labels};
         use tempest_term::hosted::SessionHost;
 
-        let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        let Some(hc) = find_hc_for_test() else {
             eprintln!("skipped: hc is not installed");
             return;
         };
@@ -4961,12 +4961,12 @@ mod tests {
         use std::collections::BTreeMap;
         use std::time::{Duration, Instant};
         use tempest_control::service::{Caller, Control};
-        use tempest_core::config::{PathResolver, Paths};
-        use tempest_hc::HcClient;
+        use tempest_core::config::Paths;
+        use tempest_hc::{HcClient, find_hc_for_test};
         use tempest_term::hosted::{OpenSpec, SessionHost};
         use tempest_term::{TermSize, TerminalEvent};
 
-        let Ok(hc_bin) = PathResolver::default().resolve("hc", None) else {
+        let Some(hc_bin) = find_hc_for_test() else {
             eprintln!("skipped: hc is not installed");
             return;
         };

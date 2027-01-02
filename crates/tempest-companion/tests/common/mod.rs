@@ -36,7 +36,7 @@ use tempest_core::companion::store::{
 };
 use tempest_core::companion::tls::{pinned_client, server_name};
 use tempest_core::config::Paths;
-use tempest_hc::{AttachSink, Attachment, HcClient, ScratchCore, find_hc, labels};
+use tempest_hc::{AttachSink, Attachment, HcClient, ScratchCore, find_hc_for_test, labels};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -133,7 +133,7 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn start(agent_script: &str) -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let hc = find_hc_for_test()?;
         let dir = tempfile::Builder::new().prefix("tq").tempdir_in("/tmp").unwrap();
         let session = dir.path().file_name().unwrap().to_string_lossy().replace('.', "");
         let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();

@@ -22,7 +22,7 @@ jobs:
       - name: Validate changelog fragments
         run: scripts/changelog.py check
       - name: Test the changelog, release and runner scripts
-        run: python3 -m unittest -v scripts/test_changelog.py scripts/test_release_feed.py scripts/test_tart_runner.py scripts/test_check_profile.py
+        run: python3 -m unittest -v scripts/test_changelog.py scripts/test_release_feed.py scripts/test_tart_runner.py scripts/test_check_profile.py scripts/test_install_hc.py
 
   # Release commits (`Release X.Y.Z`, pushed to main by the /release skill)
   # only bump versions and fold changelog fragments: CI already passed on the
@@ -241,7 +241,26 @@ jobs:
             echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
             echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
           fi
-      - run: cargo test --workspace
+      - name: Pinned herdr-core version
+        id: hc
+        run: echo "version=$(scripts/install-hc.sh --version)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: needs.route.outputs.test_self_hosted != 'true'
+        with:
+          path: |
+            ~/.local/bin/hc
+            ~/.local/bin/herdr-core
+            ~/.local/share/herdr-core
+          key: hc-${{ runner.os }}-${{ runner.arch }}-${{ steps.hc.outputs.version }}
+      - name: Install herdr-core (hc)
+        run: |
+          scripts/install-hc.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" hc --version >/dev/null
+      - name: Test
+        env:
+          TEMPEST_REQUIRE_HC: "1"
+        run: cargo test --workspace
       - name: sccache stats
         if: always()
         run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true

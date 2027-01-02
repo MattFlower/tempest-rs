@@ -14,7 +14,7 @@ use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
 use tempest_core::issue::ImageFolder;
-use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
+use tempest_hc::{HcClient, ScratchCore, find_hc_for_test, labels};
 
 struct Scratch {
     // Stopped first, however the test ends: the far core (and, before it,
@@ -92,7 +92,7 @@ impl Scratch {
         real_jj: Option<&Path>,
         set_up: impl FnOnce(&Path, Option<&Path>),
     ) -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let hc = find_hc_for_test()?;
         let dir = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
         let session = format!("tp-{}", std::process::id());
         let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
@@ -872,7 +872,7 @@ fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
     // The prepare script is the last thing run there before the agent. This one
     // takes the link away, so that nothing reconnects, and stops the far core.
     let far_state = scratch.far_home.parent().unwrap();
-    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let hc = find_hc_for_test().unwrap();
     let session = format!("tpf-{}", std::process::id());
     let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
     let cut = format!(

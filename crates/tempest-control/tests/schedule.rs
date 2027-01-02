@@ -22,7 +22,7 @@ use tempest_core::schedule::{
     HistoryStore, LaunchdScheduler, RunOutcome, RunTrigger, ScheduleCadence, ScheduleStore,
     ScheduledAgent, SlotReservation, channel_schedule_prefix,
 };
-use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
+use tempest_hc::{HcClient, ScratchCore, find_hc_for_test, labels};
 
 /// Stand-in agent that writes its argv to `$ARGV_DUMP` (if set), reports
 /// `working` via OSC 7501, and stays working until receiving `done\n` on stdin.
@@ -77,7 +77,7 @@ struct Scratch {
 
 impl Scratch {
     fn start() -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let hc = find_hc_for_test()?;
         let dir = tempfile::Builder::new().prefix("ts").tempdir_in("/tmp").unwrap();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

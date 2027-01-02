@@ -17,7 +17,7 @@ use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
 };
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc};
+use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc_for_test};
 
 /// Reads lines as prompts. Each is a short turn; one containing "ask"
 /// stops at a permission prompt until it is answered.
@@ -55,7 +55,7 @@ struct Scratch {
 
 impl Scratch {
     fn start() -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let hc = find_hc_for_test()?;
         let dir = tempfile::Builder::new().prefix("tc").tempdir_in("/tmp").unwrap();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -819,7 +819,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     // host-mode `agents --all`, `send`, `read`, `sessions`, and `stop_session`.
     let far_root = tempfile::Builder::new().prefix("tc3").tempdir_in("/tmp").unwrap();
     let far_name = format!("far-{}", std::process::id());
-    let hc_bin = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let hc_bin = find_hc_for_test().unwrap();
     // Stops the core however the test ends.
     let _far_core = ScratchCore::watch_far(&hc_bin, &far_name, far_root.path(), &scratch._core);
     let started_far = std::process::Command::new(&hc_bin)

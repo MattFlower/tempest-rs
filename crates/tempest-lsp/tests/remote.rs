@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tempest_hc::{HcClient, ScratchCore, find_hc};
+use tempest_hc::{HcClient, ScratchCore, find_hc_for_test};
 use tempest_lsp::install::Installer;
 use tempest_lsp::recipes::{Installer as Spec, Recipe};
 use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
@@ -58,7 +58,7 @@ struct StandInHost {
 
 impl StandInHost {
     fn start(name: &str) -> Option<Self> {
-        let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        let Some(hc) = find_hc_for_test() else {
             eprintln!("skipped: hc is not installed");
             return None;
         };

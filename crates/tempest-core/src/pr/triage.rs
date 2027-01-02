@@ -1520,6 +1520,7 @@ mod tests {
             head_ref_oid: "abcdef1234567890".to_owned(),
             is_cross_repository: false,
             head_owner: String::new(),
+            head_repo: None,
             additions: 2,
             deletions: 1,
             changed_files: 1,

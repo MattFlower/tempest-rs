@@ -43,8 +43,8 @@ pub struct PrDetail {
     pub head_ref_name: String,
     /// Who has the repository its branch is in. Empty when that is gone.
     pub head_owner: String,
-    /// Name of the repository its branch is in. Empty when not reported or deleted.
-    pub head_repo: String,
+    /// The repository its branch is in (`owner/repo`, lower case), when GitHub gives it.
+    pub head_repo: Option<String>,
     pub is_cross_repository: bool,
     /// ISO 8601.
     pub opened_at: String,
@@ -88,14 +88,15 @@ pub fn transform(raw: &Value, comments: CommentCounts) -> PrDetail {
             _ => {}
         }
     }
+    let (head_owner, head_repo) = super::parse_head_repo(raw);
     PrDetail {
         number: raw["number"].as_u64().unwrap_or(0),
         url: text("url"),
         state,
         title: text("title"),
         head_ref_name: text("headRefName"),
-        head_owner: raw["headRepositoryOwner"]["login"].as_str().unwrap_or_default().to_owned(),
-        head_repo: raw["headRepository"]["name"].as_str().unwrap_or_default().to_owned(),
+        head_owner,
+        head_repo,
         is_cross_repository: raw["isCrossRepository"].as_bool().unwrap_or(false),
         opened_at: text("createdAt"),
         merged_at: raw["mergedAt"].as_str().filter(|at| !at.is_empty()).map(str::to_owned),
@@ -153,7 +154,7 @@ pub fn fetch(tools: &Tools, repo_path: &Path, branch: &str) -> Option<PrDetail> 
 pub fn fetch_in(tools: &Tools, owner_repo: &str, branch: &str, cwd: &Path) -> Option<PrDetail> {
     let repo_path = cwd;
     let (owner, repo) = owner_repo.split_once('/')?;
-    let fields = "number,url,state,title,headRefName,headRepositoryOwner,headRepository,isCrossRepository,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
+    let fields = "number,url,state,title,headRefName,headRepository,headRepositoryOwner,isCrossRepository,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
     let arguments = super::view_by_branch(branch, owner_repo, fields);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let viewed = run(&tools.gh, &arguments, repo_path).ok()?;
@@ -849,6 +850,42 @@ mod tests {
         let merged =
             transform(&json!({"state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"}), comments);
         assert_eq!(merged.merged_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn transform_reads_head_repository_and_falls_back_to_owner() {
+        let with_full = transform(
+            &json!({
+                "isCrossRepository": true,
+                "headRepositoryOwner": {"login": "Me"},
+                "headRepository": {"name": "Fork-Name", "nameWithOwner": "Me/Fork-Name"},
+            }),
+            CommentCounts::default(),
+        );
+        assert_eq!(with_full.head_owner, "Me");
+        assert_eq!(with_full.head_repo.as_deref(), Some("me/fork-name"));
+
+        let with_name_only = transform(
+            &json!({
+                "isCrossRepository": true,
+                "headRepositoryOwner": {"login": "Me"},
+                "headRepository": {"name": "Fork-Name"},
+            }),
+            CommentCounts::default(),
+        );
+        assert_eq!(with_name_only.head_owner, "Me");
+        assert_eq!(with_name_only.head_repo.as_deref(), Some("me/fork-name"));
+
+        let deleted_fork = transform(
+            &json!({
+                "isCrossRepository": true,
+                "headRepositoryOwner": {"login": "Me"},
+                "headRepository": null,
+            }),
+            CommentCounts::default(),
+        );
+        assert_eq!(deleted_fork.head_owner, "Me");
+        assert_eq!(deleted_fork.head_repo, None);
     }
 
     #[test]

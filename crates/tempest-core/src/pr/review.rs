@@ -2336,13 +2336,13 @@ fn parse_jj_bookmark_lines(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// A worktree's exact current branch (git) or local bookmark names (jj), when
-/// `sidebar_info` has not supplied a matching branch yet (or holds a display
-/// string for jj).
+/// A worktree's exact current branch (git) or local bookmark names (jj).
 fn worktree_branches(tools: &Tools, path: &Path, vcs: VcsType) -> Vec<String> {
     match vcs {
         VcsType::Git => {
-            let Ok(output) = tools.git.output(&["symbolic-ref", "-q", "HEAD"], path) else {
+            let Ok(output) =
+                super::run_git_bounded(&tools.git, &["symbolic-ref", "-q", "HEAD"], path)
+            else {
                 return Vec::new();
             };
             if output.code != 0 {
@@ -2411,35 +2411,23 @@ fn jj_checkout_link_match(
     link: &LocalPrCheckout,
     target: &str,
     number: u64,
-    detail_head_oid: &str,
 ) -> CheckoutLinkMatch {
     match jj_working_copy_has_bookmarks(tools, path) {
         Some(false) => {}
         Some(true) => return CheckoutLinkMatch::NotApplicable,
         // Indeterminate (transient jj error): fail closed so a linked workspace
-        // cannot fall through to cached sidebar bookmarks for another PR.
+        // cannot fall through to bookmark matching for another PR.
         None => return CheckoutLinkMatch::Blocked,
     }
-    let matches_target = link.number == number && link.repo_slug.eq_ignore_ascii_case(target);
     match worktree_contains_commit(tools, path, VcsType::Jj, &link.head_oid) {
         Some(true) => {
-            if matches_target {
+            if link.number == number && link.repo_slug.eq_ignore_ascii_case(target) {
                 CheckoutLinkMatch::Matches
             } else {
                 CheckoutLinkMatch::Blocked
             }
         }
-        Some(false) => {
-            if matches_target
-                && !detail_head_oid.is_empty()
-                && !detail_head_oid.eq_ignore_ascii_case(&link.head_oid)
-                && worktree_contains_commit(tools, path, VcsType::Jj, detail_head_oid) == Some(true)
-            {
-                CheckoutLinkMatch::Matches
-            } else {
-                CheckoutLinkMatch::NotApplicable
-            }
-        }
+        Some(false) => CheckoutLinkMatch::NotApplicable,
         // Indeterminate (transient jj error or invalid head_oid): fail closed.
         None => CheckoutLinkMatch::Blocked,
     }
@@ -2484,11 +2472,12 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                 let remotes = cached_remotes.get_or_insert_with(|| {
                     super::list_repo_remotes(tools, Path::new(&repo.path)).unwrap_or_default()
                 });
-                if let Some((slug, number)) = resolve_review_branch_target(remotes, branch)
-                    && number == detail.number
-                    && slug.eq_ignore_ascii_case(&target)
-                {
-                    return BranchMatch::ReviewCheckout;
+                if let Some((slug, number)) = resolve_review_branch_target(remotes, branch) {
+                    return if number == detail.number && slug.eq_ignore_ascii_case(&target) {
+                        BranchMatch::ReviewCheckout
+                    } else {
+                        BranchMatch::None
+                    };
                 }
             }
             let local = branch.trim_end_matches(['*', '?']);
@@ -2519,23 +2508,11 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
             }
         };
 
-        let mut blocked_jj = vec![false; repo.worktrees.len()];
-        let mut queried_vcs = vec![false; repo.worktrees.len()];
-
-        // Pass 1: check saved Jujutsu checkout links, sidebar branches, and
-        // live VCS branches for worktrees whose sidebar branch is not loaded yet.
-        for (idx, (name, path, branch)) in repo.worktrees.iter().enumerate() {
+        for (idx, (name, path, _)) in repo.worktrees.iter().enumerate() {
             if repo.vcs == VcsType::Jj
                 && let Some(link) = valid_checkout_link(repo, path)
             {
-                match jj_checkout_link_match(
-                    tools,
-                    Path::new(path),
-                    link,
-                    &target,
-                    detail.number,
-                    &detail.head_ref_oid,
-                ) {
+                match jj_checkout_link_match(tools, Path::new(path), link, &target, detail.number) {
                     CheckoutLinkMatch::Matches => {
                         if let Some(rank) = rank_of(name, BranchMatch::ReviewCheckout) {
                             update_best(&mut best, rank, idx);
@@ -2545,60 +2522,24 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                         }
                         continue;
                     }
-                    CheckoutLinkMatch::Blocked => {
-                        blocked_jj[idx] = true;
-                        continue;
-                    }
+                    CheckoutLinkMatch::Blocked => continue,
                     CheckoutLinkMatch::NotApplicable => {}
                 }
             }
 
-            if let Some(branch) = branch.as_deref() {
-                if let Some(rank) = rank_of(name, classify_branch(path, branch)) {
+            // Always read live VCS branches/bookmarks rather than trusting the
+            // cached sidebar label, which can be stale after a branch switch or
+            // hold a Jujutsu display string.
+            for live in worktree_branches(tools, Path::new(path), repo.vcs) {
+                if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
                     update_best(&mut best, rank, idx);
                     if rank == 0 {
                         break;
                     }
                 }
-            } else {
-                queried_vcs[idx] = true;
-                for live in worktree_branches(tools, Path::new(path), repo.vcs) {
-                    if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
-                        update_best(&mut best, rank, idx);
-                        if rank == 0 {
-                            break;
-                        }
-                    }
-                }
-                if best.is_some_and(|(rank, _)| rank == 0) {
-                    break;
-                }
             }
-        }
-
-        // Pass 2: if we have not found a top-ranked match yet, query exact VCS
-        // branch/bookmark names for worktrees whose cached sidebar branch may
-        // be stale or a Jujutsu display string so a dedicated review checkout
-        // still wins over an ordinary branch worktree.
-        if best.is_none_or(|(rank, _)| rank > 0) {
-            for (idx, (name, path, _)) in repo.worktrees.iter().enumerate() {
-                if blocked_jj[idx] || queried_vcs[idx] {
-                    continue;
-                }
-                if best.is_some_and(|(rank, _)| rank == 1) && !name.starts_with(&prefix) {
-                    continue;
-                }
-                for live in worktree_branches(tools, Path::new(path), repo.vcs) {
-                    if let Some(rank) = rank_of(name, classify_branch(path, &live)) {
-                        update_best(&mut best, rank, idx);
-                        if rank == 0 {
-                            break;
-                        }
-                    }
-                }
-                if best.is_some_and(|(rank, _)| rank == 0) {
-                    break;
-                }
+            if best.is_some_and(|(rank, _)| rank == 0) {
+                break;
             }
         }
 
@@ -4683,6 +4624,7 @@ mod tests {
         let review_wt = dir.path().join("pr-7-fix-it");
         git(&["worktree", "add", "-q", "-b", "tempest/pr-7", &review_wt.to_string_lossy()]);
         let review_path = review_wt.to_string_lossy().into_owned();
+        git(&["checkout", "-q", "-b", "fix-it"]);
         let found = find_local(
             &tools,
             &[LocalRepo {
@@ -4703,23 +4645,38 @@ mod tests {
             (found.repo_id.as_str(), found.worktree_path.as_deref(), found.up_to_date),
             ("repo-id", Some(review_path.as_str()), Some(true))
         );
-        // A folder merely named `pr-7-…` without a matching checkout link or branch is ignored.
-        let unnamed = find_local(&tools, &[repo(vec![("pr-7-fix-it", None)])], &detail).unwrap();
-        assert_eq!((unnamed.worktree_path, unnamed.up_to_date), (None, None));
-        // The review branch, or the pull request's own branch.
-        assert!(
-            find_local(&tools, &[repo(vec![("x", Some("tempest/pr-7"))])], &detail)
-                .unwrap()
-                .worktree_path
-                .is_some()
+        // The review branch (even in a custom-named folder), or the pull request's own branch.
+        assert_eq!(
+            find_local(
+                &tools,
+                &[LocalRepo {
+                    id: "repo-id".into(),
+                    name: "r".into(),
+                    path: path.clone(),
+                    vcs: VcsType::Git,
+                    worktrees: vec![("x".into(), review_path.clone(), Some("tempest/pr-7".into()))],
+                    pr_checkouts: BTreeMap::new(),
+                }],
+                &detail
+            )
+            .unwrap()
+            .worktree_path
+            .as_deref(),
+            Some(review_path.as_str())
         );
-        assert!(
+        assert_eq!(
             find_local(&tools, &[repo(vec![("x", Some("fix-it"))])], &detail)
                 .unwrap()
                 .worktree_path
-                .is_some()
+                .as_deref(),
+            Some(path.as_str())
         );
+        // A folder merely named `pr-7-…` on an unrelated branch without a matching checkout link is ignored.
+        git(&["checkout", "-q", "main"]);
+        let unnamed = find_local(&tools, &[repo(vec![("pr-7-fix-it", None)])], &detail).unwrap();
+        assert_eq!((unnamed.worktree_path, unnamed.up_to_date), (None, None));
         // A fork's branch name means nothing here.
+        git(&["checkout", "-q", "fix-it"]);
         detail.is_cross_repository = true;
         let none = find_local(&tools, &[repo(vec![("x", Some("fix-it"))])], &detail).unwrap();
         assert_eq!((none.worktree_path, none.up_to_date), (None, None));
@@ -4861,6 +4818,7 @@ mod tests {
         git(&["remote", "remove", "origin"]);
         assert_eq!(home("unpushed"), Some(Vec::new()));
         git(&["remote", "add", "origin", "git@github.com:Me/App.git"]);
+        git(&["checkout", "-q", "-b", "topic"]);
         is_on("origin", "topic", PUSHED);
 
         // PR Review looks for where one is checked out in the same way.
@@ -6768,6 +6726,7 @@ esac
 
         // 4b. A dedicated PR checkout whose cached sidebar branch is stale still beats
         //     an ordinary worktree on the PR's source branch.
+        git_in(&repo_path, &["checkout", "-q", "-b", "upstream-branch"]);
         git_in(&repo_path, &["config", "branch.upstream-branch.pushRemote", "canonical"]);
         let stale_sidebar_repos = vec![LocalRepo {
             id: "r1".into(),
@@ -6788,11 +6747,61 @@ esac
             Some(upstream_wt_str.as_str()),
             "live lookup must still promote a stale-sidebar review checkout over an ordinary branch match"
         );
+        git_in(&repo_path, &["checkout", "-q", "main"]);
 
-        // 5. Switching the linked worktree away from its checked-out branch deactivates the link.
+        // 4c. An unlinked review branch resolving unambiguously to `org/repo#7` must not
+        //     fall through to match a different PR whose headRefName happens to share that name.
+        git_in(&repo_path, &["remote", "set-url", "upstream", "git@github.com:Org/Repo.git"]);
+        git_in(&repo_path, &["config", "branch.tempest/pr-upstream-7.pushRemote", "origin"]);
+        let pr91_colliding = make_detail("me", "fork", 91, "tempest/pr-upstream-7");
+        let colliding_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("pr-7-upstream-fix".into(), upstream_wt_str.clone(), None)],
+            pr_checkouts: BTreeMap::new(),
+        }];
+        assert_eq!(
+            find_local(&tools, &colliding_repos, &pr91_colliding).unwrap().worktree_path,
+            None,
+            "a branch resolved to org/repo#7 must not match me/fork#91 as its head branch"
+        );
+
+        // 5. Switching the linked worktree away from its checked-out branch deactivates the link,
+        //    even when the cached sidebar label still holds the old branch name.
         git_in(&upstream_wt, &["checkout", "-q", "-b", "unrelated"]);
-        assert_eq!(find_local(&tools, &linked_repos, &upstream_pr7).unwrap().worktree_path, None);
-        assert_eq!(find_local(&tools, &linked_repos, &fork_pr7).unwrap().worktree_path, None);
+        let stale_linked_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "fork".into(),
+            path: repo_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![(
+                "pr-7-upstream-fix".into(),
+                upstream_wt_str.clone(),
+                Some("tempest/pr-upstream-7".into()),
+            )],
+            pr_checkouts: links.clone(),
+        }];
+        assert_eq!(
+            find_local(&tools, &stale_linked_repos, &upstream_pr7).unwrap().worktree_path,
+            None,
+            "stale sidebar label must not keep a switched-away checkout active"
+        );
+        assert_eq!(find_local(&tools, &stale_linked_repos, &fork_pr7).unwrap().worktree_path, None);
+
+        // 5b. Switching a worktree from `tempest/pr-upstream-7` to `tempest/pr-7` while
+        //     the cached sidebar still reports `tempest/pr-upstream-7` matches fork #7, not upstream #7.
+        git_in(&fork_wt, &["checkout", "-q", "--detach", "HEAD"]);
+        git_in(&upstream_wt, &["checkout", "-q", "tempest/pr-7"]);
+        assert_eq!(
+            find_local(&tools, &stale_linked_repos, &upstream_pr7).unwrap().worktree_path,
+            None
+        );
+        assert_eq!(
+            find_local(&tools, &stale_linked_repos, &fork_pr7).unwrap().worktree_path.as_deref(),
+            Some(upstream_wt_str.as_str())
+        );
 
         // 6. Ordinary branch `tempest/pr-fix-7` (no `fix` remote) does not match PR #7,
         //    but matches same-repo PR #91 whose headRefName is `tempest/pr-fix-7`.
@@ -7009,8 +7018,30 @@ esac
             "transient jj log failure must fail closed rather than blindly matching"
         );
 
-        // Moving `@` away from `pr_oid` clears the match for `org/repo#7`.
+        // Moving `@` away from `pr_oid` clears the match for `org/repo#7`, even if a stale
+        // sidebar bookmark matches the PR's head branch or `detail.head_ref_oid` moved to
+        // the new revision.
         run(&upstream_ws, "jj", &["--quiet", "new", "main@origin"]);
-        assert_eq!(find_local(&tools, &repos, &upstream_pr7).unwrap().worktree_path, None);
+        let main_oid = run(&seed, "git", &["rev-parse", "main"]);
+        let mut moved_upstream_pr7 = upstream_pr7.clone();
+        moved_upstream_pr7.head_ref_oid = main_oid;
+        let stale_jj_repos = vec![LocalRepo {
+            id: "jj1".into(),
+            name: "jj-repo".into(),
+            path: repos[0].path.clone(),
+            vcs: VcsType::Jj,
+            worktrees: vec![(
+                "pr-7-upstream".into(),
+                upstream_ws_str,
+                Some("upstream-branch".into()),
+            )],
+            pr_checkouts: repos[0].pr_checkouts.clone(),
+        }];
+        assert_eq!(find_local(&tools, &stale_jj_repos, &upstream_pr7).unwrap().worktree_path, None);
+        assert_eq!(
+            find_local(&tools, &stale_jj_repos, &moved_upstream_pr7).unwrap().worktree_path,
+            None,
+            "absent saved head_oid must not match another revision even if detail.head_ref_oid matches @"
+        );
     }
 }

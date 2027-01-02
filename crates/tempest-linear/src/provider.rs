@@ -63,10 +63,12 @@ pub fn finish_issue(
             // The link may have been saved before answers were cleaned of the
             // key, with an identifier that repeated it, and the worktree named
             // after that.
-            let identifier = client.without_secret(identifier);
+            let identifier = tempest_core::redact::without_secrets_in_plain_path(
+                &client.without_secret(identifier),
+            );
             let archived = match client.is_secret_in_name(worktree_name) {
-                true => "the worktree",
-                false => worktree_name,
+                true => "the worktree".to_owned(),
+                false => tempest_core::redact::shown_host_path(worktree_name),
             };
             let warning = format!(
                 "Archived {archived}, but could not move {tracker} issue {identifier} to \"{target}\": {error}"

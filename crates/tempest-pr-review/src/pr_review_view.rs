@@ -354,6 +354,9 @@ pub struct PrReviewView {
     window: AnyWindowHandle,
     focus: FocusHandle,
     repos: Vec<LocalRepo>,
+    /// Counts changes to `repos`, so an in-flight detail fetch can re-run local
+    /// checkout resolution against the latest repositories once it lands.
+    repos_gen: u64,
     lists: Option<Lists>,
     lists_at: Option<Instant>,
     loading_lists: bool,
@@ -405,6 +408,8 @@ pub struct PrReviewView {
     toast_count: u64,
     /// Count requests, so an answer about another pull request is ignored.
     request: u64,
+    /// Counts local checkout resolution runs for the currently selected PR.
+    local_request: u64,
     /// Counts the diffs asked for, so that only the latest is shown.
     diff_request: u64,
     /// Counts the review-thread fetches, so only the latest is shown.
@@ -722,6 +727,7 @@ impl PrReviewView {
             window: window.window_handle(),
             focus: cx.focus_handle(),
             repos,
+            repos_gen: 0,
             lists: None,
             lists_at: None,
             loading_lists: false,
@@ -757,6 +763,7 @@ impl PrReviewView {
             toast: None,
             toast_count: 0,
             request: 0,
+            local_request: 0,
             diff_request: 0,
             threads_request: 0,
             familiarity_request: 0,
@@ -961,17 +968,67 @@ impl PrReviewView {
     }
 
     /// The repositories and worktrees on this machine, as they are now.
-    /// Where the chosen pull request is checked out is worked out again
-    /// when they change (including while the initial detail fetch is still
-    /// in flight).
+    /// Where the chosen pull request is checked out is worked out locally
+    /// when they change, without discarding an in-flight GitHub detail fetch.
     pub fn set_repos(&mut self, repos: Vec<LocalRepo>, cx: &mut Context<Self>) {
         if self.repos == repos {
             return;
         }
         self.repos = repos;
-        if self.selected.is_some() && !matches!(self.detail, Some(Err(_))) {
-            self.load_detail(cx);
+        self.repos_gen += 1;
+        if matches!(self.detail, Some(Ok(_))) {
+            self.refresh_local(cx);
         }
+    }
+
+    /// Recompute `detail.local` against the latest `self.repos` without
+    /// re-fetching the pull request from GitHub.
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(detail)) = self.detail.as_ref().cloned() else {
+            return;
+        };
+        let selected = self.selected.clone();
+        self.local_request += 1;
+        let local_request = self.local_request;
+        let request = self.request;
+        let (tools, repos) = (self.tools.clone(), self.repos.clone());
+        cx.spawn(async move |this, cx| {
+            let local = cx
+                .background_executor()
+                .spawn(async move { review::find_local(&tools, &repos, &detail) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.local_request != local_request
+                    || this.request != request
+                    || this.selected != selected
+                {
+                    return;
+                }
+                if let Some(Ok(detail)) = this.detail.as_mut() {
+                    if detail.local == local {
+                        return;
+                    }
+                    detail.local = local;
+                    let loaded = detail.clone();
+                    this.reconcile_checks_after_detail_refresh(false, cx);
+                    if matches!(this.diff, Some(Ok(_))) {
+                        this.load_familiarity(cx);
+                        this.sync_ai_context_marks(cx);
+                        this.workbench.blast_request += 1;
+                        this.workbench.blast_radius_loading = false;
+                        this.workbench.blast_radius = None;
+                        this.workbench.blast_radius_head = None;
+                        this.workbench.lsp_blast_loaded.clear();
+                        this.workbench.lsp_blast_loading = None;
+                        this.load_blast_radius(cx);
+                    }
+                    cx.emit(PrReviewEvent::DetailLoaded(Box::new(loaded)));
+                    cx.emit(PrReviewEvent::SyncCheckContext);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The tab came to the front: fetch the lists again if they are old.
@@ -1157,6 +1214,8 @@ impl PrReviewView {
         self.flush_dwell(cx);
         self.selected = None;
         self.detail = None;
+        self.request += 1;
+        self.local_request += 1;
         self.diff = None;
         self.threads = None;
         self.composer = None;
@@ -1200,7 +1259,9 @@ impl PrReviewView {
 
     fn load_detail(&mut self, cx: &mut Context<Self>) {
         self.request += 1;
+        self.local_request += 1;
         let request = self.request;
+        let repos_gen = self.repos_gen;
         let Some((owner, repo, number)) = self.selected.clone() else {
             return;
         };
@@ -1288,6 +1349,9 @@ impl PrReviewView {
                             );
                         }
                         cx.emit(PrReviewEvent::DetailLoaded(Box::new(loaded)));
+                    }
+                    if this.repos_gen != repos_gen && matches!(this.detail, Some(Ok(_))) {
+                        this.refresh_local(cx);
                     }
                     cx.emit(PrReviewEvent::SyncCheckContext);
                     cx.notify();
@@ -12928,6 +12992,7 @@ diff --git a/src/calc.rs b/src/calc.rs
         });
         let detail_file = root.join("detail.json");
         std::fs::write(&detail_file, detail.to_string()).unwrap();
+        let pr_view_log = root.join("pr-view-calls.log");
         let sh_quote =
             |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
 
@@ -12935,10 +13000,17 @@ diff --git a/src/calc.rs b/src/calc.rs
         let script = format!(
             "#!/bin/sh\n\
              case \"$1 $2\" in\n\
-               \"pr view\") cat {detail}; exit 0 ;;\n\
+               \"pr view\")\n\
+                 case \"$*\" in\n\
+                   *statusCheckRollup*) printf 'detail\\n' >> {log} ;;\n\
+                 esac\n\
+                 cat {detail}\n\
+                 exit 0\n\
+                 ;;\n\
                \"pr diff\") printf ''; exit 0 ;;\n\
              esac\n\
              echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"nodes\":[]}}}}}}}}}}'\n",
+            log = sh_quote(&pr_view_log),
             detail = sh_quote(&detail_file),
         );
         std::fs::write(&gh_path, script).unwrap();
@@ -12962,6 +13034,14 @@ diff --git a/src/calc.rs b/src/calc.rs
             worktrees: vec![("default".into(), repo_str.clone(), Some("main".into()))],
             pr_checkouts: Default::default(),
         }];
+        let unrelated_sidebar_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: repo_str.clone(),
+            vcs: tempest_core::types::VcsType::Git,
+            worktrees: vec![("default".into(), repo_str.clone(), Some("other".into()))],
+            pr_checkouts: Default::default(),
+        }];
         let updated_repos = vec![LocalRepo {
             id: "r1".into(),
             name: "r".into(),
@@ -12982,10 +13062,12 @@ diff --git a/src/calc.rs b/src/calc.rs
             "detail should still be loading immediately after open_pr"
         );
 
-        // Updated repos arrive while the first fetch is still in flight.
+        // Multiple repo updates arrive while the first fetch is still in flight; none should
+        // discard or restart the GitHub `pr view` fetch, yet local resolution catches up.
+        view.update(cx, |view, cx| view.set_repos(unrelated_sidebar_repos, cx));
         view.update(cx, |view, cx| view.set_repos(updated_repos, cx));
 
-        eventually(cx, "restarted detail fetch resolves with updated worktree", |cx| {
+        eventually(cx, "local resolution refreshes after initial fetch lands", |cx| {
             view.read_with(cx, |view, _| {
                 matches!(
                     &view.detail,
@@ -12993,5 +13075,10 @@ diff --git a/src/calc.rs b/src/calc.rs
                 )
             })
         });
+        let calls = std::fs::read_to_string(&pr_view_log).unwrap_or_default().lines().count();
+        assert_eq!(
+            calls, 1,
+            "set_repos must resolve checkouts locally without restarting GitHub `pr view`"
+        );
     }
 }

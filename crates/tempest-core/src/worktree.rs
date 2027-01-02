@@ -27,8 +27,9 @@ use crate::config::{
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::redact::{
-    CollectedSecrets, redact_path_preserving_breaks, without_secrets_in_output,
-    without_secrets_in_output_collecting, without_secrets_in_plain_path,
+    CollectedSecrets, path_known_secrets, redact_host_paths_error, redact_path_preserving_breaks,
+    without_secrets_in_output, without_secrets_in_output_collecting,
+    without_secrets_in_plain_output_with_known, without_secrets_in_plain_path,
 };
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
@@ -2788,6 +2789,7 @@ impl WorktreeManager {
         // Re-check the branch right before removing the worktree, since its
         // directory will no longer exist afterwards and the archive script or
         // another terminal may have changed it.
+        let path_secrets = path_known_secrets(&[&worktree.path, &worktree.repo_path]);
         let (branch_to_delete, stale_notice) = match policy {
             ArchiveBranch::Keep => (None, None),
             ArchiveBranch::Current => (self.deletable_branch(&worktree.path), None),
@@ -2802,7 +2804,7 @@ impl WorktreeManager {
                         Some(format!(
                             "Archived {}, but kept {kind} “{}” because the worktree is no longer exclusively on it (or it is now protected).",
                             display_worktree_name(&worktree),
-                            display_branch_name(&expected.name)
+                            display_branch_name(&expected.name, &path_secrets)
                         )),
                     )
                 }
@@ -2873,7 +2875,10 @@ impl WorktreeManager {
                     ),
                     None => format!(
                         "Archived {name}, but part of its folder could not be deleted. It is still at {path_shown}: {}",
-                        crate::issue::one_line_error(&without_secrets_in_output(error.0.trim()))
+                        crate::issue::one_line_error(&redact_host_paths_error(
+                            &[&worktree.repo_path, &worktree.path],
+                            error.0.trim(),
+                        ))
                     ),
                 }
             });
@@ -2907,11 +2912,12 @@ impl WorktreeManager {
 
         let branch_delete_error = match branch_to_delete {
             Some(branch) => provider.delete_branch(&branch).err().map(|error| {
+                let reason =
+                    redact_host_paths_error(&[&worktree.repo_path, &worktree.path], error.0.trim());
                 format!(
-                    "Archived {}, but could not delete {kind} “{}”: {}",
+                    "Archived {}, but could not delete {kind} “{}”: {reason}",
                     display_worktree_name(&worktree),
-                    display_branch_name(&branch.name),
-                    error.0.trim()
+                    display_branch_name(&branch.name, &path_secrets),
                 )
             }),
             None => stale_notice,
@@ -3186,10 +3192,16 @@ impl WorktreeManager {
 }
 
 /// Format a branch or bookmark name for a single-line notice: hides standalone
-/// tokens and address credentials without treating ordinary `@` branch names
+/// tokens, address credentials, and bare passwords identified from the
+/// worktree or repository path without treating ordinary `@` branch names
 /// (such as `release@nightly`) as host path sign-ins.
-fn display_branch_name(name: &str) -> String {
+fn display_branch_name(name: &str, known_secrets: &[String]) -> String {
     let hidden = without_secrets_in_plain_path(name);
+    let hidden = if known_secrets.is_empty() {
+        hidden
+    } else {
+        without_secrets_in_plain_output_with_known(&hidden, known_secrets)
+    };
     if crate::issue::one_line(&hidden) == hidden { hidden } else { format!("{hidden:?}") }
 }
 
@@ -6832,8 +6844,62 @@ exit 0
         assert!(!stale_err.contains(branch_token), "stale notice leaked branch token: {stale_err}");
 
         // 5. Ordinary `@` branch names (such as `release@nightly`) are preserved
-        //    verbatim rather than treated as path sign-ins.
-        assert_eq!(display_branch_name("release@nightly"), "release@nightly");
-        assert_eq!(display_branch_name(branch_token), "…");
+        //    verbatim rather than treated as path sign-ins, while bare passwords
+        //    identified by the worktree path are redacted in both stale-branch
+        //    and branch-deletion notices.
+        assert_eq!(display_branch_name("release@nightly", &[]), "release@nightly");
+        assert_eq!(display_branch_name(branch_token, &[]), "…");
+
+        let signed_parent = f.root.join("alice:orchid-7429@forge.test");
+        std::fs::create_dir_all(&signed_parent).unwrap();
+        let signed_stale = signed_parent.join("topic-stale");
+        sh(&repo_path, &format!("git worktree add -q -b orchid-7429 '{}'", signed_stale.display()));
+        sh(&signed_stale, "git checkout -q --detach");
+        let signed_fail = signed_parent.join("topic-fail");
+        sh(&repo_path, &format!("git worktree add -q '{}' orchid-7429", signed_fail.display()));
+        mgr.refresh_worktrees(&repo.id);
+        let stale_wt = mgr
+            .worktrees(&repo.id)
+            .into_iter()
+            .find(|wt| Path::new(&wt.path) == signed_stale)
+            .expect("signed stale worktree listed");
+        let archived = mgr
+            .archive_worktree_checked(
+                &stale_wt.id,
+                Some(&BranchAt {
+                    name: "orchid-7429".into(),
+                    at: "0123456789abcdef0123456789abcdef01234567".into(),
+                }),
+                true,
+                None,
+            )
+            .unwrap();
+        let stale_msg = archived.branch_delete_error.expect("expected stale notice");
+        assert!(
+            !stale_msg.contains("orchid-7429") && !stale_msg.contains("alice"),
+            "password leaked in stale notice: {stale_msg}"
+        );
+
+        let fail_wt = mgr
+            .worktrees(&repo.id)
+            .into_iter()
+            .find(|wt| Path::new(&wt.path) == signed_fail)
+            .expect("signed fail worktree listed");
+        let archived = mgr
+            .archive_worktree_checked(
+                &fail_wt.id,
+                Some(&BranchAt {
+                    name: "orchid-7429".into(),
+                    at: "0123456789abcdef0123456789abcdef01234567".into(),
+                }),
+                true,
+                None,
+            )
+            .unwrap();
+        let fail_msg = archived.branch_delete_error.expect("expected branch delete error");
+        assert!(
+            !fail_msg.contains("orchid-7429") && !fail_msg.contains("alice"),
+            "password leaked in branch delete error: {fail_msg}"
+        );
     }
 }

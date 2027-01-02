@@ -7234,6 +7234,21 @@ pub(crate) fn redact_host_paths_error(paths: &[&str], error: &str) -> String {
     clean
 }
 
+/// Collect all secret values (including sign-in passwords and non-address
+/// secrets) identifiable from `paths`, so bare copies echoed in sibling
+/// fields (such as a branch name) can also be redacted.
+pub(crate) fn path_known_secrets(paths: &[&str]) -> Vec<String> {
+    let mut known = Vec::new();
+    for &path in paths {
+        for val in extract_path_secrets(path).known_values {
+            if !known.iter().any(|existing| existing == &val) {
+                known.push(val);
+            }
+        }
+    }
+    known
+}
+
 /// Like [`names_without_secrets`], also stripping scheme-less sign-in and query
 /// path components (and bare passwords extracted from them) across all `paths`,
 /// without ever substituting a parent directory's name when a child's own final

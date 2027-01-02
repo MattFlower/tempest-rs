@@ -118,6 +118,9 @@ pub(super) struct FailedTicket {
     /// Its identifier as shown to the user, without any tracker key.
     pub shown_id: String,
     pub why: String,
+    /// Notice for a host branch kept during rollback, so it is still surfaced
+    /// in the banner even if this ticket falls past [`ERRORS_IN_NOTICE`].
+    pub kept_branch: Option<String>,
     /// Its worktree, when it has one and only its agent could not be started.
     pub worktree: Option<String>,
     /// Whether it was left available in the tracker, or is again.
@@ -129,7 +132,21 @@ pub(super) struct FailedTicket {
 
 impl FailedTicket {
     fn new(id: String, why: String, available: bool) -> Self {
-        Self { shown_id: id.clone(), id, why, worktree: None, available, retry_each_check: false }
+        Self {
+            shown_id: id.clone(),
+            id,
+            why,
+            kept_branch: None,
+            worktree: None,
+            available,
+            retry_each_check: false,
+        }
+    }
+
+    fn with_kept_branch(&mut self, kept: String) {
+        self.why.push('\n');
+        self.why.push_str(&kept);
+        self.kept_branch = Some(kept);
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
@@ -324,6 +341,28 @@ fn errors_notice(errors: &[String], tickets: &[String]) -> String {
     }
     let more = &tickets[tickets.len() - more.len()..];
     format!("{told}\nAlso failed: {}.", more.join(", "))
+}
+
+/// Kept-branch warnings for failed tickets whose full error was cut off from
+/// the banner by [`ERRORS_IN_NOTICE`], so a preserved branch is never silently
+/// hidden behind `Also failed: ...`.
+fn overflow_kept_branch_notices(
+    tracker: IssueTracker,
+    has_check_error: bool,
+    failed_issues: &[FailedTicket],
+) -> Vec<String> {
+    let offset = usize::from(has_check_error);
+    failed_issues
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| idx + offset >= ERRORS_IN_NOTICE)
+        .filter_map(|(_, ticket)| {
+            ticket
+                .kept_branch
+                .as_deref()
+                .map(|kept| format!("{tracker} issue {}: {kept}", one_line(&ticket.shown_id)))
+        })
+        .collect()
 }
 
 /// Process-wide state for automatic ticket pickup and team/state lookup.
@@ -770,6 +809,7 @@ impl PendingLinearLaunch {
             id: self.issue_label.to_ascii_uppercase(),
             shown_id: self.shown_label(trackers).to_ascii_uppercase(),
             why: self.shown_error(trackers, &why),
+            kept_branch: None,
             worktree: Some(self.worktree_path.clone()),
             available: false,
             retry_each_check: true,
@@ -4391,8 +4431,7 @@ impl AppCore {
                                     created.branch_name(),
                                     &left,
                                 );
-                                failed.why.push('\n');
-                                failed.why.push_str(&left);
+                                failed.with_kept_branch(left);
                             }
                             failed_issues.push(failed);
                             continue;
@@ -4537,8 +4576,7 @@ impl AppCore {
                                                 created.branch_name(),
                                                 &left,
                                             );
-                                            failed.why.push('\n');
-                                            failed.why.push_str(&left);
+                                            failed.with_kept_branch(left);
                                         }
                                         failed_issues.push(failed);
                                         continue;
@@ -4773,6 +4811,11 @@ impl AppCore {
                 // of again.
                 let failed: Vec<String> =
                     outcome.failed_issues.iter().map(|ticket| one_line(&ticket.shown_id)).collect();
+                let overflow_kept_branches = overflow_kept_branch_notices(
+                    tracker,
+                    outcome.error.is_some(),
+                    &outcome.failed_issues,
+                );
                 let any_new = status.note_errors(outcome.error, outcome.failed_issues);
                 let failure = (!status.last_errors.is_empty()).then(|| {
                     let errors = errors_notice(&status.last_errors, &failed);
@@ -4788,8 +4831,9 @@ impl AppCore {
 
                 // What is not new is only said again beside other news, which
                 // takes the place of the notice that said it.
-                if any_new || !notices.is_empty() {
+                if any_new || !notices.is_empty() || !overflow_kept_branches.is_empty() {
                     notices.extend(failure);
+                    notices.extend(overflow_kept_branches);
                     this.show_notice(notices.join("\n"), cx);
                 }
 
@@ -5828,6 +5872,7 @@ mod tests {
             id: id.into(),
             shown_id: id.into(),
             why: why.into(),
+            kept_branch: None,
             worktree: Some(worktree.into()),
             available: false,
             retry_each_check: true,
@@ -5911,10 +5956,53 @@ mod tests {
             id: id.into(),
             shown_id: id.into(),
             why: why.into(),
+            kept_branch: None,
             worktree,
             available: false,
             retry_each_check: false,
         }
+    }
+
+    #[test]
+    fn overflow_kept_branch_notices_surface_fourth_failure_without_duplicating_first_three() {
+        let mut t1 =
+            super::FailedTicket::new("TEM-1".into(), "Could not start agent: a".into(), true);
+        t1.with_kept_branch("Problem deleting branch me/tem-1 on box: moved".into());
+        let t2 = super::FailedTicket::new("TEM-2".into(), "Could not start agent: b".into(), true);
+        let mut t3 =
+            super::FailedTicket::new("TEM-3".into(), "Could not start agent: c".into(), true);
+        t3.with_kept_branch("Problem deleting branch me/tem-3 on box: moved".into());
+        let mut t4 =
+            super::FailedTicket::new("TEM-4".into(), "Could not start agent: d".into(), true);
+        t4.with_kept_branch("Problem deleting branch me/tem-4 on box: moved".into());
+
+        // Without a check-level error, tickets 1..=3 are shown in full in
+        // `errors_notice`; only ticket 4 overflows into its own banner line.
+        assert_eq!(
+            super::overflow_kept_branch_notices(
+                IssueTracker::Linear,
+                false,
+                &[t1.clone(), t2.clone(), t3.clone()]
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::overflow_kept_branch_notices(
+                IssueTracker::Linear,
+                false,
+                &[t1.clone(), t2.clone(), t3.clone(), t4.clone()]
+            ),
+            vec!["Linear issue TEM-4: Problem deleting branch me/tem-4 on box: moved".to_owned()]
+        );
+
+        // With a check-level error occupying slot 0, ticket 3 also overflows.
+        assert_eq!(
+            super::overflow_kept_branch_notices(IssueTracker::Linear, true, &[t1, t2, t3, t4]),
+            vec![
+                "Linear issue TEM-3: Problem deleting branch me/tem-3 on box: moved".to_owned(),
+                "Linear issue TEM-4: Problem deleting branch me/tem-4 on box: moved".to_owned(),
+            ]
+        );
     }
 
     #[test]

@@ -85,6 +85,23 @@
       "reply": "#/$defs/StartReply",
       "auth": true
     },
+    "GET /v1/notifications": {
+      "reply": "#/$defs/Notifications",
+      "auth": true
+    },
+    "POST /v1/notifications": {
+      "request": "#/$defs/NotificationsRequest",
+      "reply": "#/$defs/Notifications",
+      "auth": true
+    },
+    "GET /v1/notifications/key": {
+      "reply": "#/$defs/NotificationKey",
+      "auth": true
+    },
+    "GET /v1/notifications/log": {
+      "reply": "#/$defs/NotificationLog",
+      "auth": true
+    },
     "errors": {
       "reply": "#/$defs/ErrorReply"
     },
@@ -104,6 +121,9 @@
     },
     "pairing QR code": {
       "content": "#/$defs/PairingCode"
+    },
+    "sealed text": {
+      "content": "#/$defs/Notice"
     }
   },
   "$defs": {
@@ -130,7 +150,7 @@
           "items": {
             "type": "string"
           },
-          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, `terminal-stream`\n(`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that\nstream), `launch` (`GET /v1/launch-options`, `POST /v1/agents`),\n`create-worktree` (`POST /v1/worktrees`), and later others. Unknown\nnames are ignored."
+          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, `terminal-stream`\n(`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that\nstream), `launch` (`GET /v1/launch-options`, `POST /v1/agents`),\n`create-worktree` (`POST /v1/worktrees`), `notifications`\n(`/v1/notifications` and what is under it), and later others.\nUnknown names are ignored."
         },
         "shellInput": {
           "type": [
@@ -1873,6 +1893,380 @@
         }
       ],
       "description": "How far a start has come. A phone treats a value it does not know as\n`working`."
+    },
+    "Notifications": {
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": "boolean",
+          "description": "Off until somebody turns them on from a phone."
+        },
+        "needsInput": {
+          "type": "boolean",
+          "description": "When an agent waits at a prompt or a question."
+        },
+        "finished": {
+          "type": "boolean",
+          "description": "When an agent finished a turn."
+        },
+        "exited": {
+          "type": "boolean",
+          "description": "When an agent's program ended by itself."
+        },
+        "quietHours": {
+          "$ref": "#/$defs/QuietHours"
+        },
+        "unavailable": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotificationsUnavailable"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why notifications cannot work on this Mac now; null when they can."
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The same for people, when there is more to say."
+        },
+        "keyId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Which key they are sealed with now. A phone that has another, or\nnone, fetches it (`GET /v1/notifications/key`). Null until a phone\nfirst has."
+        },
+        "marker": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The name of a record zone in the Mac's own private iCloud database.\nA phone that finds no zone of that name in its own is signed in to\nanother Apple ID. Null while it has not been made."
+        }
+      },
+      "required": [
+        "on",
+        "needsInput",
+        "finished",
+        "exited",
+        "quietHours"
+      ],
+      "description": "`GET /v1/notifications`, and the answer to changing them: what the user\nwants to be told about, on every phone alike, and whether it can work\non this Mac."
+    },
+    "QuietHours": {
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": "boolean"
+        },
+        "start": {
+          "type": "string",
+          "description": "`HH:MM`, in `time_zone`."
+        },
+        "end": {
+          "type": "string",
+          "description": "`HH:MM`. Earlier than `start` means the next morning."
+        },
+        "timeZone": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The phone's own time zone, such as `Europe/Amsterdam`. Without one,\nthe Mac's.",
+          "default": null
+        }
+      },
+      "required": [
+        "on",
+        "start",
+        "end"
+      ],
+      "description": "When nothing is sent. What is still true when they end is then sent as\none notification."
+    },
+    "NotificationsUnavailable": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "notInThisBuild",
+          "description": "This Tempest is not signed for iCloud, as a development build is not."
+        },
+        {
+          "type": "string",
+          "const": "noAccount",
+          "description": "The Mac is not signed in to iCloud."
+        },
+        {
+          "type": "string",
+          "const": "accountNeedsAttention",
+          "description": "It is, but iCloud wants something of its user first."
+        },
+        {
+          "type": "string",
+          "const": "restricted",
+          "description": "Parental controls or a work profile forbid it."
+        },
+        {
+          "type": "string",
+          "const": "refused",
+          "description": "iCloud refused: its storage is full, say. See `message`."
+        },
+        {
+          "type": "string",
+          "const": "unreachable",
+          "description": "iCloud cannot be reached, or asks to wait. What waits is sent later."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "Not found out yet."
+        }
+      ],
+      "description": "Why notifications cannot work. More may be added; treat an unknown one\nas `unknown`, and show `message`."
+    },
+    "NotificationsRequest": {
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "needsInput": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "finished": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exited": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "quietHours": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuietHours"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "`POST /v1/notifications`: what to change. What is left out stays."
+    },
+    "NotificationKey": {
+      "type": "object",
+      "properties": {
+        "keyId": {
+          "type": "string",
+          "description": "Names the key in each sealed text."
+        },
+        "key": {
+          "type": "string",
+          "description": "32 bytes, in base64."
+        }
+      },
+      "required": [
+        "keyId",
+        "key"
+      ],
+      "description": "`GET /v1/notifications/key`: what opens this Mac's notifications. A\nsecret: for the Keychain, never for a log."
+    },
+    "NotificationLog": {
+      "type": "object",
+      "properties": {
+        "notices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LoggedNotice"
+          }
+        }
+      },
+      "required": [
+        "notices"
+      ],
+      "description": "`GET /v1/notifications/log`: the last notifications, newest first."
+    },
+    "LoggedNotice": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The record's name, which the push names too."
+        },
+        "decidedAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "writtenAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "withdrawnAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "attempts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many times writing it was tried."
+        },
+        "outcome": {
+          "$ref": "#/$defs/NoticeOutcome"
+        }
+      },
+      "required": [
+        "id",
+        "decidedAt",
+        "attempts",
+        "outcome"
+      ],
+      "description": "What became of one notification, and when by the Mac's clock. Nothing\nsays what it was about."
+    },
+    "NoticeOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "waiting",
+          "description": "Not written yet."
+        },
+        {
+          "type": "string",
+          "const": "written",
+          "description": "In the database, as far as the daemon knows."
+        },
+        {
+          "type": "string",
+          "const": "withdrawn",
+          "description": "It was, and has been taken back."
+        },
+        {
+          "type": "string",
+          "const": "notNeeded",
+          "description": "Dealt with before it was written, or taken into a later one."
+        },
+        {
+          "type": "string",
+          "const": "tooOld",
+          "description": "Given up, since it no longer mattered."
+        },
+        {
+          "type": "string",
+          "const": "refused",
+          "description": "iCloud would not have it."
+        }
+      ],
+      "description": "More may be added."
+    },
+    "Notice": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The name of the record it was put in."
+        },
+        "sentAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When it was sealed, by the Mac's clock."
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NoticeAgent"
+          },
+          "description": "The agents it is about, the most urgent first: at most eight."
+        },
+        "more": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many more there are."
+        },
+        "update": {
+          "type": "boolean",
+          "description": "Whether it takes the place of one sent a moment ago, and so need\nmake no sound."
+        }
+      },
+      "required": [
+        "id",
+        "sentAt",
+        "title",
+        "body",
+        "agents",
+        "more",
+        "update"
+      ],
+      "description": "What the sealed text of a notification opens to. It travels through\niCloud, never through this API, and is here so that both sides agree."
+    },
+    "NoticeAgent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The agent's id, as in `GET /v1/agents`."
+        },
+        "kind": {
+          "$ref": "#/$defs/NoticeKind"
+        },
+        "at": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When it began to wait, or ended."
+        },
+        "worktreeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "at"
+      ]
+    },
+    "NoticeKind": {
+      "type": "string",
+      "enum": [
+        "needsInput",
+        "finished",
+        "exited"
+      ],
+      "description": "What an agent is to be noticed for. More may be added; an unknown one is\nshown by the notification's own words."
     }
   }
 }

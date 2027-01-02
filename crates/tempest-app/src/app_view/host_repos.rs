@@ -12,7 +12,7 @@
 //! a host that takes work has room.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -40,7 +40,7 @@ use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
 use super::linear_auto::LaunchesOnRecord;
-use super::ticket_hosts::{forget_links, place_to_clone, usable_clone};
+use super::ticket_hosts::{HostDeleted, HostDeletion, place_to_clone, usable_clone};
 use crate::{host_fs, theme};
 
 /// Runs a program on a machine through herdr-core.
@@ -2045,10 +2045,16 @@ impl AppView {
                     let found = match host_worktrees::worktree_at(&runner, &main, &kept) {
                         Ok(FoundAt::Worktree(found)) => Some(found),
                         // Nothing is closed for one that would not be deleted then.
-                        Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
+                        Ok(FoundAt::Unsure) => {
+                            let said = host_worktrees::not_told(&kept);
+                            return Err(format!("{said}. Try again in a moment"));
+                        }
                         Ok(FoundAt::Nothing) | Err(_) => None,
                     };
                     let by_git = found.as_ref().map_or(&kept, |found| &found.path).clone();
+                    // Also when it was not found, as it is looked for again once it
+                    // is to be deleted.
+                    host_worktrees::check_holds_no_others(&runner, &main, &by_git)?;
                     let branch_name = match &found {
                         Some(found) => found.branch.as_deref(),
                         None => folder_branch.as_deref(),
@@ -2075,8 +2081,7 @@ impl AppView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.notice.set(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}. Try again \
-                             in a moment."
+                            "The worktree could not be deleted on {machine}:\n{error}."
                         ));
                         cx.notify();
                     });
@@ -2161,106 +2166,120 @@ impl AppView {
             // Its tabs first, which ends what runs in them.
             let _ =
                 this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
-            // The issue it was for, and the repository here whose it was.
-            let asked_at = Instant::now();
-            let Ok((linked, local_repo, settings, trackers, paths)) =
-                this.update_in(cx, |this, _, cx| {
-                    let core = this.core.read(cx);
-                    let local_repo = core
-                        .host_folders
-                        .repo_at(&machine, &repo)
-                        .and_then(|repo| repo.local_repo.clone());
-                    let settings = local_repo
-                        .as_ref()
-                        .and_then(|local| core.repo_settings.get(local))
-                        .cloned()
-                        .unwrap_or_default();
-                    let linked = core.issue_links.get(&path).cloned();
-                    (linked, local_repo, settings, core.trackers.clone(), core.paths.clone())
-                })
+            let Ok(deletion) =
+                this.update(cx, |this, cx| this.core.read(cx).host_deletion(folder, repo, by_git))
             else {
                 return;
             };
-            let (runner, main, there) = (bound, repo.clone(), by_git.clone());
             let changes = SubmoduleWork::uncommitted_with(work, dirty.ok().map(|count| count > 0));
             let removal = HostRemoval::agreed(changes, submodules);
-            let (gone, name) = (path.clone(), folder.name.clone());
-            let (removed, listed, is_gone, unlinked_at, (ticket_warning, done_ticket)) = cx
+            let (deletion, deleted) = cx
                 .background_executor()
                 .spawn(async move {
-                    let removed = host_worktrees::remove_worktree(
-                        &runner,
-                        &main,
-                        &there,
-                        removal,
-                        delete_branch.as_ref(),
-                    );
-                    // If another issue is there by now, only what was known before goes.
-                    let mut unlinked_at = asked_at;
-                    let finished = if removed.is_ok() {
-                        placement::release_worktree(&paths, &gone);
-                        if let Some(linked) = &linked
-                            && !forget_links(&paths, &[(gone, linked.clone())]).is_empty()
-                        {
-                            unlinked_at = Instant::now();
-                        }
-                        tempest_linear::finish_issue(&trackers, &settings, linked, &name)
-                    } else {
-                        (None, None)
-                    };
-                    let listed = host_worktrees::list_worktrees(&runner, &main);
-                    // Its repository can be gone too, and then lists nothing.
-                    let is_gone = removed.is_err()
-                        && listed.is_err()
-                        && host_worktrees::is_gone_with_repo(&runner, &main, &there);
-                    (removed, listed, is_gone, unlinked_at, finished)
+                    let deleted = deletion.run(&bound, removal, delete_branch.as_ref());
+                    (deletion, deleted)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let mut said = Vec::new();
-                let deleted = removed.is_ok().then(|| path.clone());
-                match removed {
-                    Ok(branch_error) => {
-                        said.extend(branch_error.map(|error| {
-                            format!("The worktree was deleted, but its branch was not:\n{error}")
-                        }));
-                        said.extend(ticket_warning);
-                        this.core.update(cx, |core, cx| {
-                            core.issue_links.remove_as_of(&path, unlinked_at);
-                            if let Some(ticket) = &done_ticket {
-                                core.clear_local_claim(ticket);
-                            }
-                            // Its place may go to the next ticket right away.
-                            if let Some(local) = &local_repo {
-                                core.trigger_linear_pickup_for_repo(local, false, cx);
-                            }
-                        });
-                    }
-                    Err(error) => {
-                        said.push(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}"
-                        ));
-                        // The listing below may fail, or not tell about it. It
-                        // finds out if the worktree is gone after all.
-                        this.core.update(cx, |core, cx| match is_gone {
-                            true => core.forget_host_issues(std::slice::from_ref(&path), cx),
-                            false => core.host_folders.put_back(folder.clone(), &by_git),
-                        });
-                    }
-                }
+                let failed = format!("The worktree could not be deleted on {machine}");
+                let is_gone = deleted.is_gone;
+                let said =
+                    this.host_deletion_ended(deletion, deleted, is_gone, &failed, window, cx);
                 if !said.is_empty() {
                     this.notice.set(said.join("\n"));
                 }
-                // Whatever is still there is shown again.
-                if let Ok(listed) = listed {
-                    let deleted = deleted.as_slice();
-                    this.apply_listed_worktrees(&machine, &repo, &listed, deleted, window, cx);
-                }
-                this.host_folders_changed(cx);
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Show how deleting a worktree on a host ended, and return what the user is
+    /// to be told. `is_gone` says that it is gone although that `failed`.
+    fn host_deletion_ended(
+        &mut self,
+        deletion: HostDeletion,
+        deleted: HostDeleted,
+        is_gone: bool,
+        failed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let HostDeletion { folder, repo, path, by_git, local_repo, .. } = deletion;
+        let HostDeleted { removed, listed, unlinked_at, ticket_warning, done_ticket, .. } = deleted;
+        let mut said = Vec::new();
+        let gone = (removed.is_ok() || is_gone).then(|| path.clone());
+        match removed {
+            Ok(branch_error) => {
+                said.extend(branch_error.map(|error| {
+                    format!("The worktree was deleted, but its branch was not:\n{error}")
+                }));
+                said.extend(ticket_warning);
+                self.core.update(cx, |core, cx| {
+                    core.issue_links.remove_as_of(&path, unlinked_at);
+                    if let Some(ticket) = &done_ticket {
+                        core.clear_local_claim(ticket);
+                    }
+                    // Its place may go to the next ticket right away.
+                    if let Some(local) = &local_repo {
+                        core.trigger_linear_pickup_for_repo(local, false, cx);
+                    }
+                });
+            }
+            Err(error) => {
+                said.push(format!("{failed}:\n{error}"));
+                // The listing below may fail, or not tell about it. It
+                // finds out if the worktree is gone after all.
+                self.core.update(cx, |core, cx| match is_gone {
+                    true => core.forget_host_issues(std::slice::from_ref(&path), cx),
+                    false => core.host_folders.put_back(folder.clone(), &by_git),
+                });
+            }
+        }
+        // Whatever is still there is shown again.
+        if let Ok(listed) = listed {
+            let gone = gone.as_slice();
+            self.apply_listed_worktrees(&folder.machine, &repo, &listed, gone, window, cx);
+        }
+        self.host_folders_changed(cx);
+        cx.notify();
+        said
+    }
+
+    /// The end of [`AppCore::archive_host_worktree`]: the worktree leaves the
+    /// sidebar, or gets its tabs back.
+    pub(super) fn host_worktree_archived(
+        &mut self,
+        deletion: HostDeletion,
+        deleted: HostDeleted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = deletion.path.clone();
+        let name = tempest_core::redact::without_secrets_in_plain_path(&deletion.folder.name);
+        let name = format!("{name} on {}", deletion.folder.machine);
+        // Git drops a worktree also if its folder could not be deleted.
+        let dropped = deleted.listed.as_ref().is_ok_and(|listed| {
+            let mut there = listed.worktrees.iter().chain(&listed.unsure);
+            !there.any(|worktree| worktree.path == deletion.by_git)
+        });
+        let is_gone = deleted.removed.is_ok() || deleted.is_gone || dropped;
+        if is_gone {
+            self.core.update(cx, |core, cx| {
+                core.set_aside.remove(&path);
+                core.forget_for_good(&path, cx);
+            });
+            self.forget_host_folder(&path, window, cx);
+        } else {
+            self.core.update(cx, |core, cx| core.put_worktree_back(&path, cx));
+        }
+        let failed = match is_gone {
+            true => format!("{name} is archived, but not all of it could be deleted"),
+            false => format!("{name} was not archived after all"),
+        };
+        let said = self.host_deletion_ended(deletion, deleted, is_gone, &failed, window, cx);
+        if !said.is_empty() {
+            self.core.update(cx, |core, cx| core.show_notice(said.join("\n"), cx));
+        }
     }
 
     /// Take a repository on a host out of the sidebar, with its
@@ -2985,7 +3004,7 @@ mod tests {
     }
 
     /// The issues of worktrees, from JSON as in `issue-links.json`.
-    fn links_from(json: serde_json::Value) -> super::super::issue_links::IssueLinks {
+    fn links_from(json: serde_json::Value) -> super::super::worktree_links::IssueLinks {
         serde_json::from_value::<BTreeMap<_, _>>(json).unwrap().into()
     }
 
@@ -4625,8 +4644,9 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
 
-        //    One that is gone together with its repository leaves the sidebar,
-        //    one that is still there does not.
+        //    One that is gone together with its repository leaves the sidebar. One
+        //    that is still there does not, and is not asked about: its tabs would be
+        //    closed for nothing.
         git(
             std::path::Path::new(&clone),
             &["worktree", "add", "-q", "-b", "lost", &format!("{far_home}/lost")],
@@ -4652,9 +4672,12 @@ mod tests {
                 app.notice.set(String::new());
                 app.remove_host_folder(&lost, window, cx);
             });
-            eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-            cx.simulate_prompt_answer("Delete Worktree");
+            if !is_there {
+                eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+                cx.simulate_prompt_answer("Delete Worktree");
+            }
             eventually(cx, "it says that it was not deleted", |cx| {
+                assert!(!cx.has_pending_prompt());
                 view.read_with(cx, |app, _| {
                     let said = app.notice.clone_text().unwrap_or_default();
                     said.contains("could not be deleted")
@@ -4889,11 +4912,33 @@ mod tests {
         git(&bare, &["worktree", "add", "-q", "-b", "theirs", other.to_str().unwrap(), "main"]);
         std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
         git(&other, &["add", "theirs.txt"]);
-        git(&other, &["-c", "user.name=t", "-c", "user.email=t@e.test", "commit", "-qm", "theirs"]);
+        git(
+            &other,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "theirs",
+            ],
+        );
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         assert_eq!(repo.vcs_type, VcsType::Jj);
         let place = new_worktree_place(&view, &repo, cx);
         assert_eq!((place.hosts, place.no_remote), (vec!["box".to_owned()], false));
+        // `app_on_jj_repo` isolates `JJ_CONFIG`, so a remote-only bookmark is
+        // still listed as `theirs@origin` even if the user's own `jj` config
+        // auto-tracks remote bookmarks.
+        eventually(cx, "the bookmarks are listed", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                    if branches.iter().any(|option| option.name == "theirs@origin" && !option.local))
+            })
+        });
 
         view.update_in(cx, |app, window, cx| {
             app.set_new_worktree_place(Place::Host("box".into()), cx);
@@ -5027,6 +5072,140 @@ mod tests {
             if !goes {
                 assert!(std::path::Path::new(&made).join(".jj").exists());
                 // The tests' worktrees are made outside the scratch folder.
+                std::fs::remove_dir_all(&made).unwrap();
+            }
+        }
+    }
+
+    /// With `remotes.origin.auto-track-bookmarks = "*"`, `jj` tracks remote
+    /// bookmarks locally and New Worktree lists them without `@origin`.
+    /// Starting a host worktree from one still works for both an explicit host
+    /// and Automatic placement, and stays on this Mac once it has unpushed
+    /// commits.
+    #[gpui_kit::test]
+    fn a_colocated_jujutsu_repository_with_auto_tracked_bookmarks_starts_on_a_host(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_jj_repo_with_config, eventually, git, linux_host};
+
+        let Some((scratch, view, cx)) = app_on_jj_repo_with_config(
+            cx,
+            true,
+            "[remotes.origin]\nauto-track-bookmarks = \"*\"\n",
+        ) else {
+            return;
+        };
+        let Some((_host, home)) = linux_host("ja", &scratch, &view, cx) else {
+            return;
+        };
+        for name in ["main", "theirs"] {
+            git(&scratch.repo, &["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"]);
+        }
+        let bare = scratch.repo.parent().unwrap().join("remote.git");
+        let other = scratch.repo.parent().unwrap().join("other");
+        git(&bare, &["worktree", "add", "-q", "-b", "theirs", other.to_str().unwrap(), "main"]);
+        std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
+        git(&other, &["add", "theirs.txt"]);
+        git(
+            &other,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "theirs",
+            ],
+        );
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        assert_eq!(repo.vcs_type, VcsType::Jj);
+
+        // `jj` auto-tracks `theirs@origin`, so New Worktree lists it bare.
+        let place = new_worktree_place(&view, &repo, cx);
+        assert_eq!((place.hosts, place.no_remote), (vec!["box".to_owned()], false));
+        eventually(cx, "the auto-tracked bookmark is listed without @origin", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                    if branches.iter().any(|option| option.name == "theirs" && option.local)
+                        && !branches.iter().any(|option| option.name == "theirs@origin"))
+            })
+        });
+
+        // Explicit host starts from `origin/theirs` when given the bare name.
+        view.update_in(cx, |app, window, cx| {
+            app.set_new_worktree_place(Place::Host("box".into()), cx);
+            let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            branch.clone().update(cx, |input, cx| input.set_value("theirs", window, cx));
+        });
+        cx.simulate_input("far");
+        cx.simulate_keystrokes("enter");
+        let folder = format!("{home}/tempest/worktrees/repos-app/far");
+        let path = format!("ssh://box{folder}");
+        eventually(cx, "the explicit host worktree is made", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.selected.as_deref() == Some(path.as_str())
+            })
+        });
+        let there = std::path::Path::new(&folder);
+        assert!(there.join(".git").is_file() && !there.join(".jj").exists());
+        assert!(there.join("theirs.txt").exists(), "it starts from theirs");
+
+        // Automatic placement on a busy Mac also sends an unmodified
+        // auto-tracked bookmark to the host, and keeps it here once it has
+        // unpushed local commits.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
+        });
+        for (label, advance_local, goes) in
+            [("auto-pushed", false, true), ("auto-ahead", true, false)]
+        {
+            if advance_local {
+                scratch.jj(&["--quiet", "new", "theirs", "-m", "local"]);
+                scratch.jj(&["--quiet", "bookmark", "set", "theirs", "-r", "@"]);
+            }
+            new_worktree_place(&view, &repo, cx);
+            eventually(cx, "the auto-tracked bookmark is listed again", |cx| {
+                view.read_with(cx, |app, _| {
+                    matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                        if branches.iter().any(|option| option.name == "theirs" && option.local))
+                })
+            });
+            view.update_in(cx, |app, window, cx| {
+                let Some(DialogState { dialog: Dialog::New { branch, from, .. }, .. }) =
+                    &mut app.dialog
+                else {
+                    panic!("the New Worktree dialog is open");
+                };
+                from.place.as_mut().unwrap().measured =
+                    Some(none_on_file(measured(load(40.0, 4), load(0.1, 4))));
+                branch.clone().update(cx, |input, cx| input.set_value("theirs", window, cx));
+            });
+            let name = format!("{label}-{}", std::process::id());
+            cx.simulate_input(&name);
+            cx.simulate_keystrokes("enter");
+            eventually(cx, "the automatic worktree is made", |cx| {
+                view.read_with(cx, |app, _| {
+                    if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                        panic!("the dialog failed: {error}");
+                    }
+                    app.selected.as_deref().is_some_and(|path| path.ends_with(&name))
+                })
+            });
+            let made = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+            assert_eq!(hosts::is_host_path(&made), goes, "{label}: {made}");
+            if goes {
+                let dir = made.strip_prefix("ssh://box").unwrap();
+                assert!(std::path::Path::new(dir).join("theirs.txt").exists());
+            } else {
+                assert!(std::path::Path::new(&made).join(".jj").exists());
                 std::fs::remove_dir_all(&made).unwrap();
             }
         }

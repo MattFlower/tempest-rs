@@ -28,7 +28,7 @@ use super::{
     follow_ups, lenient_text, page,
 };
 use crate::config::Paths;
-use crate::pr::understanding::{extract_json_object, strip_nulls};
+use crate::pr::understanding::{RedactKeys, extract_json_object, strip_nulls};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -166,6 +166,22 @@ pub(super) struct StandingAnswer {
     pub(super) source: String,
     #[serde(deserialize_with = "lenient_text")]
     pub(super) why: String,
+}
+
+impl RedactKeys for StandingAnswer {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        self.quote = redact(&self.quote);
+        self.source = redact(&self.source);
+        self.why = redact(&self.why);
+    }
+}
+
+impl RedactKeys for Vec<StandingAnswer> {
+    fn redact_keys(&mut self, redact: &dyn Fn(&str) -> String) {
+        for answer in self {
+            answer.redact_keys(redact);
+        }
+    }
 }
 
 pub(super) fn parse_standings(raw: &str) -> Result<Vec<StandingAnswer>, String> {

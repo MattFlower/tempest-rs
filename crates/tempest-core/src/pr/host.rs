@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+use super::review::PushTarget;
 use super::{Defaults, NewPr, Tools, parse_github_remote};
 use crate::host_worktrees::{HostRunner, NETWORK, QUICK, SLOW, shown_address};
 
@@ -90,7 +91,147 @@ pub fn current_branch_checked(
     folder: &str,
 ) -> Result<Option<String>, String> {
     let branch = git(runner, folder, &["rev-parse", "--abbrev-ref", "HEAD"], QUICK)?;
-    Ok((!branch.is_empty() && branch != "HEAD").then_some(branch))
+    let branch = branch.trim_end_matches(['\r', '\n']);
+    Ok((!branch.is_empty() && branch != "HEAD").then(|| branch.to_owned()))
+}
+
+/// What reading a host folder's branch and push target yielded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostBranchState {
+    /// Checked out on `name`, pushed to `to`.
+    OnBranch { name: String, to: PushTarget },
+    /// Confirmed detached HEAD, or `git` ran on the host and reported no
+    /// repository or unreadable output.
+    Unread,
+    /// The host could not be reached or the runner refused to execute.
+    Unreachable,
+}
+
+/// Where `branch` checked out in `folder` on the host is pushed to,
+/// using the same rule as on this Mac.
+pub fn push_target(runner: &dyn HostRunner, folder: &str, branch: &str) -> PushTarget {
+    push_target_checked(runner, folder, branch).unwrap_or(PushTarget::Unread)
+}
+
+/// Like [`push_target`], returning `Err(())` if the host became unreachable
+/// (or the runner refused) while reading git state.
+fn push_target_checked(
+    runner: &dyn HostRunner,
+    folder: &str,
+    branch: &str,
+) -> Result<PushTarget, ()> {
+    let unreachable = std::cell::Cell::new(false);
+    let run_git = |args: &[&str]| -> Option<String> {
+        let mut argv = vec!["git", "-C", folder];
+        argv.extend_from_slice(args);
+        let out = match runner.run(&argv, None, QUICK) {
+            Ok(out) => out,
+            Err(_) => {
+                unreachable.set(true);
+                return None;
+            }
+        };
+        (out.succeeded() && out.is_complete_utf8()).then_some(out.stdout)
+    };
+    let run_git_config = |args: &[&str]| -> Option<String> {
+        let mut argv = vec!["git", "-C", folder];
+        argv.extend_from_slice(args);
+        let out = match runner.run(&argv, None, QUICK) {
+            Ok(out) => out,
+            Err(_) => {
+                unreachable.set(true);
+                return None;
+            }
+        };
+        if !out.is_complete_utf8() {
+            return None;
+        }
+        match out.code {
+            Some(0) => Some(out.stdout),
+            // Git says so when there are none.
+            Some(1) => Some(String::new()),
+            _ => None,
+        }
+    };
+    let ssh_host = |name: &str| -> Option<String> {
+        if name.is_empty() {
+            return None;
+        }
+        let out = runner.run(&["ssh", "-G", "--", name], None, QUICK).ok()?;
+        if !out.succeeded() || !out.is_complete_utf8() {
+            return None;
+        }
+        out.stdout.lines().find_map(|line| line.strip_prefix("hostname ")).map(str::to_owned)
+    };
+    let target = super::review::push_target_from_git(branch, &run_git, &run_git_config, &ssh_host);
+    if unreachable.get() {
+        return Err(());
+    }
+    Ok(target.unwrap_or(PushTarget::Unread))
+}
+
+/// The GitHub repositories `branch` checked out in `folder` on the host
+/// is pushed to, in lower case. Empty when that is not known; `None`
+/// when it could not be read.
+pub fn branch_slugs(runner: &dyn HostRunner, folder: &str, branch: &str) -> Option<Vec<String>> {
+    push_target(runner, folder, branch).slugs()
+}
+
+/// Whether `branch` checked out in `folder` on the host is not the one of
+/// that name in `owner_repo`, or nothing says it is: the pull request
+/// there is then another's.
+pub fn is_pushed_elsewhere(
+    runner: &dyn HostRunner,
+    folder: &str,
+    branch: &str,
+    owner_repo: &str,
+) -> bool {
+    let local = branch.trim_end_matches(['*', '?']);
+    push_target(runner, folder, branch).branch_in(owner_repo, local) != Some(local)
+}
+
+/// Read both the checked-out branch and where it is pushed to for `folder`
+/// on a host, distinguishing an unreachable host from a detached HEAD, a
+/// non-repository or missing directory, or a subdirectory inside an enclosing
+/// checkout.
+pub fn read_branch_and_push_target(runner: &dyn HostRunner, folder: &str) -> HostBranchState {
+    // Run `git -C <folder>` with `cwd: None` so a deleted folder fails with
+    // git exit 128 (`Unread`) instead of a runner chdir error (`Unreachable`).
+    // Checking `--is-inside-work-tree` and `--show-prefix` in the same call
+    // refuses bare repos and subdirectories inside an enclosing checkout.
+    let Ok(out) = runner.run(
+        &[
+            "git",
+            "-C",
+            folder,
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-prefix",
+            "--abbrev-ref",
+            "HEAD",
+        ],
+        None,
+        QUICK,
+    ) else {
+        return HostBranchState::Unreachable;
+    };
+    if !out.succeeded() || !out.is_complete_utf8() {
+        return HostBranchState::Unread;
+    }
+    let trimmed = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+    let mut lines = trimmed.split('\n').map(|line| line.trim_end_matches('\r'));
+    let (Some("true"), Some(""), Some(branch), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return HostBranchState::Unread;
+    };
+    if branch.is_empty() || branch == "HEAD" {
+        return HostBranchState::Unread;
+    }
+    match push_target_checked(runner, folder, branch) {
+        Ok(to) => HostBranchState::OnBranch { name: branch.to_owned(), to },
+        Err(()) => HostBranchState::Unreachable,
+    }
 }
 
 /// The branch, or why a pull request cannot be opened from it.
@@ -662,5 +803,212 @@ esac
         fixture.commit("a.txt", "base");
         fixture.git(Path::new(&folder), &["mv", "a.txt", "b.txt"]);
         assert_eq!(uncommitted_files(&fixture.host, &folder).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_host_branch_belongs_to_the_repository_it_is_pushed_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let host = Scratch { home, ran: Mutex::new(Vec::new()) };
+        let folder = root.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        let config = |branch: &str, setting: &str, value: &str| {
+            git(&["config", &format!("branch.{branch}.{setting}"), value]);
+        };
+        let is_on = |remote: &str, branch: &str, how: &str| {
+            let reference = format!("refs/remotes/{remote}/{branch}");
+            git(&["update-ref", "--create-reflog", "-m", how, &reference, "HEAD"]);
+        };
+        const PUSHED: &str = "update by push";
+        const FETCHED: &str = "fetch: storing head";
+        let on = |slug: &str| Some(vec![slug.to_owned()]);
+
+        git(&["init", "-q", "-b", "topic"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        // No remotes yet.
+        assert_eq!(branch_slugs(&host, &folder, "topic"), None);
+        assert_eq!(
+            read_branch_and_push_target(&host, &folder),
+            HostBranchState::OnBranch { name: "topic".into(), to: PushTarget::Unread }
+        );
+
+        // Single remote: the only place it can go.
+        git(&["remote", "add", "origin", "git@github.com:Me/App.git"]);
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
+        assert!(!is_pushed_elsewhere(&host, &folder, "topic", "Me/App"));
+        assert!(is_pushed_elsewhere(&host, &folder, "topic", "acme/app"));
+        assert_eq!(
+            read_branch_and_push_target(&host, &folder),
+            HostBranchState::OnBranch {
+                name: "topic".into(),
+                to: PushTarget::Known {
+                    slugs: vec!["me/app".into()],
+                    branch: Some("topic".into())
+                },
+            }
+        );
+
+        // Multiple remotes: unpushed or tracking trunk stays Unknown (counts as pushed elsewhere).
+        git(&["remote", "add", "upstream", "https://github.com/Acme/App"]);
+        git(&["remote", "add", "backup", "https://git.example.com/me/app"]);
+        assert_eq!(push_target(&host, &folder, "topic"), PushTarget::Unknown);
+        assert!(is_pushed_elsewhere(&host, &folder, "topic", "acme/app"));
+        config("topic", "remote", "upstream");
+        config("topic", "merge", "refs/heads/main");
+        assert_eq!(push_target(&host, &folder, "topic"), PushTarget::Unknown);
+        is_on("upstream", "topic", FETCHED);
+        assert_eq!(push_target(&host, &folder, "topic"), PushTarget::Unknown);
+
+        // Pushed to fork in reflog: belongs to fork, not upstream.
+        is_on("origin", "topic", PUSHED);
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
+        assert!(!is_pushed_elsewhere(&host, &folder, "topic", "me/app"));
+        assert!(is_pushed_elsewhere(&host, &folder, "topic", "acme/app"));
+
+        // remote.pushDefault and branch.<name>.pushRemote follow Git's precedence.
+        git(&["config", "remote.pushDefault", "upstream"]);
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("acme/app"));
+        config("topic", "pushRemote", "origin");
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
+        config("topic", "pushRemote", "backup");
+        assert_eq!(
+            push_target(&host, &folder, "topic"),
+            PushTarget::Known { slugs: Vec::new(), branch: None }
+        );
+        assert!(is_pushed_elsewhere(&host, &folder, "topic", "me/app"));
+
+        // Push URL pointing to a fork overrides fetch URL.
+        git(&["config", "--unset", "branch.topic.pushRemote"]);
+        git(&["remote", "set-url", "--push", "upstream", "https://github.com/me/app"]);
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
+        git(&["remote", "set-url", "--delete", "--push", "upstream", "me/app"]);
+        git(&["config", "--unset", "remote.pushDefault"]);
+
+        // An unrelated branch's non-UTF-8 config value does not disturb `topic`.
+        config("topic", "pushRemote", "origin");
+        let config_path = root.join(".git/config");
+        let mut raw_config = std::fs::read(&config_path).unwrap();
+        raw_config.extend_from_slice(b"\n[branch \"unrelated\"]\n\tremote = \xff\n");
+        std::fs::write(&config_path, raw_config).unwrap();
+        assert_eq!(branch_slugs(&host, &folder, "topic"), on("me/app"));
+        assert!(is_pushed_elsewhere(&host, &folder, "topic", "acme/app"));
+
+        // SSH config alias is resolved on the host via `ssh -G`.
+        struct SshAliasHost<'a> {
+            inner: &'a Scratch,
+            resolved: &'a str,
+        }
+        impl HostRunner for SshAliasHost<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if argv.first() == Some(&"ssh") {
+                    return Ok(RunOutput {
+                        code: Some(0),
+                        stdout: format!("hostname {}\n", self.resolved),
+                        ..Default::default()
+                    });
+                }
+                self.inner.run(argv, cwd, within)
+            }
+        }
+        git(&["remote", "add", "alias", "git@work.example:me/app.git"]);
+        config("topic", "pushRemote", "alias");
+        let github_alias = SshAliasHost { inner: &host, resolved: "github.com" };
+        assert_eq!(push_target(&github_alias, &folder, "topic"), PushTarget::Unknown);
+        let other_alias = SshAliasHost { inner: &host, resolved: "git.example.com" };
+        assert_eq!(
+            push_target(&other_alias, &folder, "topic"),
+            PushTarget::Known { slugs: Vec::new(), branch: None }
+        );
+
+        // Detached HEAD and non-git directories report Unread; unreachable reports Unreachable.
+        let head =
+            Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().unwrap();
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+        git(&["checkout", "-q", &head]);
+        assert_eq!(read_branch_and_push_target(&host, &folder), HostBranchState::Unread);
+
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            read_branch_and_push_target(&host, &plain.to_string_lossy()),
+            HostBranchState::Unread
+        );
+
+        // Subdirectory inside a checkout, bare repo, and missing directory all report Unread
+        // (never inheriting the enclosing checkout or stopping a machine's probe loop).
+        git(&["checkout", "-q", "topic"]);
+        let sub = root.join("docs");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            read_branch_and_push_target(&host, &sub.to_string_lossy()),
+            HostBranchState::Unread
+        );
+        let newline_sub = root.join("\nrelease\nnotes");
+        if std::fs::create_dir_all(&newline_sub).is_ok() {
+            assert_eq!(
+                read_branch_and_push_target(&host, &newline_sub.to_string_lossy()),
+                HostBranchState::Unread
+            );
+        }
+        let missing = dir.path().join("deleted-folder");
+        assert_eq!(
+            read_branch_and_push_target(&host, &missing.to_string_lossy()),
+            HostBranchState::Unread
+        );
+        let bare = dir.path().join("bare.git");
+        let done = Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "topic", &bare.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        assert_eq!(
+            read_branch_and_push_target(&host, &bare.to_string_lossy()),
+            HostBranchState::Unread
+        );
+
+        assert_eq!(
+            read_branch_and_push_target(&Unreachable, &folder),
+            HostBranchState::Unreachable
+        );
+        assert_eq!(push_target(&Unreachable, &folder, "topic"), PushTarget::Unread);
+        assert!(!is_pushed_elsewhere(&Unreachable, &folder, "topic", "acme/app"));
+
+        // Truncated or lossy git output is refused as Unread.
+        struct TruncatedHost;
+        impl HostRunner for TruncatedHost {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput {
+                    code: Some(0),
+                    stdout: "topic\n".into(),
+                    truncated: true,
+                    ..Default::default()
+                })
+            }
+        }
+        assert_eq!(read_branch_and_push_target(&TruncatedHost, &folder), HostBranchState::Unread);
+        assert_eq!(push_target(&TruncatedHost, &folder, "topic"), PushTarget::Unread);
     }
 }

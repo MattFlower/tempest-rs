@@ -571,10 +571,17 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
   qualifies only if the repository's settings allow it and it keeps a clone
-  (`repo_for`) that has, or can fetch, the run's base commit
-  (`ensure_commit`, memoized per host); the
-  contestant is then made by `create_worktree_at_commit` (a new branch at
-  that exact commit, `--no-track`), and its prepare script runs there.
+  (`clone_to_use`) that is still the same repository (`probe_same_clone` when
+  placed automatically; `probe_main_checkout_if_present` when the host was named,
+  as in `create_host_worktree`, so a missing or non-main checkout is refused as
+  `host_repo_missing` rather than `host_unreachable`) and has, or can fetch, the
+  run's base commit
+  (`ensure_commit`, memoized per host along with the accepted `RepoProbe`); each
+  contestant is then made by `create_worktree_at_commit_checked` (re-checking
+  `probe_main_checkout` right before `git worktree add` and running git in the
+  verified physical checkout so a clone replaced during a fetch or between
+  contestants is never used, on a new branch at that exact commit, `--no-track`),
+  and its prepare script runs there.
   Otherwise it stays here. Both the dialog and `fan_out_agents` use it.
   `fan_out_agents`' `place` (`tempest run fan-out --place`) sets its `Want`
   (`ContestantPlacer::wanting`): `here` keeps every contestant here, a
@@ -815,11 +822,24 @@ has a space and an accent.) What a new script does on Windows belongs there.
 
 ## What runs there
 
-- A shell tab is the machine's own shell (`argv` empty), with
-  `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`, `TEMPEST_MCP_TOOLS`,
-  `TEMPEST_CHANGE_REVIEW` and `TEMPEST_HOST_AGENT_ARGS` set so `tempest agent
-  launch` from a host shell honours the Mac's effective agent arguments, MCP
-  policy and Change Review setting.
+- A shell tab waits until the host is connected and its helper status is known
+  (an already-live shell tab reattaches immediately without waiting for a helper
+  check or install, and a transient probe error is retried once per new shell
+  tab). When matching Tempest helpers are installed on a POSIX host
+  (`HostHelpersStatus::Ready`), it starts the user's shell through
+  `hosts::host_shell_command` (verifying `tempest` and `tempest-hook` still
+  match the app version; Bash 4+ `--posix --noprofile -l -i` login shell,
+  Bash 3.2 `--rcfile … -i`, zsh `.zshenv` + `precmd_functions` shim restoring
+  `ZDOTDIR` immediately before global configs run, fish `--init-command=…`,
+  POSIX `ENV` shim with `--noprofile -l -i` when `sh` is Bash 4+) so
+  `~/.local/share/tempest/bin` is put first on `PATH` after the shell's
+  start-up files run (keeping `argv` empty when helpers are missing,
+  mismatched, or unsupported, such as on Windows).
+  It always gets `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`,
+  `TEMPEST_MCP_TOOLS`, `TEMPEST_CHANGE_REVIEW` and `TEMPEST_HOST_AGENT_ARGS`
+  so `tempest review` and `tempest agent launch` from a host shell work by name
+  and honour the Mac's effective agent arguments, MCP policy and Change Review
+  setting.
 - An agent tab starts through the user's login shell (`hosts::login_line_with_path`,
   compatible with bash, zsh, fish and sh) so that start-up files set `PATH`.
 - **When matching Tempest helpers (`tempest` and `tempest-hook`) are installed
@@ -1091,6 +1111,8 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - `start_change_review`, `wait_for_change_review`, `handle_follow_up` and the
     `change-review` prompt, as `TEMPEST_CHANGE_REVIEW` says: the review runs on
     the host (`change-review.md`, "On SSH hosts").
+  - `archive_worktree`: deletes the caller's worktree on that host (see "An agent
+    archiving its worktree there" below).
 - **Refused with a clear error (`unsupported_on_host`)**:
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
@@ -1098,6 +1120,47 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - Cross-host targets (`ssh://<other_machine>/…` or replying to an agent on
     another machine) are refused with `cross_host_unsupported` / clear
     `agent_not_found` messages.
+
+## An agent archiving its worktree there
+
+`archive_worktree` on a host goes as it does here (`terminals-and-agents.md`, "An
+agent archiving its worktree": the labels, what has to be confirmed and for how
+long), with these differences:
+
+- **The app deletes the worktree as the sidebar's × does** (`HostDeletion::run`,
+  shared with `remove_host_worktree`), always keeping the branch. No archive script
+  runs: a repository's is written for this Mac, and × runs none either.
+- **Which worktree it is comes from this Mac**: the folder of the terminal's tab, or
+  without one its label's, and only if it is kept on the machine in the terminal's
+  address. A plain folder, a main checkout and one that holds others are refused,
+  also where another folder in the sidebar is in it only by a link.
+  What a program on a host can bring about here by asking is that the tabs of a
+  folder there close and the ticket linked to it moves to Done.
+- **A request is timed by the host's clock**, which can be minutes off from the one
+  here. So whether it has lapsed is known only once the host was asked what time it
+  is (`host_worktrees::clock_ahead`), and never decided before. It stands for 40
+  seconds and the tool waits 50 (`HOST_REQUEST_LIFETIME`, `HOST_ANSWER_WAIT`), as
+  git is asked over the line; some agents give up on a tool after a minute.
+- **What would be lost is asked with one `BoundHcRunner`** (`work_to_lose`) that the
+  deletion then uses too, so both are about the same machine. `HostRemoval` says what
+  was confirmed (`Clean` for one with nothing to lose, which Git would keep if it has
+  submodules), and `remove_worktree` looks for the rest once more after the
+  terminals have ended. A worktree that is kept then gets its tabs back
+  (`set_worktree_aside`, `put_worktree_back`) and stays in the sidebar meanwhile,
+  unlike with ×, whose tabs are closed for good.
+- `remove_worktree` refuses one that holds other worktrees of its repository
+  (`held_in`), for × as well: Git deletes those in an ignored folder without a word.
+  × looks for them before it asks the user (`check_holds_no_others`), so that no tab
+  is closed for a worktree that stays. It also refuses when it cannot tell, unless the
+  folder and its repository are both gone: then only the sidebar's entry is left.
+- **Answers on one terminal are written one at a time** (`archive_answering`), each
+  after another look at the request there: a late answer to an older request is dropped.
+  What an earlier answer told (`archives_told`) stops counting when the next request is
+  decided on, not when that one's answer is written, and does not count at all if the
+  agent has asked again before it is known to be there: it may not have read it.
+- **The terminals looked at are those of that machine** (`SessionHost::hosted_on`).
+  `hosted()` has one for each ID, and the one here if a host has the same ID: a busy
+  tab there would not be told of.
 
 ## Port forwarding into browser panes
 

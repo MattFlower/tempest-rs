@@ -16,7 +16,8 @@
     "terminal-stream",
     "terminal-input",
     "launch",
-    "create-worktree"
+    "create-worktree",
+    "notifications"
   ],
   "shellInput": false
 }

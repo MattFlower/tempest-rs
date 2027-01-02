@@ -294,6 +294,12 @@ pub fn parse_binary_version(line: &str, expected_program: &str) -> Option<String
     Version::parse(version).map(|v| v.to_string())
 }
 
+/// Normalize a Tempest version string the same way [`parse_binary_version`]
+/// does (stripping an optional `v` prefix and `+build` metadata when valid).
+pub fn normalize_version(version: &str) -> String {
+    Version::parse(version).map(|v| v.to_string()).unwrap_or_else(|| version.to_owned())
+}
+
 /// Parse the output of [`PROBE_HOST_HELPERS_SCRIPT`].
 pub fn parse_probe_output(
     stdout: &str,
@@ -314,9 +320,7 @@ pub fn parse_probe_output(
     };
     let installed_tempest = parse_binary_version(tempest_line, "tempest");
     let installed_hook = parse_binary_version(hook_line, "tempest-hook");
-    let expected = Version::parse(expected_version)
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| expected_version.to_owned());
+    let expected = normalize_version(expected_version);
 
     match (&installed_tempest, &installed_hook) {
         (Some(t), Some(h)) if t == &expected && h == &expected => {

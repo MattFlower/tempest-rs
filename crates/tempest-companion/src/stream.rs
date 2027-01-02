@@ -469,6 +469,12 @@ pub async fn serve(
     let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
 }
 
+/// How often a phone is asked whether it is still there. One that answers
+/// has the terminal on its screen: an app in the background does not.
+const PING_EVERY: Duration = Duration::from_secs(5);
+/// For how long after an answer that is taken to be so.
+const LOOKING_FOR: Duration = Duration::from_secs(15);
+
 impl Stream {
     /// Whether the session this was opened under is over.
     fn over(&self) -> bool {
@@ -501,6 +507,15 @@ impl Stream {
                 _ => Err(Stop::Gone),
             },
         }
+    }
+
+    /// Not a word to the phone's user, so the next heartbeat comes when it
+    /// would have.
+    async fn ping(&mut self) -> Result<(), Stop> {
+        let spoke = self.spoke;
+        self.push(Message::Ping(Default::default())).await?;
+        self.spoke = spoke;
+        Ok(())
     }
 
     async fn say(&mut self, message: StreamMessage) -> Result<(), Stop> {
@@ -706,6 +721,8 @@ impl Stream {
         tokio::pin!(session_over);
         let mut switch = tokio::time::interval(LOOK_AT_SWITCH);
         let mut sizes = tokio::time::interval(LOOK_AT_SIZE);
+        let mut pings = tokio::time::interval(PING_EVERY);
+        self.agents.looked_at(&self.id, LOOKING_FOR);
         let mut sizing: Option<JoinHandle<Option<(u16, u16)>>> = None;
         let mut looked = 0;
         loop {
@@ -737,6 +754,7 @@ impl Stream {
                         }
                     },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Err(Stop::Gone),
+                    Some(Ok(Message::Pong(_))) => self.agents.looked_at(&self.id, LOOKING_FOR),
                     // Nothing is asked of the phone in text yet.
                     Some(Ok(_)) => {}
                 },
@@ -769,6 +787,7 @@ impl Stream {
                         sizing = Some(tokio::task::spawn_blocking(move || streams.size_of(&address)));
                     }
                 }
+                _ = pings.tick() => self.ping().await?,
                 size = done(&mut sizing) => {
                     // Another size, and nothing said so: attach again for
                     // a repaint at it.

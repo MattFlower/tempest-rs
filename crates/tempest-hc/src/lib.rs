@@ -163,7 +163,8 @@ pub struct HcTerminal {
     pub pid: Option<u32>,
     #[serde(default)]
     pub cwd: String,
-    /// What it was started with.
+    /// What it was started with. The shell the core chose, for one started
+    /// with an empty [`RunParams::argv`].
     #[serde(default)]
     pub argv: Vec<String>,
     #[serde(default)]
@@ -182,6 +183,15 @@ pub struct HcTerminal {
     pub status_ms: Option<u64>,
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// The signal that ended it, if one did.
+    #[serde(default)]
+    pub signal: Option<i32>,
+    /// Why it finished: `exited` by itself, `killed`, or `server_stop`.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When it finished, in milliseconds since the epoch.
+    #[serde(default)]
+    pub finished_ms: Option<u64>,
     #[serde(default)]
     pub foreground: Option<Foreground>,
     #[serde(default)]
@@ -2701,6 +2711,15 @@ mod tests {
         assert!(at_prompt("bash", &["bash", "--login", "-i"]));
         // What an option takes is not a script.
         assert!(at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "-i"]));
+        assert!(at_prompt("bash", &["/bin/bash", "--posix", "--noprofile", "-l", "-i"]));
+        assert!(at_prompt("zsh", &["/bin/zsh", "-l", "-i"]));
+        assert!(at_prompt("sh", &["/bin/sh", "-i"]));
+        assert!(at_prompt("sh", &["/bin/sh", "--noprofile", "-l", "-i"]));
+        assert!(at_prompt("sh", &["/bin/sh", "-l", "-i"]));
+        assert!(at_prompt(
+            "fish",
+            &["/usr/bin/fish", "-l", "-i", "--init-command=set -gx PATH /a $PATH"],
+        ));
         assert!(at_prompt("zsh", &["zsh", "-o", "vi"]));
         assert!(!at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "build.sh"]));
         assert!(!at_prompt("fish", &["fish", "--command=make"]));

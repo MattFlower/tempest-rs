@@ -31,19 +31,18 @@ fn connect_core(on_host: bool) -> Result<(HcClient, bool), ControlError> {
         .map(|(hc, own)| (hc.expect("started"), own))
 }
 
+fn core_unavailable_error(error: tempest_hc::HcError) -> ControlError {
+    let reason = tempest_core::redact::without_secrets_in_plain_output(&error.to_string());
+    ControlError::new(503, "tempest_not_running", format!("Could not reach herdr-core: {reason}"))
+}
+
 fn connect_core_for_session(
     on_host: bool,
     explicit_session: Option<&str>,
     is_explicit_override: bool,
     start_if_stopped: bool,
 ) -> Result<(Option<HcClient>, bool), ControlError> {
-    let unavailable = |error: tempest_hc::HcError| {
-        ControlError::new(
-            503,
-            "tempest_not_running",
-            format!("Could not reach herdr-core: {error}"),
-        )
-    };
+    let unavailable = core_unavailable_error;
     let explicit = explicit_session.map(str::trim).filter(|s| !s.is_empty());
     let session = explicit.map(str::to_owned).unwrap_or_else(tempest_hc::session_name);
     if !start_if_stopped {
@@ -527,5 +526,18 @@ mod tests {
         assert_eq!(read_remote_page_nofollow(&tmp, valid_id), Err(18));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn core_unavailable_error_redacts_credentials_and_escape_sequences() {
+        let err = core_unavailable_error(tempest_hc::HcError::Unavailable(
+            "hc server start failed: https://build:demo-pass@forge.test/app.git?token=q-sec\x1b]0;evil"
+                .into(),
+        ));
+        assert_eq!(err.code, "tempest_not_running");
+        assert!(!err.message.contains("demo-pass"), "{}", err.message);
+        assert!(!err.message.contains("q-sec"), "{}", err.message);
+        assert!(!err.message.contains('\x1b'), "{:?}", err.message);
+        assert!(err.message.contains("https://…@forge.test/app.git?…"), "{}", err.message);
     }
 }

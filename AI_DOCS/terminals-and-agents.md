@@ -15,7 +15,7 @@ they outlive the app. The app is one client of it among several:
 | The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
 | `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
 | `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
-| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events, reading and answering agents, starting agents and making worktrees (through `tempest-control`), and live terminal streams (a watch-only attach, typing into a shell only if Settings → Phone allows it). Run by launchd once Settings → Phone turns it on (see below) |
+| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events, reading and answering agents, starting agents and making worktrees (through `tempest-control`), and live terminal streams (a watch-only attach, typing into a shell only if Settings → Phone allows it). Sends notifications through the user's iCloud, when a phone turned them on. Run by launchd once Settings → Phone turns it on (see below) |
 
 There is no server inside the app and no socket of the app's own
 (PLAN.md, Phase 4). Everything they need to share is in herdr-core:
@@ -48,6 +48,10 @@ Easy to get wrong, because it is the one client that runs on its own:
 - **After an update** the app, at startup, restarts it
   (`launchctl kickstart -k`) when `/v1/hello` reports another version or
   the bundle's `tempest-companion` is newer than the run in `state.json`.
+  When launchd cannot start the one in the bundle (it moved, or its signing
+  name changed, and launchd pins that name at registration), the app
+  registers it again instead, at startup and after the switch is turned on,
+  and only if it is on (`docs/companion-api.md`, "After an update").
 - **The app tells it things only by writing files** in
   `<data dir>/companion/` (`tempest_core::companion::store`), which the
   daemon reads twice a second: `settings.json` (port, local network,
@@ -221,8 +225,11 @@ unsaved changes, and because archiving takes what it shows with it.
   worktree's path now, so it misses those of a worktree not shown since the app
   started and of a renamed one. Ending by terminal id would also end another
   worktree's terminal with the same id.
-- The branch is always kept. The repository's own folder, a worktree that holds
-  others and folders on SSH hosts are refused, whatever is confirmed.
+- The branch is always kept. The repository's own folder and a worktree that holds
+  others are refused, whatever is confirmed.
+- **On an SSH host** the same tool, labels and answers are used: herdr-core carries
+  the labels between the two cores. What differs is in `ssh-hosts.md`, "An agent
+  archiving its worktree there".
 
 ## What archiving may delete
 
@@ -276,14 +283,21 @@ look for both before anything is ended.
   confirmed: the script, or a command still running, can make one after the app has
   looked (`kept_for_nested`, which goes by the app's list). `git status` says nothing
   of it in a folder that is ignored, such as `.claude/worktrees`. So
-  `refuse_if_it_holds_others` asks the VCS of every open repository right before the
-  removal. It asks once more after the script, before changes are looked for: in a
-  folder that is not ignored the worktree would be taken for uncommitted changes, and
-  the user asked to discard them. Trying again from the dialog skips the script
-  (`NotArchived::HoldsOthers`), which could make the worktree again. Jujutsu's own
-  list has to be used for this (`all_worktree_paths`): the sidebar shows only
-  workspaces where Tempest makes them. Jujutsu before 0.40 cannot say where the
-  others are, so they are not found there.
+  `refuse_if_it_holds_others` asks the VCS of every open repository, asking the
+  worktree's own repository last (as a nested worktree made while other repositories
+  are asked most likely belongs to it). `commit_archive_worktree_with_policy` passes
+  this check into `archive_clean_worktree_before` / `archive_worktree_checked_before`
+  so it runs immediately before each destructive removal step: before Git's unforced
+  removal, again right before the forced removal in `archive_clean_worktree` after the
+  submodule scan, and in Jujutsu both before `jj workspace forget` and again before
+  deleting the folder (keeping the folder and reporting it in `leftover` if a nested
+  worktree appeared during `jj workspace forget`). It also asks once after the script,
+  before changes are looked for: in a folder that is not ignored the worktree would be
+  taken for uncommitted changes, and the user asked to discard them. Trying again from
+  the dialog skips the script (`NotArchived::HoldsOthers`), which could make the
+  worktree again. Jujutsu's own list has to be used for this (`all_worktree_paths`):
+  the sidebar shows only workspaces where Tempest makes them. Jujutsu before 0.40
+  cannot say where the others are, so they are not found there.
 - Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
   first looks for changes, and for a submodule with commits or stashes of its own
   (`has_commits_only_in_submodules`): its repository is deleted with the worktree, and

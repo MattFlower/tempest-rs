@@ -1,0 +1,3 @@
+### Fixed
+
+- **Pull request branch matching now includes worktrees on SSH hosts and follows the same fork rules as on this Mac.** Previously, matching a pull request to a worktree by its branch only saw worktrees on this Mac, so a host worktree was missed until the background branch scan finished (or whenever that scan failed), and a local worktree on the same branch could be chosen in its place. In addition, background branch scans, the Session panel, and **View PR in Browser** for host folders matched branches against `origin` by name alone, which could pick up a pull request from `origin` when the branch was pushed to a fork; they now check which repository the host branch is actually pushed to.

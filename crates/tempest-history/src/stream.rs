@@ -62,6 +62,23 @@ pub fn for_each_line_from(
     skipping: bool,
     mut on_line: impl FnMut(&str),
 ) -> io::Result<Lines> {
+    for_each_line_from_with_skips(reader, budget, last_line, skipping, |event| {
+        if let Some(line) = event {
+            on_line(line);
+        }
+    })
+}
+
+/// Like [`for_each_line_from`], passing `Some(line)` for each kept line and
+/// `None` whenever an oversized line is passed over so callers with positional
+/// line pairing can reset state.
+pub fn for_each_line_from_with_skips(
+    reader: impl Read,
+    budget: Budget,
+    last_line: bool,
+    skipping: bool,
+    mut on_event: impl FnMut(Option<&str>),
+) -> io::Result<Lines> {
     let mut reader = BufReader::new(reader);
     let mut limited = (&mut reader).take(budget.bytes);
     let mut lines = Lines::default();
@@ -72,9 +89,10 @@ pub fn for_each_line_from(
     let mut hand = |line: &[u8], too_long: bool, lines: &mut Lines| {
         if too_long {
             lines.long_lines += 1;
+            on_event(None);
         } else {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            on_line(&String::from_utf8_lossy(line));
+            on_event(Some(&String::from_utf8_lossy(line)));
         }
     };
     loop {

@@ -52,9 +52,11 @@ pub struct Programs {
 }
 
 impl Programs {
-    /// The ones installed with the daemon at `exe`, as in the app's bundle.
-    pub fn beside(exe: &Path) -> Programs {
-        let there = |name: &str| Some(exe.parent()?.join(name)).filter(|path| path.is_file());
+    /// The ones installed with the daemon at `exe`: those of the Tempest
+    /// whose bundle it is in, or the ones beside it.
+    pub fn of(exe: &Path) -> Programs {
+        let dir = tempest_core::companion::programs_of(exe);
+        let there = |name: &str| Some(dir.as_ref()?.join(name)).filter(|path| path.is_file());
         Programs { hook: there("tempest-hook"), tempest: there("tempest") }
     }
 }

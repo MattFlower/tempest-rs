@@ -1776,47 +1776,88 @@ impl VcsProvider for GitProvider {
         self.run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path).map(drop)
     }
 
-    fn archive_worktree_checked(
+    fn archive_worktree_before(
+        &self,
+        name: &str,
+        path: &Path,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
+    ) -> Result<(), VcsError> {
+        if path == self.repo_path {
+            return Err(VcsError::new("Cannot archive main worktree"));
+        }
+        before_remove()?;
+        self.archive_worktree(name, path)
+    }
+
+    fn archive_worktree_checked_before(
         &self,
         name: &str,
         path: &Path,
         allow_dirty: bool,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
     ) -> Result<(), VcsError> {
         if allow_dirty || path == self.repo_path {
-            return self.archive_worktree(name, path);
+            return self.archive_worktree_before(name, path, before_remove);
         }
-        self.refuse_if_it_would_lose(path, false)?;
-        self.remove_unforced(path)
+        if let Err(error) = self.refuse_if_it_would_lose(path, false) {
+            if matches!(error.0.as_str(), DIRTY_WORKTREE_ERROR | SUBMODULE_COMMITS_ERROR) {
+                before_remove()?;
+            }
+            return Err(error);
+        }
+        before_remove()?;
+        match self.remove_unforced(path) {
+            Err(error) if error.0 == DIRTY_WORKTREE_ERROR => {
+                before_remove()?;
+                Err(error)
+            }
+            removed => removed,
+        }
     }
 
-    fn archive_clean_worktree(
+    fn archive_clean_worktree_before(
         &self,
         name: &str,
         path: &Path,
         lose_commits: bool,
+        before_remove: &mut dyn FnMut() -> Result<(), VcsError>,
     ) -> Result<(), VcsError> {
         if path == self.repo_path {
             return self.archive_worktree(name, path);
         }
-        self.refuse_if_it_would_lose(path, lose_commits)?;
+        if let Err(error) = self.refuse_if_it_would_lose(path, lose_commits) {
+            if matches!(error.0.as_str(), DIRTY_WORKTREE_ERROR | SUBMODULE_COMMITS_ERROR) {
+                before_remove()?;
+            }
+            return Err(error);
+        }
+        before_remove()?;
         match self.remove_unforced(path) {
             // Git never removes a worktree with submodules in it unforced.
             // All that `--force` skips besides is the check just made again. It
             // says nothing of a stash or edit in an ignored repository made since
             // the first look. Looking for one takes a while, in which a file can
-            // be saved.
+            // be saved, or another worktree made inside it.
             Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
                 let work = self.submodule_work_for(path, true, !lose_commits)?;
                 if work.uncommitted {
+                    before_remove()?;
                     return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                 }
                 if !lose_commits && work.commits {
+                    before_remove()?;
                     return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
                 }
                 if self.has_uncommitted_changes(path)? {
+                    before_remove()?;
                     return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                 }
+                before_remove()?;
                 self.archive_worktree(name, path)
+            }
+            Err(error) if error.0 == DIRTY_WORKTREE_ERROR => {
+                before_remove()?;
+                Err(error)
             }
             removed => removed,
         }
@@ -2538,6 +2579,45 @@ mod tests {
     }
 
     #[test]
+    fn checked_out_submodules_errors_redact_credentials() {
+        let (_guard, root) = scratch();
+        let library = git_repo(&root, "library");
+        let repo = git_repo(&root, "app");
+        let path = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("wt", &path, Some("wt"), false).unwrap();
+
+        let broken_dir = root.join("https:").join("alice:example-ls-files-secret@forge.test");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        let broken_cfg = broken_dir.join("config");
+        std::fs::write(&broken_cfg, "[broken\nnot valid\n").unwrap();
+
+        let setup = format!(
+            "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+             && git clone -q '{}' vendor/lib",
+            library.display()
+        );
+        sh(&path, &setup);
+
+        let sub_cfg = path.join("vendor/lib/.git/config");
+        let existing = std::fs::read_to_string(&sub_cfg).unwrap();
+        std::fs::write(
+            &sub_cfg,
+            format!("{existing}\n[include]\n\tpath = {}\n", broken_cfg.display()),
+        )
+        .unwrap();
+
+        for err in [
+            git.has_commits_only_in_submodules(&path).unwrap_err(),
+            git.submodule_work(&path).unwrap_err(),
+        ] {
+            assert!(!err.0.contains("example-ls-files-secret"), "secret leaked: {}", err.0);
+            assert!(!err.0.contains("alice:"), "username leaked: {}", err.0);
+            assert!(err.0.contains("…@forge.test/config"), "unexpected error: {}", err.0);
+        }
+    }
+
+    #[test]
     fn what_is_made_while_git_refuses_to_remove_a_worktree_is_not_deleted() {
         use std::os::unix::fs::PermissionsExt;
         let (_guard, root) = scratch();
@@ -2578,6 +2658,21 @@ mod tests {
             assert!(path.join("lib/.git").exists());
             sh(&path, "rm -f late.txt && git -C lib stash clear");
         }
+
+        // `before_remove` is called both before unforced removal and again
+        // right before forced removal after the submodule fallback.
+        let mut checks = 0usize;
+        let stopped = git.archive_clean_worktree_before("wt", &path, true, &mut || {
+            checks += 1;
+            if checks == 2 {
+                return Err(VcsError::new("nested-before-force"));
+            }
+            Ok(())
+        });
+        assert_eq!(stopped, Err(VcsError::new("nested-before-force")));
+        assert_eq!(checks, 2);
+        assert!(path.join("lib/.git").exists());
+
         git.archive_clean_worktree("wt", &path, true).unwrap();
         assert!(!path.exists());
     }

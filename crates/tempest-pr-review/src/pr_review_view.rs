@@ -10043,6 +10043,7 @@ mod tests {
             path: repo_path.clone(),
             vcs: tempest_core::types::VcsType::Git,
             worktrees: Vec::new(),
+            pr_checkouts: Default::default(),
         };
         let (view, cx) =
             cx.add_window_view(|window, cx| PrReviewView::new(tools, vec![local_repo], window, cx));
@@ -10380,6 +10381,7 @@ mod tests {
             path: repo_path,
             vcs: tempest_core::types::VcsType::Git,
             worktrees: Vec::new(),
+            pr_checkouts: Default::default(),
         };
         let (view, cx) =
             cx.add_window_view(|window, cx| PrReviewView::new(tools, vec![local_repo], window, cx));

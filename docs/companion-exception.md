@@ -236,21 +236,23 @@ same schema and fixtures, and the phone changes only its transport.
 ### What it covers
 
 - **`tempest-companion`**, one separate process.
-  - Its binary sits in `Tempest.app/Contents/MacOS` and is signed with
-    the bundle.
+  - Its binary sits in the bundle as a small app of its own,
+    `Tempest.app/Contents/Helpers/TempestCompanion.app`, which is what
+    lets it carry the iCloud entitlement and its provisioning profile.
   - It is **off by default.** Settings → Phone turns it on, which
     registers it with launchd (`SMAppService`). Turning it off
     unregisters it, and nothing of it then runs.
   - It is a fourth client of herdr-core, beside the app, `tempest` and
     `tempest-hook`. herdr-core stays the source of truth.
-  - The only state of its own is its certificate, the paired phones and
-    their notification preferences. Restarting it loses nothing else.
-- **`tempest-push-relay`**, which runs off the Mac, on hosting we choose
-  (mobile plan, session 11).
-  - It holds the APNs key, which cannot ship in the bundle.
-  - It sees a handle, a size and a time, never content.
-  - It is named here so it does not become a second, unargued exception
-    later. If CloudKit works, it may never be built.
+  - The only state of its own is its certificate, the paired phones, their
+    notification preferences, the key their notifications are sealed with,
+    and a record of which were sent (ids and times, no text). Restarting it
+    loses nothing else.
+- **No relay.** A `tempest-push-relay`, run off the Mac to hold the APNs
+  key, was named here as the other way to send notifications. CloudKit was
+  chosen instead (mobile plan, session 11, 2027-01-01) and works, so it is
+  not built: the daemon writes sealed notifications to the user's own
+  private iCloud database (`docs/companion-api.md`, "Notifications").
 
 ### What it offers
 

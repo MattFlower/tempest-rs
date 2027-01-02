@@ -4730,6 +4730,68 @@ mod tests {
     }
 
     #[test]
+    fn setup_host_worktree_redacts_prepare_runner_errors() {
+        struct FailPrepareRunner<'a> {
+            inner: &'a dyn HostRunner,
+            error: &'a str,
+        }
+        impl HostRunner for FailPrepareRunner<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                if argv.first() == Some(&"/bin/sh")
+                    && argv.get(1) == Some(&"-c")
+                    && argv.get(2).is_some_and(|cmd| cmd.starts_with("exec 2>&1; "))
+                {
+                    return Err(self.error.to_owned());
+                }
+                self.inner.run(argv, cwd, within)
+            }
+        }
+
+        let fx = make_fixture("feat-prep-err");
+        let (_, _, shared) = inspect_shared(&fx, "feat-prep-err");
+        let pushed = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-prep-err",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
+        .unwrap();
+
+        let failing_runner = FailPrepareRunner {
+            inner: &fx.runner,
+            error: "transport failed: NPM_TOKEN=sample-value-98765",
+        };
+        let err = setup_host_worktree(
+            &failing_runner,
+            fx.host_repo.to_str().unwrap(),
+            "origin",
+            "feat-prep-err",
+            &pushed,
+            Some("echo hi"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("transport failed: NPM_TOKEN=…"),
+            "expected redacted runner error, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("sample-value-98765"),
+            "secret leaked in runner error: {}",
+            err.message
+        );
+        assert!(err.prepare_incomplete);
+    }
+
+    #[test]
     fn unattached_host_branch_claimed_via_worktree_add_then_fast_forwarded() {
         let fx = make_fixture("feat-unattached");
         // Pre-create an unattached local branch `feat-unattached` on the host behind the pushed commit.

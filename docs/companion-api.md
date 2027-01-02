@@ -126,6 +126,10 @@ file has one writer, except `phones.json`, whose two writers take a lock.
 | `pairing.json` | app makes it; the daemon deletes it | The open pairing code: its `id`, the SHA-256 of the code, `createdAt`, `expiresAt`. Never the code itself |
 | `pairing-decision.json` | app; the daemon deletes it | Allow or deny for one waiting phone, by code id and phone id |
 | `phones.json` | daemon adds, app removes, both holding `flock` on `phones.lock` | Paired phones: `id`, `name`, `publicKey`, `pairedAt` |
+| `notifications.json` | daemon | What phones chose about notifications: on or off, which kinds, quiet hours |
+| `notify-key.json` | daemon | The key notifications are sealed with, and which phones were given it |
+| `notices.json` | daemon | Which waits were already announced, by agent and turn; the notifications that stand, by id; and when the last 200 were decided, written and withdrawn. No text |
+| `register-again` | app | Empty. There only while Tempest registers the daemon again after an update ("As Tempest runs it") |
 | `state.json` | daemon | pid, version, port, what it listens on and what it could not, the fingerprint, the pairing in progress (wrong codes so far, who waits for approval), when each phone was last seen |
 | `companion.log` | daemon | |
 
@@ -206,14 +210,9 @@ Rules:
   memory, so a daemon that starts deletes any `pairing.json` it finds.
 - **A phone that pairs again with the same key** replaces its own entry.
 - **The phone should allow 130 seconds** for this one request.
-- **The place for the notification key (session 11).** The phone and
-  the daemon will agree a key for end-to-end encrypted notifications. It
-  will travel as an optional field in `PairRequest` and one in
-  `PairReply`, both inside this exchange and under the pinned
-  certificate. That is growth only: the daemon ignores request fields it
-  does not know (tested), and phones ignore reply fields they do not
-  know. Phones paired before then get an authenticated endpoint for it
-  instead of having to pair again.
+- **The notification key is not part of pairing.** A phone fetches it
+  afterwards, in a session ("Notifications" below), so phones paired
+  before there was one need not pair again.
 
 ### Sessions: proving the key on every connection
 
@@ -358,6 +357,10 @@ All replies are JSON. Times are milliseconds since 1970.
 | `POST /v1/agents/{id}/keys` | yes | Takes `KeyRequest`; one key (`input`) | `InputReply` |
 | `POST /v1/agents/{id}/interrupt` | yes | Takes `InterruptRequest`; stops it (`input`) | `InputReply` |
 | `POST /v1/agents/{id}/seen` | yes | Takes `SeenRequest`; a turn was looked at (feature `seen`) | `SeenReply` |
+| `GET /v1/notifications` | yes | The notification settings, and whether they can work here (feature `notifications`) | `Notifications` |
+| `POST /v1/notifications` | yes | Takes `NotificationsRequest`; changes them (`notifications`) | `Notifications` |
+| `GET /v1/notifications/key` | yes | The key that opens them (`notifications`) | `NotificationKey` |
+| `GET /v1/notifications/log` | yes | When each was decided, written and withdrawn (`notifications`) | `NotificationLog` |
 
 Request bodies are JSON (`Content-Type: application/json`), at most
 16 KiB. The daemon ignores request fields it does not know.
@@ -369,7 +372,7 @@ Request bodies are JSON (`Content-Type: application/json`), at most
   "apiVersions": ["v1"],
   "features": ["worktrees", "agents", "events", "pairing", "terminals",
                "read", "input", "seen", "terminal-stream", "terminal-input",
-               "launch", "create-worktree"],
+               "launch", "create-worktree", "notifications"],
   "shellInput": false }
 ```
 
@@ -920,7 +923,7 @@ trap in the shell):
 | `input` | `refused` | Whether typing would be refused now, and with which error kind (`shell_input_off`, `agent_not_running`); null when it would be taken. Sent after the first `screen`, and again when the answer is seen to change: within half a second of the switch, within about two of an agent becoming a shell, and after anything is refused. A hint only: every frame typed is checked whatever was last said |
 | `refused` | `kind`, `message` | Something the phone sent was not typed, or not all of it. `kind` is an error kind from "Errors" |
 | `ended` | `reason`, `exitCode` | The stream is over, and the daemon closes it (code 1000). `exited`: the program ended, with `exitCode` if known. `unavailable`: the terminal could not be reached for a minute |
-| `heartbeat` | | Sent after 15 s with nothing else |
+| `heartbeat` | | Sent after 15 s with nothing else. The daemon also sends a WebSocket ping every 5 s, which a client library answers by itself: that is how it knows the terminal is still in front of somebody ("Notifications") |
 
 Rules:
 
@@ -1329,6 +1332,304 @@ A hash of each request, and what came of it, in memory for an hour. No
 prompt, title or error is logged. herdr-core keeps an agent's command
 line, prompt included, as it does for one started on the Mac.
 
+## Notifications
+
+Designed in session 11 of the mobile plan, before the code (feature
+`notifications`). Why CloudKit, and what was measured to choose it, is in
+the mobile repository's `docs/notifications-decision.md`. What was tried
+on a real Mac is marked "tried".
+
+The daemon decides that an agent deserves a notification, seals the text,
+and saves it as a record in the user's own private iCloud database. The
+phone's subscription to that database turns the record into a push, and
+the phone's extension opens the text. There is no server of ours.
+
+**Off until the user turns them on from a phone**, and off again when the
+last phone is removed.
+
+| Request | Gives |
+|---|---|
+| `GET /v1/notifications` | `Notifications`: the settings, whether notifications can work here and if not why, the key's id |
+| `POST /v1/notifications` | Takes `NotificationsRequest`: changes what it names and leaves the rest; the same reply |
+| `GET /v1/notifications/key` | `NotificationKey`: the key that opens them |
+| `GET /v1/notifications/log` | `NotificationLog`: when each of the last 200 was decided, written and withdrawn |
+
+There is one set of settings for all of the user's phones (decided by the
+user, 2027-01-01). Two phones changing it: the later one wins.
+
+### What is worth a notification
+
+| `kind` | When | At first |
+|---|---|---|
+| `needsInput` | The agent stopped at a prompt or a question, and is still there half a second later | on |
+| `finished` | It finished a turn of at least 3 seconds, and has not started another 1.5 seconds later | on |
+| `exited` | It ended by itself while it was working, asking or unseen, or with an error | off |
+
+- **The rules are the desktop's**, in `tempest-core::attention`, and the
+  daemon runs that same code: the waits above, a turn too short to
+  mention, `tempest.notify-on-complete=0` (which silences `finished` and
+  never `needsInput`), and worktrees muted in Tempest. The desktop's own
+  "silence notifications" is not followed: it is about the Mac's banners,
+  and somebody who silences those may be the one who wants the phone.
+- **`exited` is the daemon's own.** An agent that was ended on purpose
+  (its tab closed, `tempest agent` or `hc kill`, herdr-core stopped) is
+  not news, nor is one that had nothing unseen and ended without an error:
+  somebody typed `/exit`. herdr-core says which it was (`reason`).
+- Only Claude, Codex and Mistral Vibe report `needsInput`. The others stay
+  `working` at a prompt, and nothing is sent for it.
+
+### Not what is being looked at
+
+The daemon has no channel to the app and gets none. What it can tell:
+
+- **What is on screen on the desktop.** Tempest already writes
+  `tempest.seen`, the turn last looked at, when an agent stops in a tab
+  that is on screen in its front window. herdr-core counts a turn when an
+  agent stops at a prompt too (tried), so the label covers both a finished
+  turn and a prompt. It arrives well within the waits above, and nothing is
+  sent. Tempest writes nothing new for this. herdr-core itself cannot tell
+  who is looking: an attached terminal may be in a window nobody sees.
+- **Whether anyone is there to look.** Somebody who walks away leaves
+  Tempest in front, and everything then counts as seen: just when the phone
+  matters most. So the daemon believes the label only if the Mac's
+  keyboard, mouse or trackpad was used less than **two minutes** before it
+  was written, or has been used since, with the screen unlocked. One written
+  behind a locked screen never counts, however lately it was locked. Until then
+  the agent is unseen as far as the phone is concerned. Coming back to the
+  Mac is what withdraws the notification. The daemon reads two things from
+  macOS for this, the seconds since the last input and whether the screen
+  is locked. It asks for no permission, keeps neither and tells nobody.
+- **An agent open on a phone.** A phone that has read the agent's `screen`
+  in the last 5 seconds, or holds its stream open and has answered a ping
+  in the last 15, is looking at it. So is one that marks a turn seen,
+  sends, presses a key or interrupts. Nothing is then sent to any phone.
+  An app in the background does neither, so closing it is enough.
+
+What it cannot tell:
+
+- that somebody at the Mac is reading something else with the agent's tab
+  still in front (it counts as seen, as on the desktop);
+- that somebody is reading the screen without touching anything for over
+  two minutes (they get a notification);
+- that a prompt is on screen when the agent's hook had no terminal to
+  report it through (some sandboxes), or came while the agent was idle:
+  herdr-core counts no turn for those, so they are always sent;
+- that an agent's end was seen on the desktop: there is no turn to mark,
+  so it is taken back when its tab is closed or a phone has looked;
+- what is looked at in a window that is not Tempest's (`tempest attach`,
+  another terminal).
+
+### Once each, and not old news
+
+Every wait has a name of its own: the agent, what it waits for, and the
+turn it was (or the time, for a status that came through the labels). The
+ones dealt with are kept in `notices.json`, so that starting again, of the
+daemon or of herdr-core, or a Mac waking up, sends nothing twice.
+
+- **What is still true and was not sent is sent.** A prompt that came up
+  while the daemon was down is announced when it is back, if nobody has
+  seen it. So is a turn that finished then, if it is less than an hour old.
+- **What is no longer true is dropped**, wherever it has got to.
+- **Turning notifications on** announces nothing that was already waiting:
+  the person doing it is looking at the list.
+- With `notices.json` lost, everything waiting counts as already told.
+
+### Quiet hours
+
+`quietHours` has `start` and `end` as `HH:MM`, and may pass midnight.
+**They go by the phone's clock, not the Mac's**: they are about when a
+person sleeps, and the Mac may be at home while the person is not. So the
+phone sends its `timeZone` (`Europe/Amsterdam`) with them, and sends it
+again when it changes. Without one the Mac's is used.
+
+Nothing is sent during them. **When they end, what is still true is sent
+as one notification**, however many agents it is about. What was answered
+or seen meanwhile is never mentioned. Changing or turning off quiet hours
+counts as their end.
+
+### A burst is one notification
+
+The first is sent at once. What follows within 10 seconds is gathered
+until those are over, and then sent as **one notification that replaces
+the first** on the phone, about all of it: same `thread`, a new record, and
+the first record is deleted once the new one is there. (A phone that takes
+a notification away when its record is deleted must therefore go by the
+record's name, not by `thread`.) So five agents stopping together are one
+banner that changes once. The second carries `"update": true`, so that the
+extension can leave out the sound. If the first is still on its way when
+the ten seconds are over, the second waits to hear of it, and what happens
+in that time is a notification of its own. When nobody can
+say whether it got there, the second has its `thread` all the same, without
+`update`. Later news of the same agent is a notification of its own, with a
+`thread` of its own: one may be about several agents, so `thread` does not
+name any.
+
+### Delivery
+
+Behind one small interface (`notify::deliver::Deliver`): whether it can
+work, send this, take that back. CloudKit is one implementation, tests use
+another, and a relay would be a third. Everything above and below it is
+the same for all.
+
+- **On a thread of its own**, one thing at a time, each call given at most
+  20 seconds. Nothing else in the daemon waits for it, and no lock is held
+  across a call.
+- **Only what is known to hold is written.** Nothing is while herdr-core
+  cannot be reached, nor after a change of the settings until what waits
+  has been held against them, and the clock is looked at right before each
+  call. Taking back goes on all the while.
+- **Withdrawn when the agent has been dealt with**: answered, seen,
+  working again, its terminal gone. One that covers several agents stays
+  until the last of them is.
+- **Tried again** after 2 seconds, then twice as long each time up to 5
+  minutes, or after what CloudKit asks (`CKRetryAfter`). One saved twice is
+  the same record, so a reply that was lost makes no second notification.
+- **What piles up while iCloud cannot be reached is sent as one** when it
+  can be again.
+- **Given up** when it no longer matters: `finished` and `exited` an hour
+  after it could first be sent, `needsInput` after twelve. Starting the
+  daemon again changes nothing about that. Quiet hours do not count against
+  it, and it has all of that time again after them. Taking one back is tried
+  for a day.
+- **What the user no longer wants is dropped** if it is not written yet: of
+  a kind that was turned off, or about a worktree that was muted. One that is
+  on the phone stays until the agent has been dealt with.
+- **What was not sent when the daemon stopped** is worked out again when it
+  starts, from what is still true ("Once each" above), so no text is kept
+  on disk.
+
+In the database, a notice is a `Notice` record with a random name, in the
+zone `tempest`, which every Mac of the user shares so that one
+subscription covers them all. It has the two fields there are in
+production: `sealed`, and `thread`, a random word that says which
+notification on the phone it replaces. Neither says anything about the
+agent. An empty zone `mac-…`, with a random name, marks this Mac (see "The
+same Apple ID?").
+
+### What Apple sees, and the key
+
+Apple sees that a record was made and deleted, when, and about how long
+the text is (padded to a multiple of 256 bytes). No name of an agent, a
+worktree, a repository or the Mac is outside the sealed text, the zone and
+record names included.
+
+**The key** is 32 random bytes the daemon makes when a phone first asks.
+Every phone paired with this Mac gets the same one.
+
+- **A phone gets it from `GET /v1/notifications/key`**, in a session, and
+  nowhere else. It was going to travel in `PairReply`; one way for phones
+  new and old is simpler, and a phone has to be able to fetch a changed one
+  anyway. It is never in `hello`, the log, the settings reply or an error.
+- **It is kept** in `notify-key.json` (`0600`, out of Time Machine, beside
+  the TLS key). The phone keeps it in its Keychain, readable after the
+  first unlock, since its extension runs while the phone is locked.
+- **It changes when a phone that was given it is removed.** The file says
+  which phones were, so this holds for one removed while the daemon was not
+  running too. Nothing is sealed between noticing and changing. The removed
+  phone may go on receiving pushes, since it may still be signed in to the
+  same iCloud account, but it can open none made since.
+- **`keyId`** is the first 8 bytes of
+  `SHA-256("tempest notice key v1" ‖ key)`, in hex. It is in the settings
+  reply and in every sealed text. A phone whose `keyId` differs fetches the
+  key again. It should look whenever it connects.
+- **A phone that has not connected since the change**, or that gets a
+  notice from another of the user's Macs it is not paired with, finds no
+  key of that id. It shows the plain text of the subscription: an agent
+  needs you, open Tempest. It must not guess.
+
+### The sealed text
+
+```
+v1.<keyId>.<base64(nonce ‖ ciphertext ‖ tag)>
+```
+
+ChaCha20-Poly1305 with a random 12-byte nonce: what CryptoKit calls
+`ChaChaPoly.SealedBox(combined:)`. The **additional data** is
+
+```
+tempest notice v1
+<keyId>
+<the record's name>
+```
+
+so a text put in another record does not open. What it opens to is JSON
+(`Notice` in the schema), padded with spaces at the end:
+
+```json
+{ "id": "9c1f…", "sentAt": 1798825814931, "title": "fix-login · Claude", "body": "Waiting for your input",
+  "agents": [{ "id": "a1…", "kind": "needsInput", "at": 1798825814120, "worktreeId": "…" }],
+  "more": 0, "update": false }
+```
+
+A password or token in a name is left out of both texts, as Tempest does
+elsewhere: they are read on a locked screen. `agents` has at most eight, and `more` is how many were left out. All of
+it is at most 2,448 characters: a push loses a field somewhere past 2,572
+(measured). `schema/fixtures/vector-notice.json` is a fixed key, record
+name and sealed text, with what it must open to.
+
+**What the phone must do with one:**
+
+1. Look up `keyId` among the keys of its Macs, which also says which Mac it
+   is from. None: the plain text.
+2. Open it with the name of the record the push names. It does not open:
+   the plain text.
+3. Refuse a repeat. Whoever can write to the database could save an old
+   record again under its old name: so the phone remembers the `id`s it has
+   shown, for two days, and shows the plain text for one it has shown
+   already or whose `sentAt` is more than two days back.
+
+### Can it work here?
+
+`Notifications.unavailable` is null when it can, and otherwise one of:
+
+| `unavailable` | Means | What the phone can say |
+|---|---|---|
+| `notInThisBuild` | This Tempest is not signed for iCloud: a development build, or one built by hand | Needs a released Tempest |
+| `noAccount` | The Mac is not signed in to iCloud | Sign in to iCloud on the Mac |
+| `accountNeedsAttention` | It is, but iCloud wants something first, such as the password | Look at System Settings on the Mac |
+| `restricted` | Parental controls or a work profile forbid it | |
+| `refused` | iCloud refused the last notification: storage full, or access denied. It says so until one is taken, since only that shows that it was put right | Show `message` |
+| `unreachable` | iCloud cannot be reached, or asks to wait. What is waiting is sent later | Will try again |
+| `unknown` | Not found out yet | Ask again shortly |
+
+More may be added. The answer is no older than ten seconds, unless iCloud
+takes more than three to give a newer one or asked to be left alone. `message` is for people. The settings can be changed
+whatever this says, and hold once it works.
+
+**A binary that claims iCloud without a profile is killed at launch, and
+CloudKit crashes one that uses it without claiming it** (both tried). So
+the daemon asks macOS what it was signed with (`SecTaskCopyValueForEntitlement`)
+before it touches CloudKit, and without the entitlement never does.
+
+### The same Apple ID?
+
+A phone signed in to another iCloud account than the Mac gets nothing, and
+nothing says why. So the reply has `marker`, the random name of an empty
+zone the daemon makes in the Mac's private database. The phone looks for a
+zone of that name in its own: there, it is the same account; not there, it
+is another. The name identifies nobody, and only a paired phone hears it.
+It is null until notifications have been turned on and iCloud answered.
+
+### Explaining a late one
+
+`GET /v1/notifications/log` has, for each: `id` (the record's name, which
+the push carries too), `decidedAt`, `writtenAt`, `withdrawnAt`, how many
+`attempts` it took, and its `outcome`:
+
+| `outcome` | Means |
+|---|---|
+| `waiting` | Not written yet |
+| `written` | In the database, as far as the daemon knows |
+| `withdrawn` | It was, and has been taken back |
+| `notNeeded` | Dealt with before it was written, or taken into a later one. With a `withdrawnAt`, iCloud never said whether it was written, and it was taken back in case it was |
+| `tooOld` | Given up: it no longer mattered |
+| `refused` | iCloud would not have it |
+
+No text, and no agent. The times are the Mac's clock. With the phone's
+record of when each arrived, a late one is the Mac's doing or Apple's.
+`companion.log` has the same as it happens, by id alone. Notification text
+is never logged.
+
 ## The event stream
 
 `GET /v1/events[?epoch=E&since=N]` upgrades to a WebSocket. The daemon
@@ -1424,8 +1725,10 @@ More kinds may be added. Treat an unknown kind as `internal`.
 
 Off by default. **Settings → Phone → Let phones connect** registers the
 daemon with launchd through `SMAppService` (macOS 13+). The plist is in the
-bundle, `Contents/Library/LaunchAgents/<label>.plist`, beside the binary
-in `Contents/MacOS` (`scripts/bundle.sh`). launchd starts it at once and at
+bundle, `Contents/Library/LaunchAgents/<label>.plist`. The binary is in a
+small app of its own, `Contents/Helpers/TempestCompanion.app`
+(`scripts/bundle.sh`), because only an app can carry the provisioning
+profile iCloud needs. launchd starts it at once and at
 every login, keeps it running while Tempest is closed, and starts it again
 if it ends. Turning the switch off unregisters it, which stops it, and
 nothing of it is left in launchd.
@@ -1447,6 +1750,30 @@ nothing of it is left in launchd.
   reports another version in `/v1/hello`, or that the bundle's binary is
   newer than the daemon's current run, it restarts it with
   `launchctl kickstart -k`. launchd then runs the new binary.
+- **After the update that gave the daemon an app of its own**, that is not
+  enough. launchd starts only what was registered: the program at that
+  place, signed under that name, and both changed. (`kickstart` then waits
+  for ever, so Tempest gives it 15 seconds.) So Tempest registers the
+  daemon again when it starts, if the switch was on and only then. What
+  was tried on macOS 27.3:
+  - **Between the update and Tempest's next start** the old daemon goes on
+    answering. Once it ends, at a logout or a restart of the Mac, launchd
+    cannot start it, and phones cannot connect until Tempest is opened.
+    Updating from within Tempest opens it at once.
+  - **Registering once is not enough either.** macOS remembers the name the
+    old one was signed under, even when it is unregistered, and forgets it
+    only after the new one has failed to start twice, ten seconds apart.
+    So Tempest registers it, waits 13 seconds for an answer, and registers
+    it once more. Phones are without it for about as long.
+  - macOS does not ask for approval again, and shows no new notice.
+  - Pairings, the certificate and the settings are files in the data folder
+    and are not touched.
+  - If Tempest is quit in the middle, `register-again` in the daemon's
+    folder says to go on when it next starts.
+  - Somebody who had turned the switch off before the update meets the same
+    when they turn it on after it. So Tempest looks 13 seconds after the
+    switch is turned on too, and registers it again if launchd could not
+    start it (tried: it answers after 15).
 - **Its files** are in `<data dir>/companion/`, listed under "What is
   kept where" above. `state.json` is where it says how it started or why
   it could not, and `companion.log` is moved to `companion.log.1` at
@@ -1465,15 +1792,29 @@ launchd job, the address, what `hello` answers, the last run and the end of
 the log. It exits 0 when the daemon answers and 1 otherwise. It is for
 debugging, and is not in the agents' manual.
 
-**Signing.** An ad hoc signed bundle (`scripts/bundle.sh`) can register and
-run the agent: this was tried on macOS 27.2, with no approval asked. A copy
-run outside a bundle (`target/release/tempest-app`) has no plist to
-register, and Settings → Phone says so. What only a Developer ID build can
-show:
+**Signing.** The daemon's app has the App ID `net.gotempest.companion` in
+both channels; its launchd label is the channel's. `scripts/bundle.sh`
+signs it in one of two ways:
 
-- how a notarised release behaves on a Mac that has never seen it;
-- the Login Items entry and its approval prompt as users will see them;
-- that an update installed over the bundle keeps the registration.
+- **For iCloud**, with a Developer ID certificate (`SIGN_IDENTITY`) and the
+  provisioning profile for that App ID (`COMPANION_PROFILE`). The script
+  checks that the profile fits the App ID, the container and the
+  certificate and has not expired, and that the signed daemon starts.
+  macOS kills one that claims iCloud without a profile that allows it. A
+  stable bundle signed with a certificate is refused without a profile, so
+  a release cannot quietly lose notifications.
+- **Without**, in any other build. Everything but notifications works.
+  Such a bundle can register and run the agent: tried ad hoc on macOS
+  27.2, with no approval asked.
+
+A copy run outside a bundle (`target/release/tempest-app`) has no plist to
+register, and Settings → Phone says so. What only a notarised release can
+show is how it behaves on a Mac that has never seen it, with the Login
+Items entry and its approval prompt as users will see them.
+
+The profile names the certificate, which expires 2027-12-29: a new
+certificate needs a new profile, and the daemon already on people's Macs
+goes on working only while its profile lasts.
 
 ### By hand
 
@@ -1512,7 +1853,8 @@ scratch herdr-core. `tests/answering.rs` reads and answers stand-in agents
 on one, on this Mac and through a second core standing in for an SSH
 host. `tests/coloring.rs` checks the colours against programs that print
 known ones. `tests/starting.rs` starts stand-in agents and makes worktrees in a
-scratch repository. One test is left out of the usual run because it
+scratch repository. `tests/notifying.rs` follows notifications from a
+stand-in agent's prompt to a stand-in for iCloud, and back. One test is left out of the usual run because it
 listens on the local network for a moment:
 
 ```sh
@@ -1524,5 +1866,4 @@ cargo test -p tempest-companion --test security -- --ignored
 These come in later sessions of the mobile plan, as growth:
 
 - a worktree from a pull request or an issue, and on an SSH host;
-- the notification key and push (session 11);
 - the daemon's own connection state on the event stream.

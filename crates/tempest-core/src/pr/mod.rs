@@ -4,6 +4,7 @@
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
 pub(crate) use crate::time::{now_ms as pr_now_ms, parse_iso8601 as pr_parse_iso8601};
+pub use host::{HostBranchState, read_branch_and_push_target as read_host_branch_and_push_target};
 pub(crate) use review::{
     CheckState, ChecksRollup, Detail, DetailState, DiffSide, ListScope, ListedPr, LocalRepo,
     Mergeable, PendingReviewComment, ReviewEvent, ReviewerState, critique_comment_line,
@@ -359,6 +360,70 @@ pub(crate) fn view_by_branch<'a>(
     arguments
 }
 
+/// Metadata returned by a single branch pull-request lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookedUpPr {
+    pub url: String,
+    pub head_ref_name: String,
+    pub is_cross_repository: bool,
+    pub head_owner: String,
+    pub head_repo: Option<String>,
+}
+
+/// Look up the pull request `branch` has in `owner_repo`, together with its
+/// head repository metadata in one `gh` call so callers validate the exact PR
+/// they open.
+pub fn lookup_pr_in(
+    tools: &Tools,
+    owner_repo: &str,
+    branch: &str,
+    cwd: &Path,
+) -> Result<LookedUpPr, String> {
+    let fields = "url,headRefName,headRepositoryOwner,headRepository,isCrossRepository";
+    let args = view_by_branch(branch, owner_repo, fields);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = tools
+        .gh
+        .output(&arg_refs, cwd)
+        .map_err(|_| "gh CLI not found. Install it with: brew install gh".to_owned())?;
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(if said.is_empty() { "No pull request found for this branch." } else { said }
+            .to_owned());
+    }
+    if output.stdout.trim().is_empty() {
+        return Err("No pull request found for this branch.".to_owned());
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&output.stdout)
+        .map_err(|_| "Could not read this branch's pull request from GitHub.".to_owned())?;
+    let url = parsed
+        .get("url")
+        .and_then(|url| url.as_str())
+        .and_then(checks::safe_http_url)
+        .ok_or_else(|| "Could not read this branch's pull request from GitHub.".to_owned())?
+        .to_owned();
+    let (head_owner, head_repo) = parse_head_repo(&parsed);
+    Ok(LookedUpPr {
+        url,
+        head_ref_name: parsed["headRefName"].as_str().unwrap_or_default().to_owned(),
+        is_cross_repository: parsed["isCrossRepository"].as_bool().unwrap_or(false),
+        head_owner,
+        head_repo,
+    })
+}
+
+/// Look up the pull request `branch` has in `repo_path`'s `origin`, returning
+/// `(origin_slug, pr)` from a single `gh` call.
+pub fn lookup_pr(
+    tools: &Tools,
+    repo_path: &Path,
+    branch: &str,
+) -> Result<(String, LookedUpPr), String> {
+    let owner_repo = origin_slug_result(tools, repo_path)?;
+    let pr = lookup_pr_in(tools, &owner_repo, branch, repo_path)?;
+    Ok((owner_repo, pr))
+}
+
 /// The address of the pull request a branch has, or why there is none
 /// to give, in words for the user.
 pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {
@@ -553,6 +618,31 @@ pub(crate) fn create_on_github(
     run(&tools.gh, &args, cwd)
 }
 
+/// The remote a Git branch is configured to push to: `branch.<name>.pushRemote`,
+/// `remote.pushDefault`, or `branch.<name>.remote` when tracking the same branch
+/// name on that remote.
+fn git_configured_push_remote(tools: &Tools, worktree: &Path) -> Option<String> {
+    let branch = current_head(tools, worktree, VcsType::Git)?;
+    let get = |key: &str| {
+        run(&tools.git, &["config", "--get", key], worktree)
+            .ok()
+            .filter(|v| !v.is_empty() && !v.starts_with('-'))
+    };
+    if let Some(remote) = get(&format!("branch.{branch}.pushRemote")) {
+        return Some(remote);
+    }
+    if let Some(remote) = get("remote.pushDefault") {
+        return Some(remote);
+    }
+    let merge = get(&format!("branch.{branch}.merge"));
+    if merge.as_deref().and_then(|m| m.strip_prefix("refs/heads/")) == Some(branch.as_str())
+        && let Some(remote) = get(&format!("branch.{branch}.remote")).filter(|r| r != ".")
+    {
+        return Some(remote);
+    }
+    None
+}
+
 /// Push more work to the pull request the worktree already has.
 pub fn update_pr(
     tools: &Tools,
@@ -560,6 +650,11 @@ pub fn update_pr(
     vcs: VcsType,
     bookmark_name: Option<&str>,
 ) -> Result<(), VcsError> {
+    if vcs == VcsType::Git
+        && let Some(remote) = git_configured_push_remote(tools, worktree)
+    {
+        return run(&tools.git, &["push", &remote, "HEAD"], worktree).map(|_| ());
+    }
     push(tools, worktree, vcs, bookmark_name.filter(|_| vcs == VcsType::Jj))
 }
 
@@ -716,6 +811,26 @@ mod tests {
         fixture.commit("c.txt", "More");
         update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
         assert_eq!(pushed("feature/login"), fixture.git(&work, &["rev-parse", "HEAD"]));
+
+        // When a branch is configured to push to a fork, update_pr pushes to that
+        // fork rather than origin and preserves the branch's existing upstream.
+        let fork_bare = fixture.dir.path().join("fork.git");
+        fixture.git(
+            fixture.dir.path(),
+            &["init", "-q", "--bare", "-b", "main", &fork_bare.to_string_lossy()],
+        );
+        fixture.git(&work, &["remote", "add", "fork", &fork_bare.to_string_lossy()]);
+        fixture.git(&work, &["config", "branch.feature/login.pushRemote", "fork"]);
+        let origin_before = pushed("feature/login");
+        fixture.commit("d.txt", "Fork commit");
+        update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
+        assert_eq!(
+            fixture.git(&fork_bare, &["rev-parse", "feature/login"]),
+            fixture.git(&work, &["rev-parse", "HEAD"]),
+            "update_pr should push to configured pushRemote"
+        );
+        assert_eq!(pushed("feature/login"), origin_before, "origin must not be updated");
+        fixture.git(&work, &["config", "--unset", "branch.feature/login.pushRemote"]);
 
         // Not a draft: no flag.
         let ready = NewPr { draft: false, ..new };

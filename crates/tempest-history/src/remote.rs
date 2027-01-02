@@ -19,14 +19,15 @@ use crate::codex::{is_compressed_rollout, open_compressed};
 use crate::insights::baseline::undo_edits;
 use crate::insights::service::{
     AgentKind, Insights, MAX_PLAN_TITLE_BYTES, Machine, Request, build, claude_project,
-    ingest_message, is_markdown_path, is_plan_stem, is_session_plan_file, normalize_path,
-    plan_title,
+    is_markdown_path, is_plan_stem, is_session_plan_file, normalize_path, plan_title,
 };
-use crate::insights::{Accumulator, PlanFile, SourceKind, claude, codex};
+use crate::insights::{
+    Accumulator, PlanFile, PullRequest, SourceKind, antigravity as insights_antigravity, claude,
+    codex, pi as insights_pi, vibe as insights_vibe,
+};
 use crate::lru::Lru;
-use crate::provider::SessionMessage;
 use crate::stream::{self, Budget};
-use crate::{antigravity, pi, vibe};
+use crate::{antigravity, vibe};
 
 /// Bytes of a transcript asked for at once: herdr-core passes on 8 MB.
 const CHUNK: usize = 4 << 20;
@@ -345,6 +346,25 @@ impl HostSession {
         Ok(distrust(insights))
     }
 
+    /// Pull request URLs opened by a session on the host, together with whether
+    /// the transcript read reached EOF. Skips plan-file discovery.
+    pub fn pull_requests_checked(
+        &self,
+        request: &Request,
+    ) -> Result<(Vec<PullRequest>, bool), String> {
+        let request = self.there(request);
+        let Some((kind, id)) = self.checked(&request) else {
+            return Ok((Vec::new(), false));
+        };
+        let session = self.service.session(&self.identity, kind, &id);
+        let mut session = session.lock();
+        session.read(&self.run, kind, &id, &request, CHUNKS_PER_LOOK)?;
+        if session.path.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        Ok((session.acc.pull_requests.values().cloned().collect(), session.caught_up))
+    }
+
     /// A file there (as the host names it) as it was before the session touched it, if the session
     /// can tell: from Claude's own backup, else by undoing its edits.
     /// `current` reads the file as it is now.
@@ -509,12 +529,17 @@ impl Session {
             return self.take_in_compressed();
         }
         let acc = &mut self.acc;
-        let read = stream::for_each_line_from(
+        let antigravity_encoded = insights_antigravity::is_truncated_transcript(&self.path);
+        let read = stream::for_each_line_from_with_skips(
             self.pending.as_slice(),
             Budget::APPENDED,
             false,
             self.skipping,
-            |line| take_record(acc, kind, line),
+            |event| match event {
+                Some(line) => take_record(acc, kind, line, antigravity_encoded),
+                None if kind == AgentKind::Antigravity => acc.clear_antigravity_pending(),
+                None => {}
+            },
         )
         .map_err(|error| error.to_string())?;
         self.skipping = read.skipping;
@@ -535,7 +560,7 @@ impl Session {
         let read = open_compressed(bytes)
             .and_then(|text| {
                 stream::for_each_line(text, Budget::WHOLE, true, |line| {
-                    take_record(acc, AgentKind::Codex, line)
+                    take_record(acc, AgentKind::Codex, line, false)
                 })
             })
             .map(drop)
@@ -602,7 +627,7 @@ impl Session {
         let dir = private.tempdir().map_err(|error| error.to_string())?;
         let mut left = MAX_WHOLE;
         let mut wanted = others;
-        let messages = loop {
+        loop {
             let newest = checkpoints.len().saturating_sub(CHECKPOINTS);
             let mut more = checkpoints.split_off(newest);
             wanted.append(&mut more);
@@ -620,29 +645,28 @@ impl Session {
             }
             wanted.clear();
             let all = checkpoints.is_empty() || !fits;
-            if let Some(messages) = vibe::parse_session_files(dir.path(), all) {
-                break messages;
+            let meta = vibe::read_session_meta(dir.path());
+            let mut candidate = Accumulator::default();
+            candidate.home = self.machine.as_ref().map(|machine| PathBuf::from(&machine.home));
+            candidate.cwd =
+                meta.cwd.clone().filter(|c| c.starts_with('/')).or_else(|| Some(folder.to_owned()));
+            if insights_vibe::ingest_session_files(&mut candidate, dir.path(), all).is_some() {
+                // Found by its name before it said whose it is: look for the right one.
+                let is_unified = path.ends_with(&format!("/unified/{id}"));
+                let by_name = !is_unified && meta.session_id.is_none();
+                if !is_unified && meta.session_id.is_some_and(|found| found != id) {
+                    self.no_transcript(folder);
+                    return Ok(false);
+                }
+                self.restart(path, stamp, folder);
+                self.by_name = by_name;
+                self.acc = candidate;
+                self.caught_up = true;
+                // Counts as read on, for the plans.
+                self.offset = (MAX_WHOLE - left) as u64;
+                break;
             }
-        };
-        let meta = vibe::read_session_meta(dir.path());
-        // Found by its name before it said whose it is: look for the right one.
-        let is_unified = path.ends_with(&format!("/unified/{id}"));
-        let by_name = !is_unified && meta.session_id.is_none();
-        if !is_unified && meta.session_id.is_some_and(|found| found != id) {
-            self.no_transcript(folder);
-            return Ok(false);
         }
-        self.restart(path, stamp, folder);
-        self.by_name = by_name;
-        if let Some(cwd) = meta.cwd.filter(|c| c.starts_with('/')) {
-            self.acc.cwd = Some(cwd);
-        }
-        for message in messages {
-            ingest_message(&mut self.acc, &SessionMessage::from(&message));
-        }
-        self.caught_up = true;
-        // Counts as read on, for the plans.
-        self.offset = (MAX_WHOLE - left) as u64;
         Ok(true)
     }
 
@@ -853,35 +877,27 @@ fn vibe_file(dir: &Path, name: &str) -> Option<PathBuf> {
     known.then(|| dir.join(name))
 }
 
-fn take_record(acc: &mut Accumulator, kind: AgentKind, line: &str) {
+fn take_record(acc: &mut Accumulator, kind: AgentKind, line: &str, antigravity_encoded: bool) {
     if line.is_empty() {
         return;
     }
-    let message = match kind {
-        AgentKind::Claude | AgentKind::Codex => {
-            if let Ok(record) = serde_json::from_str::<Value>(line) {
-                match kind {
-                    AgentKind::Claude => claude::ingest(acc, &record),
-                    _ => codex::ingest(acc, &record),
-                }
-            }
-            return;
-        }
-        AgentKind::Pi => match pi::parse_line(line) {
-            Some(pi::Parsed::Message(message)) => Some(message),
-            Some(pi::Parsed::Header(header)) => {
-                if let Some(cwd) = header.cwd.filter(|cwd| cwd.starts_with('/')) {
-                    acc.cwd = Some(cwd);
-                }
-                None
-            }
-            None => None,
-        },
-        AgentKind::Antigravity => antigravity::parse_line(line),
-        AgentKind::Vibe => None,
+    let Ok(record) = serde_json::from_str::<Value>(line) else {
+        return;
     };
-    if let Some(message) = message {
-        ingest_message(acc, &SessionMessage::from(&message));
+    match kind {
+        AgentKind::Claude => claude::ingest(acc, &record),
+        AgentKind::Codex => codex::ingest(acc, &record),
+        AgentKind::Pi => {
+            let prev_cwd = acc.cwd.clone();
+            insights_pi::ingest(acc, &record);
+            if acc.cwd.as_deref().is_some_and(|cwd| !cwd.starts_with('/')) {
+                acc.cwd = prev_cwd;
+            }
+        }
+        AgentKind::Antigravity => {
+            insights_antigravity::ingest_with_encoded_args(acc, &record, antigravity_encoded)
+        }
+        AgentKind::Vibe => {}
     }
 }
 
@@ -1157,6 +1173,86 @@ mod tests {
         host.write(&format!("{vibe}/messages.jsonl"), &format!("{line}\n{line}\n"));
         assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2);
         assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2, "unchanged: not sent again");
+    }
+
+    #[test]
+    fn host_pull_requests_checked_extracts_only_opened_prs_for_pi_antigravity_and_vibe() {
+        let host = Host::new();
+
+        // Pi on host: mention ignored, `gh pr create` result recorded.
+        let pi_lines = [
+            json!({"type": "session", "cwd": "/srv/app"}),
+            json!({"type": "message", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "See https://github.com/o/r/pull/1"},
+                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "gh pr create --fill"}}
+            ]}}),
+            json!({"type": "message", "message": {
+                "role": "toolResult", "toolCallId": "c1", "toolName": "bash",
+                "content": [{"type": "text", "text": "https://github.com/o/r/pull/2\n"}],
+                "isError": false
+            }}),
+        ];
+        let pi = host
+            .write("pi/pr.jsonl", &pi_lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        let (prs, caught_up) = host
+            .session
+            .pull_requests_checked(&request(AgentKind::Pi, pi.to_str().unwrap()))
+            .unwrap();
+        assert!(caught_up);
+        assert_eq!(
+            prs.iter().map(|pr| pr.url.as_str()).collect::<Vec<_>>(),
+            ["https://github.com/o/r/pull/2"]
+        );
+
+        // Antigravity on host: mention & non-zero exit ignored, exit_code 0 recorded.
+        let agy_lines = [
+            json!({"type": "PLANNER_RESPONSE", "content": "See https://github.com/o/r/pull/3", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "gh pr create --fill"}},
+                {"name": "run_command", "args": {"CommandLine": "gh pr create --fill"}}
+            ]}),
+            json!({"type": "GENERIC", "status": "DONE", "exit_code": 0, "content": "https://github.com/o/r/pull/4\n"}),
+            json!({"type": "GENERIC", "status": "DONE", "exit_code": 1, "content": "https://github.com/o/r/pull/5\n"}),
+        ];
+        host.write(
+            &format!(
+                ".gemini/antigravity-cli/brain/{ID}/.system_generated/logs/transcript_full.jsonl"
+            ),
+            &agy_lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        );
+        let (prs, caught_up) =
+            host.session.pull_requests_checked(&request(AgentKind::Antigravity, ID)).unwrap();
+        assert!(caught_up);
+        assert_eq!(
+            prs.iter().map(|pr| pr.url.as_str()).collect::<Vec<_>>(),
+            ["https://github.com/o/r/pull/4"]
+        );
+
+        // Mistral Vibe on host: mention & failed returncode ignored, `role: "tool"` recorded.
+        let vibe = ".vibe/logs/session/session_20261201_bbbbbbbb";
+        host.write(&format!("{vibe}/meta.json"), &json!({"session_id": ID}).to_string());
+        let vibe_lines = [
+            json!({
+                "role": "assistant",
+                "content": "See https://github.com/o/r/pull/6",
+                "tool_calls": [
+                    {"id": "v1", "function": {"name": "bash", "arguments": "{\"command\":\"gh pr create --fill\"}"}},
+                    {"id": "v2", "function": {"name": "bash", "arguments": "{\"command\":\"gh pr create --fill\"}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "v1", "content": "https://github.com/o/r/pull/7\n"}),
+            json!({"role": "tool", "tool_call_id": "v2", "content": "{\"stdout\":\"\",\"stderr\":\"https://github.com/o/r/pull/8\",\"returncode\":1}"}),
+        ];
+        host.write(
+            &format!("{vibe}/messages.jsonl"),
+            &vibe_lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        );
+        let (prs, caught_up) =
+            host.session.pull_requests_checked(&request(AgentKind::Vibe, ID)).unwrap();
+        assert!(caught_up);
+        assert_eq!(
+            prs.iter().map(|pr| pr.url.as_str()).collect::<Vec<_>>(),
+            ["https://github.com/o/r/pull/7"]
+        );
     }
 
     #[test]

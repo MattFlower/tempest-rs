@@ -22,7 +22,7 @@ use tempest_core::agents::{
     terminal_context_env,
 };
 use tempest_core::archive_request::{
-    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
+    self, ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{
@@ -876,10 +876,43 @@ fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
     ))
 }
 
+fn safe_hc_error_code<'a>(kind: &'a str, raw_message: &str, cleaned_message: &str) -> &'a str {
+    let valid_shape = !kind.is_empty()
+        && kind.len() <= 64
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !valid_shape || tempest_core::redact::without_secrets_in_output(kind) != kind {
+        return "herdr_core_error";
+    }
+    // Also reject tokens embedded after an underscore (for example
+    // `failed_ptk_example12345`), where the leading `_` would otherwise mask
+    // the provider-token word boundary.
+    for (idx, _) in kind.match_indices('_') {
+        let suffix = &kind[idx + 1..];
+        if !suffix.is_empty() && tempest_core::redact::without_secrets_in_output(suffix) != suffix {
+            return "herdr_core_error";
+        }
+    }
+    // Reject a refusal code whose value was redacted out of its own message
+    // (for example `kind = "orchid-417"` alongside `PASSWORD=orchid-417` or a
+    // credential-bearing URL).
+    if raw_message.contains(kind) && !cleaned_message.contains(kind) {
+        return "herdr_core_error";
+    }
+    // Use a non-base64 separator line so an unterminated PEM block in
+    // `raw_message` cannot swallow an unrelated error code on the final line.
+    let paired = format!("{raw_message}\n-- code --\n{kind}");
+    if tempest_core::redact::without_secrets_in_output(&paired).rsplit('\n').next() != Some(kind) {
+        return "herdr_core_error";
+    }
+    kind
+}
+
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => {
-            ControlError::new(500, &kind, clean_message(&message))
+            let cleaned = clean_message(&message);
+            let code = safe_hc_error_code(&kind, &message, &cleaned);
+            ControlError::new(500, code, cleaned)
         }
         other => {
             ControlError::new(503, "herdr_core_unavailable", clean_message(&other.to_string()))
@@ -889,11 +922,17 @@ fn hc_error(error: HcError) -> ControlError {
 
 /// Why the terminal of the agent `id` was not started, on `machine` if it was
 /// to be on another. Where it may be running all the same, this says so.
-fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
+fn run_error(
+    error: HcError,
+    id: &str,
+    machine: Option<&str>,
+    known_secrets: &[String],
+) -> ControlError {
     let failed = |message| ControlError::new(500, "pty_create_failed", message);
-    // Hide secrets and strip escape sequences/control characters for both
-    // refused launches and launches that may have gone through.
-    let reason = clean_message(&error.to_string());
+    // Hide secrets (including configured Keychain values forwarded to this
+    // launch) and strip escape sequences/control characters for both refused
+    // launches and launches that may have gone through.
+    let reason = clean_message_with_secrets(&error.to_string(), known_secrets);
     if !error.may_be_done() {
         return failed(reason);
     }
@@ -902,7 +941,10 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
             " It can be missing there, as the list leaves out what this version cannot read."
                 .to_owned()
         }
-        (_, Some(machine)) => format!(" It is listed only while {machine} is connected."),
+        (_, Some(machine)) => {
+            let shown = clean_message_with_secrets(machine, known_secrets);
+            format!(" It is listed only while {shown} is connected.")
+        }
         _ => String::new(),
     };
     let message = format!(
@@ -926,9 +968,62 @@ fn cannot_check_on_host() -> ControlError {
 /// before converting bare `\r` into `\n` so neither escape sequences inside a
 /// scheme nor a carriage return inside a sign-in can bypass redaction.
 fn clean_message(text: &str) -> String {
-    let hidden = tempest_core::redact::without_secrets_in_output(text);
-    let plain = crate::text::strip_escapes_and_controls(&hidden);
-    tempest_core::redact::without_secrets_in_output(&plain).replace('\r', "\n")
+    clean_message_with_secrets(text, &[])
+}
+
+/// Like [`clean_message`], also hiding known secret values (such as Keychain
+/// variables forwarded to an agent launch) even if a diagnostic quotes them
+/// without a header, assignment, or token prefix, and catching bare carriage
+/// returns splitting URL schemes or credentials.
+fn clean_message_with_secrets(text: &str, known_secrets: &[String]) -> String {
+    tempest_core::redact::without_secrets_in_plain_output_with_known(text, known_secrets)
+}
+
+/// Secret values injected from the Keychain into a launch environment, named
+/// by [`tempest_core::agents::GIVEN_ENV_NAMES`].
+fn env_secret_values(env: &BTreeMap<String, String>) -> Vec<String> {
+    let Some(names) = env.get(tempest_core::agents::GIVEN_ENV_NAMES) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some(value) = env.get(name)
+            && !value.is_empty()
+            && !values.iter().any(|existing| existing == value)
+        {
+            values.push(value.clone());
+        }
+    }
+    values
+}
+
+/// Secret values configured for `agent` in `secrets` (used so host launch
+/// setup failures redact them even before `command.env` is constructed).
+fn configured_agent_secrets(
+    config: &AppConfig,
+    agent: AgentKind,
+    secrets: Option<&dyn tempest_core::secrets::SecretStore>,
+) -> Vec<String> {
+    let Some(store) = secrets else {
+        return Vec::new();
+    };
+    let names = match agent {
+        AgentKind::Claude => config.claude_env_var_names.as_deref(),
+        AgentKind::Codex => config.codex_env_var_names.as_deref(),
+        AgentKind::Pi => config.pi_env_var_names.as_deref(),
+        AgentKind::Antigravity => config.antigravity_env_var_names.as_deref(),
+        AgentKind::Vibe => config.vibe_env_var_names.as_deref(),
+    };
+    let mut values = Vec::new();
+    for name in names.unwrap_or(&[]) {
+        if let Ok(Some(value)) = store.get(name)
+            && !value.is_empty()
+            && !values.iter().any(|existing| existing == &value)
+        {
+            values.push(value);
+        }
+    }
+    values
 }
 
 /// Why a fan-out run ended early (`message`), and of which contestants `unsure`
@@ -1101,6 +1196,10 @@ pub struct Control {
 impl Control {
     pub fn new(hc: HcClient, paths: Paths, caller: Caller) -> Control {
         let trackers = tempest_linear::provider::from_paths(&paths);
+        let app_wait = match caller.host {
+            Some(_) => archive_request::HOST_ANSWER_WAIT,
+            None => archive_request::ANSWER_WAIT,
+        };
         Control {
             hc,
             paths,
@@ -1112,7 +1211,7 @@ impl Control {
             serving_agent: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
-            app_wait: tempest_core::archive_request::ANSWER_WAIT,
+            app_wait,
             mcp_tools_override: None,
             host_agent_args: None,
             host_change_review: ChangeReviewMode::Off,
@@ -2378,7 +2477,10 @@ impl Control {
         confirm_busy: bool,
         discard_changes: bool,
     ) -> Result<ArchiveWorktreeResult, ControlError> {
-        self.ensure_not_on_host("archive_worktree")?;
+        // A folder on a host is archived for an agent that runs there.
+        if self.caller.host.is_none() {
+            self.ensure_not_on_host("archive_worktree")?;
+        }
         let Some(terminal) = self.own_terminal()? else {
             return Err(ControlError::new(
                 400,
@@ -2510,11 +2612,20 @@ impl Control {
                     format!("Nothing was archived: {}", reason.trim()),
                 ))
             }
-            None => Err(ControlError::new(
-                503,
-                "app_not_answering",
-                "Tempest did not answer, so nothing was archived. The app has to be open for this: ask the user to open it.",
-            )),
+            None => {
+                let wanted = match &self.caller.host {
+                    Some(host) => format!(
+                        "has to be open on the user's Mac and connected to {} for this: ask the user to see to that.",
+                        clean_message(&host.machine)
+                    ),
+                    None => "has to be open for this: ask the user to open it.".to_owned(),
+                };
+                Err(ControlError::new(
+                    503,
+                    "app_not_answering",
+                    format!("Tempest did not answer, so nothing was archived. The app {wanted}"),
+                ))
+            }
         }
     }
 
@@ -3281,6 +3392,7 @@ impl Control {
             }
         }
 
+        let launch_secrets = env_secret_values(&env);
         let terminal = self
             .hc
             .run(RunParams {
@@ -3292,7 +3404,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| run_error(error, &terminal_id, None))?;
+            .map_err(|error| run_error(error, &terminal_id, None, &launch_secrets))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3447,8 +3559,18 @@ impl Control {
             secrets: keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
             known_helpers: None,
         };
-        let failed =
-            |error: String| ControlError::new(500, "host_launch_failed", clean_message(&error));
+        let mut launch_secrets = configured_agent_secrets(
+            &config,
+            agent,
+            keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
+        );
+        let failed = |error: String| {
+            ControlError::new(
+                500,
+                "host_launch_failed",
+                clean_message_with_secrets(&error, &launch_secrets),
+            )
+        };
         let (prepared, prompt_to_save) = crate::host_launch::prepare_host_agent_launch_unsaved(
             &self.hc,
             &request,
@@ -3460,7 +3582,7 @@ impl Control {
                 approved_target: Some(&live.target),
             },
         )
-        .map_err(failed)?;
+        .map_err(&failed)?;
         let command = prepared.command;
         let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
@@ -3475,6 +3597,18 @@ impl Control {
         env.extend(self.host_env.clone());
         // Only the app mints browser capabilities for host terminals.
         env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.into(), String::new());
+        for secret in env_secret_values(&env) {
+            if !launch_secrets.iter().any(|existing| existing == &secret) {
+                launch_secrets.push(secret);
+            }
+        }
+        let failed = |error: String| {
+            ControlError::new(
+                500,
+                "host_launch_failed",
+                clean_message_with_secrets(&error, &launch_secrets),
+            )
+        };
 
         let mut terminal_labels = BTreeMap::from([
             (labels::OWNER.to_owned(), "1".to_owned()),
@@ -3522,7 +3656,7 @@ impl Control {
                 rows: ROWS,
                 on: Some(machine.to_owned()),
             })
-            .map_err(|error| run_error(error, &terminal_id, Some(machine)))?;
+            .map_err(|error| run_error(error, &terminal_id, Some(machine), &launch_secrets))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3758,6 +3892,7 @@ impl Control {
             }
         }
 
+        let launch_secrets = env_secret_values(&env);
         let terminal = self
             .hc
             .run(RunParams {
@@ -3769,7 +3904,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| run_error(error, &terminal_id, None))?;
+            .map_err(|error| run_error(error, &terminal_id, None, &launch_secrets))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -5042,7 +5177,7 @@ mod tests {
 
     use super::{
         Caller, REMOTE_HANDSHAKE_SEND_PYTHON, base64_encode, bracketed_paste_setting, busy_doing,
-        cut_short, hc_error, run_error,
+        cut_short, env_secret_values, hc_error, run_error,
     };
 
     /// A stand-in for `hc connect` on a host. It logs what is asked of it, and
@@ -5235,7 +5370,7 @@ os.fsync = slow
             kind: kind.into(),
             message: message.into(),
         };
-        let error = run_error(HcError::Disconnected, "a1", None);
+        let error = run_error(HcError::Disconnected, "a1", None, &[]);
         assert!(error.agent_may_be_running);
         assert_eq!(
             error.message,
@@ -5246,24 +5381,25 @@ os.fsync = slow
 
         // The list does not have every agent, so that it is not there may say nothing.
         let lost = refused("unavailable", "lost the line to box during the call");
-        let error = run_error(lost, "a1", Some("box"));
+        let error = run_error(lost, "a1", Some("box"), &[]);
         assert!(error.agent_may_be_running);
         assert!(error.message.ends_with("It is listed only while box is connected."), "{error}");
-        let error = run_error(refused("unreadable", "no address."), "a1", None);
+        let error = run_error(refused("unreadable", "no address."), "a1", None, &[]);
         assert!(error.agent_may_be_running && error.message.starts_with("no address. The agent"));
         assert!(error.message.contains("It can be missing there"), "{error}");
 
         let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");
-        let error = run_error(unended, "a1", Some("box"));
+        let error = run_error(unended, "a1", Some("box"), &[]);
         let shown = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
         assert!(shown.contains("during the call. The agent may") && shown.contains("for a1 in"));
         // One that is ended, in any of the ways there are, takes nothing with it.
         for title in ["\u{1b}]0;box\u{9c}", "\u{1b}]0;box\u{7}", "\u{9d}0;box\u{9c}"] {
-            let error = run_error(refused("unavailable", &format!("{title}reset")), "a1", None);
+            let error =
+                run_error(refused("unavailable", &format!("{title}reset")), "a1", None, &[]);
             assert!(error.message.starts_with("reset. The agent may"), "{error}");
         }
 
-        let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"));
+        let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"), &[]);
         assert_eq!(error.message, "no such program");
         assert!(!error.agent_may_be_running && !error.to_json().contains_key("agentMayBeRunning"));
     }
@@ -5283,6 +5419,7 @@ os.fsync = slow
             ),
             "a1",
             Some("box"),
+            &[],
         );
         assert!(may_have.agent_may_be_running);
         assert!(!may_have.message.contains("demo-pass"), "{}", may_have.message);
@@ -5306,6 +5443,7 @@ os.fsync = slow
             ),
             "a1",
             Some("box"),
+            &[],
         );
         assert!(split.agent_may_be_running);
         assert!(!split.message.contains("cr-pass"), "{}", split.message);
@@ -5320,6 +5458,7 @@ os.fsync = slow
                 ),
                 "a1",
                 Some("box"),
+                &[],
             ),
             run_error(
                 refused(
@@ -5328,6 +5467,7 @@ os.fsync = slow
                 ),
                 "a1",
                 Some("box"),
+                &[],
             ),
             run_error(
                 refused(
@@ -5336,6 +5476,16 @@ os.fsync = slow
                 ),
                 "a1",
                 None,
+                &[],
+            ),
+            run_error(
+                refused(
+                    "spawn_failed",
+                    "clone failed: https://build:demo-pass\n@forge.test/app.git",
+                ),
+                "a1",
+                None,
+                &[],
             ),
             run_error(
                 HcError::Unavailable(
@@ -5343,6 +5493,7 @@ os.fsync = slow
                 ),
                 "a1",
                 None,
+                &[],
             ),
         ] {
             assert!(!error.agent_may_be_running);
@@ -5351,6 +5502,66 @@ os.fsync = slow
             assert!(!error.message.contains('\x1b'), "{:?}", error.message);
             assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
         }
+
+        // Bare carriage return splitting the URL scheme (`https:\r//...`) is redacted too.
+        let cr_scheme = run_error(
+            refused("spawn_failed", "clone failed: https:\r//build:demo-pass@forge.test/app.git"),
+            "a1",
+            None,
+            &[],
+        );
+        assert!(!cr_scheme.agent_may_be_running);
+        assert!(!cr_scheme.message.contains("demo-pass"), "{}", cr_scheme.message);
+        assert!(cr_scheme.message.contains("…@forge.test/app.git"), "{}", cr_scheme.message);
+
+        // Configured Keychain secret values forwarded to the launch are hidden even
+        // when a diagnostic quotes the bare value alone.
+        let mut env = BTreeMap::new();
+        env.insert(tempest_core::agents::GIVEN_ENV_NAMES.to_owned(), "BUILD_TOKEN,FLAG".to_owned());
+        env.insert("BUILD_TOKEN".to_owned(), "orchid-417".to_owned());
+        env.insert("FLAG".to_owned(), "1".to_owned());
+        let known = env_secret_values(&env);
+        for error in [
+            run_error(
+                refused("spawn_failed", "invalid credential 'orchid-417'"),
+                "a1",
+                None,
+                &known,
+            ),
+            run_error(
+                refused(
+                    "unavailable",
+                    "lost line during the call: invalid credential 'orc\x1b[0mhid-417'",
+                ),
+                "a1",
+                Some("box"),
+                &known,
+            ),
+            run_error(
+                refused("spawn_failed", r#"invalid credential "orchid\u002d417""#),
+                "a1",
+                None,
+                &known,
+            ),
+        ] {
+            assert!(!error.message.contains("orchid-417"), "{}", error.message);
+            assert!(error.message.contains("invalid credential"), "{}", error.message);
+        }
+
+        // Token-shaped SSH host names are also cleaned in uncertain-launch guidance.
+        let token_host = run_error(
+            refused("unavailable", "lost the line to ptk_example12345 during the call"),
+            "a1",
+            Some("ptk_example12345"),
+            &[],
+        );
+        assert!(token_host.agent_may_be_running);
+        assert!(!token_host.message.contains("ptk_example12345"), "{}", token_host.message);
+        assert!(
+            token_host.message.ends_with("It is listed only while … is connected."),
+            "{}",
+            token_host.message
+        );
 
         // `hc_error` (also returned during host launch setup) redacts too.
         for error in [
@@ -5366,6 +5577,54 @@ os.fsync = slow
             assert!(!error.message.contains('\x1b'), "{:?}", error.message);
             assert!(error.message.contains("https://…@forge.test/app.git"), "{}", error.message);
         }
+
+        // Structured error codes from `herdr-core` must not leak tokens or malformed text.
+        for safe_kind in
+            ["unavailable", "not_found", "machine_unknown", "blocked", "no_git_for_windows"]
+        {
+            assert_eq!(hc_error(refused(safe_kind, "failed")).code, safe_kind);
+        }
+        for unsafe_kind in [
+            "ptk_example12345",
+            "ghp_1234567890abcdef1234567890abcdef1234",
+            "https://build:demo-pass@forge.test/app.git",
+            "bad\x1b[31mcode",
+            "bad code",
+            "",
+        ] {
+            let err = hc_error(refused(unsafe_kind, &format!("rejected {unsafe_kind}")));
+            assert_eq!(err.code, "herdr_core_error", "kind={unsafe_kind:?}");
+            let json = serde_json::Value::Object(err.to_json()).to_string();
+            assert!(!json.contains("ptk_example12345"), "{json}");
+            assert!(!json.contains("demo-pass"), "{json}");
+        }
+        // Underscore-embedded provider tokens in a refusal code are rejected too.
+        let embedded = hc_error(refused("failed_ptk_example12345", "launch refused"));
+        assert_eq!(embedded.code, "herdr_core_error");
+        let embedded_json = serde_json::Value::Object(embedded.to_json()).to_string();
+        assert!(!embedded_json.contains("ptk_example12345"), "{embedded_json}");
+        // A refusal code matching a secret removed from its own message is replaced too.
+        for message in [
+            "PASSWORD=orchid-417",
+            "https://build:orchid-417@forge.test/app.git",
+            r#"{"password":"orchid\u002d417"}"#,
+        ] {
+            let err = hc_error(refused("orchid-417", message));
+            assert_eq!(err.code, "herdr_core_error", "message={message:?}");
+            let json = serde_json::Value::Object(err.to_json()).to_string();
+            assert!(!json.contains("orchid-417"), "{json}");
+        }
+        // A normal error code stays intact even if the message ends with a header prefix
+        // or an unterminated PEM private-key block.
+        assert_eq!(hc_error(refused("unavailable", "Authorization: Bearer")).code, "unavailable");
+        assert_eq!(
+            hc_error(refused(
+                "unavailable",
+                "Could not load key:\n-----BEGIN PRIVATE KEY-----\nQUJD",
+            ))
+            .code,
+            "unavailable"
+        );
     }
 
     #[test]

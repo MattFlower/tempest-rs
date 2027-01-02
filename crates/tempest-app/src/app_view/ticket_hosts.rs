@@ -1811,9 +1811,22 @@ pub(super) fn discard_pending_worktree_with(
         branch.as_ref(),
     )?;
     placement::release_worktree(paths, &wt.path);
-    let kept_branch =
-        branch_error.map(|error| kept_branch_message(machine, branch.as_ref(), &error));
+    let kept_branch = match branch_error {
+        Some(error) => Some(kept_branch_message(machine, branch.as_ref(), &error)),
+        None if branch.is_none() => Some(unrecorded_branch_kept_message(machine, &wt.branch)),
+        None => None,
+    };
     Ok(PendingWorktreeOutcome::Cleared { kept_branch })
+}
+
+/// Notice when an interrupted claim had no recorded starting commit, so
+/// recovery removed the worktree but kept its branch to avoid losing commits.
+fn unrecorded_branch_kept_message(machine: &str, branch: &str) -> String {
+    format!(
+        "Kept branch {} on {}: its starting commit was not recorded",
+        host_worktrees::shown_host_path(branch),
+        host_worktrees::shown_host_path(machine),
+    )
 }
 
 /// Notice shown when rolling back a newly created host worktree fails.
@@ -2123,6 +2136,18 @@ mod tests {
                 tempest_core::vcs::BRANCH_MOVED_ERROR
             )
         );
+
+        assert_eq!(
+            unrecorded_branch_kept_message("box", "me/tem-237"),
+            "Kept branch me/tem-237 on box: its starting commit was not recorded"
+        );
+        let unrecorded_secret = unrecorded_branch_kept_message(
+            "https://alice:s3cret@example.test",
+            "me/PASSWORD=orchid",
+        );
+        for hidden in ["alice", "s3cret", "orchid"] {
+            assert!(!unrecorded_secret.contains(hidden), "{unrecorded_secret:?}");
+        }
 
         let rollback_err = rollback_removal_failed_message(
             &format!("ssh://box/srv/worktrees/{token}"),

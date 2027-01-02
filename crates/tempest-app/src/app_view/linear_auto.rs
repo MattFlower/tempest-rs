@@ -118,6 +118,9 @@ pub(super) struct FailedTicket {
     /// Its identifier as shown to the user, without any tracker key.
     pub shown_id: String,
     pub why: String,
+    /// Notice for a host branch kept during rollback, so it is still surfaced
+    /// in the banner even if this ticket falls past [`ERRORS_IN_NOTICE`].
+    pub kept_branch: Option<String>,
     /// Its worktree, when it has one and only its agent could not be started.
     pub worktree: Option<String>,
     /// Whether it was left available in the tracker, or is again.
@@ -129,7 +132,21 @@ pub(super) struct FailedTicket {
 
 impl FailedTicket {
     fn new(id: String, why: String, available: bool) -> Self {
-        Self { shown_id: id.clone(), id, why, worktree: None, available, retry_each_check: false }
+        Self {
+            shown_id: id.clone(),
+            id,
+            why,
+            kept_branch: None,
+            worktree: None,
+            available,
+            retry_each_check: false,
+        }
+    }
+
+    fn with_kept_branch(&mut self, kept: String) {
+        self.why.push('\n');
+        self.why.push_str(&kept);
+        self.kept_branch = Some(kept);
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
@@ -324,6 +341,28 @@ fn errors_notice(errors: &[String], tickets: &[String]) -> String {
     }
     let more = &tickets[tickets.len() - more.len()..];
     format!("{told}\nAlso failed: {}.", more.join(", "))
+}
+
+/// Kept-branch warnings for failed tickets whose full error was cut off from
+/// the banner by [`ERRORS_IN_NOTICE`], so a preserved branch is never silently
+/// hidden behind `Also failed: ...`.
+fn overflow_kept_branch_notices(
+    tracker: IssueTracker,
+    has_check_error: bool,
+    failed_issues: &[FailedTicket],
+) -> Vec<String> {
+    let offset = usize::from(has_check_error);
+    failed_issues
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| idx + offset >= ERRORS_IN_NOTICE)
+        .filter_map(|(_, ticket)| {
+            ticket
+                .kept_branch
+                .as_deref()
+                .map(|kept| format!("{tracker} issue {}: {kept}", one_line(&ticket.shown_id)))
+        })
+        .collect()
 }
 
 /// Process-wide state for automatic ticket pickup and team/state lookup.
@@ -770,6 +809,7 @@ impl PendingLinearLaunch {
             id: self.issue_label.to_ascii_uppercase(),
             shown_id: self.shown_label(trackers).to_ascii_uppercase(),
             why: self.shown_error(trackers, &why),
+            kept_branch: None,
             worktree: Some(self.worktree_path.clone()),
             available: false,
             retry_each_check: true,
@@ -1687,15 +1727,17 @@ fn forget_claim_link(paths: &Paths, worktree_path: &str, claim: &PendingLinearCl
     });
 }
 
-/// Redact a stored claim's issue identifier against the tracker's saved key,
-/// matching [`PendingLinearLaunch::shown_label`] so an 8+ char alphanumeric
-/// prefix holding the key cannot appear in a recovery notice.
+/// Redact a stored claim's issue identifier against both the tracker's saved
+/// key (matching [`PendingLinearLaunch::shown_label`]) and general/non-tracker
+/// credentials (such as GitHub tokens, URL sign-ins, or `KEY=VALUE` pairs).
 fn shown_claim_label(trackers: &Providers, tracker: IssueTracker, issue_label: &str) -> String {
     let client = trackers[tracker].client();
     if !is_safe_legacy_identifier(issue_label) && client.is_secret_in_name(issue_label) {
         return "[REDACTED]".to_owned();
     }
-    one_line(&client.without_secret(issue_label))
+    let redacted = client.redact_kept_secret_folded(issue_label);
+    let redacted = tempest_core::host_worktrees::without_secrets_in_output(&redacted);
+    tempest_core::host_worktrees::shown_host_path(&redacted)
 }
 
 /// Redact the tracker key (including slugged pieces in the branch or worktree
@@ -1827,6 +1869,7 @@ fn settle_one_interrupted_claim(
     mcp_binary: Option<&PathBuf>,
 ) -> SettledClaimResult {
     let mut out = SettledClaimResult::default();
+    let shown_label = shown_claim_label(trackers, claim.tracker, &claim.issue_label);
     if let Some(wt) = &claim.worktree {
         match read_pending_launches(paths) {
             Ok(file) if file.launches.contains_key(&wt.path) => {
@@ -1836,9 +1879,8 @@ fn settle_one_interrupted_claim(
             Ok(file) if file.unreadable.contains_key(&wt.path) => {
                 out.still_pending = true;
                 out.error = Some(format!(
-                    "Could not read pending launch entry for {} issue {}",
+                    "Could not read pending launch entry for {} issue {shown_label}",
                     claim.tracker,
-                    one_line(&claim.issue_label)
                 ));
                 return out;
             }
@@ -1846,9 +1888,8 @@ fn settle_one_interrupted_claim(
             Err(err) => {
                 out.still_pending = true;
                 out.error = Some(format!(
-                    "Could not check pending launches for {} issue {}: {err}",
+                    "Could not check pending launches for {} issue {shown_label}: {err}",
                     claim.tracker,
-                    one_line(&claim.issue_label)
                 ));
                 return out;
             }
@@ -1891,8 +1932,8 @@ fn settle_one_interrupted_claim(
                             Some(&wt.branch),
                             &warning,
                         );
-                        let label = shown_claim_label(trackers, claim.tracker, &claim.issue_label);
-                        out.notices.push(format!("{} issue {label}: {warning}", claim.tracker));
+                        out.notices
+                            .push(format!("{} issue {shown_label}: {warning}", claim.tracker));
                     }
                     forget_claim_link(paths, &wt.path, &claim);
                     claim.worktree = None;
@@ -2007,30 +2048,27 @@ fn settle_one_interrupted_claim(
                     }
                     if restored {
                         out.released_ticket = true;
-                        let label = one_line(&claim.issue_label);
                         let where_to = restored_to
                             .as_deref()
                             .map(|status| format!(" to {}", one_line(status)))
                             .unwrap_or_default();
                         out.notices.push(format!(
-                            "Returned {} issue {label}{where_to} after Tempest ended before its worktree was ready.",
+                            "Returned {} issue {shown_label}{where_to} after Tempest ended before its worktree was ready.",
                             claim.tracker
                         ));
                     }
                     for warning in warnings {
                         out.notices.push(format!(
-                            "{} issue {}: {}",
+                            "{} issue {shown_label}: {}",
                             claim.tracker,
-                            one_line(&claim.issue_label),
                             one_line_error(&warning)
                         ));
                     }
                 }
                 Err(err) => {
                     out.error = Some(format!(
-                        "Could not return interrupted {} issue {}: {}",
+                        "Could not return interrupted {} issue {shown_label}: {}",
                         claim.tracker,
-                        one_line(&claim.issue_label),
                         one_line_error(&err)
                     ));
                 }
@@ -3243,6 +3281,7 @@ impl AppCore {
                         ) else {
                             continue;
                         };
+                        let claim_tracker = claim.tracker;
                         let issue_label = claim.issue_label.clone();
                         let res = settle_one_interrupted_claim(
                             claim,
@@ -3259,11 +3298,15 @@ impl AppCore {
                         local_worktrees_changed |= res.worktrees_changed;
                         has_remaining_pending |= res.still_pending;
                         if let Some(error) = res.error {
-                            failed_issues.push(FailedTicket::new(
+                            let mut ticket = FailedTicket::new(
                                 issue_label.to_ascii_uppercase(),
                                 error,
                                 false,
-                            ));
+                            );
+                            ticket.shown_id =
+                                shown_claim_label(&trackers, claim_tracker, &issue_label)
+                                    .to_ascii_uppercase();
+                            failed_issues.push(ticket);
                         }
                     }
 
@@ -4391,8 +4434,7 @@ impl AppCore {
                                     created.branch_name(),
                                     &left,
                                 );
-                                failed.why.push('\n');
-                                failed.why.push_str(&left);
+                                failed.with_kept_branch(left);
                             }
                             failed_issues.push(failed);
                             continue;
@@ -4537,8 +4579,7 @@ impl AppCore {
                                                 created.branch_name(),
                                                 &left,
                                             );
-                                            failed.why.push('\n');
-                                            failed.why.push_str(&left);
+                                            failed.with_kept_branch(left);
                                         }
                                         failed_issues.push(failed);
                                         continue;
@@ -4773,6 +4814,11 @@ impl AppCore {
                 // of again.
                 let failed: Vec<String> =
                     outcome.failed_issues.iter().map(|ticket| one_line(&ticket.shown_id)).collect();
+                let overflow_kept_branches = overflow_kept_branch_notices(
+                    tracker,
+                    outcome.error.is_some(),
+                    &outcome.failed_issues,
+                );
                 let any_new = status.note_errors(outcome.error, outcome.failed_issues);
                 let failure = (!status.last_errors.is_empty()).then(|| {
                     let errors = errors_notice(&status.last_errors, &failed);
@@ -4788,8 +4834,9 @@ impl AppCore {
 
                 // What is not new is only said again beside other news, which
                 // takes the place of the notice that said it.
-                if any_new || !notices.is_empty() {
+                if any_new || !notices.is_empty() || !overflow_kept_branches.is_empty() {
                     notices.extend(failure);
+                    notices.extend(overflow_kept_branches);
                     this.show_notice(notices.join("\n"), cx);
                 }
 
@@ -5828,6 +5875,7 @@ mod tests {
             id: id.into(),
             shown_id: id.into(),
             why: why.into(),
+            kept_branch: None,
             worktree: Some(worktree.into()),
             available: false,
             retry_each_check: true,
@@ -5911,10 +5959,53 @@ mod tests {
             id: id.into(),
             shown_id: id.into(),
             why: why.into(),
+            kept_branch: None,
             worktree,
             available: false,
             retry_each_check: false,
         }
+    }
+
+    #[test]
+    fn overflow_kept_branch_notices_surface_fourth_failure_without_duplicating_first_three() {
+        let mut t1 =
+            super::FailedTicket::new("TEM-1".into(), "Could not start agent: a".into(), true);
+        t1.with_kept_branch("Problem deleting branch me/tem-1 on box: moved".into());
+        let t2 = super::FailedTicket::new("TEM-2".into(), "Could not start agent: b".into(), true);
+        let mut t3 =
+            super::FailedTicket::new("TEM-3".into(), "Could not start agent: c".into(), true);
+        t3.with_kept_branch("Problem deleting branch me/tem-3 on box: moved".into());
+        let mut t4 =
+            super::FailedTicket::new("TEM-4".into(), "Could not start agent: d".into(), true);
+        t4.with_kept_branch("Problem deleting branch me/tem-4 on box: moved".into());
+
+        // Without a check-level error, tickets 1..=3 are shown in full in
+        // `errors_notice`; only ticket 4 overflows into its own banner line.
+        assert_eq!(
+            super::overflow_kept_branch_notices(
+                IssueTracker::Linear,
+                false,
+                &[t1.clone(), t2.clone(), t3.clone()]
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::overflow_kept_branch_notices(
+                IssueTracker::Linear,
+                false,
+                &[t1.clone(), t2.clone(), t3.clone(), t4.clone()]
+            ),
+            vec!["Linear issue TEM-4: Problem deleting branch me/tem-4 on box: moved".to_owned()]
+        );
+
+        // With a check-level error occupying slot 0, ticket 3 also overflows.
+        assert_eq!(
+            super::overflow_kept_branch_notices(IssueTracker::Linear, true, &[t1, t2, t3, t4]),
+            vec![
+                "Linear issue TEM-3: Problem deleting branch me/tem-3 on box: moved".to_owned(),
+                "Linear issue TEM-4: Problem deleting branch me/tem-4 on box: moved".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -13148,11 +13239,11 @@ mod tests {
                 && state(&fake, "TEM-1") == "Todo"
                 && !Path::new(&wt_folder).exists()
                 && view.read_with(cx, |app, cx| {
-                    app.core
-                        .read(cx)
-                        .host_folders
-                        .repo_at("box", &clone_path)
-                        .is_some_and(|r| r.managed && r.local_repo.as_deref() == Some(&repo.path))
+                    let core = app.core.read(cx);
+                    core.linear_auto.settled_claims.is_some()
+                        && core.host_folders.repo_at("box", &clone_path).is_some_and(|r| {
+                            r.managed && r.local_repo.as_deref() == Some(&repo.path)
+                        })
                 })
         });
         assert!(IssueLinkStore::load(&paths).get(&wt_ssh).is_none(), "stale link removed");
@@ -13165,6 +13256,14 @@ mod tests {
             assert!(
                 core.host_folders.find(&format!("ssh://box{clone_path}")).is_some(),
                 "adopted clone's main checkout is listed in the sidebar"
+            );
+            let notice = core.notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("TEM-1")
+                    && notice.contains("me/tem-1")
+                    && notice.contains("box")
+                    && notice.contains("its starting commit was not recorded"),
+                "legacy claim without branchAt must report kept branch: {notice:?}"
             );
         });
 
@@ -13754,6 +13853,22 @@ mod tests {
             super::shown_claim_label(&short_trackers, IssueTracker::Linear, "TEM-98"),
             "TEM-98"
         );
+
+        // 5. A stored claim label holding a credential for another service
+        //    (e.g. a GitHub token, URL sign-in, or KEY=VALUE pair) is redacted
+        //    even when unrelated to the connected tracker's key.
+        let gh_token = "ghp_0123456789abcdef0123456789abcdef0123";
+        let shown_gh = super::shown_claim_label(&trackers, IssueTracker::Linear, gh_token);
+        assert!(!shown_gh.contains(gh_token), "{shown_gh:?}");
+        let shown_kv =
+            super::shown_claim_label(&trackers, IssueTracker::Linear, "me/PASSWORD=s3cretvalue");
+        assert!(!shown_kv.contains("s3cretvalue"), "{shown_kv:?}");
+        let shown_url = super::shown_claim_label(
+            &trackers,
+            IssueTracker::Linear,
+            "https://alice:s3cret@example.test/TEM-1",
+        );
+        assert!(!shown_url.contains("s3cret") && !shown_url.contains("alice"), "{shown_url:?}");
     }
 
     /// Blocking `linear-pending-claims.json` prevents claiming any ticket in

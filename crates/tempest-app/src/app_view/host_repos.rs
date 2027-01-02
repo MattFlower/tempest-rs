@@ -2045,10 +2045,16 @@ impl AppView {
                     let found = match host_worktrees::worktree_at(&runner, &main, &kept) {
                         Ok(FoundAt::Worktree(found)) => Some(found),
                         // Nothing is closed for one that would not be deleted then.
-                        Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
+                        Ok(FoundAt::Unsure) => {
+                            let said = host_worktrees::not_told(&kept);
+                            return Err(format!("{said}. Try again in a moment"));
+                        }
                         Ok(FoundAt::Nothing) | Err(_) => None,
                     };
                     let by_git = found.as_ref().map_or(&kept, |found| &found.path).clone();
+                    // Also when it was not found, as it is looked for again once it
+                    // is to be deleted.
+                    host_worktrees::check_holds_no_others(&runner, &main, &by_git)?;
                     let branch_name = match &found {
                         Some(found) => found.branch.as_deref(),
                         None => folder_branch.as_deref(),
@@ -2075,8 +2081,7 @@ impl AppView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.notice.set(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}. Try again \
-                             in a moment."
+                            "The worktree could not be deleted on {machine}:\n{error}."
                         ));
                         cx.notify();
                     });
@@ -4639,8 +4644,9 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
 
-        //    One that is gone together with its repository leaves the sidebar,
-        //    one that is still there does not.
+        //    One that is gone together with its repository leaves the sidebar. One
+        //    that is still there does not, and is not asked about: its tabs would be
+        //    closed for nothing.
         git(
             std::path::Path::new(&clone),
             &["worktree", "add", "-q", "-b", "lost", &format!("{far_home}/lost")],
@@ -4666,9 +4672,12 @@ mod tests {
                 app.notice.set(String::new());
                 app.remove_host_folder(&lost, window, cx);
             });
-            eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-            cx.simulate_prompt_answer("Delete Worktree");
+            if !is_there {
+                eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+                cx.simulate_prompt_answer("Delete Worktree");
+            }
             eventually(cx, "it says that it was not deleted", |cx| {
+                assert!(!cx.has_pending_prompt());
                 view.read_with(cx, |app, _| {
                     let said = app.notice.clone_text().unwrap_or_default();
                     said.contains("could not be deleted")

@@ -5116,6 +5116,28 @@ fn held_in(listed: &HostListing, worktree: &str) -> Option<String> {
     (!held.is_empty()).then(|| names_without_secrets(&held))
 }
 
+/// Why a worktree is not removed that holds the others `held`.
+fn holds_others(held: &str) -> String {
+    format!("It holds other worktrees ({held}). Those have to be deleted first")
+}
+
+/// `Err` when the worktree of `repo` that git has at `worktree` would be kept by
+/// [`remove_worktree`] for the others in it. To be asked before the user is, and
+/// before anything is closed for its removal. Also when that cannot be told, as it
+/// would not be removed then either, unless it is gone together with its repository.
+pub fn check_holds_no_others(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+) -> Result<(), String> {
+    let listed = match list_worktrees(runner, repo) {
+        Ok(listed) => listed,
+        Err(_) if is_gone_with_repo(runner, repo, worktree) => return Ok(()),
+        Err(said) => return Err(without_sign_ins_of_path(repo, &said)),
+    };
+    held_in(&listed, worktree).map_or(Ok(()), |held| Err(holds_others(&held)))
+}
+
 /// A worktree that is to be removed, and what would be lost with it
 /// ([`work_to_lose`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5236,7 +5258,7 @@ fn remove_worktree_and_say(
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
     if let Some(held) = held_in(&listed, worktree) {
-        return Err(format!("It holds other worktrees ({held}). Those have to be deleted first"));
+        return Err(holds_others(&held));
     }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.

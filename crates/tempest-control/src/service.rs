@@ -936,8 +936,9 @@ fn run_error(
     // Hide secrets (including configured Keychain values forwarded to this
     // launch) and strip escape sequences/control characters for both refused
     // launches and launches that may have gone through.
-    let (reason, mut secrets) =
-        clean_message_with_secrets_collecting(&error.to_string(), known_secrets);
+    let raw_reason = error.to_string();
+    let (mut reason, mut secrets) =
+        clean_message_with_secrets_collecting(&raw_reason, known_secrets);
     if !error.may_be_done() {
         return failed(reason, secrets);
     }
@@ -947,9 +948,22 @@ fn run_error(
                 .to_owned()
         }
         (_, Some(machine)) => {
-            let (shown, machine_secrets) =
+            let (_, machine_secrets) =
                 clean_message_with_secrets_collecting(machine, known_secrets);
+            let machine_had_secrets = !machine_secrets.is_empty();
             secrets.merge_from(machine_secrets);
+            let shown = tempest_core::redact::without_secrets_in_plain_output_with_known_and_extra(
+                machine,
+                known_secrets,
+                &secrets,
+            );
+            if machine_had_secrets {
+                reason = tempest_core::redact::without_secrets_in_plain_output_with_known_and_extra(
+                    &raw_reason,
+                    known_secrets,
+                    &secrets,
+                );
+            }
             format!(" It is listed only while {shown} is connected.")
         }
         _ => String::new(),
@@ -5469,6 +5483,18 @@ os.fsync = slow
                 &labeled.take_collected_secrets(),
             ),
             "authentication rejected …"
+        );
+
+        // An uncertain SSH launch also masks secrets collected from the reason
+        // if they appear in the machine-name suffix (and vice versa).
+        let ssh_echo =
+            run_error(refused("unavailable", "PASSWORD=orchid-742"), "a1", Some("orchid-742"), &[]);
+        assert!(ssh_echo.agent_may_be_running);
+        assert!(!ssh_echo.message.contains("orchid-742"), "{}", ssh_echo.message);
+        assert!(
+            ssh_echo.message.ends_with("It is listed only while … is connected."),
+            "{}",
+            ssh_echo.message
         );
 
         let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");

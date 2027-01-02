@@ -1592,6 +1592,26 @@ pub fn without_secrets_in_plain_output_with_known(said: &str, known_secrets: &[S
     without_secrets_in_plain_output_with_known_and_ranges(said, known_secrets, &[], &[])
 }
 
+/// Like [`without_secrets_in_plain_output_with_known`], also masking bare
+/// copies of secrets previously collected into `extra_secrets`.
+pub fn without_secrets_in_plain_output_with_known_and_extra(
+    said: &str,
+    known_secrets: &[String],
+    extra_secrets: &CollectedSecrets,
+) -> String {
+    if extra_secrets.is_empty() {
+        return without_secrets_in_plain_output_with_known(said, known_secrets);
+    }
+    let mut combined: Vec<String> = known_secrets.to_vec();
+    let mut seen: std::collections::HashSet<String> = combined.iter().cloned().collect();
+    for val in extra_secrets.as_extra_list() {
+        if seen.insert(val.clone()) {
+            combined.push(val);
+        }
+    }
+    without_secrets_in_plain_output_with_known(said, &combined)
+}
+
 /// Like [`without_secrets_in_plain_output_with_known`], additionally masking
 /// every byte range in `extra_hidden` (byte offsets into `said`) in parallel
 /// with output redaction so neither pass can remove a label, CLI flag, or URL

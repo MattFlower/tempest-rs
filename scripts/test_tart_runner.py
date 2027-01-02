@@ -194,6 +194,138 @@ class RunnerLoop(unittest.TestCase):
         self.assertNotIn("unbound variable", rest)
         self.assertEqual(len(self.log("gh")), 1)
 
+    def test_rejects_invalid_hc_version_on_provision_without_blocking_cleanup(self):
+        tools = self.dir / "bin"
+        curl = tools / "curl"
+        curl.write_text("#!/bin/sh\nexit 1\n")
+        curl.chmod(0o755)
+        for bad in ["0.1.22 draft", "0.1.22\ndraft", "0.1.x"]:
+            env = dict(self.env, TEMPEST_RUNNER_HC_VERSION=bad)
+            prov = subprocess.run(
+                [str(SCRIPT), "provision-base"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(prov.returncode, 2, f"{bad!r}: {prov.stdout}{prov.stderr}")
+            self.assertIn("invalid TEMPEST_RUNNER_HC_VERSION", prov.stderr)
+
+            clean = subprocess.run(
+                [str(SCRIPT), "cleanup"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(clean.returncode, 0, f"{bad!r}: {clean.stdout}{clean.stderr}")
+        self.assertFalse([line for line in self.log("tart") if line.startswith("run")])
+
+    def test_provision_base_installs_and_verifies_jj(self):
+        tools = self.dir / "bin"
+        (tools / "curl").write_text("#!/bin/sh\necho '{}'\n")
+        (tools / "curl").chmod(0o755)
+        (tools / "jq").write_text(
+            "#!/bin/sh\necho 'https://example.test/actions-runner-osx-arm64-2.323.0.tar.gz'\n"
+        )
+        (tools / "jq").chmod(0o755)
+        (tools / "ssh").write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            '  *" bash -euo pipefail -s "*)\n'
+            '    printf "%s\\n" "$@" > "$FAKE/ssh.args"\n'
+            '    cat > "$FAKE/provision-remote.sh"\n'
+            "    ;;\n"
+            "esac\n"
+        )
+        (tools / "ssh").chmod(0o755)
+
+        prov = subprocess.run(
+            [str(SCRIPT), "provision-base"],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(prov.returncode, 0, f"{prov.stdout}{prov.stderr}")
+        remote_script = self.dir / "provision-remote.sh"
+        self.assertTrue(remote_script.is_file())
+        ssh_args = (self.dir / "ssh.args").read_text().splitlines()
+        bash_idx = ssh_args.index("bash -euo pipefail -s")
+        script_args = ssh_args[bash_idx + 1 :]
+        self.assertEqual(len(script_args), 4, ssh_args)
+
+        def run_remote(jj_body: str):
+            guest_home = Path(tempfile.mkdtemp(dir=self.dir))
+            local_bin = guest_home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            brew_log = guest_home / "brew.log"
+            for name, body in {
+                "brew": (
+                    f'echo "$*" >> "{brew_log}"\n'
+                    'if [ "$1" = list ]; then exit 1; fi\n'
+                    "exit 0\n"
+                ),
+                "git": "echo 'git version 2.54.0'\n",
+                "jj": jj_body,
+                "rustup": "exit 0\n",
+                "rustc": "echo 'rustc 1.100.1'\n",
+                "sccache": "echo 'sccache 0.10.0'\n",
+                "hc": f"echo 'hc {script_args[3]}'\n",
+                "sw_vers": "echo macOS\n",
+                "curl": 'out=""; while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done; [ -n "$out" ] && : > "$out"\n',
+                "tar": (
+                    "cat > ./config.sh <<'CFG'\n"
+                    "#!/bin/sh\n"
+                    "echo 2.323.0\n"
+                    "CFG\n"
+                    "chmod 755 ./config.sh\n"
+                ),
+            }.items():
+                path = local_bin / name
+                path.write_text("#!/bin/sh\n" + body)
+                path.chmod(0o755)
+            env = {
+                "HOME": str(guest_home),
+                "PATH": f"{local_bin}:/usr/bin:/bin",
+                "TMPDIR": str(guest_home),
+            }
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", str(remote_script), *script_args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return res, brew_log.read_text().splitlines() if brew_log.exists() else []
+
+        ok, brew_calls = run_remote("echo 'jj 0.48.0'\n")
+        self.assertEqual(ok.returncode, 0, f"{ok.stdout}{ok.stderr}")
+        self.assertIn("install jj", brew_calls)
+        self.assertIn("jj 0.48.0", ok.stdout)
+
+        crlf, _ = run_remote("printf 'jj 0.48.0\\r\\n'\n")
+        self.assertEqual(crlf.returncode, 0, f"{crlf.stdout}{crlf.stderr}")
+        self.assertIn("jj 0.48.0", crlf.stdout)
+
+        prerelease, _ = run_remote("echo 'jj 0.48.0-rc.1'\n")
+        self.assertEqual(prerelease.returncode, 0, f"{prerelease.stdout}{prerelease.stderr}")
+        self.assertIn("jj 0.48.0-rc.1", prerelease.stdout)
+
+        failing, _ = run_remote("exit 1\n")
+        self.assertNotEqual(failing.returncode, 0, f"{failing.stdout}{failing.stderr}")
+        self.assertIn("error: jj on PATH", failing.stderr)
+
+        for bad_output in ["jj version unavailable", "jj 0.48.0+", "jj 0.48.0-"]:
+            non_version, _ = run_remote(f"echo '{bad_output}'\n")
+            self.assertNotEqual(
+                non_version.returncode,
+                0,
+                f"{bad_output!r}: {non_version.stdout}{non_version.stderr}",
+            )
+            self.assertIn("error: jj on PATH", non_version.stderr, bad_output)
+
 
 if __name__ == "__main__":
     unittest.main()

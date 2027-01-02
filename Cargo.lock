@@ -7861,6 +7861,7 @@ dependencies = [
 name = "tempest-core"
 version = "0.63.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "bincode",
  "block2 0.6.2",

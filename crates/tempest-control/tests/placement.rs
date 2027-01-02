@@ -14,7 +14,7 @@ use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
 use tempest_core::issue::ImageFolder;
-use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
+use tempest_hc::{HcClient, REQUIRE_HC_ENV, ScratchCore, find_hc_for_test, hc_required, labels};
 
 struct Scratch {
     // Stopped first, however the test ends: the far core (and, before it,
@@ -77,22 +77,30 @@ impl Scratch {
 
     /// [`Self::start`], with the repository here changed by `set_up` first.
     fn start_on(set_up: impl FnOnce(&Path)) -> Option<Scratch> {
-        Scratch::start_with(None, |repo, _| set_up(repo))
+        let hc = find_hc_for_test()?;
+        Some(Scratch::start_with_hc(hc, None, |repo, _| set_up(repo)))
     }
 
     /// [`Self::start`], with an isolated `jj` (empty `JJ_CONFIG`) configured
-    /// for both `set_up` and `Control`.
-    fn start_on_jj(real_jj: &Path, set_up: impl FnOnce(&Path, &Path)) -> Option<Scratch> {
-        Scratch::start_with(Some(real_jj), |repo, jj| {
+    /// for both `set_up` and `Control`. Checks `hc` before `jj` so
+    /// [`REQUIRE_HC_ENV`] always reaches both guards; returns `None` (after
+    /// printing why) only when `hc` is not required.
+    fn start_on_jj(set_up: impl FnOnce(&Path, &Path)) -> Option<Scratch> {
+        let Some(hc) = find_hc_for_test() else {
+            eprintln!("skipped: hc is not installed");
+            return None;
+        };
+        let real_jj = find_jj_for_hc_test()?;
+        Some(Scratch::start_with_hc(hc, Some(&real_jj), |repo, jj| {
             set_up(repo, jj.expect("isolated jj wrapper"))
-        })
+        }))
     }
 
-    fn start_with(
+    fn start_with_hc(
+        hc: PathBuf,
         real_jj: Option<&Path>,
         set_up: impl FnOnce(&Path, Option<&Path>),
-    ) -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+    ) -> Scratch {
         let dir = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
         let session = format!("tp-{}", std::process::id());
         let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
@@ -213,7 +221,7 @@ impl Scratch {
         .unwrap();
         set_up(&repo, jj_path.as_deref());
         scratch.control().manager().add_repo(&repo_path).unwrap();
-        Some(scratch)
+        scratch
     }
 
     fn jj(&self, args: &[&str]) {
@@ -515,9 +523,21 @@ fn jj_with(bin: &Path, dir: &Path, args: &[&str]) {
     }
 }
 
-fn find_jj() -> Option<PathBuf> {
-    match tempest_core::config::PathResolver::default().resolve("jj", None) {
+fn find_jj_for_hc_test() -> Option<PathBuf> {
+    find_jj_for_hc_test_in(&tempest_core::config::PathResolver::default(), hc_required())
+}
+
+fn find_jj_for_hc_test_in(
+    resolver: &tempest_core::config::PathResolver,
+    required: bool,
+) -> Option<PathBuf> {
+    match resolver.resolve("jj", None) {
         Ok(path) => Some(path),
+        Err(_) if required => panic!(
+            "{REQUIRE_HC_ENV} is set, but `jj` was not found on PATH ({:?}); \
+             refusing to skip hc-dependent placement test",
+            tempest_core::redact::without_secrets_in_plain_output(resolver.search_path())
+        ),
         Err(_) => {
             eprintln!("skipped: jj is not installed");
             None
@@ -525,19 +545,60 @@ fn find_jj() -> Option<PathBuf> {
     }
 }
 
+#[test]
+fn find_jj_for_hc_test_skips_unless_required() {
+    let empty = tempfile::tempdir().unwrap();
+    let empty_resolver =
+        tempest_core::config::PathResolver::with_search_path(empty.path().to_str().unwrap());
+    assert_eq!(find_jj_for_hc_test_in(&empty_resolver, false), None);
+    assert!(
+        std::panic::catch_unwind(|| find_jj_for_hc_test_in(&empty_resolver, true)).is_err(),
+        "missing jj must fail hc-dependent placement tests when TEMPEST_REQUIRE_HC is set"
+    );
+
+    let secret_dir = empty.path().join("build-ghp_0123456789abcdefghijklmnopqrstuvwxyz/bin");
+    let secret_resolver =
+        tempest_core::config::PathResolver::with_search_path(secret_dir.to_str().unwrap());
+    let panic =
+        std::panic::catch_unwind(|| find_jj_for_hc_test_in(&secret_resolver, true)).unwrap_err();
+    let panic_msg = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        !panic_msg.contains("ghp_0123456789abcdefghijklmnopqrstuvwxyz"),
+        "missing-jj panic leaked credential from PATH: {panic_msg}"
+    );
+
+    let nonexec = tempfile::tempdir().unwrap();
+    let nonexec_jj = nonexec.path().join("jj");
+    std::fs::write(&nonexec_jj, "#!/bin/sh\necho 'jj 0.40.0'\n").unwrap();
+    std::fs::set_permissions(&nonexec_jj, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let nonexec_resolver =
+        tempest_core::config::PathResolver::with_search_path(nonexec.path().to_str().unwrap());
+    assert_eq!(find_jj_for_hc_test_in(&nonexec_resolver, false), None);
+    assert!(std::panic::catch_unwind(|| find_jj_for_hc_test_in(&nonexec_resolver, true)).is_err());
+
+    let present = tempfile::tempdir().unwrap();
+    let present_jj = present.path().join("jj");
+    std::fs::write(&present_jj, "#!/bin/sh\necho 'jj 0.40.0'\n").unwrap();
+    std::fs::set_permissions(&present_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let present_resolver =
+        tempest_core::config::PathResolver::with_search_path(present.path().to_str().unwrap());
+    assert_eq!(find_jj_for_hc_test_in(&present_resolver, false), Some(present_jj.clone()));
+    assert_eq!(find_jj_for_hc_test_in(&present_resolver, true), Some(present_jj));
+}
+
 /// A Jujutsu repository with a `.git` folder: a jj workspace here, a Git
 /// worktree on a host.
 #[test]
 fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
-    let Some(real_jj) = find_jj() else {
-        return;
-    };
-    let Some(scratch) = Scratch::start_on_jj(&real_jj, |repo, jj| {
+    let Some(scratch) = Scratch::start_on_jj(|repo, jj| {
         git(repo, &["fetch", "-q", "origin"]);
         git(repo, &["branch", "mine", "main"]);
         jj_with(jj, repo, &["--quiet", "git", "init", "--colocate", "."]);
     }) else {
-        eprintln!("skipped: hc is not installed");
         return;
     };
     let worktree = |name: &str| CreateWorktreeParams { name: name.into(), ..Default::default() };
@@ -643,14 +704,10 @@ fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
 /// One without a `.git` folder has nothing a host could clone.
 #[test]
 fn a_jujutsu_repository_without_a_git_folder_stays_here() {
-    let Some(real_jj) = find_jj() else {
-        return;
-    };
-    let Some(scratch) = Scratch::start_on_jj(&real_jj, |repo, jj| {
+    let Some(scratch) = Scratch::start_on_jj(|repo, jj| {
         std::fs::remove_dir_all(repo.join(".git")).unwrap();
         jj_with(jj, repo, &["--quiet", "git", "init", "--no-colocate", "."]);
     }) else {
-        eprintln!("skipped: hc is not installed");
         return;
     };
     scratch.busy_here();
@@ -872,7 +929,7 @@ fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
     // The prepare script is the last thing run there before the agent. This one
     // takes the link away, so that nothing reconnects, and stops the far core.
     let far_state = scratch.far_home.parent().unwrap();
-    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let hc = find_hc_for_test().unwrap();
     let session = format!("tpf-{}", std::process::id());
     let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
     let cut = format!(

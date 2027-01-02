@@ -426,10 +426,14 @@ impl AppView {
                     .background_executor()
                     .spawn(async move {
                         match place? {
-                            PrPlace::Here => {
-                                pr::update_pr(&tools, &path, vcs, known.bookmark_name.as_deref())
-                                    .map_err(|error| error.0)
-                            }
+                            PrPlace::Here => pr::update_pr(
+                                &tools,
+                                &path,
+                                vcs,
+                                known.bookmark_name.as_deref(),
+                                Some(known.pr_url.as_str()),
+                            )
+                            .map_err(|error| error.0),
                             PrPlace::Host { runner, folder } => pr::host::update_pr(
                                 &tools,
                                 &runner,
@@ -701,12 +705,15 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     match place {
-                        Ok(PrPlace::Host { runner, folder }) => for_head_still_there(
-                            || pr::host::current_branch(&runner, &folder),
-                            |head| {
+                        Ok(PrPlace::Host { runner, folder }) => for_head_and_target_still_there(
+                            || {
+                                let head = pr::host::current_branch(&runner, &folder)?;
+                                let target = pr::host::push_target(&runner, &folder, &head);
+                                Some((head, target))
+                            },
+                            |head, target| {
                                 let slug = pr::host::origin_slug(&runner, &folder).ok()?;
-                                let target = pr::host::push_target(&runner, &folder, head);
-                                let lookup_head = match &target {
+                                let lookup_head = match target {
                                     review::PushTarget::Known { branch: Some(name), .. } => {
                                         name.as_str()
                                     }
@@ -720,7 +727,7 @@ impl AppView {
                                     lookup_head,
                                     &gh_cwd_here(),
                                 )?;
-                                match is_of_branch(&found, &slug, &target, |repo_slug| {
+                                match is_of_branch(&found, &slug, target, |repo_slug| {
                                     review::resolve_repo_slug(&tools, repo_slug)
                                 }) {
                                     BranchMatch::Matches => Some(RefreshPr::Found(Box::new(found))),
@@ -731,12 +738,15 @@ impl AppView {
                                 }
                             },
                         ),
-                        Ok(PrPlace::Here) => for_head_still_there(
-                            || pr::current_head(&tools, &path, vcs),
-                            |head| {
+                        Ok(PrPlace::Here) => for_head_and_target_still_there(
+                            || {
+                                let head = pr::current_head(&tools, &path, vcs)?;
+                                let target = review::push_target(&tools, &path, &head);
+                                Some((head, target))
+                            },
+                            |head, target| {
                                 let slug = pr::origin_slug(&tools, &repo)?;
-                                let target = review::push_target(&tools, &path, head);
-                                let lookup_head = match &target {
+                                let lookup_head = match target {
                                     review::PushTarget::Known { branch: Some(name), .. } => {
                                         name.as_str()
                                     }
@@ -746,7 +756,7 @@ impl AppView {
                                 };
                                 let found =
                                     pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)?;
-                                match is_of_branch(&found, &slug, &target, |repo_slug| {
+                                match is_of_branch(&found, &slug, target, |repo_slug| {
                                     review::resolve_repo_slug(&tools, repo_slug)
                                 }) {
                                     BranchMatch::Matches => Some(RefreshPr::Found(Box::new(found))),
@@ -885,10 +895,30 @@ impl AppView {
                                 head.as_str()
                             }
                         };
-                        let found = pr::lookup_pr_in(&tools, &slug, lookup_head, &cwd)?;
-                        match is_looked_up_of_branch(&found, &slug, &target, |repo_slug| {
-                            review::resolve_repo_slug(&tools, repo_slug)
-                        }) {
+                        let resolved_slugs =
+                            std::cell::RefCell::new(
+                                HashMap::<String, review::RepoSlugResolution>::new(),
+                            );
+                        let resolve_slug = |repo_slug: &str| {
+                            let key = repo_slug.to_ascii_lowercase();
+                            if let Some(cached) = resolved_slugs.borrow().get(&key) {
+                                return cached.clone();
+                            }
+                            let resolved = review::resolve_repo_slug(&tools, repo_slug);
+                            resolved_slugs.borrow_mut().insert(key, resolved.clone());
+                            resolved
+                        };
+                        let found = pr::lookup_pr_matching_in(
+                            &tools,
+                            &slug,
+                            lookup_head,
+                            &cwd,
+                            |candidate| {
+                                is_looked_up_of_branch(candidate, &slug, &target, &resolve_slug)
+                                    == BranchMatch::Matches
+                            },
+                        )?;
+                        match is_looked_up_of_branch(&found, &slug, &target, &resolve_slug) {
                             BranchMatch::Matches => {}
                             BranchMatch::Different => return Err(PUSHED_ELSEWHERE.to_owned()),
                             BranchMatch::Unresolved => return Err(UNVERIFIED_FORK.to_owned()),
@@ -908,10 +938,25 @@ impl AppView {
                         }
                         review::PushTarget::Unknown | review::PushTarget::Unread => head.as_str(),
                     };
-                    let (slug, found) = pr::lookup_pr(&tools, &repo, lookup_head)?;
-                    match is_looked_up_of_branch(&found, &slug, &target, |repo_slug| {
-                        review::resolve_repo_slug(&tools, repo_slug)
-                    }) {
+                    let resolved_slugs = std::cell::RefCell::new(HashMap::<
+                        String,
+                        review::RepoSlugResolution,
+                    >::new());
+                    let resolve_slug = |repo_slug: &str| {
+                        let key = repo_slug.to_ascii_lowercase();
+                        if let Some(cached) = resolved_slugs.borrow().get(&key) {
+                            return cached.clone();
+                        }
+                        let resolved = review::resolve_repo_slug(&tools, repo_slug);
+                        resolved_slugs.borrow_mut().insert(key, resolved.clone());
+                        resolved
+                    };
+                    let (slug, found) =
+                        pr::lookup_pr_matching(&tools, &repo, lookup_head, |slug, candidate| {
+                            is_looked_up_of_branch(candidate, slug, &target, &resolve_slug)
+                                == BranchMatch::Matches
+                        })?;
+                    match is_looked_up_of_branch(&found, &slug, &target, &resolve_slug) {
                         BranchMatch::Matches => {}
                         BranchMatch::Different => return Err(PUSHED_ELSEWHERE.to_owned()),
                         BranchMatch::Unresolved => return Err(UNVERIFIED_FORK.to_owned()),
@@ -2619,6 +2664,21 @@ struct HeadMoved;
 /// only if the head is still that once `fetch` has answered. Finding
 /// nothing counts too: kept, it would hide the next branch's pull request
 /// until it is asked about again.
+fn for_head_and_target_still_there<T>(
+    read: impl Fn() -> Option<(String, review::PushTarget)>,
+    fetch: impl FnOnce(&str, &review::PushTarget) -> Option<T>,
+) -> Result<Option<(T, String)>, HeadMoved> {
+    let Some((before_head, before_target)) = read() else {
+        return Ok(None);
+    };
+    let found = fetch(&before_head, &before_target);
+    if read() != Some((before_head.clone(), before_target)) {
+        return Err(HeadMoved);
+    }
+    Ok(found.map(|found| (found, before_head)))
+}
+
+#[cfg(test)]
 fn for_head_still_there<T>(
     head: impl Fn() -> Option<String>,
     fetch: impl FnOnce(&str) -> Option<T>,
@@ -3890,6 +3950,23 @@ mod tests {
         // On no branch, or nothing found for the one it is still on: nothing.
         assert_eq!(for_head_still_there(|| None, |_| Some(1)), Ok(None));
         assert_eq!(for_head_still_there(|| Some("x".into()), |_| None::<u8>), Ok(None));
+
+        // Changing the push target while the local branch stays the same also drops the lookup.
+        let target = RefCell::new(review::PushTarget::Known {
+            slugs: vec!["acme/demo".into()],
+            branch: Some("old-name".into()),
+        });
+        let found = for_head_and_target_still_there(
+            || Some(("topic".to_owned(), target.borrow().clone())),
+            |_, _| {
+                *target.borrow_mut() = review::PushTarget::Known {
+                    slugs: vec!["acme/demo".into()],
+                    branch: Some("new-name".into()),
+                };
+                Some(1)
+            },
+        );
+        assert_eq!(found, Err(HeadMoved));
     }
 
     /// The branch of a fork is not looked up in `origin`, where one of the same
@@ -4114,12 +4191,13 @@ esac
         });
 
         // Numeric pushed branch name (`123`) uses `gh pr list --head=123`; a fork PR
-        // into `origin` from another user's `123` branch must still be rejected.
+        // into `origin` from another user's `123` branch must still be rejected, while
+        // a matching same-repo PR behind a newer fork PR is still found and opened.
         let gh_numeric = scratch.config.join("gh-numeric-fork");
         let numeric_script = r#"#!/bin/sh
 case "$*" in
 'pr list --head=123 '*)
-  echo '{"number": 9, "url": "https://github.com/acme/demo/pull/9", "state": "OPEN", "title": "Bob fork", "headRefName": "123", "headRepositoryOwner": {"login": "Bob"}, "isCrossRepository": true}'
+  echo '[{"number": 9, "url": "https://github.com/acme/demo/pull/9", "state": "OPEN", "title": "Bob fork", "headRefName": "123", "headRepositoryOwner": {"login": "Bob"}, "isCrossRepository": true}]'
   ;;
 *) exit 1 ;;
 esac
@@ -4135,6 +4213,21 @@ esac
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "fork PR for numeric pushed branch rejected", |cx| {
             core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        let numeric_both = r#"#!/bin/sh
+case "$*" in
+'pr list --head=123 '*)
+  echo '[{"number": 9, "url": "https://github.com/acme/demo/pull/9", "state": "OPEN", "title": "Bob fork", "headRefName": "123", "headRepositoryOwner": {"login": "Bob"}, "isCrossRepository": true}, {"number": 8, "url": "https://github.com/acme/demo/pull/8", "state": "OPEN", "title": "Mine", "headRefName": "123", "headRepositoryOwner": {"login": "Acme"}, "isCrossRepository": false}]'
+  ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh_numeric, numeric_both).unwrap();
+        core.update(cx, |core, _| core.notice.clear());
+        forget(cx);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "matching same-repo numeric PR opened behind newer fork PR", |cx| {
+            known(cx).as_deref() == Some("https://github.com/acme/demo/pull/8")
         });
         // An empty or credential-bearing detail URL is refused rather than falling back
         // to an unvalidated URL or saving credentials into session state.

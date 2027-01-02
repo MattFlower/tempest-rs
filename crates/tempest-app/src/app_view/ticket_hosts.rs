@@ -152,10 +152,12 @@ pub(super) struct AdoptedClone {
 }
 
 /// What happened when checking an unrecorded worktree left by an earlier run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PendingWorktreeOutcome {
     /// Removed, already gone, not ours, or its host was removed/replaced.
-    Cleared,
+    /// `kept_branch` is set when the worktree was removed but its branch could
+    /// not be deleted (for instance, because a new commit arrived on it).
+    Cleared { kept_branch: Option<String> },
     /// A live agent is already running there, so leave both worktree and
     /// ticket alone.
     AgentRunning,
@@ -416,6 +418,12 @@ pub(super) struct HostTicketWorktree {
     pub linked_at: Option<Instant>,
     /// What the user is told about how it was made.
     pub notes: Vec<String>,
+}
+
+impl HostTicketWorktree {
+    pub fn branch_name(&self) -> Option<&str> {
+        self.branch.as_ref().map(|branch| branch.name.as_str())
+    }
 }
 
 /// Why a ticket got no worktree on a host.
@@ -1178,9 +1186,7 @@ impl TicketHosts {
                     Ok(Some(error)) => Some(format!(
                         "The branch made for it on {machine} could not be deleted: {error}"
                     )),
-                    Err(error) => Some(format!(
-                        "The worktree made for it at {path} could not be removed: {error}"
-                    )),
+                    Err(error) => Some(rollback_removal_failed_message(&path, &error)),
                 };
                 return Err(NotMade::InTheWay { what, left });
             }
@@ -1304,14 +1310,20 @@ impl TicketHosts {
 
     /// Take back a worktree whose agent could not be started. Refused when
     /// the host cannot be asked, or an agent runs there after all: the word
-    /// that it started can be lost with the line.
-    pub fn discard(&self, made: &HostTicketWorktree, control: &Control) -> Result<(), String> {
+    /// that it started can be lost with the line. Returns a notice if the
+    /// worktree was removed but its branch could not be deleted (for instance,
+    /// because a new commit arrived on it).
+    pub fn discard(
+        &self,
+        made: &HostTicketWorktree,
+        control: &Control,
+    ) -> Result<Option<String>, String> {
         if control.has_live_agent_in_host_worktree(&made.path).map_err(|error| error.message)? {
             return Err("an agent is running there".to_owned());
         }
         let HostTicketWorktree { kept: KeptOnHost { repo, .. }, folder, branch, .. } = made;
         let runner = self.runner(&repo.machine)?;
-        host_worktrees::remove_worktree(
+        let branch_error = host_worktrees::remove_worktree(
             &*runner,
             &repo.path,
             folder,
@@ -1321,7 +1333,7 @@ impl TicketHosts {
         placement::release_worktree(&self.paths, &made.path);
         self.own.borrow_mut().retain(|own| *own != made.path);
         let _ = IssueLinkStore::update_if_changed(&self.paths, |links| links.remove(&made.path));
-        Ok(())
+        Ok(branch_error.map(|error| kept_branch_message(&repo.machine, branch.as_ref(), &error)))
     }
 
     /// Look for a worktree of the repository made on a host by an earlier run,
@@ -1723,18 +1735,18 @@ pub(super) fn discard_pending_worktree_with(
     control: Option<&Control>,
 ) -> Result<PendingWorktreeOutcome, String> {
     let Some((machine, folder)) = hosts::parse_host_path(&wt.path) else {
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     };
     let listed = client.machine_list().map_err(|error| error.to_string())?;
     let Some(known) = listed.named(machine).map_err(|error| error.to_string())? else {
         placement::release_worktree(paths, &wt.path);
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     };
     if wt.machine_target.as_deref() != Some(known.target.as_str())
         || wt.machine_id.as_deref() != Some(known.id.as_str())
     {
         placement::release_worktree(paths, &wt.path);
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     }
     let host_name = one_line(machine);
     if !known.is_connected() {
@@ -1748,22 +1760,22 @@ pub(super) fn discard_pending_worktree_with(
     let runner = runner_on(machine);
     if !is_there(runner.as_ref(), &host_name, folder)? {
         placement::release_worktree(paths, &wt.path);
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     }
     let Some(probe) = host_worktrees::probe_repo(runner.as_ref(), folder)
         .map_err(|error| format!("{host_name}: {error}"))?
     else {
         placement::release_worktree(paths, &wt.path);
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     };
     if probe.toplevel != folder || probe.main == folder {
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     }
     if let Some(expected_repo) = wt.host_repo.as_deref() {
         let same_clone = host_worktrees::leads_to(runner.as_ref(), expected_repo, &probe.main)
             .map_err(|error| format!("{host_name}: {error}"))?;
         if !same_clone {
-            return Ok(PendingWorktreeOutcome::Cleared);
+            return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
         }
     }
     let matches_clone = match (&probe.origin, &wt.made_from.remote) {
@@ -1780,18 +1792,18 @@ pub(super) fn discard_pending_worktree_with(
         (None, Some(_)) => false,
     };
     if !matches_clone {
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     }
     // Verify the worktree is still on the exact branch pickup created: a
     // replacement worktree on another branch must never be forcibly removed.
     let on_branch = host_worktrees::current_branch(runner.as_ref(), folder)
         .map_err(|error| format!("{host_name}: {error}"))?;
     if on_branch.as_deref() != Some(wt.branch.as_str()) {
-        return Ok(PendingWorktreeOutcome::Cleared);
+        return Ok(PendingWorktreeOutcome::Cleared { kept_branch: None });
     }
     let branch =
         wt.branch_at.as_ref().map(|at| BranchAt { name: wt.branch.clone(), at: at.clone() });
-    host_worktrees::remove_worktree(
+    let branch_error = host_worktrees::remove_worktree(
         runner.as_ref(),
         &probe.main,
         folder,
@@ -1799,7 +1811,44 @@ pub(super) fn discard_pending_worktree_with(
         branch.as_ref(),
     )?;
     placement::release_worktree(paths, &wt.path);
-    Ok(PendingWorktreeOutcome::Cleared)
+    let kept_branch = match branch_error {
+        Some(error) => Some(kept_branch_message(machine, branch.as_ref(), &error)),
+        None if branch.is_none() => Some(unrecorded_branch_kept_message(machine, &wt.branch)),
+        None => None,
+    };
+    Ok(PendingWorktreeOutcome::Cleared { kept_branch })
+}
+
+/// Notice when an interrupted claim had no recorded starting commit, so
+/// recovery removed the worktree but kept its branch to avoid losing commits.
+fn unrecorded_branch_kept_message(machine: &str, branch: &str) -> String {
+    format!(
+        "Kept branch {} on {}: its starting commit was not recorded",
+        host_worktrees::shown_host_path(branch),
+        host_worktrees::shown_host_path(machine),
+    )
+}
+
+/// Notice shown when rolling back a newly created host worktree fails.
+fn rollback_removal_failed_message(path: &str, error: &str) -> String {
+    let shown = host_worktrees::shown_host_path(path);
+    format!("The worktree made for it at {shown} could not be removed: {error}")
+}
+
+/// Notice when a host ticket worktree was removed but deleting its branch
+/// reported an error (for instance, because a new commit arrived on it).
+/// Preserves line breaks in `error` so callers can apply folded tracker-key
+/// redaction before flattening onto one line.
+fn kept_branch_message(machine: &str, branch: Option<&BranchAt>, error: &str) -> String {
+    let host_name = host_worktrees::shown_host_path(machine);
+    let error = host_worktrees::without_secrets_in_output(error);
+    match branch {
+        Some(branch) => format!(
+            "Problem deleting branch {} on {host_name}: {error}",
+            host_worktrees::shown_host_path(&branch.name),
+        ),
+        None => format!("Problem deleting the branch made for it on {host_name}: {error}"),
+    }
 }
 
 /// Whether `folder` is there on the machine called `host_name`.
@@ -2011,5 +2060,103 @@ mod tests {
         let left = IssueLinkStore::load(&paths);
         assert_eq!(left.get("ssh://box/gone"), None);
         assert_eq!(left.get("ssh://box/again"), Some(&issue(3)));
+    }
+
+    #[test]
+    fn kept_branch_message_names_branch_host_and_redacts_secrets() {
+        let branch = BranchAt { name: "me/tem-237".into(), at: "1".repeat(40) };
+        let moved =
+            kept_branch_message("box", Some(&branch), tempest_core::vcs::BRANCH_MOVED_ERROR);
+        assert_eq!(
+            moved,
+            format!(
+                "Problem deleting branch me/tem-237 on box: {}",
+                tempest_core::vcs::BRANCH_MOVED_ERROR
+            )
+        );
+
+        let dirty = kept_branch_message(
+            "https://alice:s3cret@example.test\nbox",
+            Some(&BranchAt {
+                name: "https://alice:s3cret@example.test/branch".into(),
+                at: "1".repeat(40),
+            }),
+            "line 1 https://alice:s3cret@example.test/repo\nline 2",
+        );
+        for hidden in ["alice", "s3cret"] {
+            assert!(!dirty.contains(hidden), "{dirty:?}");
+        }
+        // Diagnostic line breaks stay intact so callers can run folded
+        // tracker-key redaction before flattening onto one line.
+        assert!(dirty.contains("\nline 2"), "{dirty:?}");
+
+        // Non-address credentials in branch names (bare tokens and KEY=VALUE).
+        let token = "ghp_1234567890abcdef1234567890abcdef1234";
+        let with_token = kept_branch_message(
+            "box",
+            Some(&BranchAt { name: format!("me/{token}"), at: "1".repeat(40) }),
+            tempest_core::vcs::BRANCH_MOVED_ERROR,
+        );
+        assert!(!with_token.contains(token), "{with_token:?}");
+
+        let with_kv = kept_branch_message(
+            "box",
+            Some(&BranchAt { name: "me/PASSWORD=orchid".into(), at: "1".repeat(40) }),
+            tempest_core::vcs::BRANCH_MOVED_ERROR,
+        );
+        assert!(!with_kv.contains("orchid"), "{with_kv:?}");
+
+        // Unrestored deletion diagnostics and raw git stderr starting with
+        // "it was deleted" are both surfaced verbatim without contradicting or
+        // claiming local deletion.
+        let deleted = kept_branch_message(
+            "box",
+            Some(&branch),
+            "it was deleted, could not be verified afterwards, and could not be restored (previous commit: abc)",
+        );
+        assert_eq!(
+            deleted,
+            "Problem deleting branch me/tem-237 on box: it was deleted, could not be verified afterwards, and could not be restored (previous commit: abc)"
+        );
+        let refused = kept_branch_message(
+            "box",
+            Some(&branch),
+            "it was deleted in the mirror; local deletion refused",
+        );
+        assert_eq!(
+            refused,
+            "Problem deleting branch me/tem-237 on box: it was deleted in the mirror; local deletion refused"
+        );
+
+        let unnamed = kept_branch_message("box", None, tempest_core::vcs::BRANCH_MOVED_ERROR);
+        assert_eq!(
+            unnamed,
+            format!(
+                "Problem deleting the branch made for it on box: {}",
+                tempest_core::vcs::BRANCH_MOVED_ERROR
+            )
+        );
+
+        assert_eq!(
+            unrecorded_branch_kept_message("box", "me/tem-237"),
+            "Kept branch me/tem-237 on box: its starting commit was not recorded"
+        );
+        let unrecorded_secret = unrecorded_branch_kept_message(
+            "https://alice:s3cret@example.test",
+            "me/PASSWORD=orchid",
+        );
+        for hidden in ["alice", "s3cret", "orchid"] {
+            assert!(!unrecorded_secret.contains(hidden), "{unrecorded_secret:?}");
+        }
+
+        let rollback_err = rollback_removal_failed_message(
+            &format!("ssh://box/srv/worktrees/{token}"),
+            "permission denied",
+        );
+        assert!(!rollback_err.contains(token), "{rollback_err:?}");
+        assert_eq!(
+            rollback_err,
+            "The worktree made for it at ssh://box/srv/worktrees/… could not be removed: permission denied"
+        );
     }
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempest_hc::{
-    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, Spoilt, find_hc,
+    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, Spoilt, find_hc_for_test,
     skipped_for_old_hc,
 };
 
@@ -20,7 +20,7 @@ struct Scratch {
 
 impl Scratch {
     fn start(name: &str) -> Option<Scratch> {
-        let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        let Some(hc) = find_hc_for_test() else {
             eprintln!("skipped: hc is not installed");
             return None;
         };
@@ -301,7 +301,7 @@ impl Far {
     fn new(name: &str, scratch: &Scratch) -> Far {
         let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
         let session = format!("t3-far-{name}-{}", std::process::id());
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let hc = find_hc_for_test().unwrap();
         let core = ScratchCore::watch_far(&hc, &session, state.path(), &scratch.core);
         Far { core, state, session }
     }
@@ -692,7 +692,7 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
 
 #[test]
 fn a_scratch_core_is_stopped_when_its_test_panics() {
-    let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+    let Some(hc) = find_hc_for_test() else {
         return;
     };
     let state = tempfile::Builder::new().prefix("hp").tempdir_in("/tmp").unwrap();

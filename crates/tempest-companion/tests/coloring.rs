@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_companion::stream::Limits;
-use tempest_hc::{ScratchCore, find_hc, labels};
+use tempest_hc::{ScratchCore, find_hc_for_test, labels};
 
 use common::{Desktop, Rig, wait};
 
@@ -387,7 +387,7 @@ sleep 1000
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_on_hosts_have_colors_too() {
     let Some(rig) = rig().await else { return };
-    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let hc = find_hc_for_test().unwrap();
     let root = tempfile::Builder::new().prefix("tqf").tempdir_in("/tmp").unwrap();
     let name = format!("tqc-{}", std::process::id());
     let far = ScratchCore::watch_far(&hc, &name, root.path(), &rig.scratch._core);

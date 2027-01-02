@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tempest_hc::{HcClient, HcTerminal, RunParams, ScratchCore, find_hc};
+use tempest_hc::{HcClient, HcTerminal, RunParams, ScratchCore, find_hc_for_test};
 
 const HOOK: &str = env!("CARGO_BIN_EXE_tempest-hook");
 
@@ -18,7 +18,7 @@ struct Scratch {
 
 impl Scratch {
     fn start() -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let hc = find_hc_for_test()?;
         let state = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
         let session = format!("th-{}", std::process::id());
         let core = ScratchCore::start(&hc, &session, state.path()).unwrap();

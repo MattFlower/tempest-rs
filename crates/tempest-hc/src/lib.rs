@@ -742,22 +742,99 @@ pub fn scratch_socket(state_home: &Path, session: &str) -> PathBuf {
     state_home.join("herdr-core").join(session).join(format!("{session}.sock"))
 }
 
+/// Environment variable that turns missing or too-old `hc` test skips into
+/// hard failures. Set in CI so `hc`-dependent tests never silently pass by
+/// returning early.
+pub const REQUIRE_HC_ENV: &str = "TEMPEST_REQUIRE_HC";
+
+/// Whether [`REQUIRE_HC_ENV`] (`TEMPEST_REQUIRE_HC`) is set to a truthy value,
+/// requiring `hc`-dependent tests to fail instead of skipping.
+pub fn hc_required() -> bool {
+    hc_required_from(std::env::var(REQUIRE_HC_ENV).ok().as_deref())
+}
+
+fn hc_required_from(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Find `hc` on `PATH` for a test. Returns `None` so local runs without `hc`
+/// can skip, unless [`REQUIRE_HC_ENV`] (`TEMPEST_REQUIRE_HC=1`) is set, in
+/// which case a missing `hc` panics instead of skipping.
+pub fn find_hc_for_test() -> Option<PathBuf> {
+    find_hc_for_test_in(&std::env::var("PATH").unwrap_or_default(), hc_required())
+}
+
+fn find_hc_for_test_in(search_path: &str, required: bool) -> Option<PathBuf> {
+    let found = find_hc(search_path);
+    if found.is_none() && required {
+        panic!(
+            "{REQUIRE_HC_ENV} is set, but `hc` was not found on PATH ({search_path:?}); \
+             refusing to skip hc-dependent test"
+        );
+    }
+    found
+}
+
 /// Whether the `hc` a test would start is older than `needed`, the first
 /// release that does what the test is about. Says so, for a test to be skipped
 /// as it is without `hc`. A version that cannot be told is not taken for an old
 /// one: the test is run.
+///
+/// When [`REQUIRE_HC_ENV`] (`TEMPEST_REQUIRE_HC=1`) is set, a missing,
+/// unrunnable, unparseable, or older `hc` panics instead of skipping.
 pub fn skipped_for_old_hc(needed: [u32; 3]) -> bool {
-    let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+    skipped_for_old_hc_in(needed, &std::env::var("PATH").unwrap_or_default(), hc_required())
+}
+
+fn skipped_for_old_hc_in(needed: [u32; 3], search_path: &str, required: bool) -> bool {
+    let [major, minor, patch] = needed;
+    let Some(hc) = find_hc_for_test_in(search_path, required) else {
         return false;
     };
-    let Ok(said) = Command::new(&hc).arg("--version").output() else {
+    let output = match Command::new(&hc).arg("--version").output() {
+        Ok(output) => output,
+        Err(error) => {
+            if required {
+                panic!(
+                    "{REQUIRE_HC_ENV} is set, but `{} --version` failed to run: {error}",
+                    hc.display()
+                );
+            }
+            return false;
+        }
+    };
+    let said = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        if required {
+            panic!(
+                "{REQUIRE_HC_ENV} is set, but `{} --version` exited with {}",
+                hc.display(),
+                output.status
+            );
+        }
+        return false;
+    }
+    let Some(version) = hc_version(&said) else {
+        if required {
+            panic!(
+                "{REQUIRE_HC_ENV} is set, but could not parse `hc --version` output from {}",
+                hc.display()
+            );
+        }
         return false;
     };
-    let said = String::from_utf8_lossy(&said.stdout);
-    let is_old = hc_version(&said).is_some_and(|version| version < needed);
+    let is_old = version < needed;
     if is_old {
-        let [major, minor, patch] = needed;
-        eprintln!("skipped: needs hc {major}.{minor}.{patch} or later, not {}", said.trim());
+        let [cur_major, cur_minor, cur_patch] = version;
+        if required {
+            panic!(
+                "{REQUIRE_HC_ENV} is set, but `hc` at {} is too old: needs {major}.{minor}.{patch} or later, found {cur_major}.{cur_minor}.{cur_patch}",
+                hc.display()
+            );
+        }
+        eprintln!(
+            "skipped: needs hc {major}.{minor}.{patch} or later, not hc {cur_major}.{cur_minor}.{cur_patch}"
+        );
     }
     is_old
 }
@@ -2308,6 +2385,110 @@ mod tests {
         for old_or_unknown in ["0.1.19", "0.1.9", "", "new"] {
             assert!(!version_withdraws_on_hang_up(old_or_unknown), "{old_or_unknown:?}");
         }
+    }
+
+    #[test]
+    fn require_hc_flag_only_enables_for_truthy_values() {
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "YES"] {
+            assert!(hc_required_from(Some(truthy)), "{truthy:?}");
+        }
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("2")] {
+            assert!(!hc_required_from(falsy), "{falsy:?}");
+        }
+    }
+
+    #[test]
+    fn find_hc_for_test_skips_unless_required() {
+        let empty = tempfile::tempdir().unwrap();
+        let search = empty.path().to_str().unwrap();
+        assert_eq!(find_hc_for_test_in(search, false), None);
+
+        let panicked = std::panic::catch_unwind(|| find_hc_for_test_in(search, true));
+        assert!(panicked.is_err(), "missing hc must fail when TEMPEST_REQUIRE_HC is set");
+    }
+
+    #[test]
+    fn skipped_for_old_hc_panics_when_required_and_missing_old_or_broken() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let write_fake_hc = |dir: &Path, body: &str, mode: u32| {
+            let hc = dir.join("hc");
+            std::fs::write(&hc, body).unwrap();
+            std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Missing hc: returns false when optional, panics when required.
+        let missing = tempfile::tempdir().unwrap();
+        let missing_path = missing.path().to_str().unwrap();
+        assert!(!skipped_for_old_hc_in([0, 1, 22], missing_path, false));
+        assert!(
+            std::panic::catch_unwind(|| { skipped_for_old_hc_in([0, 1, 22], missing_path, true) })
+                .is_err()
+        );
+
+        // Older hc: skips when optional, panics when required.
+        let old = tempfile::tempdir().unwrap();
+        write_fake_hc(old.path(), "#!/bin/sh\necho 'hc 0.1.21'\n", 0o755);
+        let old_path = old.path().to_str().unwrap();
+        assert!(skipped_for_old_hc_in([0, 1, 22], old_path, false));
+        assert!(
+            std::panic::catch_unwind(|| { skipped_for_old_hc_in([0, 1, 22], old_path, true) })
+                .is_err()
+        );
+
+        // Non-zero exit from `hc --version`: optional runs test, required panics
+        // without echoing child stdout/stderr.
+        let failing = tempfile::tempdir().unwrap();
+        write_fake_hc(
+            failing.path(),
+            "#!/bin/sh\necho 'Authorization: Bearer secret-tok' >&2\nexit 1\n",
+            0o755,
+        );
+        let failing_path = failing.path().to_str().unwrap();
+        assert!(!skipped_for_old_hc_in([0, 1, 22], failing_path, false));
+        let failing_panic =
+            std::panic::catch_unwind(|| skipped_for_old_hc_in([0, 1, 22], failing_path, true))
+                .unwrap_err();
+        let failing_msg = failing_panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| failing_panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(!failing_msg.contains("secret-tok"), "panic leaked stderr: {failing_msg}");
+
+        // Unparseable version output: optional runs test, required panics
+        // without echoing raw stdout.
+        let garbage = tempfile::tempdir().unwrap();
+        write_fake_hc(garbage.path(), "#!/bin/sh\necho 'Bearer raw-secret'\n", 0o755);
+        let garbage_path = garbage.path().to_str().unwrap();
+        assert!(!skipped_for_old_hc_in([0, 1, 22], garbage_path, false));
+        let garbage_panic =
+            std::panic::catch_unwind(|| skipped_for_old_hc_in([0, 1, 22], garbage_path, true))
+                .unwrap_err();
+        let garbage_msg = garbage_panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| garbage_panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(!garbage_msg.contains("raw-secret"), "panic leaked stdout: {garbage_msg}");
+
+        // Non-executable `hc`: optional runs test, required panics.
+        let nonexec = tempfile::tempdir().unwrap();
+        write_fake_hc(nonexec.path(), "#!/bin/sh\necho 'hc 0.1.22'\n", 0o644);
+        let nonexec_path = nonexec.path().to_str().unwrap();
+        assert!(!skipped_for_old_hc_in([0, 1, 22], nonexec_path, false));
+        assert!(
+            std::panic::catch_unwind(|| { skipped_for_old_hc_in([0, 1, 22], nonexec_path, true) })
+                .is_err()
+        );
+
+        // Exact or newer version passes in both modes.
+        let ok = tempfile::tempdir().unwrap();
+        write_fake_hc(ok.path(), "#!/bin/sh\necho 'hc 0.1.22'\n", 0o755);
+        let ok_path = ok.path().to_str().unwrap();
+        assert!(!skipped_for_old_hc_in([0, 1, 22], ok_path, false));
+        assert!(!skipped_for_old_hc_in([0, 1, 22], ok_path, true));
+        assert!(!skipped_for_old_hc_in([0, 1, 20], ok_path, true));
     }
 
     #[test]

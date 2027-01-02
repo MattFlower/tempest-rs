@@ -18,7 +18,7 @@ use tempest_companion::auth::Limits;
 use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_control::types::{AgentKind, LaunchAgentParams};
 use tempest_core::companion::Files;
-use tempest_hc::{RunParams, ScratchCore, find_hc, labels, skipped_for_old_hc};
+use tempest_hc::{RunParams, ScratchCore, find_hc_for_test, labels, skipped_for_old_hc};
 
 use common::{AGENT, Daemon, Phone, Scratch, kind};
 
@@ -508,7 +508,7 @@ impl Far {
     /// `PATH` of what runs there.
     async fn start_with(rig: &Rig, first: impl FnOnce(&Path) -> Option<PathBuf>) -> Far {
         let path = std::env::var("PATH").unwrap_or_default();
-        let hc = find_hc(&path).unwrap();
+        let hc = find_hc_for_test().unwrap();
         let root = tempfile::Builder::new().prefix("tqf").tempdir_in("/tmp").unwrap();
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let name = format!("tqf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -736,7 +736,7 @@ async fn no_message_is_left_on_a_host_that_would_not_withdraw_it() {
     let far = Far::start_with(&rig, |root| {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let hc = find_hc_for_test().unwrap();
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = format!(

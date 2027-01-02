@@ -267,13 +267,22 @@ pub fn uncommitted_files(runner: &dyn HostRunner, folder: &str) -> Result<usize,
     Ok(files)
 }
 
-/// Push `branch` to the branch of the same name on `origin`, from the
-/// host. The branch is named, not HEAD, so a checkout made meanwhile
-/// cannot send another branch than the one GitHub is told about; as a
-/// full ref, it can never be read as an option.
+/// Push `local` to `remote` on `origin`, from the host. The branches are named
+/// as full refs, not HEAD, so a checkout made meanwhile cannot send another
+/// branch than the one GitHub is told about and a name can never be read as an
+/// option. Sets `-u` only when pushing under the same name so explicit push
+/// mappings are not overwritten.
+fn push_as(runner: &dyn HostRunner, folder: &str, local: &str, remote: &str) -> Result<(), String> {
+    let refspec = format!("refs/heads/{local}:refs/heads/{remote}");
+    if local == remote {
+        git(runner, folder, &["push", "-u", "origin", &refspec], NETWORK).map(|_| ())
+    } else {
+        git(runner, folder, &["push", "origin", &refspec], NETWORK).map(|_| ())
+    }
+}
+
 fn push(runner: &dyn HostRunner, folder: &str, branch: &str) -> Result<(), String> {
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    git(runner, folder, &["push", "-u", "origin", &refspec], NETWORK).map(|_| ())
+    push_as(runner, folder, branch, branch)
 }
 
 /// Run `gh` here and return what it printed, trimmed.
@@ -379,6 +388,20 @@ pub fn update_pr(
     let owner_repo = origin_slug(runner, folder)?;
     check_push_urls(runner, folder, &owner_repo)?;
     let head = branch_for_pr(runner, folder)?;
+    let target = push_target(runner, folder, &head);
+    if matches!(target, super::review::PushTarget::Unread) {
+        return Err(format!(
+            "Could not read Git push configuration for {head} on this host. Nothing was pushed."
+        ));
+    }
+    let expected_head = target
+        .branch_in(&owner_repo, &head)
+        .ok_or_else(|| {
+            format!(
+                "Branch {head} is not configured to push to a branch in {owner_repo}. Nothing was pushed."
+            )
+        })?
+        .to_owned();
     let (owner, repo, number) = super::review::parse_pr_reference(pr_url)
         .ok_or_else(|| format!("Not a pull request's address: {pr_url}"))?;
     let linked = format!("{owner}/{repo}");
@@ -396,12 +419,12 @@ pub fn update_pr(
     let viewed: serde_json::Value = serde_json::from_str(&viewed)
         .map_err(|_| "Could not read the pull request from GitHub CLI output.".to_owned())?;
     let their_head = viewed["headRefName"].as_str().unwrap_or_default();
-    if viewed["isCrossRepository"].as_bool() != Some(false) || their_head != head {
+    if viewed["isCrossRepository"].as_bool() != Some(false) || their_head != expected_head {
         return Err(format!(
-            "Pull request #{number} is from {their_head}, not from {head} in {owner_repo}, the branch this folder is on. Nothing was pushed."
+            "Pull request #{number} is from {their_head}, not from {expected_head} in {owner_repo}, the branch this folder is on. Nothing was pushed."
         ));
     }
-    push(runner, folder, &head)
+    push_as(runner, folder, &head, &expected_head)
 }
 
 /// The address of the pull request the host folder's branch has, and
@@ -699,6 +722,63 @@ esac
             update_pr(&fixture.tools, &fixture.host, &folder, elsewhere, &gh_cwd).unwrap_err();
         assert!(error.contains("someone/else"), "{error}");
         assert_eq!(fixture.pushed("feature/a;touch${IFS}x"), pushed, "nothing more pushed");
+
+        // When a host branch pushes under another name (`remote.origin.push`),
+        // update_pr checks GitHub against that remote name and pushes to it.
+        fixture.git(Path::new(&folder), &["checkout", "-q", "-b", "topic"]);
+        fixture.git(
+            Path::new(&folder),
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+        );
+        fixture.commit("e.txt", "Host renamed push");
+        fixture.answer("view", r#"{"headRefName": "topic", "isCrossRepository": false}"#);
+        let err = update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).unwrap_err();
+        assert!(err.contains("not from alice-topic"), "{err}");
+        fixture.answer("view", r#"{"headRefName": "alice-topic", "isCrossRepository": false}"#);
+        update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).unwrap();
+        let head = fixture.git(Path::new(&folder), &["rev-parse", "HEAD"]);
+        assert_eq!(fixture.pushed("alice-topic"), head);
+
+        // If reading push configuration on the host is truncated/incomplete,
+        // update_pr must refuse rather than falling back to the local branch name
+        // and bypassing a non-branch push refspec such as `refs/for/main`.
+        fixture.git(
+            Path::new(&folder),
+            &["config", "remote.origin.push", "refs/heads/topic:refs/for/main"],
+        );
+        fixture.commit("f.txt", "Non-branch push with truncated config");
+        fixture.answer("view", r#"{"headRefName": "topic", "isCrossRepository": false}"#);
+        struct TruncatedConfigHost<'a>(&'a Scratch);
+        impl HostRunner for TruncatedConfigHost<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if argv.contains(&"config") && argv.contains(&"--get-regexp") {
+                    return Ok(RunOutput {
+                        code: Some(0),
+                        stdout: String::new(),
+                        truncated: true,
+                        ..Default::default()
+                    });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let err =
+            update_pr(&fixture.tools, &TruncatedConfigHost(&fixture.host), &folder, url, &gh_cwd)
+                .unwrap_err();
+        assert!(err.contains("Could not read Git push configuration"), "{err}");
+        let topic_exists = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/topic"])
+            .current_dir(fixture.dir.path().join("origin.git"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(!topic_exists, "truncated host config must not push topic to origin");
     }
 
     #[test]

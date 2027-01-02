@@ -7,6 +7,7 @@
 //! headers, `Bearer` tokens, `NAME_TOKEN=value` / JSON secret fields,
 //! well-known provider token prefixes, JWTs, and PEM private key blocks).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::ops::Range;
@@ -108,18 +109,18 @@ pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) 
     (tracked.text, surviving)
 }
 
-/// Collapse address sign-ins split across line breaks (such as
+/// Find address sign-ins split across line breaks (such as
 /// `https://build:pass\n@forge.test/app.git` or
-/// `https://build:line1\nline2@forge.test/app.git`) into a single redacted
-/// `scheme://…@host` span before per-line address redaction runs, while
-/// preserving unrelated multi-line URLs and `@scope/pkg` or email lines.
-fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
-    if !src.text.contains('\n') {
-        return src;
+/// `https://build:line1\nline2@forge.test/app.git`), returning sorted
+/// non-overlapping `(prefix_end, at_abs)` byte ranges covering each wrapped
+/// userinfo span from right after `scheme://` up to the `@` before the host.
+fn find_multiline_sign_ins(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('\n') {
+        return Vec::new();
     }
     let mut lines: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
-    for line in src.text.split_inclusive('\n') {
+    for line in text.split_inclusive('\n') {
         lines.push((pos, pos + line.len()));
         pos += line.len();
     }
@@ -139,12 +140,12 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
         last
     }
 
-    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut spans = Vec::new();
     let mut i = 0;
     let mut cur_start = lines[0].0;
     while i < lines.len() {
         let line_end = lines[i].1;
-        let line = &src.text[cur_start..line_end];
+        let line = &text[cur_start..line_end];
         let body = line.trim_end_matches(['\r', '\n']);
 
         let mut merged: Option<(usize, usize, usize)> = None;
@@ -181,7 +182,7 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                 // every bare line between two URLs is visited at most once (O(N)).
                 for (j, &(next_start, next_end)) in lines[i + 1..].iter().enumerate() {
                     let j = i + 1 + j;
-                    let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
+                    let next_body = text[next_start..next_end].trim_end_matches(['\r', '\n']);
                     let leading_ws =
                         next_body.len() - next_body.trim_start_matches([' ', '\t']).len();
                     let ws_end = next_body[leading_ws..]
@@ -220,7 +221,9 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                             }
                         } else if tail_plain_userinfo
                             && !tail_is_valid_host
-                            && starts_with_valid_host(scheme, host_token)
+                            && (starts_with_valid_host(scheme, host_token)
+                                || (tail_has_non_port_colon
+                                    && starts_with_single_label_host(host_token)))
                         {
                             matched_at = Some(at_in_next);
                             break;
@@ -232,12 +235,13 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                         break;
                     }
                     // Continue lookahead across multi-line password fragments only
-                    // while lines look like bare continuation tokens.
+                    // while lines look like bare (optionally indented) continuation tokens.
+                    let trimmed_next = next_body.trim_matches([' ', '\t']);
                     let can_continue = tail_plain_userinfo
                         && !tail_is_valid_host
-                        && !next_body.is_empty()
-                        && !next_body.contains(char::is_whitespace)
-                        && address_starts(next_body).next().is_none();
+                        && !trimmed_next.is_empty()
+                        && !trimmed_next.contains(char::is_whitespace)
+                        && address_starts(trimmed_next).next().is_none();
                     if !can_continue {
                         break;
                     }
@@ -246,20 +250,39 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
         }
 
         if let Some((prefix_end, end_line_idx, at_abs)) = merged {
-            dst.push_slice(&src, cur_start..prefix_end);
-            dst.push_ellipsis();
+            spans.push((prefix_end, at_abs));
             // Resume scanning from `@` on `end_line_idx` so another wrapped URL
             // starting later on that continuation line is still checked.
             i = end_line_idx;
             cur_start = at_abs;
         } else {
-            dst.push_slice(&src, cur_start..line_end);
             i += 1;
             if i < lines.len() {
                 cur_start = lines[i].0;
             }
         }
     }
+    spans
+}
+
+/// Collapse address sign-ins split across line breaks (such as
+/// `https://build:pass\n@forge.test/app.git` or
+/// `https://build:line1\nline2@forge.test/app.git`) into a single redacted
+/// `scheme://…@host` span before per-line address redaction runs, while
+/// preserving unrelated multi-line URLs and `@scope/pkg` or email lines.
+fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
+    let spans = find_multiline_sign_ins(&src.text);
+    if spans.is_empty() {
+        return src;
+    }
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut cursor = 0;
+    for (prefix_end, at_abs) in spans {
+        dst.push_slice(&src, cursor..prefix_end);
+        dst.push_ellipsis();
+        cursor = at_abs;
+    }
+    dst.push_slice(&src, cursor..src.text.len());
     dst
 }
 
@@ -301,7 +324,7 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
     without_secrets_in_output_with_surviving_known(said, &[])
 }
 
-fn without_secrets_in_output_with_surviving_known(
+pub(crate) fn without_secrets_in_output_with_surviving_known(
     said: &str,
     known_secrets: &[String],
 ) -> RedactedOutput {
@@ -1171,12 +1194,13 @@ pub fn page_without_secrets(url: &str) -> String {
 }
 
 /// Secret values extracted while redacting one piece of text, keeping ordinary
-/// secret assignments/headers/flags in their own budget separate from deferred
-/// URL query parameters so many query tokens can never displace a password.
+/// secret assignments/headers/flags separate from deferred URL query
+/// parameters.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CollectedSecrets {
     ordinary: Vec<String>,
     deferred: Vec<String>,
+    seen: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for CollectedSecrets {
@@ -1194,8 +1218,14 @@ impl CollectedSecrets {
     }
 
     fn push_ordinary(&mut self, val: &str) {
-        if self.ordinary.len() < 64 && !self.ordinary.iter().any(|e| e == val) {
+        if self.seen.insert(val.to_owned()) {
             self.ordinary.push(val.to_owned());
+        }
+    }
+
+    fn push_deferred(&mut self, val: &str) {
+        if self.seen.insert(val.to_owned()) {
+            self.deferred.push(val.to_owned());
         }
     }
 
@@ -1204,12 +1234,7 @@ impl CollectedSecrets {
             self.push_ordinary(&val);
         }
         for val in other.deferred {
-            if self.deferred.len() < 64
-                && !self.ordinary.iter().any(|e| e == &val)
-                && !self.deferred.iter().any(|e| e == &val)
-            {
-                self.deferred.push(val);
-            }
+            self.push_deferred(&val);
         }
     }
 
@@ -1218,10 +1243,24 @@ impl CollectedSecrets {
     }
 }
 
+fn collect_userinfo_password(userinfo: &str, out: &mut CollectedSecrets) {
+    if let Some((_user, raw_pass)) = userinfo.split_once(':') {
+        if is_trackable_secret_value(raw_pass) {
+            out.push_ordinary(raw_pass);
+        }
+        let decoded = percent_decode(raw_pass);
+        if decoded != raw_pass && is_trackable_secret_value(&decoded) {
+            out.push_ordinary(&decoded);
+        }
+    } else if is_trackable_secret_value(userinfo) && looks_like_token(userinfo) {
+        out.push_ordinary(userinfo);
+    }
+}
+
 /// Collect trackable passwords from URL sign-ins (`scheme://user:pass@host`)
-/// in `text` (including slash-unescaped, multi-level JSON-decoded, and
-/// escape-stripped views) before address redaction strips them, so bare
-/// repeats in the same field or a sibling field are masked too.
+/// in `text` (including line-wrapped, slash-unescaped, multi-level
+/// JSON-decoded, and escape-stripped views) before address redaction strips
+/// them, so bare repeats in the same field or a sibling field are masked too.
 fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
     let mut scan_str = |s: &str| {
         for line in s.split('\n') {
@@ -1234,18 +1273,23 @@ fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
                 let Some((userinfo, _host)) = authority.rsplit_once('@') else {
                     continue;
                 };
-                if let Some((_user, raw_pass)) = userinfo.split_once(':') {
-                    if is_trackable_secret_value(raw_pass) {
-                        out.push_ordinary(raw_pass);
-                    }
-                    let decoded = percent_decode(raw_pass);
-                    if decoded != raw_pass && is_trackable_secret_value(&decoded) {
-                        out.push_ordinary(&decoded);
-                    }
-                } else if is_trackable_secret_value(userinfo) && looks_like_token(userinfo) {
-                    out.push_ordinary(userinfo);
-                }
+                collect_userinfo_password(userinfo, out);
             }
+        }
+        for (prefix_end, at_abs) in find_multiline_sign_ins(s) {
+            let unwrapped: String = s[prefix_end..at_abs]
+                .split('\n')
+                .enumerate()
+                .map(|(idx, part)| {
+                    let part = part.trim_end_matches('\r');
+                    if idx == 0 {
+                        part.trim_end_matches([' ', '\t'])
+                    } else {
+                        part.trim_matches([' ', '\t'])
+                    }
+                })
+                .collect();
+            collect_userinfo_password(&unwrapped, out);
         }
     };
     scan_str(text);
@@ -1328,9 +1372,10 @@ pub fn without_secrets_in_output_with_extra(
     let extra_in = extra_secrets.as_extra_list();
     let (outside, mut collected) = redact_non_address_secrets_split(said, true, &extra_in);
     collect_url_signin_passwords(said, &mut collected);
+    let mut seen_pass2: std::collections::HashSet<String> = extra_in.iter().cloned().collect();
     let mut pass2_extra = extra_in;
     for val in collected.as_extra_list() {
-        if !pass2_extra.iter().any(|existing| existing == &val) {
+        if seen_pass2.insert(val.clone()) {
             pass2_extra.push(val);
         }
     }
@@ -1355,8 +1400,11 @@ pub fn without_secrets_in_output_with_extra(
 pub fn without_secrets_in_output_with_known(said: &str, known_secrets: &[String]) -> String {
     let known = filter_known_secrets(known_secrets);
     let (outside, mut extra) = redact_non_address_secrets(said, true, &known);
-    for secret in known {
-        if !extra.iter().any(|existing| existing == &secret) {
+    let mut url_secrets = CollectedSecrets::default();
+    collect_url_signin_passwords(said, &mut url_secrets);
+    let mut seen: std::collections::HashSet<String> = extra.iter().cloned().collect();
+    for secret in url_secrets.as_extra_list().into_iter().chain(known) {
+        if seen.insert(secret.clone()) {
             extra.push(secret);
         }
     }
@@ -1544,6 +1592,26 @@ pub fn without_secrets_in_plain_output(said: &str) -> String {
 /// secret values (such as forwarded Keychain variables).
 pub fn without_secrets_in_plain_output_with_known(said: &str, known_secrets: &[String]) -> String {
     without_secrets_in_plain_output_with_known_and_ranges(said, known_secrets, &[], &[])
+}
+
+/// Like [`without_secrets_in_plain_output_with_known`], also masking bare
+/// copies of secrets previously collected into `extra_secrets`.
+pub fn without_secrets_in_plain_output_with_known_and_extra(
+    said: &str,
+    known_secrets: &[String],
+    extra_secrets: &CollectedSecrets,
+) -> String {
+    if extra_secrets.is_empty() {
+        return without_secrets_in_plain_output_with_known(said, known_secrets);
+    }
+    let mut combined: Vec<String> = known_secrets.to_vec();
+    let mut seen: std::collections::HashSet<String> = combined.iter().cloned().collect();
+    for val in extra_secrets.as_extra_list() {
+        if seen.insert(val.clone()) {
+            combined.push(val);
+        }
+    }
+    without_secrets_in_plain_output_with_known(said, &combined)
 }
 
 /// Like [`without_secrets_in_plain_output_with_known`], additionally masking
@@ -2205,28 +2273,17 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
     let mut per_part_ranges: Vec<Vec<Range<usize>>> = vec![Vec::new(); parts.len()];
     let mut all_extracted: Vec<String> = Vec::new();
     let mut deferred_extracted: Vec<String> = Vec::new();
-    let mut exact_arg_secrets: Vec<String> = Vec::new();
-    let mut deferred_exact_secrets: Vec<String> = Vec::new();
-    let push_into = |exact_dst: &mut Vec<String>,
-                     other_exact: &[String],
-                     track_dst: &mut Vec<String>,
-                     other_track: &[String],
-                     val: &str| {
-        if exact_dst.len() < 64
-            && !val.is_empty()
+    let mut exact_arg_secrets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_extracted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_into = |track_dst: &mut Vec<String>, val: &str| {
+        if !val.is_empty()
             && !val.starts_with('-')
             && !is_benign_value(val)
             && !is_bare_address_prefix(val)
-            && !exact_dst.iter().any(|existing| existing == val)
-            && !other_exact.iter().any(|existing| existing == val)
         {
-            exact_dst.push(val.to_owned());
+            exact_arg_secrets.insert(val.to_owned());
         }
-        if track_dst.len() < 64
-            && is_trackable_secret_value(val)
-            && !track_dst.iter().any(|existing| existing == val)
-            && !other_track.iter().any(|existing| existing == val)
-        {
+        if is_trackable_secret_value(val) && seen_extracted.insert(val.to_owned()) {
             track_dst.push(val.to_owned());
         }
     };
@@ -2252,23 +2309,11 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
                 && !is_shell_var_reference("--user", attached)
             {
                 per_part_ranges[i].push("--user=".len()..arg.len());
-                push_into(
-                    &mut exact_arg_secrets,
-                    &deferred_exact_secrets,
-                    &mut all_extracted,
-                    &deferred_extracted,
-                    attached,
-                );
+                push_into(&mut all_extracted, attached);
                 if let Some((_user, pass)) = attached.split_once(':')
                     && !pass.is_empty()
                 {
-                    push_into(
-                        &mut exact_arg_secrets,
-                        &deferred_exact_secrets,
-                        &mut all_extracted,
-                        &deferred_extracted,
-                        pass,
-                    );
+                    push_into(&mut all_extracted, pass);
                 }
             }
             continue;
@@ -2283,23 +2328,11 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
                     && !is_shell_var_reference("-u", attached)
                 {
                     per_part_ranges[i].push(val_offset..arg.len());
-                    push_into(
-                        &mut exact_arg_secrets,
-                        &deferred_exact_secrets,
-                        &mut all_extracted,
-                        &deferred_extracted,
-                        attached,
-                    );
+                    push_into(&mut all_extracted, attached);
                     if let Some((_user, pass)) = attached.split_once(':')
                         && !pass.is_empty()
                     {
-                        push_into(
-                            &mut exact_arg_secrets,
-                            &deferred_exact_secrets,
-                            &mut all_extracted,
-                            &deferred_extracted,
-                            pass,
-                        );
+                        push_into(&mut all_extracted, pass);
                     }
                 }
                 continue;
@@ -2337,24 +2370,12 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
             && !is_cli_flag_prose_word(next)
         {
             per_part_ranges[i + 1].push(0..next.len());
-            push_into(
-                &mut exact_arg_secrets,
-                &deferred_exact_secrets,
-                &mut all_extracted,
-                &deferred_extracted,
-                next,
-            );
+            push_into(&mut all_extracted, next);
             if is_curl_user_flag
                 && let Some((_user, pass)) = next.split_once(':')
                 && !pass.is_empty()
             {
-                push_into(
-                    &mut exact_arg_secrets,
-                    &deferred_exact_secrets,
-                    &mut all_extracted,
-                    &deferred_extracted,
-                    pass,
-                );
+                push_into(&mut all_extracted, pass);
             }
         }
     }
@@ -2363,90 +2384,38 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         let (ranges, values) = find_non_address_secret_ranges_with_values(part, true, &[]);
         per_part_ranges[idx].extend(ranges);
         for val in values.extracted.into_iter().chain(values.exact) {
-            push_into(
-                &mut exact_arg_secrets,
-                &deferred_exact_secrets,
-                &mut all_extracted,
-                &deferred_extracted,
-                &val,
-            );
+            push_into(&mut all_extracted, &val);
         }
         for val in values.deferred.into_iter().chain(values.deferred_exact) {
-            push_into(
-                &mut deferred_exact_secrets,
-                &exact_arg_secrets,
-                &mut deferred_extracted,
-                &all_extracted,
-                &val,
-            );
+            push_into(&mut deferred_extracted, &val);
         }
         let mut url_secrets = CollectedSecrets::default();
         collect_url_signin_passwords(part, &mut url_secrets);
         for val in url_secrets.as_extra_list() {
-            push_into(
-                &mut exact_arg_secrets,
-                &deferred_exact_secrets,
-                &mut all_extracted,
-                &deferred_extracted,
-                &val,
-            );
+            push_into(&mut all_extracted, &val);
         }
         if idx > 0 && part.contains('/') && part.contains([':', '=']) {
             let (_, slash_secrets) = redact_slash_separated_headers_collecting(part);
             for val in slash_secrets.as_extra_list() {
-                push_into(
-                    &mut deferred_exact_secrets,
-                    &exact_arg_secrets,
-                    &mut deferred_extracted,
-                    &all_extracted,
-                    &val,
-                );
+                push_into(&mut deferred_extracted, &val);
             }
         }
     }
-    exact_arg_secrets.extend(deferred_exact_secrets);
     all_extracted.extend(deferred_extracted);
 
+    let matcher = SecretMatcher::new(all_extracted.iter().map(String::as_str));
     let mut cleaned = String::with_capacity(parts.iter().map(|p| p.len() + 1).sum::<usize>());
     for (idx, part) in parts.iter().enumerate() {
         if idx > 0 {
             cleaned.push(' ');
         }
         let ranges = &mut per_part_ranges[idx];
-        if idx > 0 && exact_arg_secrets.iter().any(|secret| secret == part) {
+        if idx > 0 && exact_arg_secrets.contains(*part) {
             ranges.push(0..part.len());
         }
-        let part_views = build_views(part);
-        for secret in &all_extracted {
-            let short = secret.chars().count() < 8;
-            for view in &part_views {
-                let s = view.text();
-                for (hit_start, _) in s.match_indices(secret.as_str()) {
-                    let hit_end = hit_start + secret.len();
-                    if short {
-                        let prev_word = hit_start
-                            .checked_sub(1)
-                            .is_some_and(|i| s.as_bytes()[i].is_ascii_alphanumeric());
-                        let next_word =
-                            s.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
-                        if prev_word || next_word {
-                            continue;
-                        }
-                    }
-                    let orig = view.origin_for_secret(hit_start..hit_end, part);
-                    if orig.is_empty() {
-                        continue;
-                    }
-                    let guarded = in_unclosed_address(part, orig.start)
-                        || overlaps_address_prefix(part, orig.clone())
-                        || (!matches!(view, TextView::Raw(_))
-                            && (in_unclosed_address(s, hit_start)
-                                || overlaps_address_prefix(s, hit_start..hit_end)));
-                    if !guarded {
-                        ranges.push(orig);
-                    }
-                }
-            }
+        if !matcher.is_empty() {
+            let part_views = build_views(part);
+            matcher.push_matches(part, &part_views, true, ranges);
         }
         ranges.sort_by_key(|r| (r.start, r.end));
         let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
@@ -2702,6 +2671,26 @@ fn is_closed_address(scheme: &str, text: &str) -> bool {
 /// Whether `token` (the first non-whitespace run right after `scheme://` or
 /// `scheme:/`) begins with a recognizable host (and optional port) before its
 /// path, query, fragment or end.
+fn starts_with_single_label_host(token: &str) -> bool {
+    let end = token.find(['/', '?', '#']).unwrap_or(token.len());
+    let mut authority = &token[..end];
+    while let Some(last) = authority.chars().next_back() {
+        if matches!(last, ',' | ';' | ')' | '}' | ']' | '\'' | '"' | '`' | '>' | '.') {
+            authority = &authority[..authority.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && host.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && host.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
 fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
     if scheme.eq_ignore_ascii_case("file") && token.starts_with('/') {
         return true;
@@ -3202,6 +3191,81 @@ fn find_non_address_secret_ranges(
     (ranges, values.extracted)
 }
 
+/// Linear-time matcher for bare repeats of collected secret values across
+/// views, using Aho-Corasick overlapping search so matching stays `O(N)` even
+/// when hundreds of distinct credentials share a prefix.
+struct SecretMatcher<'a> {
+    secrets: Vec<&'a str>,
+    is_short: Vec<bool>,
+    ac: Option<aho_corasick::AhoCorasick>,
+}
+
+impl<'a> SecretMatcher<'a> {
+    fn new(secrets: impl IntoIterator<Item = &'a str>) -> Self {
+        let secrets: Vec<&'a str> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+        let is_short: Vec<bool> = secrets.iter().map(|s| s.chars().count() < 8).collect();
+        let ac =
+            if secrets.is_empty() { None } else { aho_corasick::AhoCorasick::new(&secrets).ok() };
+        Self { secrets, is_short, ac }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    fn push_matches(
+        &self,
+        text: &str,
+        views: &[TextView<'_>],
+        skip_unclosed_address: bool,
+        out: &mut Vec<Range<usize>>,
+    ) {
+        if self.secrets.is_empty() {
+            return;
+        }
+        for view in views {
+            let s = view.text();
+            let mut record = |idx: usize, hit_start: usize, hit_end: usize| {
+                if self.is_short[idx] {
+                    let prev_word = hit_start
+                        .checked_sub(1)
+                        .is_some_and(|i| s.as_bytes()[i].is_ascii_alphanumeric());
+                    let next_word =
+                        s.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
+                    if prev_word || next_word {
+                        return;
+                    }
+                }
+                let orig = view.origin_for_secret(hit_start..hit_end, text);
+                if orig.is_empty() {
+                    return;
+                }
+                if skip_unclosed_address
+                    && (in_unclosed_address(text, orig.start)
+                        || overlaps_address_prefix(text, orig.clone())
+                        || (!matches!(view, TextView::Raw(_))
+                            && (in_unclosed_address(s, hit_start)
+                                || overlaps_address_prefix(s, hit_start..hit_end))))
+                {
+                    return;
+                }
+                out.push(orig);
+            };
+            if let Some(ref ac) = self.ac {
+                for m in ac.find_overlapping_iter(s) {
+                    record(m.pattern().as_usize(), m.start(), m.end());
+                }
+            } else {
+                for (idx, &secret) in self.secrets.iter().enumerate() {
+                    for (hit_start, _) in s.match_indices(secret) {
+                        record(idx, hit_start, hit_start + secret.len());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn find_non_address_secret_ranges_with_values(
     text: &str,
     skip_unclosed_address: bool,
@@ -3217,6 +3281,8 @@ fn find_non_address_secret_ranges_with_values(
     let mut deferred_values: Vec<String> = Vec::new();
     let mut exact_values: Vec<String> = Vec::new();
     let mut deferred_exact: Vec<String> = Vec::new();
+    let mut seen_exact: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_values: std::collections::HashSet<String> = extra_values.iter().cloned().collect();
     for view in &views {
         local.clear();
         let s = view.text();
@@ -3232,17 +3298,13 @@ fn find_non_address_secret_ranges_with_values(
         let curl_end = local.len();
         find_known_tokens(s, &mut local);
         let mut register_candidate = |candidate: &str, deferred: bool| {
-            let exact_room =
-                if deferred { deferred_exact.len() < 64 } else { exact_values.len() < 64 };
-            if exact_room
-                && !candidate.is_empty()
+            if !candidate.is_empty()
                 && candidate.len() <= 4096
                 && !candidate.contains(['\n', '\r', '…'])
                 && !is_benign_value(candidate)
                 && !is_bare_address_prefix(candidate)
                 && !looks_like_plain_english_prose(candidate.trim())
-                && !exact_values.iter().any(|existing| existing == candidate)
-                && !deferred_exact.iter().any(|existing| existing == candidate)
+                && seen_exact.insert(candidate.to_owned())
             {
                 if deferred {
                     deferred_exact.push(candidate.to_owned());
@@ -3250,14 +3312,7 @@ fn find_non_address_secret_ranges_with_values(
                     exact_values.push(candidate.to_owned());
                 }
             }
-            let has_room =
-                if deferred { deferred_values.len() < 64 } else { extracted_values.len() < 64 };
-            if has_room
-                && is_trackable_secret_value(candidate)
-                && !extracted_values.iter().any(|existing| existing == candidate)
-                && !deferred_values.iter().any(|existing| existing == candidate)
-                && !extra_values.iter().any(|existing| existing == candidate)
-            {
+            if is_trackable_secret_value(candidate) && seen_values.insert(candidate.to_owned()) {
                 if deferred {
                     deferred_values.push(candidate.to_owned());
                 } else {
@@ -3345,39 +3400,10 @@ fn find_non_address_secret_ranges_with_values(
     // Redact later bare (or JSON/ANSI-escaped) occurrences of secrets already
     // identified in this text.
     if !extracted_values.is_empty() || !deferred_values.is_empty() || !extra_values.is_empty() {
-        for secret in extracted_values.iter().chain(&deferred_values).chain(extra_values) {
-            let short = secret.chars().count() < 8;
-            for view in &views {
-                let s = view.text();
-                for (hit_start, _) in s.match_indices(secret.as_str()) {
-                    let hit_end = hit_start + secret.len();
-                    if short {
-                        let prev_word = hit_start
-                            .checked_sub(1)
-                            .is_some_and(|i| s.as_bytes()[i].is_ascii_alphanumeric());
-                        let next_word =
-                            s.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
-                        if prev_word || next_word {
-                            continue;
-                        }
-                    }
-                    let orig = view.origin_for_secret(hit_start..hit_end, text);
-                    if orig.is_empty() {
-                        continue;
-                    }
-                    if skip_unclosed_address
-                        && (in_unclosed_address(text, orig.start)
-                            || overlaps_address_prefix(text, orig.clone())
-                            || (!matches!(view, TextView::Raw(_))
-                                && (in_unclosed_address(s, hit_start)
-                                    || overlaps_address_prefix(s, hit_start..hit_end))))
-                    {
-                        continue;
-                    }
-                    found.push(orig);
-                }
-            }
-        }
+        let matcher = SecretMatcher::new(
+            extracted_values.iter().chain(&deferred_values).chain(extra_values).map(String::as_str),
+        );
+        matcher.push_matches(text, &views, skip_unclosed_address, &mut found);
     }
     let values = ExtractedSecretValues {
         extracted: extracted_values,
@@ -3441,7 +3467,13 @@ fn redact_non_address_secrets_split(
 ) -> (String, CollectedSecrets) {
     let (merged, values) =
         find_non_address_secret_ranges_with_values(text, skip_unclosed_address, extra_values);
-    let collected = CollectedSecrets { ordinary: values.extracted, deferred: values.deferred };
+    let mut collected = CollectedSecrets::default();
+    for val in values.extracted {
+        collected.push_ordinary(&val);
+    }
+    for val in values.deferred {
+        collected.push_deferred(&val);
+    }
     if merged.is_empty() {
         return (text.to_owned(), collected);
     }
@@ -6941,8 +6973,8 @@ fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
 }
 
 /// [`find_known_tokens`]. In the name of something (`is_name`) one can also be joined to
-/// the rest by a `_` or `-` (`deploy_ptk_…`, `ghp_…_retry`), which in other text makes it
-/// a part of an identifier.
+/// the rest by a `_` (`deploy_ptk_…`, `ghp_…_retry`), which in other text makes it a part
+/// of an identifier.
 fn find_known_tokens_in(text: &str, is_name: bool, out: &mut Vec<Range<usize>>) {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -6977,8 +7009,10 @@ fn find_known_tokens_in(text: &str, is_name: bool, out: &mut Vec<Range<usize>>) 
         let tok = m.as_str();
         // Enforce token boundaries so prefixes inside larger words or
         // identifiers (`my_ghp_...`, `npm_foo_bar`, `AKIA...extra`) are ignored.
+        // Hyphens are allowed before a token (as in `build-ghp_…` folder or
+        // branch names), matching the trailing boundary below.
         if let Some(prev) = m.start().checked_sub(1).map(|i| text.as_bytes()[i])
-            && (prev.is_ascii_alphanumeric() || (!is_name && matches!(prev, b'_' | b'-')))
+            && (prev.is_ascii_alphanumeric() || (!is_name && prev == b'_'))
         {
             continue;
         }
@@ -7003,6 +7037,977 @@ fn find_known_tokens_in(text: &str, is_name: bool, out: &mut Vec<Range<usize>>) 
         }
         out.push(m.start()..m.end());
     }
+}
+
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (raw_len, kept) = one_line_next(rest);
+        out.extend(kept);
+        let len =
+            if raw_len == 0 { rest.chars().next().map_or(1, char::len_utf8) } else { raw_len };
+        rest = &rest[len..];
+    }
+    out.trim().replace(['\n', '\t'], " ")
+}
+
+/// Whether `path` uses Windows backslash separators (`C:\…`, `C:/…`, or UNC
+/// `\\…`). On Unix hosts, `\` is an ordinary filename character (and can appear
+/// inside a password in an address-named folder), so only Windows paths split
+/// on it.
+fn uses_backslash_separators(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    is_windows_drive || path.starts_with(r"\\")
+}
+
+/// Whether `path` has a Windows/UNC, Cygwin, or Git Bash drive prefix (`//…`,
+/// `/\…`, `\/…`, `/<drive>/…`, or `/cygdrive/<drive>/…`) where backslashes act
+/// as directory separators alongside `/`, unlike ordinary Unix paths (`/srv/…`)
+/// where `\` is a filename character.
+fn is_mixed_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let unc_like =
+        bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\');
+    let msys_drive = bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && matches!(bytes[2], b'/' | b'\\');
+    let cygdrive = path.strip_prefix("/cygdrive/").is_some_and(|rest| {
+        let rb = rest.as_bytes();
+        rb.len() >= 2 && rb[0].is_ascii_alphabetic() && matches!(rb[1], b'/' | b'\\')
+    });
+    unc_like || msys_drive || cygdrive
+}
+
+/// Split a host path into `(segment, separator)` pairs on `/`, JSON-escaped
+/// `/` (`\/`, `\u002f`), and (when `split_backslash` is true, for Windows paths)
+/// literal `\` and `\u005c`, preserving the exact original separators so
+/// rejoining without edits is byte-for-byte identical.
+fn split_path_segments(path: &str, split_backslash: bool) -> Vec<(&str, &str)> {
+    let bytes = path.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = if bytes[i] == b'/' {
+            1
+        } else if bytes[i] == b'\\' {
+            let mut slashes = i;
+            while slashes < bytes.len() && bytes[slashes] == b'\\' {
+                slashes += 1;
+            }
+            if bytes.get(slashes) == Some(&b'/') {
+                (slashes + 1) - i
+            } else if bytes.get(slashes) == Some(&b'u')
+                && let Some(hex) = path.get(slashes + 1..slashes + 5)
+                && hex.len() == 4
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                if hex.eq_ignore_ascii_case("002f")
+                    || (split_backslash && hex.eq_ignore_ascii_case("005c"))
+                {
+                    (slashes + 5) - i
+                } else {
+                    i = slashes + 5;
+                    continue;
+                }
+            } else if split_backslash {
+                slashes - i
+            } else {
+                i = slashes;
+                continue;
+            }
+        } else {
+            let ch = path[i..].chars().next().expect("valid utf-8");
+            i += ch.len_utf8();
+            continue;
+        };
+        parts.push((&path[seg_start..i], &path[i..i + sep_len]));
+        i += sep_len;
+        seg_start = i;
+    }
+    parts.push((&path[seg_start..], ""));
+    parts
+}
+
+/// Find the leftmost occurrence of literal `lit` or JSON escape `\\+u<hex>`
+/// (case-insensitive) in `text`, returning its `(start, end)` byte range.
+fn find_delim(text: &str, lit: char, hex: &str) -> Option<(usize, usize)> {
+    let literal = text.find(lit).map(|at| (at, at + lit.len_utf8()));
+    let bytes = text.as_bytes();
+    let mut escaped: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'u')
+                && let Some(found) = text.get(i + 1..i + 5)
+                && found.eq_ignore_ascii_case(hex)
+            {
+                escaped = Some((start, i + 5));
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match (literal, escaped) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Find the rightmost occurrence of literal `lit` or JSON escape `\\+u<hex>`
+/// (case-insensitive) in `text`, returning its `(start, end)` byte range.
+fn rfind_delim(text: &str, lit: char, hex: &str) -> Option<(usize, usize)> {
+    let literal = text.rfind(lit).map(|at| (at, at + lit.len_utf8()));
+    let bytes = text.as_bytes();
+    let mut escaped: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'u')
+                && let Some(found) = text.get(i + 1..i + 5)
+                && found.eq_ignore_ascii_case(hex)
+            {
+                escaped = Some((start, i + 5));
+                i += 5;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match (literal, escaped) {
+        (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The path of a clone without the sign-in in the name of a folder that is called as
+/// an address is: a worktree's path is shown in more places than its clone's. For
+/// new worktrees on machines only. Here, Jujutsu's are found by the name of the
+/// folder they are in, so that one has to stay the same.
+pub(crate) fn without_sign_in_parts(repo_path: &str) -> String {
+    let mut before = "";
+    let mut out = String::with_capacity(repo_path.len());
+    let mut pending_sep = "";
+    let split_backslash = uses_backslash_separators(repo_path);
+    for (whole, sep) in split_path_segments(repo_path, split_backslash) {
+        // What is asked for first: it can have an `@` in it.
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        let sign_in = sign_in_of_part(before, part);
+        before = if part.is_empty() { before } else { part };
+        if whole.is_empty() || !part.is_empty() {
+            out.push_str(pending_sep);
+            out.push_str(&part[sign_in.map_or(0, str::len)..]);
+            pending_sep = sep;
+        }
+    }
+    out
+}
+
+/// Whether a folder is called as an address starts, unlike the drive in `C:/app@2`.
+fn is_scheme(part: &str) -> bool {
+    let scheme = part.strip_suffix(':').or_else(|| {
+        rfind_delim(part, ':', "003a")
+            .filter(|&(_, end)| end == part.len())
+            .map(|(s, _)| &part[..s])
+    });
+    scheme.is_some_and(is_single_slash_scheme)
+}
+
+/// What an address asks for (`?access_token=…`), at the end of a folder's name.
+fn query_of_part(part: &str) -> Option<&str> {
+    let (at, _) = find_delim(part, '?', "003f")?;
+    find_delim(&part[at..], '=', "003d")?;
+    Some(&part[at..])
+}
+
+/// The sign-in at the start of a folder's name, with its `@`, where `before` is the
+/// name of the folder it is in. Right after an address's `https:`, or with a
+/// password, it is one whatever follows. Otherwise not the user everyone has
+/// (`git@`), nor a name with a version (`app@2.0`).
+fn sign_in_of_part<'a>(before: &str, part: &'a str) -> Option<&'a str> {
+    let (at_start, at_end) = rfind_delim(part, '@', "0040")?;
+    let (user, host) = (&part[..at_start], &part[at_end..]);
+    // What is left has to be a name of a folder.
+    if user.is_empty() || host.chars().all(|c| c == '.') {
+        return None;
+    }
+    let is_after_scheme = is_scheme(before);
+    let numbers = host.strip_prefix('v').unwrap_or(host);
+    let is_version = numbers.starts_with(|c: char| c.is_ascii_digit())
+        && numbers.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && numbers.split('.').count() != 4;
+    let has_colon = find_delim(user, ':', "003a").is_some();
+    let is_one = is_after_scheme || has_colon || !(user == "git" || is_version);
+    is_one.then(|| &part[..at_end])
+}
+
+/// What was said of a clone on a machine, without the sign-ins in its path, and
+/// without what else that path tells to be a secret. Git can give that path with links
+/// resolved, so each is looked for alone.
+pub fn without_sign_ins_of_path(repo_path: &str, said: &str) -> String {
+    let mut before = "";
+    let mut sign_ins: Vec<&str> = Vec::new();
+    for part in repo_path.split('/').filter(|part| !part.is_empty()) {
+        let query = query_of_part(part);
+        sign_ins.extend(query);
+        let part = &part[..part.len() - query.map_or(0, str::len)];
+        sign_ins.extend(sign_in_of_part(before, part));
+        before = part;
+    }
+    // One can be the end of a longer one.
+    sign_ins.sort_by_key(|sign_in| std::cmp::Reverse(sign_in.len()));
+    let said = sign_ins.iter().fold(said.to_owned(), |said, sign_in| said.replace(sign_in, ""));
+    match extract_path_secrets(repo_path).known_values {
+        known if known.is_empty() => said,
+        known => without_secrets_in_plain_output_with_known(&said, &known),
+    }
+}
+
+/// Decode JSON path and URL delimiter escapes (`\/` and `\uXXXX` for `/`, `\`,
+/// `:`, `@`, `?`, `#`, `=`) for secret extraction from a host path.
+fn unescape_path_delimiters(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'/') {
+                out.push('/');
+                i += 1;
+                continue;
+            }
+            if bytes.get(i) == Some(&b'u')
+                && let Some(hex) = text.get(i + 1..i + 5)
+                && hex.len() == 4
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(code) = u16::from_str_radix(hex, 16)
+                && let Some(ch) = match code {
+                    0x0023 => Some('#'),
+                    0x002f => Some('/'),
+                    0x003a => Some(':'),
+                    0x003d => Some('='),
+                    0x003f => Some('?'),
+                    0x0040 => Some('@'),
+                    0x005c => Some('\\'),
+                    _ => None,
+                }
+            {
+                out.push(ch);
+                i += 5;
+                continue;
+            }
+            out.push_str(&text[start..i]);
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// A delimiter-bounded secret span extracted from a host path (`sign_in@`,
+/// `?query`, `#fragment`), matched escape-aware while keeping the boundary
+/// delimiter intact so unrelated URLs and assignments never lose delimiters.
+#[derive(PartialEq, Eq)]
+enum DelimSpan {
+    /// Sign-in ending in `@` (`user:pass@`); hides the prefix before `@`.
+    SignIn(String),
+    /// Query or fragment starting with `?` or `#`; hides the suffix after it.
+    QueryOrFragment(String),
+}
+
+impl DelimSpan {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::SignIn(s) | Self::QueryOrFragment(s) => s,
+        }
+    }
+
+    fn replacement(&self) -> &'static str {
+        match self {
+            Self::SignIn(_) => "…@",
+            Self::QueryOrFragment(s) if s.starts_with('?') => "?…",
+            Self::QueryOrFragment(_) => "#…",
+        }
+    }
+}
+
+/// Secrets carried inside a host path that may be echoed back by Git or the
+/// host runner (verbatim, with links resolved, JSON-escaped, or repeated bare).
+struct PathSecrets {
+    /// Non-address secrets and sign-in/token values to pass into the single
+    /// `without_secrets_in_plain_output_with_known_and_ranges` pass.
+    known_values: Vec<String>,
+    /// Delimiter-bounded `(sign-in, query, fragment)` spans matched in parallel
+    /// with output redaction and re-applied after control-character stripping.
+    delim_spans: Vec<DelimSpan>,
+    /// Per-segment non-address redactions (such as `PASSWORD=pw` under a long
+    /// parent directory) applied after output redaction.
+    seg_spans: Vec<(String, String)>,
+}
+
+fn extract_path_secrets(path: &str) -> PathSecrets {
+    let mut variants: Vec<String> = Vec::new();
+    let mut push_variant = |v: String| {
+        if !v.is_empty() && !variants.iter().any(|existing| existing == &v) {
+            variants.push(v);
+        }
+    };
+    push_variant(path.to_owned());
+    push_variant(unescape_path_delimiters(path));
+    let one = one_line(path);
+    push_variant(one.clone());
+    push_variant(unescape_path_delimiters(&one));
+
+    let mut known_values: Vec<String> = Vec::new();
+    let mut delim_spans: Vec<DelimSpan> = Vec::new();
+    let mut seg_spans: Vec<(String, String)> = Vec::new();
+    let mut bare_values: Vec<String> = Vec::new();
+    let mut push_known = |vals: CollectedSecrets| {
+        for val in vals.as_extra_list() {
+            if !val.is_empty() && !known_values.iter().any(|existing| existing == &val) {
+                known_values.push(val);
+            }
+        }
+    };
+    let mut push_delim = |span: DelimSpan| {
+        if !span.as_str().is_empty() && !delim_spans.iter().any(|existing| existing == &span) {
+            delim_spans.push(span);
+        }
+    };
+    let mut push_seg = |span: String, repl: String| {
+        if !span.is_empty() && !seg_spans.iter().any(|(existing, _)| existing == &span) {
+            seg_spans.push((span, repl));
+        }
+    };
+    let mut push_bare = |val: String| {
+        if !val.is_empty() && !bare_values.iter().any(|existing| existing == &val) {
+            bare_values.push(val);
+        }
+    };
+
+    for variant in &variants {
+        push_known(without_secrets_in_output_collecting(variant).1);
+        let mut before = "";
+        let split_backslash = uses_backslash_separators(variant);
+        let mixed_windows = !split_backslash && is_mixed_windows_path(variant);
+        for (whole, _) in split_path_segments(variant, split_backslash) {
+            let query = query_of_part(whole);
+            if let Some(q) = query {
+                push_delim(DelimSpan::QueryOrFragment(q.to_owned()));
+            }
+            let part = &whole[..whole.len() - query.map_or(0, str::len)];
+            if !whole.is_empty() {
+                push_known(without_secrets_in_output_collecting(whole).1);
+                let redacted_seg = without_secrets_in_plain_path(whole);
+                if redacted_seg != whole {
+                    push_seg(whole.to_owned(), redacted_seg);
+                }
+                if !split_backslash && whole.contains('\\') {
+                    for tail in tails_after_backslashes(whole) {
+                        push_known(without_secrets_in_output_collecting(tail).1);
+                        let redacted_tail = without_secrets_in_plain_path(tail);
+                        if redacted_tail != tail {
+                            push_seg(tail.to_owned(), redacted_tail);
+                        }
+                    }
+                    // For mixed-separator Windows/UNC, Cygwin, or Git Bash paths,
+                    // also collect bare values from individual backslash-separated
+                    // pieces without splitting ordinary Unix filenames whose `\`
+                    // is inside a password.
+                    if mixed_windows {
+                        for (bs_part, _) in split_path_segments(whole, true) {
+                            if !bs_part.is_empty() {
+                                for val in
+                                    without_secrets_in_output_collecting(bs_part).1.as_extra_list()
+                                {
+                                    push_bare(val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(sign_in) = sign_in_of_part(before, part) {
+                push_delim(DelimSpan::SignIn(sign_in.to_owned()));
+                if let Some((at_start, _)) = rfind_delim(sign_in, '@', "0040") {
+                    let userinfo = &sign_in[..at_start];
+                    if let Some((_, colon_end)) = find_delim(userinfo, ':', "003a") {
+                        let pass = &userinfo[colon_end..];
+                        if !pass.is_empty() {
+                            push_bare(pass.to_owned());
+                        }
+                    }
+                }
+            }
+            before = if part.is_empty() { before } else { part };
+        }
+
+        // For any non-path-only URL inside `variant` (such as `https://` or
+        // single-slash `https:/`), extract its query/fragment tail even when
+        // it has no `=` or follows a folder name containing spaces, plus any
+        // token-like path segments.
+        let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+        for (colon, _) in variant.match_indices(':') {
+            let scheme = variant[..colon].rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default();
+            if scheme.is_empty() || has_only_a_path(scheme) {
+                continue;
+            }
+            let rest_after_colon = &variant[colon + 1..];
+            let after = if rest_after_colon.starts_with("//") {
+                colon + 3
+            } else if rest_after_colon.starts_with('/') && is_single_slash_scheme(scheme) {
+                colon + 2
+            } else {
+                continue;
+            };
+            let rest = &variant[after..];
+            let first_slash = rest.find('/');
+            let auth_end = first_slash.unwrap_or(rest.len());
+            let after_auth = match first_slash {
+                Some(slash) => slash,
+                None => rest[..auth_end].rfind('@').map_or(0, |at| at + 1),
+            };
+            let tail = &rest[after_auth..];
+            if let Some(q_at) = tail.find(['?', '#']) {
+                let q = &tail[q_at..];
+                if q.len() > 1 {
+                    push_delim(DelimSpan::QueryOrFragment(q.to_owned()));
+                }
+            }
+            let path_part = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+            let skip = usize::from(after_auth == 0);
+            for seg in path_part.split('/').skip(skip) {
+                if looks_like_token(seg) {
+                    push_bare(seg.to_owned());
+                }
+            }
+        }
+    }
+
+    delim_spans.sort_by_key(|span| std::cmp::Reverse(span.as_str().len()));
+    seg_spans.sort_by_key(|(span, _)| std::cmp::Reverse(span.len()));
+    for val in bare_values {
+        if !known_values.iter().any(|existing| existing == &val) {
+            known_values.push(val);
+        }
+    }
+    PathSecrets { known_values, delim_spans, seg_spans }
+}
+
+fn char_escape_pattern(c: char) -> String {
+    let plain = c.to_string();
+    let pct: String = plain.bytes().map(|b| format!("%{b:02x}")).collect();
+    let mut utf16 = [0u16; 2];
+    let unicode: String =
+        c.encode_utf16(&mut utf16).iter().map(|u| format!(r"\\+u(?i:{u:04x})")).collect();
+    let mut forms = vec![regex::escape(&plain), format!("(?i:{pct})"), unicode];
+    match c {
+        '/' => forms.push(r"\\+/".to_owned()),
+        '"' => forms.push(r#"\\+""#.to_owned()),
+        '\\' => forms.push(r"\\+".to_owned()),
+        '\'' => forms.push(r"\\+'".to_owned()),
+        _ => {}
+    }
+    format!("(?:{})", forms.join("|"))
+}
+
+fn escape_aware_seq(needle: &str, has_noise: bool) -> String {
+    let noise = r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r)*";
+    let mut pattern = String::with_capacity(needle.len() * 16);
+    for (idx, c) in needle.chars().enumerate() {
+        if has_noise && idx > 0 {
+            pattern.push_str(noise);
+        }
+        pattern.push_str(&char_escape_pattern(c));
+    }
+    pattern
+}
+
+/// Find the byte ranges in `text` corresponding to the secret portion of `span`
+/// (before the trailing `@` for sign-ins, or after the leading `?`/`#` for
+/// queries/fragments), matched escape-aware across percent, JSON, and CSI/OSC/`\r`
+/// encodings without modifying `text`. Also records any matched percent-encoded
+/// boundary delimiter (`%40` -> `@`, `%3f` -> `?`, `%23` -> `#`) by exact byte
+/// range in `delim_rewrites` so only that matched delimiter is normalized.
+fn find_delim_secret_ranges(
+    text: &str,
+    span: &DelimSpan,
+    out: &mut Vec<Range<usize>>,
+    delim_rewrites: &mut Vec<(Range<usize>, char)>,
+) {
+    let raw = span.as_str();
+    if raw.is_empty() || text.is_empty() {
+        return;
+    }
+    let has_noise = text.contains('\x1b') || text.contains('\r');
+    let noise = if has_noise {
+        r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r)*"
+    } else {
+        ""
+    };
+    let (pattern, delim_char) = match span {
+        DelimSpan::SignIn(s) => {
+            let Some((at_start, _)) = rfind_delim(s, '@', "0040") else { return };
+            let secret = &s[..at_start];
+            if secret.is_empty() {
+                return;
+            }
+            (
+                format!(
+                    "({}){}({})",
+                    escape_aware_seq(secret, has_noise),
+                    noise,
+                    char_escape_pattern('@')
+                ),
+                '@',
+            )
+        }
+        DelimSpan::QueryOrFragment(s) => {
+            let (delim, rest) = if let Some(rest) = s.strip_prefix('?') {
+                ('?', rest)
+            } else if let Some(rest) = s.strip_prefix('#') {
+                ('#', rest)
+            } else if let Some((_, end)) = find_delim(s, '?', "003f").filter(|&(st, _)| st == 0) {
+                ('?', &s[end..])
+            } else if let Some((_, end)) = find_delim(s, '#', "0023").filter(|&(st, _)| st == 0) {
+                ('#', &s[end..])
+            } else {
+                return;
+            };
+            if rest.is_empty() {
+                return;
+            }
+            (
+                format!(
+                    "({}){}({})",
+                    char_escape_pattern(delim),
+                    noise,
+                    escape_aware_seq(rest, has_noise)
+                ),
+                delim,
+            )
+        }
+    };
+    let (secret_group, delim_group) = match span {
+        DelimSpan::SignIn(_) => (1, 2),
+        DelimSpan::QueryOrFragment(_) => (2, 1),
+    };
+    if let Ok(re) = Regex::new(&pattern) {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(secret_group) {
+                out.push(m.start()..m.end());
+            }
+            if let Some(d) = cap.get(delim_group)
+                && d.as_str().starts_with('%')
+            {
+                delim_rewrites.push((d.start()..d.end(), delim_char));
+            }
+        }
+    }
+}
+
+/// Replace `needle` in `text` whether its characters appear verbatim,
+/// percent-encoded (`%XX`), JSON-escaped (`\/`, `\"`, `\\`, `\'`, `\uXXXX`),
+/// or split by ANSI CSI/OSC escape sequences or carriage returns.
+fn replace_escape_aware(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let has_noise = text.contains('\x1b') || text.contains('\r');
+    let pattern = escape_aware_seq(needle, has_noise);
+    match Regex::new(&pattern) {
+        Ok(re) => re.replace_all(text, regex::NoExpand(replacement)).into_owned(),
+        Err(_) => text.replace(needle, replacement),
+    }
+}
+
+/// Yield the remainder of `seg` after each literal backslash (or `\u005c`),
+/// skipping JSON escapes (`\/` and other `\uXXXX`).
+fn tails_after_backslashes(seg: &str) -> Vec<&str> {
+    let mut tails = Vec::new();
+    let mut scan = 0;
+    while let Some(rel) = seg[scan..].find('\\') {
+        let bs = scan + rel;
+        let mut after_bs = bs;
+        while after_bs < seg.len() && seg.as_bytes()[after_bs] == b'\\' {
+            after_bs += 1;
+        }
+        if seg.as_bytes().get(after_bs) == Some(&b'/') {
+            scan = after_bs + 1;
+            continue;
+        }
+        if seg.as_bytes().get(after_bs) == Some(&b'u')
+            && let Some(hex) = seg.get(after_bs + 1..after_bs + 5)
+            && hex.len() == 4
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if hex.eq_ignore_ascii_case("005c") {
+                after_bs += 5;
+            } else {
+                scan = after_bs + 5;
+                continue;
+            }
+        }
+        if after_bs < seg.len() {
+            tails.push(&seg[after_bs..]);
+        }
+        scan = after_bs;
+    }
+    tails
+}
+
+/// Redact secret assignments that follow a literal `\` inside a `/`-segment
+/// (such as `/srv/archive\PASSWORD=orchid-7429/app`), keeping the full tail
+/// after `\` together so a later `\` inside a Unix password stays redacted too.
+fn redact_after_backslashes_in_segment(seg: &str) -> String {
+    if !seg.contains('\\') {
+        return seg.to_owned();
+    }
+    let mut cur = seg.to_owned();
+    let mut scan = 0;
+    while let Some(rel) = cur[scan..].find('\\') {
+        let bs = scan + rel;
+        let mut after_bs = bs;
+        while after_bs < cur.len() && cur.as_bytes()[after_bs] == b'\\' {
+            after_bs += 1;
+        }
+        if cur.as_bytes().get(after_bs) == Some(&b'/') {
+            scan = after_bs + 1;
+            continue;
+        }
+        if cur.as_bytes().get(after_bs) == Some(&b'u')
+            && let Some(hex) = cur.get(after_bs + 1..after_bs + 5)
+            && hex.len() == 4
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if hex.eq_ignore_ascii_case("005c") {
+                after_bs += 5;
+            } else {
+                scan = after_bs + 5;
+                continue;
+            }
+        }
+        let tail = &cur[after_bs..];
+        let redacted_tail = without_secrets_in_plain_path(tail);
+        if redacted_tail != tail {
+            cur.replace_range(after_bs.., &redacted_tail);
+        }
+        scan = after_bs;
+    }
+    cur
+}
+
+/// Redact each segment of `path` for both non-address secrets and sign-ins /
+/// queries without letting one pass strip the delimiter needed by the other:
+/// if both a sign-in and a non-address secret match the same segment body
+/// (e.g. `PASSWORD=orchid@private-west` or `alice:orchid-password=west@forge`),
+/// replace the whole segment body with `…`.
+fn redact_host_path_segments(path: &str, keep_redacted_scheme_signin: bool) -> String {
+    let mut before = "";
+    let mut out = String::with_capacity(path.len());
+    let mut pending_sep = "";
+    let split_backslash = uses_backslash_separators(path);
+    for (whole, sep) in split_path_segments(path, split_backslash) {
+        let query = query_of_part(whole);
+        let part = &whole[..whole.len() - query.map_or(0, str::len)];
+        let prev_before = before;
+        let sign_in = sign_in_of_part(prev_before, part);
+        before = if part.is_empty() { before } else { part };
+        if whole.is_empty() || !part.is_empty() {
+            out.push_str(pending_sep);
+            if !part.is_empty() {
+                let redacted_part = without_secrets_in_plain_path(part);
+                let has_non_addr = redacted_part != part;
+                let cleaned = match (sign_in, has_non_addr) {
+                    (Some(_), true) => "…".to_owned(),
+                    (Some("…@"), false)
+                        if keep_redacted_scheme_signin && is_scheme(prev_before) =>
+                    {
+                        part.to_owned()
+                    }
+                    (Some(si), false) => part[si.len()..].to_owned(),
+                    (None, true) => redacted_part,
+                    (None, false) => part.to_owned(),
+                };
+                if !split_backslash && cleaned.contains('\\') {
+                    out.push_str(&redact_after_backslashes_in_segment(&cleaned));
+                } else {
+                    out.push_str(&cleaned);
+                }
+            }
+            pending_sep = sep;
+        }
+    }
+    out
+}
+
+/// `path` up to its first folder whose name is a sign-in with a non-address
+/// secret in it (`alice:orchid-password=west@forge`), and `…@…` from there on.
+/// Hiding that secret takes the `@` with it, and then nothing tells that the
+/// `alice:orchid-` before it is part of a sign-in, so this is looked for in the
+/// path as it was given. What follows is left out because the secret can go on in
+/// it. The `@` is kept for an address the folder is in the middle of
+/// (`https://user:pa/b:c-password=w@host`). A folder right after an address's
+/// `https:` is that address's sign-in, which is hidden as a whole already.
+fn cut_at_sign_in_with_secret(path: &str) -> Cow<'_, str> {
+    let mut before = "";
+    let mut at = 0;
+    for (whole, sep) in split_path_segments(path, uses_backslash_separators(path)) {
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        if !is_scheme(before)
+            && sign_in_of_part(before, part).is_some()
+            && without_secrets_in_plain_path(part) != part
+        {
+            // The same secret can be in a folder before this one.
+            let secrets = without_secrets_in_output_collecting(part).1;
+            let cut = format!("{}…@…", &path[..at]);
+            return Cow::Owned(without_secrets_in_output_with_extra(&cut, &secrets));
+        }
+        before = if part.is_empty() { before } else { part };
+        at += whole.len() + sep.len();
+    }
+    Cow::Borrowed(path)
+}
+
+/// Redact secrets in a path (URLs, standalone credentials, and scheme-less
+/// sign-in or query path components) while preserving line breaks and already-
+/// redacted URL `…@` markers so callers that quote/escape multiline paths can
+/// still detect them.
+pub(crate) fn redact_path_preserving_breaks(path: &str) -> String {
+    let text = cut_at_sign_in_with_secret(path);
+    redact_host_path_segments(&without_secrets_in_plain_path(&text), true)
+}
+
+/// A folder path, to be shown in a notice or timeout error: on one line,
+/// without secrets in any address (including single-slash or escaped forms, and
+/// across escape sequences), without non-address secrets (even under long
+/// parent directories or after backslashes), and without scheme-less sign-in or
+/// query path parts.
+pub fn shown_host_path(path: &str) -> String {
+    let hide = |text: &str| {
+        let text = cut_at_sign_in_with_secret(text);
+        redact_host_path_segments(&without_secrets_in_plain_path(&text), false)
+    };
+    let shown = hide(&one_line(&hide(path)));
+    let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
+    match first_address_prefix_end(&shown) {
+        Some(end) if path.contains(starts_sequence) => format!("{}…", &shown[..end]),
+        _ => shown,
+    }
+}
+
+/// Redact secrets from an error returned while inspecting `path`,
+/// including JSON-escaped or escape-split addresses and any secret carried
+/// inside `path` itself (whether echoed verbatim, with links resolved,
+/// JSON-escaped, repeated bare, or after control-character stripping).
+pub(crate) fn redact_host_path_error(path: &str, error: &str) -> String {
+    redact_host_paths_error(&[path], error)
+}
+
+/// Like [`redact_host_path_error`], merging secrets from every path in `paths`
+/// before running output redaction so neither path's pass can erase a delimiter
+/// needed to redact the other.
+pub(crate) fn redact_host_paths_error(paths: &[&str], error: &str) -> String {
+    let mut all_known: Vec<String> = Vec::new();
+    let mut delim_spans: Vec<DelimSpan> = Vec::new();
+    let mut seg_spans: Vec<(String, String)> = Vec::new();
+    for &path in paths {
+        let secrets = extract_path_secrets(path);
+        for val in secrets.known_values {
+            if !all_known.iter().any(|existing| existing == &val) {
+                all_known.push(val);
+            }
+        }
+        for span in secrets.delim_spans {
+            if !delim_spans.iter().any(|existing| existing == &span) {
+                delim_spans.push(span);
+            }
+        }
+        for (span, repl) in secrets.seg_spans {
+            if !seg_spans.iter().any(|(existing, _)| existing == &span) {
+                seg_spans.push((span, repl));
+            }
+        }
+    }
+    delim_spans.sort_by_key(|span| std::cmp::Reverse(span.as_str().len()));
+    seg_spans.sort_by_key(|(span, _)| std::cmp::Reverse(span.len()));
+    for val in without_secrets_in_output_collecting(error).1.as_extra_list() {
+        if !all_known.iter().any(|existing| existing == &val) {
+            all_known.push(val);
+        }
+    }
+    let mut ordered_paths: Vec<&str> = paths.to_vec();
+    ordered_paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    let path_rewrites: Vec<(&str, String, String)> = ordered_paths
+        .into_iter()
+        .map(|path| (path, shown_host_path(path), one_line(path)))
+        .collect();
+    let hide_paths = |text: &str| {
+        let mut out = text.to_owned();
+        for (path, shown, one) in &path_rewrites {
+            if !path.trim().is_empty() && shown != path {
+                out = out.replace(path, shown);
+            }
+            if !one.is_empty() && one != path && one != shown {
+                out = out.replace(one, shown);
+            }
+        }
+        out
+    };
+    // 1. Find the secret byte ranges of every path sign-in / query / fragment
+    //    on the unmodified `error`, then merge them in parallel with plain
+    //    output redaction (with all path- and error-derived known values) so
+    //    neither pass can erase a label, CLI flag, or URL delimiter needed by
+    //    the other, overlapping values merge in one pass, and `\r`-split bare
+    //    passwords are caught before `\r` becomes `\n`.
+    let mut extra_hidden = Vec::new();
+    let mut delim_rewrites = Vec::new();
+    for span in &delim_spans {
+        find_delim_secret_ranges(error, span, &mut extra_hidden, &mut delim_rewrites);
+    }
+    let mut clean = without_secrets_in_plain_output_with_known_and_ranges(
+        error,
+        &all_known,
+        &extra_hidden,
+        &delim_rewrites,
+    );
+    // 2. Re-apply path, delimiter, and per-segment redactions after all control
+    //    and escape sequences have been stripped.
+    clean = hide_paths(&clean);
+    for span in &delim_spans {
+        clean = replace_escape_aware(&clean, span.as_str(), span.replacement());
+    }
+    for (span, replacement) in &seg_spans {
+        clean = replace_escape_aware(&clean, span, replacement);
+    }
+    clean
+}
+
+/// Collect all secret values identifiable from `said` (both as written and
+/// after stripping terminal escape sequences and bare `\r` characters) so
+/// bare copies echoed on another stream (such as `stderr` after `stdout`)
+/// can also be redacted.
+pub(crate) fn collect_secrets_in_plain_output(said: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |vals: CollectedSecrets| {
+        for val in vals.as_extra_list() {
+            if !val.is_empty() && !out.iter().any(|existing| existing == &val) {
+                out.push(val);
+            }
+        }
+    };
+    push(without_secrets_in_output_collecting(said).1);
+    if has_escapes_or_controls(said) {
+        let stripped = strip_terminal_escapes(said);
+        push(without_secrets_in_output_collecting(&stripped).1);
+        if stripped.contains('\r') {
+            let no_cr = stripped.replace('\r', "");
+            push(without_secrets_in_output_collecting(&no_cr).1);
+        }
+    }
+    out
+}
+
+/// Collect all secret values (including sign-in passwords and non-address
+/// secrets) identifiable from `paths`, so bare copies echoed in sibling
+/// fields (such as a branch name) can also be redacted.
+pub(crate) fn path_known_secrets(paths: &[&str]) -> Vec<String> {
+    let mut known = Vec::new();
+    for &path in paths {
+        for val in extract_path_secrets(path).known_values {
+            if !known.iter().any(|existing| existing == &val) {
+                known.push(val);
+            }
+        }
+    }
+    known
+}
+
+/// Like [`names_without_secrets`], also stripping scheme-less sign-in and query
+/// path components (and bare passwords extracted from them) across all `paths`,
+/// without ever substituting a parent directory's name when a child's own final
+/// segment was completely stripped (e.g. `/srv/parent/?view=compact`).
+pub(crate) fn host_names_without_secrets(paths: &[&str]) -> String {
+    let mut shared: Vec<String> = Vec::new();
+    for path in paths {
+        for val in extract_path_secrets(path).known_values {
+            if !shared.iter().any(|existing| existing == &val) {
+                shared.push(val);
+            }
+        }
+    }
+    let shown = paths.iter().map(|path| {
+        let split_backslash = uses_backslash_separators(path);
+        let trimmed = if split_backslash {
+            path.trim_end_matches(['/', '\\'])
+        } else {
+            path.trim_end_matches('/')
+        };
+        let parent = if split_backslash {
+            trimmed.rfind(['/', '\\']).map(|idx| &trimmed[..idx])
+        } else {
+            trimmed.rfind('/').map(|idx| &trimmed[..idx])
+        };
+        let shown_path = shown_host_path(trimmed);
+        let name = match parent.filter(|p| !p.is_empty()) {
+            Some(parent) => {
+                let shown_parent = shown_host_path(parent);
+                let rest = shown_path
+                    .strip_prefix(&shown_parent)
+                    .map(|s| {
+                        if split_backslash {
+                            s.trim_start_matches(['/', '\\'])
+                        } else {
+                            s.trim_start_matches('/')
+                        }
+                    })
+                    .filter(|s| !s.is_empty());
+                match rest {
+                    Some(rest) => {
+                        if split_backslash {
+                            rest.rsplit(['/', '\\']).next().unwrap_or("…")
+                        } else {
+                            rest.rsplit('/').next().unwrap_or("…")
+                        }
+                    }
+                    None => "…",
+                }
+            }
+            None => {
+                if split_backslash {
+                    shown_path.rsplit(['/', '\\']).next().unwrap_or("…")
+                } else {
+                    shown_path.rsplit('/').next().unwrap_or("…")
+                }
+            }
+        };
+        without_secrets_in_plain_output_with_known(name, &shared)
+    });
+    shown.collect::<Vec<_>>().join(", ")
 }
 
 /// Taking known secrets (and `Bearer` tokens) out of text that is shown to
@@ -8522,6 +9527,14 @@ mod tests {
             ("token glpat-Ab1234567890 rejected", "token … rejected"),
             ("token github_pat_11ABCDEF0123456789 rejected", "token … rejected"),
             ("token pypi-AgEIcHlwaS5vcmc1234567890 rejected", "token … rejected"),
+            (
+                "checked out at /tmp/build-ghp_0123456789abcdef0123456789abcdef0123",
+                "checked out at /tmp/build-…",
+            ),
+            (
+                "identifier my_ghp_0123456789abcdef0123456789abcdef0123 stays",
+                "identifier my_ghp_0123456789abcdef0123456789abcdef0123 stays",
+            ),
             // Interaction with URLs (address + non-address on the same line)
             ("https://user:token=foo@forge.test/app.git", "https://…@forge.test/app.git"),
             ("https://user:Bearer secret@forge.test/app.git", "https://…@forge.test/app.git"),
@@ -9551,6 +10564,80 @@ mod tests {
         assert!(!nested_err.contains("orchid-7391"), "{nested_err}");
         assert_eq!(nested_warn, "retrying …");
 
+        // Line-wrapped URL sign-in passwords are collected before collapsing so
+        // bare repeats in the same or sibling launch error are redacted too.
+        let (clean_wrapped, wrapped_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-value-12345\n@forge.test/app.git",
+        );
+        assert_eq!(clean_wrapped, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &wrapped_secrets,
+            ),
+            "login failed: …"
+        );
+        let (clean_trailing_ws, trailing_ws_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-value-12345 \n@forge.test/app.git",
+        );
+        assert_eq!(clean_trailing_ws, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &trailing_ws_secrets,
+            ),
+            "login failed: …"
+        );
+        let (clean_single_host, single_host_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-\nvalue-12345@box/app.git",
+        );
+        assert_eq!(clean_single_host, "fetch https://…@box/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &single_host_secrets,
+            ),
+            "login failed: …"
+        );
+        assert_eq!(
+            without_secrets_in_output("see http://intranet\nuser@box"),
+            "see http://intranet\nuser@box"
+        );
+        let (clean_indented_mid, indented_mid_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-\n  value-\n  12345@forge.test/app.git",
+        );
+        assert_eq!(clean_indented_mid, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &indented_mid_secrets,
+            ),
+            "login failed: …"
+        );
+        let (clean_split, split_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-part1\r\n  part2@forge.test/app.git",
+        );
+        assert_eq!(clean_split, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra("login failed: sample-part1part2", &split_secrets,),
+            "login failed: …"
+        );
+
+        // More than 64 distinct credentials in a single trace are all retained
+        // so the 65th+ credential is still redacted in a sibling launch error.
+        let many_assignments: String =
+            (1..=80).map(|i| format!("NPM_TOKEN=sample-value-{i:04}\n")).collect();
+        let (clean_many, many_secrets) = without_secrets_in_output_collecting(&many_assignments);
+        assert!(!clean_many.contains("sample-value-0065"), "{clean_many}");
+        assert!(!clean_many.contains("sample-value-0080"), "{clean_many}");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-0065 and sample-value-0080",
+                &many_secrets,
+            ),
+            "login failed: … and …"
+        );
+
         // F26 cross-field: curl -u password portion is shared with sibling field.
         let mut curl_prep = "+ curl '-ualice:orchid-7391' https://example.test".to_owned();
         let mut curl_launch = "authentication rejected for orchid-7391".to_owned();
@@ -9858,6 +10945,15 @@ mod tests {
         assert_eq!(
             without_secrets_in_output_with_known("bypassed p4ssword check", &secrets),
             "bypassed p4ssword check"
+        );
+        // Plain launch-error fast path also collects wrapped URL sign-in passwords
+        // so bare repeats in the same message are redacted even without known secrets.
+        assert_eq!(
+            without_secrets_in_plain_output_with_known(
+                "fetch https://build:sample-value-12345\n@forge.test/app.git\nrejected sample-value-12345",
+                &[],
+            ),
+            "fetch https://…@forge.test/app.git\nrejected …"
         );
     }
 

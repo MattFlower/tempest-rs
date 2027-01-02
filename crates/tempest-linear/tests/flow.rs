@@ -1450,3 +1450,23 @@ fn releasing_an_interrupted_claim_only_undoes_our_own_active_claim() {
     assert!(err.to_string().contains("different issue"), "{err}");
     assert_eq!(fake.issue_state("TEM-3").as_deref(), Some("In Progress"));
 }
+
+#[test]
+fn an_archive_warning_redacts_unrelated_tokens_and_sign_ins_in_worktree_name() {
+    const KEY: &str = "lin_api_Example_1234567890_abcdefghijklmnopqrstu";
+    const GH_TOKEN: &str = "ghp_0123456789abcdef0123456789abcdef0123";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+
+    for name in [GH_TOKEN, &format!("build-{GH_TOKEN}"), "alice:orchid-7429@forge.test"] {
+        let warning = archive_warning(&auth, "TEM-404", "", name);
+        assert!(
+            !warning.contains(GH_TOKEN)
+                && !warning.contains("alice")
+                && !warning.contains("orchid-7429"),
+            "credential leaked in tracker archive warning for {name:?}: {warning}"
+        );
+    }
+}

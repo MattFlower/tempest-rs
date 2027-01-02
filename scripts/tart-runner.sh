@@ -8,7 +8,7 @@
 #
 # Usage:
 #   scripts/tart-runner.sh init-base         # one-time: pull & provision golden VM image
-#   scripts/tart-runner.sh provision-base    # update git, Rust, sccache and the runner in the existing image
+#   scripts/tart-runner.sh provision-base    # update git, jj, Rust, sccache, hc and the runner in the existing image
 #   scripts/tart-runner.sh run [--once]      # start ephemeral runner loop (Ctrl-C or Tempest's Stop)
 #   scripts/tart-runner.sh cleanup           # delete any leftover ephemeral run VMs
 #
@@ -43,6 +43,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$REPO_ROOT/rust-toolchain.toml" | head -1)"
 RUST_CHANNEL="${RUST_CHANNEL:-stable}"
+HC_VERSION="${TEMPEST_RUNNER_HC_VERSION:-$("$SCRIPT_DIR/install-hc.sh" --version)}"
 
 need() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -166,7 +167,16 @@ provision_vm() {
   local vm="$1"
   local run_pid=""
 
-  echo "==> Starting $vm to install git, Rust ($RUST_CHANNEL), sccache, and actions-runner..."
+  if ! printf '%s\n' "$HC_VERSION" | awk '
+    BEGIN { ok = 0 }
+    { lines++; if (lines == 1 && $0 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) ok = 1; else ok = 0 }
+    END { exit (lines == 1 && ok ? 0 : 1) }
+  '; then
+    echo "error: invalid TEMPEST_RUNNER_HC_VERSION (expected single-line X.Y.Z)" >&2
+    exit 2
+  fi
+
+  echo "==> Starting $vm to install git, jj, Rust ($RUST_CHANNEL), sccache, hc ($HC_VERSION), and actions-runner..."
   tart run "$vm" --no-graphics &
   run_pid=$!
   # shellcheck disable=SC2064
@@ -187,16 +197,17 @@ provision_vm() {
     exit 1
   fi
 
-  vm_ssh "$ip" "bash -euo pipefail -s" "$RUST_CHANNEL" "$runner_url" "$MIN_GIT" <<'EOF'
+  vm_ssh "$ip" "bash -euo pipefail -s" "$RUST_CHANNEL" "$runner_url" "$MIN_GIT" "$HC_VERSION" <<'EOF'
 RUST_CHANNEL="$1"
 RUNNER_URL="$2"
 MIN_GIT="$3"
-export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+HC_VERSION="$4"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
 # 1. Homebrew's git (the job's PATH puts /opt/homebrew/bin ahead of Apple's
-#    /usr/bin/git) and sccache, installed or upgraded to the latest.
+#    /usr/bin/git), jj and sccache, installed or upgraded to the latest.
 brew update
-for formula in git sccache; do
+for formula in git jj sccache; do
   if brew list --formula "$formula" >/dev/null 2>&1; then
     brew upgrade "$formula" || true
   else
@@ -208,25 +219,93 @@ if [ "$(printf '%s\n%s\n' "$MIN_GIT" "$git_version" | sort -t. -k1,1n -k2,2n -k3
   echo "error: git on PATH is $git_version ($(command -v git)), need $MIN_GIT or later" >&2
   exit 1
 fi
+jj_version_on_path() {
+  if ! command -v jj >/dev/null 2>&1; then
+    return 0
+  fi
+  local tmp=""
+  tmp="$(mktemp)"
+  if ! jj --version >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if [ "$(wc -c <"$tmp")" -ne "$(LC_ALL=C tr -d '\0' <"$tmp" | wc -c)" ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  awk '
+    NR == 1 {
+      sub(/\r$/, "")
+      if ($0 ~ /^jj [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) {
+        print $2
+      }
+    }
+  ' "$tmp"
+  rm -f "$tmp"
+}
+jj_version="$(jj_version_on_path)"
+if [ -z "$jj_version" ]; then
+  echo "error: jj on PATH ($(command -v jj 2>/dev/null || echo none)) did not report a version" >&2
+  exit 1
+fi
 
 # 2. Install rustup and the pinned workspace toolchain + Intel cross-target.
 if ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --default-toolchain "$RUST_CHANNEL" --component rustfmt,clippy
 fi
-export PATH="$HOME/.cargo/bin:$PATH"
 rustup toolchain install "$RUST_CHANNEL" --component rustfmt,clippy
 rustup default "$RUST_CHANNEL"
 rustup target add x86_64-apple-darwin
 
-# 3. Install the GitHub Actions runner binary (unconfigured — configured per ephemeral run).
+# 3. Install pinned herdr-core (hc) into ~/.local/bin so CI jobs on this image
+#    do not need to download it from releases.herdr.dev.
+hc_version_on_path() {
+  if ! command -v hc >/dev/null 2>&1; then
+    return 0
+  fi
+  local tmp=""
+  tmp="$(mktemp)"
+  if ! hc --version >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if [ "$(wc -c <"$tmp")" -ne "$(LC_ALL=C tr -d '\0' <"$tmp" | wc -c)" ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  awk 'NR == 1 && /^hc [0-9]+\.[0-9]+\.[0-9]+([+-][^ ]*)?$/ { v = $2; sub(/[+-].*$/, "", v); print v }' "$tmp"
+  rm -f "$tmp"
+}
+hc_installed="$(hc_version_on_path)"
+if [ -z "$hc_installed" ] || [ "$(printf '%s\n%s\n' "$HC_VERSION" "$hc_installed" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" != "$HC_VERSION" ]; then
+  if [ -L "$HOME/.local/bin/hc" ] && [ ! -e "$HOME/.local/bin/hc" ]; then
+    rm -f "$HOME/.local/bin/hc"
+  fi
+  if [ -L "$HOME/.local/bin/herdr-core" ] && [ ! -e "$HOME/.local/bin/herdr-core" ]; then
+    rm -f "$HOME/.local/bin/herdr-core"
+  fi
+  (
+    hc_installer="$(mktemp)"
+    trap 'rm -f "$hc_installer"' EXIT
+    curl -fsSL --retry 3 https://releases.herdr.dev/core/install.sh -o "$hc_installer"
+    HC_VERSION="$HC_VERSION" sh "$hc_installer"
+  )
+fi
+hc_after="$(hc_version_on_path)"
+if [ -z "$hc_after" ] || [ "$(printf '%s\n%s\n' "$HC_VERSION" "$hc_after" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" != "$HC_VERSION" ]; then
+  echo "error: hc on PATH is ${hc_after:-missing} ($(command -v hc 2>/dev/null || echo none)), need $HC_VERSION or later" >&2
+  exit 1
+fi
+
+# 4. Install the GitHub Actions runner binary (unconfigured — configured per ephemeral run).
 mkdir -p "$HOME/actions-runner"
 cd "$HOME/actions-runner"
 curl -sSfL "$RUNNER_URL" -o runner.tar.gz
 tar -xzf runner.tar.gz
 rm -f runner.tar.gz
 
-echo "Provisioned: $(sw_vers -productName) $(sw_vers -productVersion), $(git --version), $(rustc --version), $(sccache --version), runner $(./config.sh --version)"
+echo "Provisioned: $(sw_vers -productName) $(sw_vers -productVersion), $(git --version), jj $jj_version, $(rustc --version), $(sccache --version), hc $hc_after, runner $(./config.sh --version)"
 EOF
 
   echo "==> Stopping $vm cleanly..."
@@ -400,7 +479,7 @@ RUNNER_LABEL="$3"
 REG_TOKEN="$4"
 MIN_GIT="$5"
 
-export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
 # Refuse to take jobs from an image whose git is too old for the test suite:
 # better a clear message here than failing tests in CI.

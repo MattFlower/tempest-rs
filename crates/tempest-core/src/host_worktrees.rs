@@ -2980,7 +2980,7 @@ fn cut_at_sign_in_with_secret(path: &str) -> Cow<'_, str> {
 /// across escape sequences), without non-address secrets (even under long
 /// parent directories or after backslashes), and without scheme-less sign-in or
 /// query path parts.
-fn shown_host_path(path: &str) -> String {
+pub fn shown_host_path(path: &str) -> String {
     let hide = |text: &str| {
         let text = cut_at_sign_in_with_secret(text);
         redact_host_path_segments(&without_secrets_in_plain_path(&text))

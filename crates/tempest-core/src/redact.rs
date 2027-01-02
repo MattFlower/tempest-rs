@@ -219,7 +219,9 @@ fn find_multiline_sign_ins(text: &str) -> Vec<(usize, usize)> {
                             }
                         } else if tail_plain_userinfo
                             && !tail_is_valid_host
-                            && starts_with_valid_host(scheme, host_token)
+                            && (starts_with_valid_host(scheme, host_token)
+                                || (tail_has_non_port_colon
+                                    && starts_with_single_label_host(host_token)))
                         {
                             matched_at = Some(at_in_next);
                             break;
@@ -2613,6 +2615,26 @@ fn is_closed_address(scheme: &str, text: &str) -> bool {
 /// Whether `token` (the first non-whitespace run right after `scheme://` or
 /// `scheme:/`) begins with a recognizable host (and optional port) before its
 /// path, query, fragment or end.
+fn starts_with_single_label_host(token: &str) -> bool {
+    let end = token.find(['/', '?', '#']).unwrap_or(token.len());
+    let mut authority = &token[..end];
+    while let Some(last) = authority.chars().next_back() {
+        if matches!(last, ',' | ';' | ')' | '}' | ']' | '\'' | '"' | '`' | '>' | '.') {
+            authority = &authority[..authority.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && host.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && host.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
 fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
     if scheme.eq_ignore_ascii_case("file") && token.starts_with('/') {
         return true;
@@ -8736,6 +8758,21 @@ mod tests {
                 &trailing_ws_secrets,
             ),
             "login failed: …"
+        );
+        let (clean_single_host, single_host_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-\nvalue-12345@box/app.git",
+        );
+        assert_eq!(clean_single_host, "fetch https://…@box/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &single_host_secrets,
+            ),
+            "login failed: …"
+        );
+        assert_eq!(
+            without_secrets_in_output("see http://intranet\nuser@box"),
+            "see http://intranet\nuser@box"
         );
         let (clean_split, split_secrets) = without_secrets_in_output_collecting(
             "fetch https://build:sample-part1\r\n  part2@forge.test/app.git",

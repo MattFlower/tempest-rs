@@ -1284,11 +1284,13 @@ impl FanOutRun {
         raw_errors: &[(Option<String>, Option<String>)],
         extra: &CollectedSecrets,
     ) -> bool {
+        let before = self.clone();
         for (contestant, (raw_prepare, raw_launch)) in self.contestants.iter_mut().zip(raw_errors) {
             contestant.prepare_error = raw_prepare.clone();
             contestant.launch_error = raw_launch.clone();
         }
-        self.redact_secrets_with_extra(extra)
+        self.redact_secrets_with_extra(extra);
+        *self != before
     }
 
     /// Short form of the base commit hash for display (UTF-8 char-boundary safe).
@@ -3393,10 +3395,12 @@ mod tests {
             ..run
         };
         let mut shared_secrets = short_secrets;
-        overlap_run.redact_secrets_from_raw(&raw_errors[..1], &shared_secrets);
+        assert!(overlap_run.redact_secrets_from_raw(&raw_errors[..1], &shared_secrets));
         assert_eq!(overlap_run.contestants[0].launch_error.as_deref(), Some("rejected …-private"));
+        assert!(!overlap_run.redact_secrets_from_raw(&raw_errors[..1], &shared_secrets));
         shared_secrets.merge_from(long_secrets);
-        overlap_run.redact_secrets_from_raw(&raw_errors, &shared_secrets);
+        assert!(overlap_run.redact_secrets_from_raw(&raw_errors, &shared_secrets));
         assert_eq!(overlap_run.contestants[0].launch_error.as_deref(), Some("rejected …"));
+        assert!(!overlap_run.redact_secrets_from_raw(&raw_errors, &shared_secrets));
     }
 }

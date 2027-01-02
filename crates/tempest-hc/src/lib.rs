@@ -747,7 +747,9 @@ pub fn scratch_socket(state_home: &Path, session: &str) -> PathBuf {
 /// returning early.
 pub const REQUIRE_HC_ENV: &str = "TEMPEST_REQUIRE_HC";
 
-fn hc_required() -> bool {
+/// Whether [`REQUIRE_HC_ENV`] (`TEMPEST_REQUIRE_HC`) is set to a truthy value,
+/// requiring `hc`-dependent tests to fail instead of skipping.
+pub fn hc_required() -> bool {
     hc_required_from(std::env::var(REQUIRE_HC_ENV).ok().as_deref())
 }
 

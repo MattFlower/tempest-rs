@@ -207,6 +207,13 @@ jobs:
           scripts/install-hc.sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           PATH="$HOME/.local/bin:$PATH" hc --version >/dev/null
+      - name: Install Jujutsu (jj)
+        run: |
+          if ! command -v jj >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install jj \
+              || HOMEBREW_NO_INSTALL_CLEANUP=1 brew install jj
+          fi
+          jj --version
       - name: Test
         env:
           TEMPEST_REQUIRE_HC: "1"

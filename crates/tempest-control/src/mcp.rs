@@ -19,6 +19,7 @@ use tempest_core::browser::protocol::{
 };
 use tempest_core::browser::snapshot::{UNTRUSTED_CONTENT_NOTICE, is_valid_ref};
 use tempest_core::config::{McpToolConfig, Paths};
+use tempest_core::redact::without_secrets_in_name;
 
 use crate::browser::{
     BrowserClient, console_to_safe_json, eval_to_safe_json, quote_page_title,
@@ -1309,7 +1310,8 @@ impl Server<'_> {
                     }
                     false => "",
                 };
-                let instructions = match &self.host_machine {
+                let host_machine = self.host_machine.as_deref().map(without_secrets_in_name);
+                let instructions = match &host_machine {
                     // Served for Change Review alone: the other tools are
                     // all off, so nothing is said about them.
                     _ if !McpToolConfig::any_enabled(self.config.as_ref()) => {
@@ -1873,6 +1875,18 @@ mod tests {
         let unavailable = instructions.split(". ").find(|it| it.contains("are not available"));
         assert!(!unavailable.unwrap().contains("archive_worktree"), "{instructions}");
         assert!(instructions.contains("archive_worktree deletes your worktree on this host"));
+        // A host can be called as a token is.
+        for (name, shown) in [
+            ("ghp_0123456789abcdef0123456789abcdef0123", "…"),
+            ("deploy_ptk_example4827", "deploy_…"),
+        ] {
+            server.host_machine = Some(name.into());
+            let answer = server.handle(&init).unwrap();
+            let named = answer["result"]["instructions"].as_str().unwrap();
+            let shown = format!("You are running on SSH host '{shown}'");
+            assert!(named.contains(&shown), "{named}");
+        }
+        server.host_machine = Some("buildbox".into());
         server.config = Some(McpToolConfig { agent_control: Some(false), ..Default::default() });
         let answer = server.handle(&init).unwrap();
         let instructions = answer["result"]["instructions"].as_str().unwrap();

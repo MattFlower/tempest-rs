@@ -22,7 +22,8 @@ use tempest_core::agents::{
     terminal_context_env,
 };
 use tempest_core::archive_request::{
-    self, ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
+    self, ArchiveAnswer, ArchiveRequest, ArchiveVerdict, BusyTab, REPORT_LIFETIME, from_label,
+    to_label,
 };
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{
@@ -36,6 +37,7 @@ use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::issue::one_line;
 use tempest_core::placement::{BusyHere, Placed, Placement, Want};
+use tempest_core::redact::{SharedSecrets, without_secrets_in_name};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::VcsType;
 use tempest_core::worktree::{SourceRepo, StartOnHost, Worktree, WorktreeManager};
@@ -2575,6 +2577,10 @@ impl Control {
                 let _ = label(labels::ARCHIVE_ANSWER, String::new());
             }
         }
+        // An app from before secrets were hidden in an answer can have given this one:
+        // what this worktree's path tells to be one is known here too.
+        let here = self.caller.worktree_path.as_deref().unwrap_or_default();
+        let there = self.caller.host.as_ref().map_or("", |host| &host.folder);
         match verdict {
             Some(ArchiveVerdict::Archiving) => Ok(ArchiveWorktreeResult {
                 archiving: true,
@@ -2591,6 +2597,8 @@ impl Control {
                 changes_unknown,
                 submodule_commits,
             }) => {
+                let beside = [here, there, changes_unknown.as_deref().unwrap_or_default()];
+                let told = BusyTab::secrets_in(&busy_tabs, &beside);
                 let minutes = REPORT_LIFETIME.as_secs() / 60;
                 let mut needed = Vec::new();
                 if !busy_tabs.is_empty() {
@@ -2611,7 +2619,7 @@ impl Control {
                     needed.push(match changes_unknown {
                         None => "This worktree has changes that are not committed, which archiving deletes.".to_owned(),
                         Some(error) => {
-                            let error = clean_message(&error);
+                            let error = clean_message_with_secrets(&error, told.values());
                             let error = error.trim();
                             format!(
                                 "Whether this worktree has changes that are not committed could not be told ({error}). Archiving deletes any it has."
@@ -2643,14 +2651,15 @@ impl Control {
                 );
                 Ok(ArchiveWorktreeResult {
                     archiving: false,
-                    busy_tabs,
+                    busy_tabs: busy_tabs.iter().map(|tab| tab.without_secrets(&told)).collect(),
                     uncommitted_changes,
                     submodule_commits,
                     note,
                 })
             }
             Some(ArchiveVerdict::Refused { reason }) => {
-                let reason = clean_message(&reason);
+                let told = SharedSecrets::told_in(&[here, there]);
+                let reason = clean_message_with_secrets(&reason, told.values());
                 Err(ControlError::new(
                     409,
                     "cannot_archive",
@@ -2661,7 +2670,7 @@ impl Control {
                 let wanted = match &self.caller.host {
                     Some(host) => format!(
                         "has to be open on the user's Mac and connected to {} for this: ask the user to see to that.",
-                        clean_message(&host.machine)
+                        without_secrets_in_name(&host.machine)
                     ),
                     None => "has to be open for this: ask the user to open it.".to_owned(),
                 };
@@ -2681,7 +2690,10 @@ impl Control {
             return Err(ControlError::new(
                 400,
                 "unsupported_on_host",
-                format!("{action} is not supported on SSH host '{}' folders.", host.machine),
+                format!(
+                    "{action} is not supported on SSH host '{}' folders.",
+                    without_secrets_in_name(&host.machine)
+                ),
             ));
         }
         if self.caller.worktree_path.as_deref().is_some_and(hosts::is_host_path) {

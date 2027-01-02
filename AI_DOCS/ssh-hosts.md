@@ -1161,12 +1161,25 @@ long), with these differences:
   folder and its repository are both gone: then only the sidebar's entry is left.
 - **Answers on one terminal are written one at a time** (`archive_answering`), each
   after another look at the request there: a late answer to an older request is dropped.
-  What an earlier answer told (`archives_told`) stops counting when the next request is
+  What an earlier answer told (`archives_told`, by ID with the address it was told at, as
+  another terminal can have the ID by then) stops counting when the next request is
   decided on, not when that one's answer is written, and does not count at all if the
   agent has asked again before it is known to be there: it may not have read it.
-- **The terminals looked at are those of that machine** (`SessionHost::hosted_on`).
-  `hosted()` has one for each ID, and the one here if a host has the same ID: a busy
-  tab there would not be told of.
+- **The terminals looked at are those of that machine** (`SessionHost::hosted_on`), and
+  all of them: `hosted()` has one for each ID, and the one here if a host has the same
+  ID, so that a busy tab would not be told of. Two can have one ID on one machine too: a
+  renamed worktree's terminal keeps its old path in its label while its tab starts
+  another. Only the one a tab shows (`is_hosted`) is taken at the tab's word. Another
+  that the tab and its label put in two places is told of in both, under its own name,
+  and ends with neither (`WorktreeTerminal::is_sure`): it may be in the other.
+- **What is told of busy tabs is cleaned all at once** (`BusyTab::secrets_in`, then
+  `without_secrets`): a password that one name tells to be one can be repeated in
+  another, and the folders above an unsaved file can tell that its name is one. The tool
+  cleans it again with what its own worktree's path tells, as the app that answers can
+  be older.
+- Keep's cleanup of a fan-out run asks about no contestant that holds a worktree. After
+  the answer it goes one by one: `check_removal` looks for all that `remove_worktree`
+  would keep it for before its tabs are closed, as those do not come back.
 
 ## Port forwarding into browser panes
 

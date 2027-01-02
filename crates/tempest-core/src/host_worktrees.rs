@@ -4363,7 +4363,8 @@ pub fn check_holds_no_others(
         Err(_) if is_gone_with_repo(runner, repo, worktree) => return Ok(()),
         Err(said) => return Err(without_sign_ins_of_path(repo, &said)),
     };
-    held_in(&listed, worktree).map_or(Ok(()), |held| Err(holds_others(&held)))
+    let held = held_in(&listed, worktree).map(|held| holds_others(&held));
+    held.map_or(Ok(()), |held| Err(without_sign_ins_of_path(repo, &held)))
 }
 
 /// A worktree that is to be removed, and what would be lost with it
@@ -4473,6 +4474,65 @@ fn remove_worktree_and_say(
     removal: HostRemoval,
     branch: Option<&BranchAt>,
 ) -> Result<Option<String>, String> {
+    look_for_what_keeps(runner, repo, worktree, removal)?;
+    let need_commits = !matches!(removal, HostRemoval::WithCommits | HostRemoval::Forced);
+    let remove = |force: &[&str]| {
+        let args = [&["worktree", "remove"], force, &["--", worktree]].concat();
+        git_ok(runner, repo, &args, SLOW)
+    };
+    match removal {
+        HostRemoval::Unforced => remove(&[])?,
+        HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
+        // Git itself refuses if it has changes by now. It also refuses one with
+        // submodules, and all that `--force` skips besides is that check.
+        HostRemoval::Clean | HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            let work = submodule_work_for(runner, worktree, true, need_commits)?;
+            if work.uncommitted {
+                return Err(HAS_CHANGES.to_owned());
+            }
+            if need_commits && work.commits {
+                return Err(HAS_COMMITS.to_owned());
+            }
+            let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
+            let argv = ["/bin/sh", "-c", &script, "sh", worktree];
+            let out = runner.run(&argv, Some(repo), SLOW)?;
+            match printed_by("worktree", out)? {
+                said if said.trim() == "changed" => Err(HAS_CHANGES.to_owned()),
+                said => Ok(said),
+            }
+        })?,
+    };
+    let Some(branch) = branch else {
+        return Ok(None);
+    };
+    Ok(delete_branch(runner, repo, branch).err())
+}
+
+const HAS_CHANGES: &str = "It has uncommitted changes. Delete it again to be asked about them";
+const HAS_COMMITS: &str = "A submodule or other repository in it has commits or stashes that are \
+                           on no remote branch. Delete it again to be asked about them";
+
+/// `Err` when [`remove_worktree`] would keep the worktree, with `removal` agreed to. To
+/// be asked before its tabs are closed, which do not come back. One that is gone
+/// together with its repository is not kept.
+pub fn check_removal(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+    removal: HostRemoval,
+) -> Result<(), String> {
+    match look_for_what_keeps(runner, repo, worktree, removal) {
+        Err(_) if is_gone_with_repo(runner, repo, worktree) => Ok(()),
+        looked => looked.map_err(|said| without_sign_ins_of_path(repo, &said)),
+    }
+}
+
+fn look_for_what_keeps(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+    removal: HostRemoval,
+) -> Result<(), String> {
     if worktree == repo {
         return Err("The repository's main checkout is not removed".to_owned());
     }
@@ -4497,55 +4557,19 @@ fn remove_worktree_and_say(
     // deletes a repository in a folder that is ignored without a word.
     let need_changes = !matches!(removal, HostRemoval::WithChanges | HostRemoval::Forced);
     let need_commits = !matches!(removal, HostRemoval::WithCommits | HostRemoval::Forced);
-    let changed =
-        || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
-    let stashed = || {
-        "A submodule or other repository in it has commits or stashes that are on no remote \
-         branch. Delete it again to be asked about them"
-            .to_owned()
-    };
     if need_changes || need_commits {
         let work = submodule_work_for(runner, worktree, need_changes, need_commits)?;
         if need_changes && work.uncommitted {
-            return Err(changed());
+            return Err(HAS_CHANGES.to_owned());
         }
         if need_commits && work.commits {
-            return Err(stashed());
+            return Err(HAS_COMMITS.to_owned());
         }
     }
     if need_changes && uncommitted_count(runner, worktree)? > 0 {
-        return Err(changed());
+        return Err(HAS_CHANGES.to_owned());
     }
-    let remove = |force: &[&str]| {
-        let args = [&["worktree", "remove"], force, &["--", worktree]].concat();
-        git_ok(runner, repo, &args, SLOW)
-    };
-    match removal {
-        HostRemoval::Unforced => remove(&[])?,
-        HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
-        // Git itself refuses if it has changes by now. It also refuses one with
-        // submodules, and all that `--force` skips besides is that check.
-        HostRemoval::Clean | HostRemoval::WithCommits => remove(&[]).or_else(|_| {
-            let work = submodule_work_for(runner, worktree, true, need_commits)?;
-            if work.uncommitted {
-                return Err(changed());
-            }
-            if need_commits && work.commits {
-                return Err(stashed());
-            }
-            let script = format!("{MARKED_EDITS_SH}{REMOVE_UNCHANGED_BODY}");
-            let argv = ["/bin/sh", "-c", &script, "sh", worktree];
-            let out = runner.run(&argv, Some(repo), SLOW)?;
-            match printed_by("worktree", out)? {
-                said if said.trim() == "changed" => Err(changed()),
-                said => Ok(said),
-            }
-        })?,
-    };
-    let Some(branch) = branch else {
-        return Ok(None);
-    };
-    Ok(delete_branch(runner, repo, branch).err())
+    Ok(())
 }
 
 /// Run a repository's prepare script in a new worktree, through the
@@ -6786,6 +6810,16 @@ mod tests {
         let nested = "/srv/x@mirror/me:s3cret@x@git.example/app";
         assert_eq!(without_sign_ins_of_path(nested, nested), "/srv/mirror/git.example/app");
         assert!(worktree_dest(home, "C:/app@2", "fix").ends_with("/C-app@2/fix"));
+        // What its path tells to be a password is one wherever git names it.
+        let said = "fatal: cannot access '/mnt/orchid-4827/app'";
+        let shown = without_sign_ins_of_path("/srv/PASSWORD=orchid-4827/app", said);
+        assert_eq!(shown, "fatal: cannot access '/mnt/…'");
+        // Also where it is not written as it is in the path.
+        for said in ["at /mnt/orchid-\u{1b}[1m4827\u{1b}[0m", r#"{"at": "/mnt/orchid\u002d4827"}"#]
+        {
+            let shown = without_sign_ins_of_path("/srv/PASSWORD=orchid-4827/app", said);
+            assert!(!shown.contains("4827"), "{shown}");
+        }
     }
 
     #[test]

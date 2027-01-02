@@ -4413,8 +4413,40 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 ),
                 submodule_commits: false,
             },
+            // As an app from before these were hidden there answers.
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![
+                    BusyTab {
+                        label: "deploy PASSWORD=orchid-4827".into(),
+                        agent_id: Some("agent-2".into()),
+                        doing: "working".into(),
+                    },
+                    BusyTab {
+                        label: "retry orchid-4827".into(),
+                        agent_id: None,
+                        doing: "running orchid-4827".into(),
+                    },
+                ],
+                more_busy_tabs: 0,
+                uncommitted_changes: false,
+                changes_unknown: None,
+                submodule_commits: false,
+            },
+            // What only the worktree's path, or the other part of the answer, tells.
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![BusyTab {
+                    label: "build".into(),
+                    agent_id: Some("lilac-7391".into()),
+                    doing: "running TOKEN=maple-5826".into(),
+                }],
+                more_busy_tabs: 0,
+                uncommitted_changes: true,
+                changes_unknown: Some("PASSWORD=birch-6402 and maple-5826, lilac-7391".into()),
+                submodule_commits: false,
+            },
             ArchiveVerdict::Refused {
-                reason: "it is the repository's own folder (Bearer refused-secret).".into(),
+                reason: "it is the repository's own folder (Bearer refused-secret, lilac-7391)."
+                    .into(),
             },
             ArchiveVerdict::Archiving,
         ],
@@ -4450,12 +4482,31 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     );
     assert!(early.note.contains("discard_changes did not count"), "{}", early.note);
 
+    let older = inside.archive_worktree(false, false).unwrap().busy_tabs;
+    assert!(!format!("{older:?}").contains("4827"), "{older:?}");
+    assert!(older[0].label.starts_with("deploy ") && older[1].label.starts_with("retry "));
+    assert_eq!(older[0].agent_id.as_deref(), Some("agent-2"));
+    // The same terminal, in a worktree whose path tells one.
+    let caller = Caller {
+        agent_id: Some(agent.clone()),
+        worktree_path: Some("/srv/PASSWORD=lilac-7391/app".into()),
+        cwd: scratch.repo(),
+        ..Default::default()
+    };
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let mut inside = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
+    inside.app_wait = Duration::from_secs(30);
+    let older = inside.archive_worktree(false, false).unwrap();
+    for told in ["7391", "5826", "6402"] {
+        assert!(!format!("{older:?}").contains(told), "{told}: {older:?}");
+    }
+
     let refused = inside.archive_worktree(true, false).unwrap_err();
     assert_eq!(refused.code, "cannot_archive");
     assert!(!refused.message.contains("refused-secret"), "{}", refused.message);
     assert_eq!(
         refused.message,
-        "Nothing was archived: it is the repository's own folder (Bearer …)."
+        "Nothing was archived: it is the repository's own folder (Bearer …, …)."
     );
 
     assert!(inside.archive_worktree(true, true).unwrap().archiving);
@@ -4465,7 +4516,18 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
         .into_iter()
         .map(|request| (request.confirm_busy, request.discard_changes))
         .collect();
-    assert_eq!(flags, [(false, false), (false, true), (true, true), (true, false), (true, true)]);
+    assert_eq!(
+        flags,
+        [
+            (false, false),
+            (false, true),
+            (true, true),
+            (false, false),
+            (false, false),
+            (true, false),
+            (true, true)
+        ]
+    );
 
     // Its own terminal ending is an answer too: that is how archiving ends.
     let client = HcClient::connect_socket(&scratch.socket).unwrap();

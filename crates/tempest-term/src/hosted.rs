@@ -606,19 +606,19 @@ impl SessionHost {
         Ok(map)
     }
 
-    /// Tempest's live terminals on one machine (this one when `None`), by the
-    /// terminal id their tab uses: also one with the id of a terminal elsewhere.
-    pub fn hosted_on(
-        &self,
-        machine: Option<&str>,
-    ) -> Result<BTreeMap<String, HcTerminal>, HcError> {
+    /// Tempest's live terminals on one machine (this one when `None`), by terminal id,
+    /// also those with the id of another.
+    pub fn hosted_on(&self, machine: Option<&str>) -> Result<Vec<HcTerminal>, HcError> {
         let terminals = self.client.list(&Self::ours())?.into_iter().filter(|terminal| {
-            Self::valid_remote_ownership(terminal)
+            terminal.labels.contains_key(LABEL_TERMINAL)
+                && Self::valid_remote_ownership(terminal)
                 && Self::matches_target(terminal, machine, None, None)
         });
-        Ok(terminals
-            .filter_map(|terminal| Some((terminal.labels.get(LABEL_TERMINAL)?.clone(), terminal)))
-            .collect())
+        let mut terminals: Vec<HcTerminal> = terminals.collect();
+        terminals.sort_by_cached_key(|terminal| {
+            (terminal.labels.get(LABEL_TERMINAL).cloned(), terminal.address.clone())
+        });
+        Ok(terminals)
     }
 
     /// Whether `terminal` belongs to the requested machine (local when `None`,

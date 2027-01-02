@@ -1347,6 +1347,7 @@ impl AppView {
                     // What was said of each contestant that may be running
                     // although its launch failed.
                     let mut unsure: Vec<String> = Vec::new();
+                    let mut run_secrets = tempest_core::redact::CollectedSecrets::default();
 
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -1404,6 +1405,11 @@ impl AppView {
                         let created = match created {
                             Ok(created) => created,
                             Err(err) => {
+                                let err =
+                                    tempest_core::redact::without_secrets_in_output_with_extra(
+                                        &err,
+                                        &run_secrets,
+                                    );
                                 let worktrees = (!run.contestants.is_empty())
                                     .then(|| manager.lock().worktrees(&repo.id));
                                 return FanOutOutcome {
@@ -1416,6 +1422,7 @@ impl AppView {
                                 };
                             }
                         };
+                        run_secrets.merge_from(created.prepare_secrets.clone());
                         if let Some(at) = created.pr_checkout_cleared_at {
                             cleared_pr_checkouts.push((created.worktree_path.clone(), at));
                         }
@@ -1493,7 +1500,13 @@ impl AppView {
                             ));
                         }
 
-                        let mut contestant = FanOutContestant {
+                        if let Some(raw_err) = raw_launch_error.as_deref() {
+                            let (_, launch_secrets) =
+                                tempest_core::redact::without_secrets_in_output_collecting(raw_err);
+                            run_secrets.merge_from(launch_secrets);
+                        }
+
+                        let contestant = FanOutContestant {
                             host_repo: created.host_repo,
                             id: uuid::Uuid::new_v4().to_string(),
                             agent: planned.spec.agent,
@@ -1509,16 +1522,23 @@ impl AppView {
                             launch_error: raw_launch_error,
                             worktree_include: created.include_report,
                         };
-                        contestant.redact_secrets_with_extra(&created.prepare_secrets);
-                        if agent_may_be_running
-                            && let Some(clean_err) = contestant.launch_error.as_deref()
-                        {
-                            let name = &contestant.worktree_name;
-                            unsure.push(format!("{name}: {clean_err}"));
-                        }
 
                         let is_initial = run.contestants.is_empty();
                         run.contestants.push(contestant);
+                        run.redact_secrets_with_extra(&run_secrets);
+                        for entry in &mut unsure {
+                            *entry = tempest_core::redact::without_secrets_in_output_with_extra(
+                                entry,
+                                &run_secrets,
+                            );
+                        }
+                        if agent_may_be_running
+                            && let Some(saved) = run.contestants.last()
+                            && let Some(clean_err) = saved.launch_error.as_deref()
+                        {
+                            let name = &saved.worktree_name;
+                            unsure.push(format!("{name}: {clean_err}"));
+                        }
 
                         // Checkpoint after each contestant under lock, preserving
                         // any concurrent Keep selection or removal.
@@ -1541,7 +1561,7 @@ impl AppView {
                         }
                     }
 
-                    run.redact_secrets();
+                    run.redact_secrets_with_extra(&run_secrets);
                     let worktrees = Some(manager.lock().worktrees(&repo.id));
                     FanOutOutcome {
                         repo_id: repo.id,

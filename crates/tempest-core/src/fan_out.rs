@@ -1225,8 +1225,16 @@ pub struct ContestantIncludeDiscrepancy {
 impl FanOutRun {
     /// Scrub secrets from run paths (`repo_path`, `kept_worktree_path`) and
     /// every contestant's `prepare_error`, `launch_error`, and `worktree_path`
-    /// in place. Returns `true` if any field changed.
+    /// in place, sharing discovered secret values across all contestants in the
+    /// run. Returns `true` if any field changed.
     pub fn redact_secrets(&mut self) -> bool {
+        self.redact_secrets_with_extra(&CollectedSecrets::default())
+    }
+
+    /// Like [`Self::redact_secrets`], also masking bare copies of secrets
+    /// already collected while scrubbing earlier stages across this fan-out run
+    /// (such as an earlier contestant's prepare script or transport error).
+    pub fn redact_secrets_with_extra(&mut self, extra: &CollectedSecrets) -> bool {
         let mut changed = false;
         let clean_repo = without_secrets_in_plain_path(&self.repo_path);
         if clean_repo != self.repo_path {
@@ -1240,8 +1248,27 @@ impl FanOutRun {
                 changed = true;
             }
         }
+        let mut fields: Vec<&mut String> = Vec::with_capacity(self.contestants.len() * 2);
         for contestant in &mut self.contestants {
-            if contestant.redact_secrets() {
+            if let Some(err) = contestant.prepare_error.as_mut() {
+                fields.push(err);
+            }
+            if let Some(err) = contestant.launch_error.as_mut() {
+                fields.push(err);
+            }
+        }
+        if without_secrets_in_output_fields_with_extra(&mut fields, extra) {
+            changed = true;
+        }
+        for contestant in &mut self.contestants {
+            let clean_path = without_secrets_in_plain_path(&contestant.worktree_path);
+            if clean_path != contestant.worktree_path {
+                contestant.worktree_path = clean_path;
+                changed = true;
+            }
+            let clean_id = without_secrets_in_plain_path(&contestant.worktree_id);
+            if clean_id != contestant.worktree_id {
+                contestant.worktree_id = clean_id;
                 changed = true;
             }
         }
@@ -1349,34 +1376,30 @@ fn scrub_store_json(value: &mut serde_json::Value) -> bool {
         else {
             continue;
         };
+        let mut entries: Vec<(usize, &'static str, String)> = Vec::new();
+        for (idx, contestant) in contestants.iter().enumerate() {
+            let Some(obj) = contestant.as_object() else {
+                continue;
+            };
+            for key in ["prepareError", "launchError"] {
+                if let Some(serde_json::Value::String(s)) = obj.get(key) {
+                    entries.push((idx, key, s.clone()));
+                }
+            }
+        }
+        let mut fields: Vec<&mut String> = entries.iter_mut().map(|(_, _, s)| s).collect();
+        if without_secrets_in_output_fields(&mut fields) {
+            for (idx, key, clean) in entries {
+                if let Some(obj) = contestants[idx].as_object_mut() {
+                    obj.insert(key.to_owned(), serde_json::Value::String(clean));
+                }
+            }
+            changed = true;
+        }
         for contestant in contestants {
             let Some(obj) = contestant.as_object_mut() else {
                 continue;
             };
-            let mut prepare = match obj.get("prepareError") {
-                Some(serde_json::Value::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let mut launch = match obj.get("launchError") {
-                Some(serde_json::Value::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let mut fields: Vec<&mut String> = Vec::with_capacity(2);
-            if let Some(s) = prepare.as_mut() {
-                fields.push(s);
-            }
-            if let Some(s) = launch.as_mut() {
-                fields.push(s);
-            }
-            if without_secrets_in_output_fields(&mut fields) {
-                if let Some(s) = prepare {
-                    obj.insert("prepareError".to_owned(), serde_json::Value::String(s));
-                }
-                if let Some(s) = launch {
-                    obj.insert("launchError".to_owned(), serde_json::Value::String(s));
-                }
-                changed = true;
-            }
             for path_key in ["worktreePath", "worktreeId"] {
                 if let Some(serde_json::Value::String(path)) = obj.get_mut(path_key) {
                     let clean = without_secrets_in_plain_path(path);
@@ -3270,5 +3293,62 @@ mod tests {
         assert_eq!(loaded.runs[0].contestants[0].worktree_id, "ssh://…@forge.test/repo");
         let disk = std::fs::read_to_string(paths.fan_out_runs_file()).unwrap();
         assert!(!disk.contains("repo-pass") && !disk.contains("wt-pass"), "{disk}");
+    }
+
+    #[test]
+    fn run_redact_secrets_with_extra_shares_secrets_across_contestants() {
+        let (clean_prepare_a, secrets_a) =
+            crate::redact::without_secrets_in_output_collecting("NPM_TOKEN=sample-value-12345");
+        let mut run = FanOutRun {
+            id: "run-shared".into(),
+            name: "demo".into(),
+            repo_id: "repo-1".into(),
+            repo_path: "/tmp/repo".into(),
+            repo_name: "repo".into(),
+            prompt: "test".into(),
+            base_label: "main".into(),
+            base_commit: "abcdef123456".into(),
+            created_at_ms: 1700000000000,
+            kept_worktree_path: None,
+            contestants: vec![
+                FanOutContestant {
+                    id: "c1".into(),
+                    agent: AgentKind::Claude,
+                    model: None,
+                    effort: None,
+                    worktree_id: "ssh://box/srv/w1".into(),
+                    worktree_name: "demo-1".into(),
+                    worktree_path: "ssh://box/srv/w1".into(),
+                    branch_name: "demo-1".into(),
+                    worktree_identity: None,
+                    host_repo: Some("/srv/repo".into()),
+                    agent_id: None,
+                    prepare_error: Some(clean_prepare_a),
+                    launch_error: Some("earlier rejected late-token-98765".into()),
+                    worktree_include: None,
+                },
+                FanOutContestant {
+                    id: "c2".into(),
+                    agent: AgentKind::Codex,
+                    model: None,
+                    effort: None,
+                    worktree_id: "ssh://box/srv/w2".into(),
+                    worktree_name: "demo-2".into(),
+                    worktree_path: "ssh://box/srv/w2".into(),
+                    branch_name: "demo-2".into(),
+                    worktree_identity: None,
+                    host_repo: Some("/srv/repo".into()),
+                    agent_id: None,
+                    prepare_error: Some("API_TOKEN=late-token-98765".into()),
+                    launch_error: Some("authentication rejected sample-value-12345".into()),
+                    worktree_include: None,
+                },
+            ],
+        };
+        assert!(run.redact_secrets_with_extra(&secrets_a));
+        assert_eq!(run.contestants[0].prepare_error.as_deref(), Some("NPM_TOKEN=…"));
+        assert_eq!(run.contestants[0].launch_error.as_deref(), Some("earlier rejected …"));
+        assert_eq!(run.contestants[1].prepare_error.as_deref(), Some("API_TOKEN=…"));
+        assert_eq!(run.contestants[1].launch_error.as_deref(), Some("authentication rejected …"));
     }
 }

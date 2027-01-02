@@ -2778,6 +2778,7 @@ impl Control {
 
         // What was said of each contestant that may be running although its launch failed.
         let mut unsure: Vec<String> = Vec::new();
+        let mut run_secrets = tempest_core::redact::CollectedSecrets::default();
         for planned in plan.contestants {
             reservation.touch();
             let created = match placer.create(
@@ -2814,7 +2815,10 @@ impl Control {
                         String::new()
                     };
                     // As in `cut_short_message`, for the note that follows.
-                    let reason = clean_message(&error);
+                    let reason = tempest_core::redact::without_secrets_in_output_with_extra(
+                        &clean_message(&error),
+                        &run_secrets,
+                    );
                     return Err(cut_short(
                         400,
                         "workspace_create_failed",
@@ -2823,6 +2827,8 @@ impl Control {
                     ));
                 }
             };
+
+            run_secrets.merge_from(created.prepare_secrets.clone());
 
             let prompt = created.prompt(repo.vcs_type, &plan.prompt);
             let launched = self.launch(LaunchAgentParams {
@@ -2845,8 +2851,13 @@ impl Control {
                 Ok(result) => (Some(result.id), None, false),
                 Err(error) => (None, Some(error.message), error.agent_may_be_running),
             };
+            if let Some(raw_err) = raw_launch_error.as_deref() {
+                let (_, launch_secrets) =
+                    tempest_core::redact::without_secrets_in_output_collecting(raw_err);
+                run_secrets.merge_from(launch_secrets);
+            }
 
-            let mut contestant = FanOutContestant {
+            let contestant = FanOutContestant {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent: planned.spec.agent,
                 model: planned.spec.model,
@@ -2862,13 +2873,20 @@ impl Control {
                 launch_error: raw_launch_error,
                 worktree_include: created.include_report,
             };
-            contestant.redact_secrets_with_extra(&created.prepare_secrets);
-            if agent_may_be_running && let Some(clean_err) = contestant.launch_error.as_deref() {
-                unsure.push(format!("{}: {clean_err}", contestant.worktree_name));
-            }
 
             let is_initial = run.contestants.is_empty();
             run.contestants.push(contestant);
+            run.redact_secrets_with_extra(&run_secrets);
+            for entry in &mut unsure {
+                *entry =
+                    tempest_core::redact::without_secrets_in_output_with_extra(entry, &run_secrets);
+            }
+            if agent_may_be_running
+                && let Some(saved) = run.contestants.last()
+                && let Some(clean_err) = saved.launch_error.as_deref()
+            {
+                unsure.push(format!("{}: {clean_err}", saved.worktree_name));
+            }
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {
                 return Err(cut_short(

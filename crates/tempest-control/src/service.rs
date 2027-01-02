@@ -910,12 +910,14 @@ fn safe_hc_error_code<'a>(kind: &'a str, raw_message: &str, cleaned_message: &st
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => {
-            let cleaned = clean_message(&message);
+            let (cleaned, secrets) = clean_message_with_secrets_collecting(&message, &[]);
             let code = safe_hc_error_code(&kind, &message, &cleaned);
-            ControlError::new(500, code, cleaned)
+            ControlError::new(500, code, cleaned).with_collected_secrets(secrets)
         }
         other => {
-            ControlError::new(503, "herdr_core_unavailable", clean_message(&other.to_string()))
+            let (cleaned, secrets) = clean_message_with_secrets_collecting(&other.to_string(), &[]);
+            ControlError::new(503, "herdr_core_unavailable", cleaned)
+                .with_collected_secrets(secrets)
         }
     }
 }
@@ -928,13 +930,16 @@ fn run_error(
     machine: Option<&str>,
     known_secrets: &[String],
 ) -> ControlError {
-    let failed = |message| ControlError::new(500, "pty_create_failed", message);
+    let failed = |message, secrets| {
+        ControlError::new(500, "pty_create_failed", message).with_collected_secrets(secrets)
+    };
     // Hide secrets (including configured Keychain values forwarded to this
     // launch) and strip escape sequences/control characters for both refused
     // launches and launches that may have gone through.
-    let reason = clean_message_with_secrets(&error.to_string(), known_secrets);
+    let (reason, mut secrets) =
+        clean_message_with_secrets_collecting(&error.to_string(), known_secrets);
     if !error.may_be_done() {
-        return failed(reason);
+        return failed(reason, secrets);
     }
     let unlisted = match (error.kind(), machine) {
         (Some("unreadable"), _) => {
@@ -942,7 +947,9 @@ fn run_error(
                 .to_owned()
         }
         (_, Some(machine)) => {
-            let shown = clean_message_with_secrets(machine, known_secrets);
+            let (shown, machine_secrets) =
+                clean_message_with_secrets_collecting(machine, known_secrets);
+            secrets.merge_from(machine_secrets);
             format!(" It is listed only while {shown} is connected.")
         }
         _ => String::new(),
@@ -951,7 +958,7 @@ fn run_error(
     let message = format!(
         "{reason}{sep} The agent may be running all the same: before starting another, look for {id} in the list of all agents.{unlisted}"
     );
-    ControlError { agent_may_be_running: true, ..failed(message) }
+    ControlError { agent_may_be_running: true, ..failed(message, secrets) }
 }
 
 /// `refuse_bypass` on an SSH host.
@@ -977,6 +984,30 @@ fn clean_message(text: &str) -> String {
 /// returns splitting URL schemes or credentials.
 fn clean_message_with_secrets(text: &str, known_secrets: &[String]) -> String {
     tempest_core::redact::without_secrets_in_plain_output_with_known(text, known_secrets)
+}
+
+/// Like [`clean_message_with_secrets`], also returning any secret values
+/// extracted from `text` (including its escape-stripped and `\r`-collapsed
+/// views) so sibling errors in the same fan-out run can mask bare copies too.
+fn clean_message_with_secrets_collecting(
+    text: &str,
+    known_secrets: &[String],
+) -> (String, tempest_core::redact::CollectedSecrets) {
+    let clean = clean_message_with_secrets(text, known_secrets);
+    let (_, mut secrets) = tempest_core::redact::without_secrets_in_output_collecting(text);
+    let stripped = tempest_core::browser::snapshot::strip_terminal_escapes(text);
+    if stripped != text {
+        let (_, stripped_secrets) =
+            tempest_core::redact::without_secrets_in_output_collecting(&stripped);
+        secrets.merge_from(stripped_secrets);
+    }
+    if stripped.contains('\r') {
+        let collapsed = stripped.replace('\r', "");
+        let (_, collapsed_secrets) =
+            tempest_core::redact::without_secrets_in_output_collecting(&collapsed);
+        secrets.merge_from(collapsed_secrets);
+    }
+    (clean, secrets)
 }
 
 /// Secret values injected from the Keychain into a launch environment, named
@@ -2779,6 +2810,12 @@ impl Control {
         // What was said of each contestant that may be running although its launch failed.
         let mut unsure: Vec<String> = Vec::new();
         let mut run_secrets = tempest_core::redact::CollectedSecrets::default();
+        // Keep un-cross-redacted contestant errors in memory so re-redacting
+        // after a later contestant reveals a longer overlapping secret always
+        // runs against the original text instead of partially-masked text.
+        let mut raw_contestant_errors: Vec<(Option<String>, Option<String>)> =
+            Vec::with_capacity(plan.contestants.len());
+        let mut contestant_may_be_running: Vec<bool> = Vec::with_capacity(plan.contestants.len());
         for planned in plan.contestants {
             reservation.touch();
             let created = match placer.create(
@@ -2849,14 +2886,17 @@ impl Control {
 
             let (agent_id, raw_launch_error, agent_may_be_running) = match launched {
                 Ok(result) => (Some(result.id), None, false),
-                Err(error) => (None, Some(error.message), error.agent_may_be_running),
+                Err(mut error) => {
+                    run_secrets.merge_from(error.take_collected_secrets());
+                    let (_, msg_secrets) =
+                        tempest_core::redact::without_secrets_in_output_collecting(&error.message);
+                    run_secrets.merge_from(msg_secrets);
+                    (None, Some(error.message), error.agent_may_be_running)
+                }
             };
-            if let Some(raw_err) = raw_launch_error.as_deref() {
-                let (_, launch_secrets) =
-                    tempest_core::redact::without_secrets_in_output_collecting(raw_err);
-                run_secrets.merge_from(launch_secrets);
-            }
 
+            raw_contestant_errors.push((created.prepare_error.clone(), raw_launch_error.clone()));
+            contestant_may_be_running.push(agent_may_be_running);
             let contestant = FanOutContestant {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent: planned.spec.agent,
@@ -2876,16 +2916,12 @@ impl Control {
 
             let is_initial = run.contestants.is_empty();
             run.contestants.push(contestant);
-            run.redact_secrets_with_extra(&run_secrets);
-            for entry in &mut unsure {
-                *entry =
-                    tempest_core::redact::without_secrets_in_output_with_extra(entry, &run_secrets);
-            }
-            if agent_may_be_running
-                && let Some(saved) = run.contestants.last()
-                && let Some(clean_err) = saved.launch_error.as_deref()
-            {
-                unsure.push(format!("{}: {clean_err}", saved.worktree_name));
+            run.redact_secrets_from_raw(&raw_contestant_errors, &run_secrets);
+            unsure.clear();
+            for (saved, &may_be_running) in run.contestants.iter().zip(&contestant_may_be_running) {
+                if may_be_running && let Some(clean_err) = saved.launch_error.as_deref() {
+                    unsure.push(format!("{}: {clean_err}", saved.worktree_name));
+                }
             }
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {
@@ -3583,11 +3619,8 @@ impl Control {
             keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
         );
         let failed = |error: String| {
-            ControlError::new(
-                500,
-                "host_launch_failed",
-                clean_message_with_secrets(&error, &launch_secrets),
-            )
+            let (msg, secrets) = clean_message_with_secrets_collecting(&error, &launch_secrets);
+            ControlError::new(500, "host_launch_failed", msg).with_collected_secrets(secrets)
         };
         let (prepared, prompt_to_save) = crate::host_launch::prepare_host_agent_launch_unsaved(
             &self.hc,
@@ -3621,11 +3654,8 @@ impl Control {
             }
         }
         let failed = |error: String| {
-            ControlError::new(
-                500,
-                "host_launch_failed",
-                clean_message_with_secrets(&error, &launch_secrets),
-            )
+            let (msg, secrets) = clean_message_with_secrets_collecting(&error, &launch_secrets);
+            ControlError::new(500, "host_launch_failed", msg).with_collected_secrets(secrets)
         };
 
         let mut terminal_labels = BTreeMap::from([
@@ -5422,6 +5452,24 @@ os.fsync = slow
         );
         assert!(redacted.starts_with("rejected … The agent"), "{redacted}");
         assert!(!redacted.contains("orchid-742"), "{redacted}");
+
+        // `run_error` also retains collected secrets from the raw refusal so
+        // fan-out can redact bare copies in sibling contestants even though
+        // `error.message` is already masked.
+        let mut labeled = run_error(
+            refused("spawn_failed", "NPM_TOKEN=sample-value-12345"),
+            "a1",
+            Some("box"),
+            &[],
+        );
+        assert_eq!(labeled.message, "NPM_TOKEN=…");
+        assert_eq!(
+            tempest_core::redact::without_secrets_in_output_with_extra(
+                "authentication rejected sample-value-12345",
+                &labeled.take_collected_secrets(),
+            ),
+            "authentication rejected …"
+        );
 
         let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");
         let error = run_error(unended, "a1", Some("box"), &[]);

@@ -1348,6 +1348,10 @@ impl AppView {
                     // although its launch failed.
                     let mut unsure: Vec<String> = Vec::new();
                     let mut run_secrets = tempest_core::redact::CollectedSecrets::default();
+                    let mut raw_contestant_errors: Vec<(Option<String>, Option<String>)> =
+                        Vec::with_capacity(plan.contestants.len());
+                    let mut contestant_may_be_running: Vec<bool> =
+                        Vec::with_capacity(plan.contestants.len());
 
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -1468,7 +1472,13 @@ impl AppView {
                                     reservation.consume_one();
                                     (Some(launched.id), None, false, true, None)
                                 }
-                                Err(err) => {
+                                Err(mut err) => {
+                                    run_secrets.merge_from(err.take_collected_secrets());
+                                    let (_, msg_secrets) =
+                                        tempest_core::redact::without_secrets_in_output_collecting(
+                                            &err.message,
+                                        );
+                                    run_secrets.merge_from(msg_secrets);
                                     (None, Some(err.message), err.agent_may_be_running, false, None)
                                 }
                             }
@@ -1500,12 +1510,9 @@ impl AppView {
                             ));
                         }
 
-                        if let Some(raw_err) = raw_launch_error.as_deref() {
-                            let (_, launch_secrets) =
-                                tempest_core::redact::without_secrets_in_output_collecting(raw_err);
-                            run_secrets.merge_from(launch_secrets);
-                        }
-
+                        raw_contestant_errors
+                            .push((created.prepare_error.clone(), raw_launch_error.clone()));
+                        contestant_may_be_running.push(agent_may_be_running);
                         let contestant = FanOutContestant {
                             host_repo: created.host_repo,
                             id: uuid::Uuid::new_v4().to_string(),
@@ -1525,19 +1532,16 @@ impl AppView {
 
                         let is_initial = run.contestants.is_empty();
                         run.contestants.push(contestant);
-                        run.redact_secrets_with_extra(&run_secrets);
-                        for entry in &mut unsure {
-                            *entry = tempest_core::redact::without_secrets_in_output_with_extra(
-                                entry,
-                                &run_secrets,
-                            );
-                        }
-                        if agent_may_be_running
-                            && let Some(saved) = run.contestants.last()
-                            && let Some(clean_err) = saved.launch_error.as_deref()
+                        run.redact_secrets_from_raw(&raw_contestant_errors, &run_secrets);
+                        unsure.clear();
+                        for (saved, &may_be_running) in
+                            run.contestants.iter().zip(&contestant_may_be_running)
                         {
-                            let name = &saved.worktree_name;
-                            unsure.push(format!("{name}: {clean_err}"));
+                            if may_be_running && let Some(clean_err) = saved.launch_error.as_deref()
+                            {
+                                let name = &saved.worktree_name;
+                                unsure.push(format!("{name}: {clean_err}"));
+                            }
                         }
 
                         // Checkpoint after each contestant under lock, preserving

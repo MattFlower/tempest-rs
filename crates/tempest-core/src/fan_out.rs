@@ -1275,6 +1275,22 @@ impl FanOutRun {
         changed
     }
 
+    /// Re-redact every contestant's `prepare_error` and `launch_error` from
+    /// their original un-cross-redacted text in `raw_errors` using `extra`, so
+    /// a later contestant revealing a longer overlapping secret cannot leave a
+    /// suffix behind from an earlier pass.
+    pub fn redact_secrets_from_raw(
+        &mut self,
+        raw_errors: &[(Option<String>, Option<String>)],
+        extra: &CollectedSecrets,
+    ) -> bool {
+        for (contestant, (raw_prepare, raw_launch)) in self.contestants.iter_mut().zip(raw_errors) {
+            contestant.prepare_error = raw_prepare.clone();
+            contestant.launch_error = raw_launch.clone();
+        }
+        self.redact_secrets_with_extra(extra)
+    }
+
     /// Short form of the base commit hash for display (UTF-8 char-boundary safe).
     pub fn short_base_commit(&self) -> String {
         self.base_commit.chars().take(8).collect()
@@ -3350,5 +3366,37 @@ mod tests {
         assert_eq!(run.contestants[0].launch_error.as_deref(), Some("earlier rejected …"));
         assert_eq!(run.contestants[1].prepare_error.as_deref(), Some("API_TOKEN=…"));
         assert_eq!(run.contestants[1].launch_error.as_deref(), Some("authentication rejected …"));
+
+        // Re-redacting from raw fields prevents a shorter earlier secret from
+        // leaving the suffix of a longer secret discovered on a later contestant.
+        let (clean_short, short_secrets) =
+            crate::redact::without_secrets_in_output_collecting("PASSWORD=shared123");
+        let (clean_long, long_secrets) =
+            crate::redact::without_secrets_in_output_collecting("PASSWORD=shared123-private");
+        let raw_errors = vec![
+            (Some(clean_short.clone()), Some("rejected shared123-private".to_owned())),
+            (Some(clean_long.clone()), None),
+        ];
+        let mut overlap_run = FanOutRun {
+            contestants: vec![
+                FanOutContestant {
+                    prepare_error: Some(clean_short),
+                    launch_error: Some("rejected shared123-private".into()),
+                    ..run.contestants[0].clone()
+                },
+                FanOutContestant {
+                    prepare_error: Some(clean_long),
+                    launch_error: None,
+                    ..run.contestants[1].clone()
+                },
+            ],
+            ..run
+        };
+        let mut shared_secrets = short_secrets;
+        overlap_run.redact_secrets_from_raw(&raw_errors[..1], &shared_secrets);
+        assert_eq!(overlap_run.contestants[0].launch_error.as_deref(), Some("rejected …-private"));
+        shared_secrets.merge_from(long_secrets);
+        overlap_run.redact_secrets_from_raw(&raw_errors, &shared_secrets);
+        assert_eq!(overlap_run.contestants[0].launch_error.as_deref(), Some("rejected …"));
     }
 }

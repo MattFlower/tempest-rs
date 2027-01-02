@@ -1277,7 +1277,11 @@ fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
                 .enumerate()
                 .map(|(idx, part)| {
                     let part = part.trim_end_matches('\r');
-                    if idx == 0 { part } else { part.trim_start_matches([' ', '\t']) }
+                    if idx == 0 {
+                        part.trim_end_matches([' ', '\t'])
+                    } else {
+                        part.trim_matches([' ', '\t'])
+                    }
                 })
                 .collect();
             collect_userinfo_password(&unwrapped, out);
@@ -8716,6 +8720,17 @@ mod tests {
             without_secrets_in_output_with_extra(
                 "login failed: sample-value-12345",
                 &wrapped_secrets,
+            ),
+            "login failed: …"
+        );
+        let (clean_trailing_ws, trailing_ws_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-value-12345 \n@forge.test/app.git",
+        );
+        assert_eq!(clean_trailing_ws, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &trailing_ws_secrets,
             ),
             "login failed: …"
         );

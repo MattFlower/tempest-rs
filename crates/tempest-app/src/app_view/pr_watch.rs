@@ -638,6 +638,9 @@ struct DiscoveredBranchWorktree {
     head: Option<String>,
     /// The remote branch name looked up on GitHub for this worktree, when known.
     pushed_head: Option<String>,
+    /// Snapshot of `PushTarget` used for this ordinary branch lookup, re-verified
+    /// after GitHub responds so a push-mapping edit mid-lookup drops stale results.
+    expected_push_target: Option<PushTarget>,
     prs: Vec<BranchPr>,
     is_review_checkout: bool,
     /// True when at least one repository lookup failed during this worktree's
@@ -2129,6 +2132,7 @@ impl AppCore {
                                 vcs,
                                 head: None,
                                 pushed_head: None,
+                                expected_push_target: None,
                                 prs: Vec::new(),
                                 is_review_checkout: false,
                                 partial: false,
@@ -2152,6 +2156,7 @@ impl AppCore {
                                     vcs,
                                     head: None,
                                     pushed_head: None,
+                                    expected_push_target: None,
                                     prs,
                                     is_review_checkout: true,
                                     partial: false,
@@ -2212,6 +2217,7 @@ impl AppCore {
                                         vcs,
                                         head: Some(head_before),
                                         pushed_head: None,
+                                        expected_push_target: None,
                                         prs,
                                         is_review_checkout: true,
                                         partial: false,
@@ -2347,6 +2353,7 @@ impl AppCore {
                                     vcs,
                                     head: Some(head_before),
                                     pushed_head: lookup_head,
+                                    expected_push_target: Some(push_target),
                                     prs: prs.clone(),
                                     is_review_checkout: false,
                                     partial: ordinary_scan_failed,
@@ -2397,6 +2404,7 @@ impl AppCore {
                                             vcs,
                                             head: Some(head_before),
                                             pushed_head: None,
+                                            expected_push_target: Some(push_target),
                                             prs,
                                             is_review_checkout: true,
                                             partial: false,
@@ -2413,6 +2421,7 @@ impl AppCore {
                                     vcs,
                                     head: Some(head_before),
                                     pushed_head: lookup_head,
+                                    expected_push_target: Some(push_target),
                                     prs: branch_prs,
                                     is_review_checkout: false,
                                     partial: ordinary_scan_failed,
@@ -2431,16 +2440,16 @@ impl AppCore {
                                 (open.owner_repo, numbers)
                             })
                             .collect();
-                        // Re-verify every scanned worktree's head right before
-                        // returning so a branch switch during `gh` (including
-                        // any truncated `--head` fallback) drops the entry.
+                        // Re-verify every scanned worktree's head and push target right
+                        // before returning so a branch switch or push-mapping edit during
+                        // `gh` (including any truncated `--head` fallback) drops the entry.
                         let verified = scanned
                             .into_iter()
                             .filter(|item| {
+                                let wt_path = PathBuf::from(&item.worktree_path);
                                 if item.vcs == VcsType::Jj
                                     && let Some(expected_oid) = item.jj_review_head_oid.as_deref()
                                 {
-                                    let wt_path = PathBuf::from(&item.worktree_path);
                                     review::jj_working_copy_has_bookmarks(&tools, &wt_path)
                                         == Some(false)
                                         && review::worktree_contains_commit(
@@ -2450,13 +2459,18 @@ impl AppCore {
                                             expected_oid,
                                         ) == Some(true)
                                 } else {
-                                    pr::current_head_checked(
-                                        &tools,
-                                        &PathBuf::from(&item.worktree_path),
-                                        item.vcs,
-                                    )
-                                    .ok()
-                                        == Some(item.head.clone())
+                                    if pr::current_head_checked(&tools, &wt_path, item.vcs).ok()
+                                        != Some(item.head.clone())
+                                    {
+                                        return false;
+                                    }
+                                    if let (Some(head), Some(expected)) =
+                                        (item.head.as_deref(), item.expected_push_target.as_ref())
+                                    {
+                                        review::push_target(&tools, &wt_path, head) == *expected
+                                    } else {
+                                        true
+                                    }
                                 }
                             })
                             .collect();
@@ -2487,6 +2501,7 @@ impl AppCore {
                             folder: String,
                             head: Option<String>,
                             pushed_head: Option<String>,
+                            expected_push_target: Option<PushTarget>,
                             prs: Vec<BranchPr>,
                             is_review_checkout: bool,
                         }
@@ -2507,6 +2522,7 @@ impl AppCore {
                                     folder,
                                     head: None,
                                     pushed_head: None,
+                                    expected_push_target: None,
                                     prs: Vec::new(),
                                     is_review_checkout: false,
                                 });
@@ -2567,6 +2583,7 @@ impl AppCore {
                                     folder,
                                     head: Some(head_before),
                                     pushed_head: None,
+                                    expected_push_target: Some(push_target),
                                     prs,
                                     is_review_checkout: true,
                                 });
@@ -2578,6 +2595,7 @@ impl AppCore {
                                 folder,
                                 head: Some(head_before),
                                 pushed_head: lookup_head,
+                                expected_push_target: Some(push_target),
                                 prs: branch_prs,
                                 is_review_checkout: false,
                             });
@@ -2594,14 +2612,26 @@ impl AppCore {
                         let verified = scanned
                             .into_iter()
                             .filter(|item| {
-                                pr_host::current_branch_checked(&item.runner, &item.folder).ok()
-                                    == Some(item.head.clone())
+                                if pr_host::current_branch_checked(&item.runner, &item.folder).ok()
+                                    != Some(item.head.clone())
+                                {
+                                    return false;
+                                }
+                                if let (Some(head), Some(expected)) =
+                                    (item.head.as_deref(), item.expected_push_target.as_ref())
+                                {
+                                    pr_host::push_target(&item.runner, &item.folder, head)
+                                        == *expected
+                                } else {
+                                    true
+                                }
                             })
                             .map(|item| DiscoveredBranchWorktree {
                                 worktree_path: item.wt_path,
                                 vcs: VcsType::Git,
                                 head: item.head,
                                 pushed_head: item.pushed_head,
+                                expected_push_target: None,
                                 prs: item.prs,
                                 is_review_checkout: item.is_review_checkout,
                                 partial: false,
@@ -8213,6 +8243,7 @@ esac
                     vcs: tempest_core::types::VcsType::Git,
                     head: Some("feat/to-origin".into()),
                     pushed_head: Some("feat/to-origin".into()),
+                    expected_push_target: None,
                     prs: Vec::new(),
                     is_review_checkout: false,
                     partial: false,
@@ -9251,6 +9282,68 @@ esac
                     .first()
                     .is_some_and(|p| p.number == 91 && p.url == pr91_url)
             })
+        });
+
+        // If a `tempest/pr-92` branch falls through to the review-checkout fallback
+        // because its snapshotted push target (`old-name`) had no PR, and the push
+        // mapping changes to `new-name` while `gh` runs, the stale review-checkout
+        // fallback result (#92) must be dropped by post-`gh` verification.
+        let race_wt_dir = root.join("race-pr-92");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "tempest/pr-92", &race_wt_dir.to_string_lossy()],
+        );
+        git(
+            &scratch.repo,
+            &["config", "remote.origin.push", "refs/heads/tempest/pr-92:refs/heads/old-name"],
+        );
+        let race_wt = race_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let gh_race = scratch.config.join("fake-gh-review-fallback-race");
+        let sh_quote =
+            |path: &std::path::Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+        // Make `pr list` omit #92 so `lookup_review_checkout_pr` invokes `gh pr view 92`,
+        // which mutates `remote.origin.push` mid-lookup.
+        write_executable(
+            &gh_race,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list"*)
+    printf '[{{"number":77,"url":"https://github.com/acme/demo/pull/77","title":"New mapping PR 77","state":"OPEN","isDraft":false,"headRefName":"new-name","isCrossRepository":false}}]\n'
+    ;;
+  "pr view 92 "*)
+    git -C {repo} config remote.origin.push refs/heads/tempest/pr-92:refs/heads/new-name
+    printf '{{"number":92,"url":"https://github.com/acme/demo/pull/92","title":"Other PR 92","state":"OPEN","isDraft":false,"headRefName":"someone/other","isCrossRepository":false}}\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#,
+                repo = sh_quote(&scratch.repo),
+            ),
+        );
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_race.to_string_lossy().into_owned());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-race-pr-92".into(),
+                name: "race-pr-92".into(),
+                path: race_wt.clone(),
+                repo_path,
+                title: None,
+            });
+            core.discover_branch_prs(cx);
+        });
+        eventually(cx, "race-pr-92 discovery settled", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.scanning_branches == 0)
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.sidebar_open_prs(&race_wt).is_empty(),
+                "stale review-checkout fallback #92 must be dropped when push mapping changed mid-lookup"
+            );
         });
     }
 

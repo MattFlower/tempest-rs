@@ -341,6 +341,17 @@ fn origin(tools: &Tools, repo_path: &Path) -> Result<String, VcsError> {
     origin_slug_result(tools, repo_path).map_err(VcsError::new)
 }
 
+fn is_ambiguous_branch_name(branch: &str) -> bool {
+    // `gh pr view` strips a leading `#` and parses optional `+`/`-` signs as
+    // signed PR numbers, and treats leading `-` as flags or `://` as URLs.
+    let number = branch.strip_prefix('#').unwrap_or(branch);
+    let number = number.strip_prefix(['+', '-']).unwrap_or(number);
+    branch.is_empty()
+        || branch.starts_with('-')
+        || (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+        || branch.contains("://")
+}
+
 /// The `gh` arguments that show a branch's pull request as JSON. Most
 /// branches are simply named; one that `gh pr view` would take for
 /// something else (`123` is pull request 123, `-x` an option) is looked
@@ -351,10 +362,7 @@ pub(crate) fn view_by_branch<'a>(
     owner_repo: &'a str,
     fields: &'a str,
 ) -> Vec<String> {
-    let ambiguous = branch.starts_with('-')
-        || branch.chars().all(|c| c.is_ascii_digit())
-        || branch.contains("://");
-    let arguments: Vec<String> = if ambiguous {
+    let arguments: Vec<String> = if is_ambiguous_branch_name(branch) {
         vec![
             "pr".into(),
             "list".into(),
@@ -393,6 +401,23 @@ pub struct LookedUpPr {
     pub head_repo: Option<String>,
 }
 
+fn parse_looked_up_pr(parsed: &serde_json::Value) -> Result<LookedUpPr, String> {
+    let url = parsed
+        .get("url")
+        .and_then(|url| url.as_str())
+        .and_then(checks::safe_http_url)
+        .ok_or_else(|| "Could not read this branch's pull request from GitHub.".to_owned())?
+        .to_owned();
+    let (head_owner, head_repo) = parse_head_repo(parsed);
+    Ok(LookedUpPr {
+        url,
+        head_ref_name: parsed["headRefName"].as_str().unwrap_or_default().to_owned(),
+        is_cross_repository: parsed["isCrossRepository"].as_bool().unwrap_or(false),
+        head_owner,
+        head_repo,
+    })
+}
+
 /// Look up the pull request `branch` has in `owner_repo`, together with its
 /// head repository metadata in one `gh` call so callers validate the exact PR
 /// they open.
@@ -402,8 +427,37 @@ pub fn lookup_pr_in(
     branch: &str,
     cwd: &Path,
 ) -> Result<LookedUpPr, String> {
+    lookup_pr_matching_in(tools, owner_repo, branch, cwd, |_| true)
+}
+
+/// Like [`lookup_pr_in`], but for ambiguous branch names (numeric, leading `-`,
+/// or `://`) lists up to 30 PRs for `--head=<branch>` and picks the first one
+/// satisfying `matches`, so a newer unrelated fork PR cannot hide the matching
+/// PR. When none match, returns the first entry so callers can report why it
+/// was rejected.
+pub fn lookup_pr_matching_in(
+    tools: &Tools,
+    owner_repo: &str,
+    branch: &str,
+    cwd: &Path,
+    matches: impl Fn(&LookedUpPr) -> bool,
+) -> Result<LookedUpPr, String> {
     let fields = "url,headRefName,headRepositoryOwner,headRepository,isCrossRepository";
-    let args = view_by_branch(branch, owner_repo, fields);
+    let args = if is_ambiguous_branch_name(branch) {
+        vec![
+            "pr".into(),
+            "list".into(),
+            format!("--head={branch}"),
+            "--state=all".into(),
+            "--limit=30".into(),
+            "--repo".into(),
+            owner_repo.into(),
+            "--json".into(),
+            fields.into(),
+        ]
+    } else {
+        view_by_branch(branch, owner_repo, fields)
+    };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = tools
         .gh
@@ -419,20 +473,35 @@ pub fn lookup_pr_in(
     }
     let parsed = serde_json::from_str::<serde_json::Value>(&output.stdout)
         .map_err(|_| "Could not read this branch's pull request from GitHub.".to_owned())?;
-    let url = parsed
-        .get("url")
-        .and_then(|url| url.as_str())
-        .and_then(checks::safe_http_url)
-        .ok_or_else(|| "Could not read this branch's pull request from GitHub.".to_owned())?
-        .to_owned();
-    let (head_owner, head_repo) = parse_head_repo(&parsed);
-    Ok(LookedUpPr {
-        url,
-        head_ref_name: parsed["headRefName"].as_str().unwrap_or_default().to_owned(),
-        is_cross_repository: parsed["isCrossRepository"].as_bool().unwrap_or(false),
-        head_owner,
-        head_repo,
-    })
+    if let Some(items) = parsed.as_array() {
+        if items.is_empty() {
+            return Err("No pull request found for this branch.".to_owned());
+        }
+        let mut first: Option<Result<LookedUpPr, String>> = None;
+        for item in items {
+            let (head_owner, head_repo) = parse_head_repo(item);
+            let candidate = LookedUpPr {
+                url: item
+                    .get("url")
+                    .and_then(|url| url.as_str())
+                    .and_then(checks::safe_http_url)
+                    .unwrap_or_default()
+                    .to_owned(),
+                head_ref_name: item["headRefName"].as_str().unwrap_or_default().to_owned(),
+                is_cross_repository: item["isCrossRepository"].as_bool().unwrap_or(false),
+                head_owner,
+                head_repo,
+            };
+            if matches(&candidate) {
+                return parse_looked_up_pr(item);
+            }
+            if first.is_none() {
+                first = Some(parse_looked_up_pr(item));
+            }
+        }
+        return first.unwrap_or_else(|| Err("No pull request found for this branch.".to_owned()));
+    }
+    parse_looked_up_pr(&parsed)
 }
 
 /// Look up the pull request `branch` has in `repo_path`'s `origin`, returning
@@ -444,6 +513,21 @@ pub fn lookup_pr(
 ) -> Result<(String, LookedUpPr), String> {
     let owner_repo = origin_slug_result(tools, repo_path)?;
     let pr = lookup_pr_in(tools, &owner_repo, branch, repo_path)?;
+    Ok((owner_repo, pr))
+}
+
+/// Like [`lookup_pr`], selecting the first entry matching `matches` when
+/// `branch` requires `gh pr list`.
+pub fn lookup_pr_matching(
+    tools: &Tools,
+    repo_path: &Path,
+    branch: &str,
+    matches: impl Fn(&str, &LookedUpPr) -> bool,
+) -> Result<(String, LookedUpPr), String> {
+    let owner_repo = origin_slug_result(tools, repo_path)?;
+    let pr = lookup_pr_matching_in(tools, &owner_repo, branch, repo_path, |found| {
+        matches(&owner_repo, found)
+    })?;
     Ok((owner_repo, pr))
 }
 
@@ -641,42 +725,179 @@ pub(crate) fn create_on_github(
     run(&tools.gh, &args, cwd)
 }
 
-/// The remote a Git branch is configured to push to: `branch.<name>.pushRemote`,
-/// `remote.pushDefault`, or `branch.<name>.remote` when tracking the same branch
-/// name on that remote.
-fn git_configured_push_remote(tools: &Tools, worktree: &Path) -> Option<String> {
-    let branch = current_head(tools, worktree, VcsType::Git)?;
-    let get = |key: &str| {
-        run(&tools.git, &["config", "--get", key], worktree)
-            .ok()
-            .filter(|v| !v.is_empty() && !v.starts_with('-'))
-    };
-    if let Some(remote) = get(&format!("branch.{branch}.pushRemote")) {
-        return Some(remote);
-    }
-    if let Some(remote) = get("remote.pushDefault") {
-        return Some(remote);
-    }
-    let merge = get(&format!("branch.{branch}.merge"));
-    if merge.as_deref().and_then(|m| m.strip_prefix("refs/heads/")) == Some(branch.as_str())
-        && let Some(remote) = get(&format!("branch.{branch}.remote")).filter(|r| r != ".")
-    {
-        return Some(remote);
-    }
-    None
+/// Unambiguous local Git branch name (`refs/heads/<name>` stripped), even when
+/// a tag or other ref shares the branch name (where `rev-parse --abbrev-ref`
+/// would return `heads/<name>`). Returns `None` on detached HEAD or error.
+fn current_git_branch(tools: &Tools, worktree: &Path) -> Option<String> {
+    let full = run(&tools.git, &["symbolic-ref", "--quiet", "HEAD"], worktree).ok()?;
+    let branch = full.strip_prefix("refs/heads/")?;
+    (!branch.is_empty()).then(|| branch.to_owned())
 }
 
-/// Push more work to the pull request the worktree already has.
+/// Verify that the linked pull request `pr_url` has head branch `remote_branch`
+/// (and lives in the repository `remote` pushes to, when known) before pushing.
+fn verify_linked_pr_destination(
+    tools: &Tools,
+    worktree: &Path,
+    pr_url: &str,
+    remote: &str,
+    remote_branch: &str,
+    slugs: &[String],
+    on_another_server: bool,
+) -> Result<(), VcsError> {
+    let (base_owner, base_repo, number) = review::parse_pr_reference(pr_url).ok_or_else(|| {
+        VcsError::new(format!(
+            "Not a pull request's address: {}",
+            crate::host_worktrees::shown_address(pr_url)
+        ))
+    })?;
+    let base_slug = format!("{base_owner}/{base_repo}");
+    let number_str = number.to_string();
+    let viewed = run(
+        &tools.gh,
+        &[
+            "pr",
+            "view",
+            &number_str,
+            "--repo",
+            &base_slug,
+            "--json",
+            "headRefName,isCrossRepository,headRepositoryOwner,headRepository",
+        ],
+        worktree,
+    )?;
+    let viewed: serde_json::Value = serde_json::from_str(&viewed)
+        .map_err(|_| VcsError::new("Could not read the pull request from GitHub CLI output."))?;
+    let their_head = viewed["headRefName"].as_str().unwrap_or_default();
+    let Some(is_cross) = viewed["isCrossRepository"].as_bool() else {
+        return Err(VcsError::new("Could not read the pull request from GitHub CLI output."));
+    };
+    if their_head.is_empty() {
+        return Err(VcsError::new("Could not read the pull request from GitHub CLI output."));
+    }
+    let expected_repo = if is_cross {
+        let head_owner = viewed["headRepositoryOwner"]["login"].as_str().unwrap_or_default();
+        let head_repo = viewed["headRepository"]["name"].as_str().unwrap_or_default();
+        if head_owner.is_empty() || head_repo.is_empty() {
+            return Err(VcsError::new(format!(
+                "Pull request #{number}'s head repository could not be verified. Nothing was pushed."
+            )));
+        }
+        format!("{head_owner}/{head_repo}")
+    } else {
+        base_slug
+    };
+    if their_head != remote_branch {
+        return Err(VcsError::new(format!(
+            "Pull request #{number} is from {their_head}, not from {remote_branch}, the branch this worktree pushes to. Nothing was pushed."
+        )));
+    }
+    if on_another_server {
+        return Err(VcsError::new(format!(
+            "Remote '{}' pushes to another server, not {expected_repo}. Nothing was pushed.",
+            crate::host_worktrees::shown_address(remote)
+        )));
+    }
+    if !slugs.is_empty() && !slugs.iter().any(|slug| slug.eq_ignore_ascii_case(&expected_repo)) {
+        return Err(VcsError::new(format!(
+            "Pull request #{number} is from {expected_repo} ({their_head}), not from the repository remote '{}' pushes to. Nothing was pushed.",
+            crate::host_worktrees::shown_address(remote)
+        )));
+    }
+    Ok(())
+}
+
+/// Push more work to the pull request the worktree already has, honoring the
+/// configured push remote and remote branch name when Git maps the local branch
+/// to another remote or remote branch name. When `pr_url` is given for a Git
+/// worktree, verifies that the linked pull request is from the branch (and
+/// repository, when known) that will be pushed before pushing.
 pub fn update_pr(
     tools: &Tools,
     worktree: &Path,
     vcs: VcsType,
     bookmark_name: Option<&str>,
+    pr_url: Option<&str>,
 ) -> Result<(), VcsError> {
-    if vcs == VcsType::Git
-        && let Some(remote) = git_configured_push_remote(tools, worktree)
-    {
-        return run(&tools.git, &["push", &remote, "HEAD"], worktree).map(|_| ());
+    if vcs == VcsType::Git {
+        let Some(local) = current_git_branch(tools, worktree) else {
+            if pr_url.is_some() {
+                return Err(VcsError::new("This worktree is not on a branch. Nothing was pushed."));
+            }
+            return push(tools, worktree, vcs, None);
+        };
+        let destination = review::git_push_destination(tools, worktree, &local);
+        match &destination {
+            review::GitPushDestination::Branch {
+                remote,
+                branch: remote_branch,
+                slugs,
+                on_another_server,
+                set_upstream,
+            } => {
+                if let Some(pr_url) = pr_url {
+                    verify_linked_pr_destination(
+                        tools,
+                        worktree,
+                        pr_url,
+                        remote,
+                        remote_branch,
+                        slugs,
+                        *on_another_server,
+                    )?;
+                    if current_git_branch(tools, worktree).as_deref() != Some(local.as_str())
+                        || review::git_push_destination(tools, worktree, &local) != destination
+                    {
+                        return Err(VcsError::new(
+                            "This branch's push destination changed while checking the pull request. Nothing was pushed.",
+                        ));
+                    }
+                }
+                let refspec = format!("refs/heads/{local}:refs/heads/{remote_branch}");
+                let args: Vec<&str> = if *set_upstream {
+                    vec!["push", "-u", "--", remote, &refspec]
+                } else {
+                    vec!["push", "--", remote, &refspec]
+                };
+                return run(&tools.git, &args, worktree).map(|_| ());
+            }
+            review::GitPushDestination::NonBranch => {
+                return Err(VcsError::new(
+                    "This branch is configured to push to a non-branch ref rather than a pull request branch. Nothing was pushed.",
+                ));
+            }
+            review::GitPushDestination::Ambiguous { remote } => {
+                return Err(VcsError::new(format!(
+                    "Branch {local} has an ambiguous push mapping on remote '{}'. Nothing was pushed.",
+                    crate::host_worktrees::shown_address(remote)
+                )));
+            }
+            review::GitPushDestination::Unread => {
+                return Err(VcsError::new(format!(
+                    "Could not read Git push configuration for {local}. Nothing was pushed."
+                )));
+            }
+            review::GitPushDestination::Unknown { origin_slugs, origin_on_another_server } => {
+                if let Some(pr_url) = pr_url {
+                    verify_linked_pr_destination(
+                        tools,
+                        worktree,
+                        pr_url,
+                        "origin",
+                        &local,
+                        origin_slugs,
+                        *origin_on_another_server,
+                    )?;
+                    if current_git_branch(tools, worktree).as_deref() != Some(local.as_str())
+                        || review::git_push_destination(tools, worktree, &local) != destination
+                    {
+                        return Err(VcsError::new(
+                            "This branch's push destination changed while checking the pull request. Nothing was pushed.",
+                        ));
+                    }
+                }
+            }
+        }
     }
     push(tools, worktree, vcs, bookmark_name.filter(|_| vcs == VcsType::Jj))
 }
@@ -832,7 +1053,7 @@ mod tests {
         );
         // More work is pushed to the same branch.
         fixture.commit("c.txt", "More");
-        update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
+        update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap();
         assert_eq!(pushed("feature/login"), fixture.git(&work, &["rev-parse", "HEAD"]));
 
         // When a branch is configured to push to a fork, update_pr pushes to that
@@ -846,7 +1067,7 @@ mod tests {
         fixture.git(&work, &["config", "branch.feature/login.pushRemote", "fork"]);
         let origin_before = pushed("feature/login");
         fixture.commit("d.txt", "Fork commit");
-        update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
+        update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap();
         assert_eq!(
             fixture.git(&fork_bare, &["rev-parse", "feature/login"]),
             fixture.git(&work, &["rev-parse", "HEAD"]),
@@ -854,6 +1075,99 @@ mod tests {
         );
         assert_eq!(pushed("feature/login"), origin_before, "origin must not be updated");
         fixture.git(&work, &["config", "--unset", "branch.feature/login.pushRemote"]);
+
+        // When a branch is pushed under another name (`remote.origin.push`), update_pr
+        // pushes to that remote branch name rather than `origin/<local>` and does not
+        // overwrite the branch's upstream config.
+        fixture.git(&work, &["checkout", "-q", "-b", "topic"]);
+        fixture.git(
+            &work,
+            &["config", "remote.origin.push", "refs/heads/topic:refs/heads/alice-topic"],
+        );
+        fixture.commit("e.txt", "Renamed push commit");
+        update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap();
+        assert_eq!(
+            pushed("alice-topic"),
+            fixture.git(&work, &["rev-parse", "HEAD"]),
+            "update_pr must push to the configured remote branch name"
+        );
+        let origin_has_topic = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/topic"])
+            .current_dir(fixture.dir.path().join("origin.git"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(!origin_has_topic, "local branch name must not be pushed to origin");
+
+        // A valid leading-dash remote branch name (`refs/heads/-review`) is pushed
+        // directly via `--` rather than falling back to `origin/<local>`.
+        fixture
+            .git(&work, &["config", "remote.origin.push", "refs/heads/topic:refs/heads/-review"]);
+        fixture.commit("e2.txt", "Leading-dash remote branch");
+        update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap();
+        assert_eq!(
+            pushed("refs/heads/-review"),
+            fixture.git(&work, &["rev-parse", "HEAD"]),
+            "update_pr must push leading-dash remote branch names"
+        );
+        let origin_has_topic = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/topic"])
+            .current_dir(fixture.dir.path().join("origin.git"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(!origin_has_topic, "leading-dash remote branch must not fall back to local name");
+
+        // Explicitly pushing to a non-branch ref refuses cleanly without pushing.
+        fixture.git(&work, &["config", "remote.origin.push", "refs/heads/topic:refs/for/main"]);
+        let err = update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap_err();
+        assert!(err.0.contains("non-branch ref"), "{err}");
+        fixture.git(&work, &["config", "--unset-all", "remote.origin.push"]);
+
+        // Ambiguous push refspecs on a configured fork refuse cleanly rather than
+        // falling back to publishing on `origin`.
+        fixture.git(&work, &["config", "branch.topic.pushRemote", "fork"]);
+        fixture.git(&work, &["config", "--add", "remote.fork.push", "topic:refs/heads/review-a"]);
+        fixture.git(&work, &["config", "--add", "remote.fork.push", "topic:refs/heads/review-b"]);
+        let err = update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap_err();
+        assert!(err.0.contains("ambiguous push mapping") && err.0.contains("fork"), "{err}");
+        let origin_has_topic = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/topic"])
+            .current_dir(fixture.dir.path().join("origin.git"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(!origin_has_topic, "ambiguous fork mapping must not fall back to origin");
+        fixture.git(&work, &["config", "--unset-all", "remote.fork.push"]);
+        fixture.git(&work, &["config", "--unset", "branch.topic.pushRemote"]);
+
+        // A tag with the same name as the checked-out branch (`refs/tags/topic`)
+        // makes `rev-parse --abbrev-ref HEAD` print `heads/topic`, but `update_pr`
+        // still pushes `refs/heads/topic` cleanly and sets upstream on an untracked
+        // single-remote branch.
+        fixture.git(&work, &["tag", "topic"]);
+        fixture.git(&work, &["remote", "remove", "fork"]);
+        fixture.commit("e3.txt", "Branch sharing name with tag");
+        update_pr(&fixture.tools, &work, VcsType::Git, None, None).unwrap();
+        assert_eq!(
+            pushed("refs/heads/topic"),
+            fixture.git(&work, &["rev-parse", "HEAD"]),
+            "update_pr must succeed when a tag shares the branch name"
+        );
+        assert_eq!(
+            fixture.git(&work, &["config", "--get", "branch.topic.remote"]),
+            "origin",
+            "update_pr should establish upstream tracking for an untracked single-remote branch"
+        );
+        assert_eq!(
+            fixture.git(&work, &["config", "--get", "branch.topic.merge"]),
+            "refs/heads/topic"
+        );
+        fixture.git(&work, &["tag", "-d", "topic"]);
+        fixture.git(&work, &["checkout", "-q", "feature/login"]);
 
         // Not a draft: no flag.
         let ready = NewPr { draft: false, ..new };
@@ -987,6 +1301,155 @@ mod tests {
             !fixture.git(&bare, &["rev-parse", "add_the-feature"]).is_empty(),
             "the bookmark was pushed"
         );
-        update_pr(&fixture.tools, &work, VcsType::Jj, Some("add_the-feature")).unwrap();
+        update_pr(&fixture.tools, &work, VcsType::Jj, Some("add_the-feature"), None).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_branch_names_include_hash_and_plus_numbers() {
+        for ambiguous in ["123", "#123", "+123", "#+123", "#-123", "-123", "-flag", "https://x"] {
+            assert!(is_ambiguous_branch_name(ambiguous), "expected ambiguous: {ambiguous}");
+            let args = view_by_branch(ambiguous, "owner/repo", "url");
+            assert_eq!(args[..3], ["pr", "list", &format!("--head={ambiguous}")]);
+        }
+        for plain in ["topic", "feature/123", "#topic", "+topic"] {
+            assert!(!is_ambiguous_branch_name(plain), "expected unambiguous: {plain}");
+            let args = view_by_branch(plain, "owner/repo", "url");
+            assert_eq!(args[..3], ["pr", "view", plain]);
+        }
+    }
+
+    #[test]
+    fn update_pr_verifies_linked_pr_head_before_pushing() {
+        let dir_script = r#"cat "$(dirname "$0")/gh.out""#;
+        let fixture = Fixture::new(dir_script);
+        let work = fixture.work();
+        let gh_out = fixture.dir.path().join("gh.out");
+        fixture.commit("a.txt", "base");
+        fixture.git(&work, &["checkout", "-q", "-b", "topic"]);
+        fixture
+            .git(&work, &["config", "remote.origin.push", "refs/heads/topic:refs/heads/release"]);
+        fixture.commit("b.txt", "work");
+
+        // Linked PR #8 is from `topic`, but local push config targets `release`:
+        // update_pr must refuse and leave `release` uncreated on origin.
+        std::fs::write(&gh_out, r#"{"headRefName":"topic","isCrossRepository":false}"#).unwrap();
+        let err = update_pr(
+            &fixture.tools,
+            &work,
+            VcsType::Git,
+            None,
+            Some("https://github.com/owner/repo/pull/8"),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("from topic, not from release"), "{err}");
+        let release_exists = Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/release"])
+            .current_dir(fixture.dir.path().join("origin.git"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(!release_exists, "release branch must not be pushed when linked PR is from topic");
+
+        // Once the linked PR's head matches `release`, update_pr pushes to `release`.
+        std::fs::write(&gh_out, r#"{"headRefName":"release","isCrossRepository":false}"#).unwrap();
+        update_pr(
+            &fixture.tools,
+            &work,
+            VcsType::Git,
+            None,
+            Some("https://github.com/owner/repo/pull/8"),
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.git(&fixture.dir.path().join("origin.git"), &["rev-parse", "release"]),
+            fixture.git(&work, &["rev-parse", "HEAD"]),
+        );
+
+        // An invalid stored PR URL containing credentials must not echo its secret.
+        let err = update_pr(
+            &fixture.tools,
+            &work,
+            VcsType::Git,
+            None,
+            Some("https://alice:top-secret-token@github.com/owner/repo/pull/8"),
+        )
+        .unwrap_err();
+        assert!(!err.0.contains("top-secret-token"), "secret leaked in error: {err}");
+        assert!(!err.0.contains("alice:"), "userinfo leaked in error: {err}");
+
+        // A credential-bearing direct pushRemote URL that mismatches the linked PR
+        // repository must not echo its secret in the error.
+        fixture.git(
+            &work,
+            &[
+                "config",
+                "branch.topic.pushRemote",
+                "https://alice:push-secret@github.com/other/copy.git",
+            ],
+        );
+        std::fs::write(&gh_out, r#"{"headRefName":"topic","isCrossRepository":false}"#).unwrap();
+        let err = update_pr(
+            &fixture.tools,
+            &work,
+            VcsType::Git,
+            None,
+            Some("https://github.com/owner/repo/pull/8"),
+        )
+        .unwrap_err();
+        assert!(!err.0.contains("push-secret"), "secret leaked in error: {err}");
+        assert!(!err.0.contains("alice:"), "userinfo leaked in error: {err}");
+        fixture.git(&work, &["config", "--unset", "branch.topic.pushRemote"]);
+
+        // If `remote.origin.pushurl` changes while `gh pr view` is running,
+        // update_pr must refuse rather than pushing to the changed URL.
+        fixture.git(&work, &["config", "--unset-all", "remote.origin.push"]);
+        fixture.commit("c.txt", "mid-check change");
+        let mid_change = Fixture::new(
+            r#"git remote set-url --push origin https://github.com/other/copy.git
+printf '{"headRefName":"topic","isCrossRepository":false}\n'"#,
+        );
+        let mid_work = mid_change.work();
+        mid_change.commit("a.txt", "base");
+        mid_change.git(&mid_work, &["checkout", "-q", "-b", "topic"]);
+        mid_change.commit("b.txt", "work");
+        let err = update_pr(
+            &mid_change.tools,
+            &mid_work,
+            VcsType::Git,
+            None,
+            Some("https://github.com/owner/repo/pull/8"),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("push destination changed"), "{err}");
+
+        // A stored URL with a partial PR number (`8oops`) must be rejected.
+        let err = update_pr(
+            &fixture.tools,
+            &work,
+            VcsType::Git,
+            None,
+            Some("https://github.com/owner/repo/pull/8oops"),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("Not a pull request's address"), "{err}");
+    }
+
+    #[test]
+    fn lookup_pr_matching_never_passes_credential_url_to_callback() {
+        let fixture = Fixture::new(
+            r#"printf '[{"url":"https://alice:secret-token@github.com/owner/repo/pull/8","headRefName":"123","isCrossRepository":false,"headRepositoryOwner":{"login":"owner"},"headRepository":{"name":"repo"}}]\n'"#,
+        );
+        let work = fixture.work();
+        let saw_secret = std::cell::Cell::new(false);
+        let err = lookup_pr_matching_in(&fixture.tools, "owner/repo", "123", &work, |candidate| {
+            if candidate.url.contains("secret-token") || candidate.url.contains("alice:") {
+                saw_secret.set(true);
+            }
+            candidate.head_ref_name == "123"
+        })
+        .unwrap_err();
+        assert!(!saw_secret.get(), "matching callback must never observe a credential-bearing URL");
+        assert!(err.contains("Could not read this branch's pull request"), "{err}");
     }
 }

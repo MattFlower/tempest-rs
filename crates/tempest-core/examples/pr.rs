@@ -45,7 +45,7 @@ fn main() {
         }
         "update" => {
             let bookmark = defaults.ok().and_then(|defaults| defaults.bookmark_name);
-            update_pr(&tools, worktree, vcs, bookmark.as_deref())
+            update_pr(&tools, worktree, vcs, bookmark.as_deref(), None)
                 .map(|()| "pushed".to_owned())
                 .map_err(|error| error.0)
         }

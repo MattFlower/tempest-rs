@@ -982,7 +982,8 @@ impl PrReviewView {
     }
 
     /// Recompute `detail.local` against the latest `self.repos` without
-    /// re-fetching the pull request from GitHub.
+    /// re-fetching the pull request from GitHub or re-emitting `DetailLoaded`
+    /// (which would re-trigger watch polls even though GitHub status did not change).
     fn refresh_local(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(detail)) = self.detail.as_ref().cloned() else {
             return;
@@ -1009,26 +1010,28 @@ impl PrReviewView {
                         return;
                     }
                     detail.local = local;
-                    let loaded = detail.clone();
                     this.reconcile_checks_after_detail_refresh(false, cx);
                     if matches!(this.diff, Some(Ok(_))) {
                         this.load_familiarity(cx);
                         this.sync_ai_context_marks(cx);
-                        this.workbench.blast_request += 1;
-                        this.workbench.blast_radius_loading = false;
-                        this.workbench.blast_radius = None;
-                        this.workbench.blast_radius_head = None;
-                        this.workbench.lsp_blast_loaded.clear();
-                        this.workbench.lsp_blast_loading = None;
+                        this.reset_blast_radius();
                         this.load_blast_radius(cx);
                     }
-                    cx.emit(PrReviewEvent::DetailLoaded(Box::new(loaded)));
                     cx.emit(PrReviewEvent::SyncCheckContext);
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn reset_blast_radius(&mut self) {
+        self.workbench.blast_request += 1;
+        self.workbench.blast_radius_loading = false;
+        self.workbench.blast_radius = None;
+        self.workbench.blast_radius_head = None;
+        self.workbench.lsp_blast_loaded.clear();
+        self.workbench.lsp_blast_loading = None;
     }
 
     /// The tab came to the front: fetch the lists again if they are old.
@@ -1261,18 +1264,50 @@ impl PrReviewView {
         self.request += 1;
         self.local_request += 1;
         let request = self.request;
-        let repos_gen = self.repos_gen;
+        let mut repos_gen = self.repos_gen;
         let Some((owner, repo, number)) = self.selected.clone() else {
             return;
         };
         let (tools, repos) = (self.tools.clone(), self.repos.clone());
         cx.spawn(async move |this, cx| {
-            let detail = cx
+            let mut detail = cx
                 .background_executor()
                 .spawn(async move { review::fetch_detail(&tools, &repos, &owner, &repo, number) })
                 .await;
+            // If `repos` changed while the GitHub fetch was in flight, re-run
+            // `find_local` against the latest repositories BEFORE publishing
+            // `detail`, so a removed checkout is never exposed even briefly.
+            loop {
+                let recheck = this
+                    .read_with(cx, |this, _| {
+                        if this.request != request || this.repos_gen == repos_gen {
+                            return None;
+                        }
+                        detail.as_ref().ok().map(|d| {
+                            (this.repos_gen, this.tools.clone(), this.repos.clone(), d.clone())
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                let Some((latest_gen, latest_tools, latest_repos, d)) = recheck else {
+                    break;
+                };
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async move { review::find_local(&latest_tools, &latest_repos, &d) })
+                    .await;
+                if let Ok(d) = &mut detail {
+                    d.local = refreshed;
+                }
+                repos_gen = latest_gen;
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.request == request {
+                    let local_changed = matches!(
+                        (&detail, &this.detail),
+                        (Ok(new_detail), Some(Ok(old_detail)))
+                            if old_detail.local != new_detail.local
+                    );
                     let detail_head_moved = matches!(
                         (&detail, &this.detail),
                         (Ok(new_detail), Some(Ok(old_detail)))
@@ -1330,7 +1365,10 @@ impl PrReviewView {
                     } else if matches!(this.diff, Some(Ok(_))) {
                         this.load_familiarity(cx);
                         this.sync_ai_context_marks(cx);
-                        if this.workbench.blast_radius.is_none() {
+                        if local_changed {
+                            this.reset_blast_radius();
+                            this.load_blast_radius(cx);
+                        } else if this.workbench.blast_radius.is_none() {
                             this.load_blast_radius(cx);
                         }
                     }
@@ -1349,9 +1387,6 @@ impl PrReviewView {
                             );
                         }
                         cx.emit(PrReviewEvent::DetailLoaded(Box::new(loaded)));
-                    }
-                    if this.repos_gen != repos_gen && matches!(this.detail, Some(Ok(_))) {
-                        this.refresh_local(cx);
                     }
                     cx.emit(PrReviewEvent::SyncCheckContext);
                     cx.notify();
@@ -13054,8 +13089,22 @@ diff --git a/src/calc.rs b/src/calc.rs
             pr_checkouts: Default::default(),
         }];
 
-        let (view, cx) =
-            cx.add_window_view(|window, cx| PrReviewView::new(tools, initial_repos, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            PrReviewView::new(tools, initial_repos.clone(), window, cx)
+        });
+        let observed_detail_events =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<String>>::new()));
+        let events_sink = observed_detail_events.clone();
+        cx.update(|_window, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if let PrReviewEvent::DetailLoaded(detail) = event {
+                    events_sink
+                        .borrow_mut()
+                        .push(detail.local.as_ref().and_then(|l| l.worktree_path.clone()));
+                }
+            })
+            .detach();
+        });
         view.update(cx, |view, cx| view.open_pr(("o".into(), "r".into(), 7), cx));
         assert!(
             view.read_with(cx, |view, _| view.detail.is_none()),
@@ -13063,11 +13112,12 @@ diff --git a/src/calc.rs b/src/calc.rs
         );
 
         // Multiple repo updates arrive while the first fetch is still in flight; none should
-        // discard or restart the GitHub `pr view` fetch, yet local resolution catches up.
+        // discard or restart the GitHub `pr view` fetch, and the first published `DetailLoaded`
+        // event already carries the up-to-date local checkout.
         view.update(cx, |view, cx| view.set_repos(unrelated_sidebar_repos, cx));
         view.update(cx, |view, cx| view.set_repos(updated_repos, cx));
 
-        eventually(cx, "local resolution refreshes after initial fetch lands", |cx| {
+        eventually(cx, "initial fetch publishes already-refreshed local checkout", |cx| {
             view.read_with(cx, |view, _| {
                 matches!(
                     &view.detail,
@@ -13075,6 +13125,28 @@ diff --git a/src/calc.rs b/src/calc.rs
                 )
             })
         });
+        assert_eq!(
+            *observed_detail_events.borrow(),
+            vec![Some(review_wt_str.clone())],
+            "initial publish must resolve latest repos before emitting DetailLoaded"
+        );
+
+        // Removing the checkout after detail loaded updates `detail.local` locally without
+        // emitting a second `DetailLoaded` event or triggering another GitHub `pr view`.
+        view.update(cx, |view, cx| view.set_repos(initial_repos, cx));
+        eventually(cx, "local checkout cleared in place after removal", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(
+                    &view.detail,
+                    Some(Ok(d)) if d.local.as_ref().and_then(|l| l.worktree_path.as_deref()).is_none()
+                )
+            })
+        });
+        assert_eq!(
+            observed_detail_events.borrow().len(),
+            1,
+            "refresh_local must not re-emit DetailLoaded and trigger extra watch polls"
+        );
         let calls = std::fs::read_to_string(&pr_view_log).unwrap_or_default().lines().count();
         assert_eq!(
             calls, 1,

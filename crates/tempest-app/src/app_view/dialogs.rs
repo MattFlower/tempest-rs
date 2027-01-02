@@ -7411,7 +7411,7 @@ impl AppCore {
                         if preserved_any_dirty {
                             warnings.push(format!(
                                 "Worktree {} was deleted, but unsaved editor edits were preserved in an open window so you can copy or save them elsewhere.",
-                                worktree.name
+                                tempest_core::worktree::display_worktree_name(&worktree)
                             ));
                         }
                         let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));

@@ -1186,9 +1186,7 @@ impl TicketHosts {
                     Ok(Some(error)) => Some(format!(
                         "The branch made for it on {machine} could not be deleted: {error}"
                     )),
-                    Err(error) => Some(format!(
-                        "The worktree made for it at {path} could not be removed: {error}"
-                    )),
+                    Err(error) => Some(rollback_removal_failed_message(&path, &error)),
                 };
                 return Err(NotMade::InTheWay { what, left });
             }
@@ -1818,6 +1816,12 @@ pub(super) fn discard_pending_worktree_with(
     Ok(PendingWorktreeOutcome::Cleared { kept_branch })
 }
 
+/// Notice shown when rolling back a newly created host worktree fails.
+fn rollback_removal_failed_message(path: &str, error: &str) -> String {
+    let shown = host_worktrees::shown_host_path(path);
+    format!("The worktree made for it at {shown} could not be removed: {error}")
+}
+
 /// Notice when a host ticket worktree was removed but deleting its branch
 /// reported an error (for instance, because a new commit arrived on it).
 /// Preserves line breaks in `error` so callers can apply folded tracker-key
@@ -2118,6 +2122,16 @@ mod tests {
                 "Problem deleting the branch made for it on box: {}",
                 tempest_core::vcs::BRANCH_MOVED_ERROR
             )
+        );
+
+        let rollback_err = rollback_removal_failed_message(
+            &format!("ssh://box/srv/worktrees/{token}"),
+            "permission denied",
+        );
+        assert!(!rollback_err.contains(token), "{rollback_err:?}");
+        assert_eq!(
+            rollback_err,
+            "The worktree made for it at ssh://box/srv/worktrees/… could not be removed: permission denied"
         );
     }
 }

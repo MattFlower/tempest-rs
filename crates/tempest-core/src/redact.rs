@@ -301,7 +301,7 @@ pub(crate) fn without_secrets_in_output_with_surviving(said: &str) -> RedactedOu
     without_secrets_in_output_with_surviving_known(said, &[])
 }
 
-fn without_secrets_in_output_with_surviving_known(
+pub(crate) fn without_secrets_in_output_with_surviving_known(
     said: &str,
     known_secrets: &[String],
 ) -> RedactedOutput {
@@ -7232,6 +7232,31 @@ pub(crate) fn redact_host_paths_error(paths: &[&str], error: &str) -> String {
         clean = replace_escape_aware(&clean, span, replacement);
     }
     clean
+}
+
+/// Collect all secret values identifiable from `said` (both as written and
+/// after stripping terminal escape sequences and bare `\r` characters) so
+/// bare copies echoed on another stream (such as `stderr` after `stdout`)
+/// can also be redacted.
+pub(crate) fn collect_secrets_in_plain_output(said: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |vals: CollectedSecrets| {
+        for val in vals.as_extra_list() {
+            if !val.is_empty() && !out.iter().any(|existing| existing == &val) {
+                out.push(val);
+            }
+        }
+    };
+    push(without_secrets_in_output_collecting(said).1);
+    if has_escapes_or_controls(said) {
+        let stripped = strip_terminal_escapes(said);
+        push(without_secrets_in_output_collecting(&stripped).1);
+        if stripped.contains('\r') {
+            let no_cr = stripped.replace('\r', "");
+            push(without_secrets_in_output_collecting(&no_cr).1);
+        }
+    }
+    out
 }
 
 /// Collect all secret values (including sign-in passwords and non-address

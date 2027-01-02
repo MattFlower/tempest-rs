@@ -33,9 +33,10 @@ pub use crate::redact::{
     without_sign_ins_of_path,
 };
 use crate::redact::{
-    has_only_a_path, host_names_without_secrets, is_over_ssh, looks_like_token, mixed_runs,
-    percent_decode, percent_decode_bytes, redact_host_path_error, redact_host_paths_error,
-    without_secrets_in_output_with_surviving, without_secrets_in_plain_output,
+    collect_secrets_in_plain_output, has_only_a_path, host_names_without_secrets, is_over_ssh,
+    looks_like_token, mixed_runs, percent_decode, percent_decode_bytes, redact_host_path_error,
+    redact_host_paths_error, without_secrets_in_output_with_surviving,
+    without_secrets_in_output_with_surviving_known, without_secrets_in_plain_output_with_known,
     without_sign_in_parts,
 };
 use crate::types::VcsType;
@@ -88,19 +89,26 @@ impl RunOutput {
     /// What it said went wrong, or failing that what it printed, to be shown:
     /// git can name an address from the machine's own settings, whose sign-in,
     /// query and what in its path looks like a token are left out
-    /// ([`without_secrets_in_plain_output`], covering JSON-escaped and
-    /// escape-split addresses as well as non-address secrets). Nothing is
+    /// ([`without_secrets_in_plain_output_with_known`], covering JSON-escaped
+    /// and escape-split addresses, non-address secrets, and bare copies of
+    /// secrets identified on `stdout` when `stderr` is shown). Nothing is
     /// repeated of what was cut off, as half an address does not show where
     /// its sign-in is.
     pub fn reason(&self) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
-        let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
+        let (said, other) = if self.stderr.trim().is_empty() {
+            (&self.stdout, None)
+        } else {
+            (&self.stderr, (!self.stdout.trim().is_empty()).then_some(self.stdout.as_str()))
+        };
         if said.trim().is_empty() {
             return String::new();
         }
-        without_secrets_in_plain_output(said.trim_matches(['\n', '\r'])).trim().to_owned()
+        let raw = said.trim_matches(['\n', '\r']);
+        let extra = other.map(collect_secrets_in_plain_output).unwrap_or_default();
+        without_secrets_in_plain_output_with_known(raw, &extra).trim().to_owned()
     }
 
     /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
@@ -111,12 +119,17 @@ impl RunOutput {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
-        let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
+        let (said, other) = if self.stderr.trim().is_empty() {
+            (&self.stdout, None)
+        } else {
+            (&self.stderr, (!self.stdout.trim().is_empty()).then_some(self.stdout.as_str()))
+        };
         if said.trim().is_empty() {
             return String::new();
         }
         let raw = said.trim_matches(['\n', '\r']);
-        let redacted = without_secrets_in_output_with_surviving(raw);
+        let extra = other.map(collect_secrets_in_plain_output).unwrap_or_default();
+        let redacted = without_secrets_in_output_with_surviving_known(raw, &extra);
         let mut bases: Vec<(&str, &[bool])> = vec![(raw, &redacted.raw_surviving)];
         if let Some((ref unesc, ref surv)) = redacted.unescaped {
             bases.push((unesc.as_str(), surv.as_slice()));
@@ -10887,5 +10900,39 @@ mod tests {
             assert!(!err.contains(leaked), "leaked {leaked:?} in {err}");
         }
         assert!(err.contains("…"), "expected ellipsis for query-only child in {err}");
+
+        // 5. Credential context emitted on stdout is preserved when filtering
+        //    stderr from a failed host removal command (including ANSI-split stdout).
+        struct StdoutThenStderr(&'static str, &'static str);
+        impl HostRunner for StdoutThenStderr {
+            fn run(
+                &self,
+                _argv: &[&str],
+                _cwd: Option<&str>,
+                _within: Duration,
+            ) -> Result<RunOutput, String> {
+                Ok(RunOutput {
+                    code: Some(1),
+                    stdout: self.0.to_owned(),
+                    stderr: self.1.to_owned(),
+                    ..Default::default()
+                })
+            }
+        }
+        let split_streams =
+            StdoutThenStderr("PASSWORD=violet7391\n", "fatal: rejected violet7391\n");
+        let err =
+            remove_worktree(&split_streams, "/srv/app", "/srv/wt", HostRemoval::Unforced, None)
+                .unwrap_err();
+        assert!(!err.contains("violet7391"), "stdout password leaked via stderr: {err}");
+        assert_eq!(err, "fatal: rejected …");
+
+        let ansi_streams =
+            StdoutThenStderr("PASS\x1b[31mWORD=cobalt7391\n", "fatal: rejected cobalt7391\n");
+        let err =
+            remove_worktree(&ansi_streams, "/srv/app", "/srv/wt", HostRemoval::Unforced, None)
+                .unwrap_err();
+        assert!(!err.contains("cobalt7391"), "ANSI-split stdout password leaked via stderr: {err}");
+        assert_eq!(err, "fatal: rejected …");
     }
 }

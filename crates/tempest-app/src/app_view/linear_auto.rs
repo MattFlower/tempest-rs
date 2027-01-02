@@ -13239,11 +13239,11 @@ mod tests {
                 && state(&fake, "TEM-1") == "Todo"
                 && !Path::new(&wt_folder).exists()
                 && view.read_with(cx, |app, cx| {
-                    app.core
-                        .read(cx)
-                        .host_folders
-                        .repo_at("box", &clone_path)
-                        .is_some_and(|r| r.managed && r.local_repo.as_deref() == Some(&repo.path))
+                    let core = app.core.read(cx);
+                    core.linear_auto.settled_claims.is_some()
+                        && core.host_folders.repo_at("box", &clone_path).is_some_and(|r| {
+                            r.managed && r.local_repo.as_deref() == Some(&repo.path)
+                        })
                 })
         });
         assert!(IssueLinkStore::load(&paths).get(&wt_ssh).is_none(), "stale link removed");
@@ -13256,6 +13256,14 @@ mod tests {
             assert!(
                 core.host_folders.find(&format!("ssh://box{clone_path}")).is_some(),
                 "adopted clone's main checkout is listed in the sidebar"
+            );
+            let notice = core.notice.as_deref().unwrap_or_default();
+            assert!(
+                notice.contains("TEM-1")
+                    && notice.contains("me/tem-1")
+                    && notice.contains("box")
+                    && notice.contains("its starting commit was not recorded"),
+                "legacy claim without branchAt must report kept branch: {notice:?}"
             );
         });
 

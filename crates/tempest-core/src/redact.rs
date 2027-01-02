@@ -6186,7 +6186,8 @@ impl TakesPassword {
                     && !value.said[given..].iter().all(|(_, c)| *c == ShellArg::SUBSTITUTION)
                     && !is_benign_value(password)
                     && !is_angle_placeholder(password)
-                    && !is_shell_var_reference("-p", password)
+                    // What is in several quotes is no longer looked at with those.
+                    && (value.quotes.len() > 1 || !is_shell_var_reference("-p", password))
                     && !Self::is_option_of_another(password, before)
                 {
                     out.push(range);
@@ -6256,11 +6257,14 @@ impl TakesPassword {
         let is_in = |words: &[&str], word: Option<&str>| {
             word.is_some_and(|word| words.iter().any(|it| it.eq_ignore_ascii_case(word)))
         };
+        let after = after.trim_start_matches(['"', '\'', ' ', '\t']);
         let mut words = before.split_whitespace();
         let (first, last) = (words.next(), words.next_back());
-        ((is_in(&QUERIES, first) && is_in(&NAMED, last))
-            || (is_in(&["update"], first) && last.is_none()))
-            && !after.trim_start_matches(['"', '\'', ' ', '\t']).starts_with('-')
+        // A script can have that name too, unlike the other ones with what they are given.
+        let is_update = is_in(&["update"], first)
+            && last.is_none()
+            && after.split_whitespace().take(3).any(|word| is_in(&["set"], Some(word)));
+        (is_update || (is_in(&QUERIES, first) && is_in(&NAMED, last))) && !after.starts_with('-')
     }
 }
 
@@ -8106,6 +8110,13 @@ mod tests {
             ("mysql '-p'orchid4827 shop", "mysql '-p'… shop"),
             ("mysql '-p'orchid'4827 x' shop", "mysql '-p'… shop"),
             ("mysql --where='a\nb' -porchid4827", "mysql --where='a\nb' -p…"),
+            ("mysql -p'${ORCHID_4827}'\"\" shop", "mysql -p'…'\"\" shop"),
+            ("redis-cli -a '''${ORCHID_4827}' ping", "redis-cli -a '''…' ping"),
+            ("ssh db 'update mysql stock -porchid4827'", "ssh db 'update mysql stock -p…'"),
+            (
+                "sh -c 'update() { \"$@\"; }; update mysql shop -porchid4827'",
+                "sh -c 'update() { \"$@\"; }; update mysql shop -p…'",
+            ),
             // What another shell is given, with quotes of its own.
             (
                 r"ssh db 'mysql -p'\''orchid 4827'\'' shop' && ssh -p2222 box",

@@ -954,11 +954,12 @@ impl AppView {
     ) -> AnyElement {
         let path = session.worktree_path();
         let selected = self.selected.as_deref() == Some(path.as_str());
-        let (activity, state) = {
+        let (activity, state, open_in_other_window) = {
             let core = self.core.read(cx);
             (
                 core.cloud_activity(&path).filter(|activity| *activity != Activity::Idle),
                 core.cloud_states.get(&path).cloned().unwrap_or_default(),
+                core.primary_window_for(&path).is_some_and(|w| w.id != self.window_id),
             )
         };
         let mut under = state.words().to_owned();
@@ -966,14 +967,14 @@ impl AppView {
             under = format!("{under} · {branch}");
         }
         let group = SharedString::from(format!("cloud-worktree-{path}"));
-        let (select, remove) = (path.clone(), path.clone());
+        let select = path.clone();
         div()
             .id(group.clone())
             .debug_selector({
                 let id = session.session_id.clone();
                 move || format!("cloud-worktree-{id}")
             })
-            .group(group.clone())
+            .group(group)
             .relative()
             .pl(px(26.))
             .pr_2()
@@ -1002,8 +1003,7 @@ impl AppView {
             .on_mouse_down(MouseButton::Right, {
                 let path = path.clone();
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    this.repo_menu = None;
-                    this.context_menu = None;
+                    this.clear_sidebar_menus();
                     this.cloud_menu =
                         Some(CloudMenu { position: event.position, path: path.clone() });
                     cx.notify();
@@ -1059,9 +1059,17 @@ impl AppView {
                             .h(px(18.))
                             .flex()
                             .items_center()
+                            .gap_2()
                             .text_size(px(13.))
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(session.label().to_owned())),
+                            .child(div().flex_1().truncate().child(session.label().to_owned()))
+                            .when(open_in_other_window, |row| {
+                                row.child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .with_size(px(10.))
+                                        .text_color(theme::overlay()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1075,38 +1083,20 @@ impl AppView {
                             .child(div().truncate().child(under)),
                     ),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("cloud-worktree-remove-{path}")))
-                    .size(px(18.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .text_color(theme::overlay())
-                    .invisible()
-                    .group_hover(group, |style| style.visible())
-                    .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(
-                            "Remove from the sidebar (the session goes on)",
-                        )
-                        .build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.remove_cloud_worktree(&remove, window, cx);
-                    }))
-                    .child(Icon::new(IconName::X).with_size(px(11.))),
-            )
             .into_any_element()
     }
 
     pub(super) fn render_cloud_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         type Act = fn(&mut AppView, &str, &mut Window, &mut Context<AppView>);
         let menu = self.cloud_menu.as_ref()?;
-        let muted = self.core.read(cx).is_worktree_muted(&menu.path);
+        let (muted, branch) = {
+            let core = self.core.read(cx);
+            (
+                core.is_worktree_muted(&menu.path),
+                core.cloud_worktrees.find(&menu.path).and_then(|s| s.branch.clone()),
+            )
+        };
+        let is_hidden = self.is_worktree_hidden(&menu.path, cx);
         let item = |id: &'static str,
                     label: &'static str,
                     danger: bool,
@@ -1130,7 +1120,7 @@ impl AppView {
                 .child(label)
         };
         let line = || div().h(px(1.)).mx_2().my_1().bg(theme::surface1());
-        let list = div()
+        let mut list = div()
             .min_w(px(180.))
             .py_1()
             .rounded_lg()
@@ -1163,7 +1153,42 @@ impl AppView {
                 false,
                 Self::teleport_cloud_worktree,
                 cx,
-            ))
+            ));
+        if let Some(branch) = branch {
+            list = list.child(
+                div()
+                    .id("cloud-menu-copy-branch")
+                    .debug_selector(|| "cloud-menu-copy-branch".to_owned())
+                    .px_3()
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cloud_menu = None;
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(branch.clone()));
+                        cx.notify();
+                    }))
+                    .child("Copy Branch Name"),
+            );
+        }
+        let hide_target = menu.path.clone();
+        list = list
+            .child(
+                div()
+                    .id("cloud-menu-hide")
+                    .debug_selector(|| "cloud-menu-hide".to_owned())
+                    .px_3()
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cloud_menu = None;
+                        this.set_worktree_hidden(&hide_target, !is_hidden, cx);
+                    }))
+                    .child(if is_hidden { "Show in Sidebar" } else { "Hide in Sidebar" }),
+            )
             .child(item(
                 "cloud-menu-mute",
                 if muted { "Unmute Notifications" } else { "Mute Notifications" },

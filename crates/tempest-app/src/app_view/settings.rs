@@ -547,7 +547,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.context_menu = None;
+        self.clear_sidebar_menus();
         let page_ix = page_index_for(page)
             .filter(|ix| *ix != COMPUTER_USE_PAGE || self.core.read(cx).computer.available);
         if !self.settings_open {

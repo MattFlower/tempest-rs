@@ -998,7 +998,7 @@ impl AppCore {
                 let folder = self
                     .host_folders
                     .find(&hosted.worktree)
-                    .map(|folder| folder.name.as_str())
+                    .map(|folder| folder.label())
                     .or_else(|| path.rsplit('/').find(|part| !part.is_empty()))
                     .unwrap_or("/");
                 Some(format!("{folder} ({machine})"))

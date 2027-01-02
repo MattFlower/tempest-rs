@@ -48,37 +48,91 @@ use crate::pr_review_view::{
 const PUSHED_ELSEWHERE: &str =
     "No pull request found for this branch. Tempest found no sign that it is pushed to origin.";
 
+/// Said when GitHub could not verify whether a same-account fork was renamed.
+const UNVERIFIED_FORK: &str =
+    "Could not verify this branch's fork repository on GitHub. Try again shortly.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchMatch {
+    Matches,
+    Different,
+    Unresolved,
+}
+
 /// Whether a pull request into `origin` belongs to this branch, whose push
 /// destination is `pushed_to`. One from a fork matches only when this branch
-/// pushes to that fork (checking both owner and repository name when GitHub
-/// reported the head repository), and one from a different remote branch name
-/// does not match.
+/// pushes to that fork (checking the full `owner/repo` when GitHub reports
+/// it, and using `resolve` for same-owner forks that may have been renamed on
+/// GitHub while the local remote kept its old name), and one from a different
+/// remote branch name does not match.
 fn is_head_of_branch(
     head_ref_name: &str,
     is_cross_repository: bool,
     head_owner: &str,
-    head_repo: &str,
+    head_repo: Option<&str>,
     origin: &str,
     pushed_to: &review::PushTarget,
-) -> bool {
+    mut resolve: impl FnMut(&str) -> review::RepoSlugResolution,
+) -> BranchMatch {
     match pushed_to {
-        review::PushTarget::Unread => true,
-        review::PushTarget::Unknown => false,
+        review::PushTarget::Unread => BranchMatch::Matches,
+        review::PushTarget::Unknown => BranchMatch::Different,
         review::PushTarget::Known { slugs, branch } => {
             if !head_ref_name.is_empty() && branch.as_deref() != Some(head_ref_name) {
-                return false;
+                return BranchMatch::Different;
             }
             if !is_cross_repository {
-                return slugs.contains(&origin.to_lowercase());
+                return if slugs.iter().any(|slug| slug.eq_ignore_ascii_case(origin)) {
+                    BranchMatch::Matches
+                } else {
+                    BranchMatch::Different
+                };
             }
-            if !head_owner.is_empty() && !head_repo.is_empty() {
-                let head_slug = format!("{head_owner}/{head_repo}").to_lowercase();
-                return slugs.contains(&head_slug);
+            if let Some(head_repo) = head_repo.and_then(review::repo_key) {
+                if slugs.iter().any(|slug| slug.eq_ignore_ascii_case(&head_repo)) {
+                    return BranchMatch::Matches;
+                }
+                let Some((head_owner, _)) = head_repo.split_once('/') else {
+                    return BranchMatch::Different;
+                };
+                let mut saw_unavailable = false;
+                for slug in slugs.iter().filter_map(|slug| review::repo_key(slug)) {
+                    if slug.eq_ignore_ascii_case(origin) {
+                        continue;
+                    }
+                    if !slug
+                        .split_once('/')
+                        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
+                    {
+                        continue;
+                    }
+                    match resolve(&slug) {
+                        review::RepoSlugResolution::Canonical(resolved) => {
+                            if review::repo_key(&resolved).is_some_and(|canon| canon == head_repo) {
+                                return BranchMatch::Matches;
+                            }
+                        }
+                        review::RepoSlugResolution::Unavailable => {
+                            saw_unavailable = true;
+                        }
+                    }
+                }
+                return if saw_unavailable {
+                    BranchMatch::Unresolved
+                } else {
+                    BranchMatch::Different
+                };
             }
-            slugs
-                .iter()
-                .filter_map(|slug| slug.split_once('/'))
-                .any(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
+            if !head_owner.is_empty()
+                && slugs
+                    .iter()
+                    .filter_map(|slug| slug.split_once('/'))
+                    .any(|(owner, _)| owner.eq_ignore_ascii_case(head_owner))
+            {
+                BranchMatch::Matches
+            } else {
+                BranchMatch::Different
+            }
         }
     }
 }
@@ -90,14 +144,16 @@ fn is_of_branch(
     found: &pr::detail::PrDetail,
     origin: &str,
     pushed_to: &review::PushTarget,
-) -> bool {
+    resolve: impl FnMut(&str) -> review::RepoSlugResolution,
+) -> BranchMatch {
     is_head_of_branch(
         &found.head_ref_name,
         found.is_cross_repository,
         &found.head_owner,
-        &found.head_repo,
+        found.head_repo.as_deref(),
         origin,
         pushed_to,
+        resolve,
     )
 }
 
@@ -105,14 +161,16 @@ fn is_looked_up_of_branch(
     found: &pr::LookedUpPr,
     origin: &str,
     pushed_to: &review::PushTarget,
-) -> bool {
+    resolve: impl FnMut(&str) -> review::RepoSlugResolution,
+) -> BranchMatch {
     is_head_of_branch(
         &found.head_ref_name,
         found.is_cross_repository,
         &found.head_owner,
-        &found.head_repo,
+        found.head_repo.as_deref(),
         origin,
         pushed_to,
+        resolve,
     )
 }
 
@@ -636,6 +694,10 @@ impl AppView {
         let Some((tools, place)) = tools else {
             return;
         };
+        enum RefreshPr {
+            Found(Box<pr::detail::PrDetail>),
+            Unresolved(Box<pr::detail::PrDetail>),
+        }
         let core = self.core.clone();
         cx.spawn(async move |_this, cx| {
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
@@ -665,7 +727,15 @@ impl AppView {
                                     lookup_head,
                                     &gh_cwd_here(),
                                 )?;
-                                is_of_branch(&found, &slug, target).then_some(found)
+                                match is_of_branch(&found, &slug, target, |repo_slug| {
+                                    review::resolve_repo_slug(&tools, repo_slug)
+                                }) {
+                                    BranchMatch::Matches => Some(RefreshPr::Found(Box::new(found))),
+                                    BranchMatch::Different => None,
+                                    BranchMatch::Unresolved => {
+                                        Some(RefreshPr::Unresolved(Box::new(found)))
+                                    }
+                                }
                             },
                         ),
                         Ok(PrPlace::Here) => for_head_and_target_still_there(
@@ -686,7 +756,15 @@ impl AppView {
                                 };
                                 let found =
                                     pr::detail::fetch_in(&tools, &slug, lookup_head, &repo)?;
-                                is_of_branch(&found, &slug, target).then_some(found)
+                                match is_of_branch(&found, &slug, target, |repo_slug| {
+                                    review::resolve_repo_slug(&tools, repo_slug)
+                                }) {
+                                    BranchMatch::Matches => Some(RefreshPr::Found(Box::new(found))),
+                                    BranchMatch::Different => None,
+                                    BranchMatch::Unresolved => {
+                                        Some(RefreshPr::Unresolved(Box::new(found)))
+                                    }
+                                }
                             },
                         ),
                         Err(_) => Ok(None),
@@ -702,6 +780,34 @@ impl AppView {
                     cx.notify();
                     return;
                 };
+                if let Some((RefreshPr::Unresolved(found), head)) = detail {
+                    // Only keep a cached detail if it was already verified for this exact
+                    // branch and PR, replacing it with the freshly fetched state so a
+                    // stale Open snapshot can never override a newer Merged/Closed poll.
+                    let target_head = if found.head_ref_name.is_empty() {
+                        head.as_str()
+                    } else {
+                        found.head_ref_name.as_str()
+                    };
+                    let same_pr = core
+                        .pr_details
+                        .get(&worktree.path)
+                        .and_then(|(_, d)| d.as_ref())
+                        .is_some_and(|prev| {
+                            prev.head_ref_name == target_head
+                                && super::pr_watch::pr_key(&prev.url)
+                                    == super::pr_watch::pr_key(&found.url)
+                        });
+                    let next = same_pr.then_some(*found);
+                    core.pr_details
+                        .insert(worktree.path.clone(), (std::time::Instant::now(), next));
+                    cx.notify();
+                    return;
+                }
+                let detail = detail.and_then(|(found, head)| match found {
+                    RefreshPr::Found(detail) => Some((*detail, head)),
+                    RefreshPr::Unresolved(_) => None,
+                });
                 // A pull request found this way is the worktree's from now
                 // on, so that Update PR pushes to it.
                 let known = core
@@ -789,15 +895,33 @@ impl AppView {
                                 head.as_str()
                             }
                         };
+                        let resolved_slugs =
+                            std::cell::RefCell::new(
+                                HashMap::<String, review::RepoSlugResolution>::new(),
+                            );
+                        let resolve_slug = |repo_slug: &str| {
+                            let key = repo_slug.to_ascii_lowercase();
+                            if let Some(cached) = resolved_slugs.borrow().get(&key) {
+                                return cached.clone();
+                            }
+                            let resolved = review::resolve_repo_slug(&tools, repo_slug);
+                            resolved_slugs.borrow_mut().insert(key, resolved.clone());
+                            resolved
+                        };
                         let found = pr::lookup_pr_matching_in(
                             &tools,
                             &slug,
                             lookup_head,
                             &cwd,
-                            |candidate| is_looked_up_of_branch(candidate, &slug, &target),
+                            |candidate| {
+                                is_looked_up_of_branch(candidate, &slug, &target, &resolve_slug)
+                                    == BranchMatch::Matches
+                            },
                         )?;
-                        if !is_looked_up_of_branch(&found, &slug, &target) {
-                            return Err(PUSHED_ELSEWHERE.to_owned());
+                        match is_looked_up_of_branch(&found, &slug, &target, &resolve_slug) {
+                            BranchMatch::Matches => {}
+                            BranchMatch::Different => return Err(PUSHED_ELSEWHERE.to_owned()),
+                            BranchMatch::Unresolved => return Err(UNVERIFIED_FORK.to_owned()),
                         }
                         let url = pr::checks::safe_http_url(&found.url)
                             .map(str::to_owned)
@@ -814,12 +938,28 @@ impl AppView {
                         }
                         review::PushTarget::Unknown | review::PushTarget::Unread => head.as_str(),
                     };
+                    let resolved_slugs = std::cell::RefCell::new(HashMap::<
+                        String,
+                        review::RepoSlugResolution,
+                    >::new());
+                    let resolve_slug = |repo_slug: &str| {
+                        let key = repo_slug.to_ascii_lowercase();
+                        if let Some(cached) = resolved_slugs.borrow().get(&key) {
+                            return cached.clone();
+                        }
+                        let resolved = review::resolve_repo_slug(&tools, repo_slug);
+                        resolved_slugs.borrow_mut().insert(key, resolved.clone());
+                        resolved
+                    };
                     let (slug, found) =
                         pr::lookup_pr_matching(&tools, &repo, lookup_head, |slug, candidate| {
-                            is_looked_up_of_branch(candidate, slug, &target)
+                            is_looked_up_of_branch(candidate, slug, &target, &resolve_slug)
+                                == BranchMatch::Matches
                         })?;
-                    if !is_looked_up_of_branch(&found, &slug, &target) {
-                        return Err(PUSHED_ELSEWHERE.to_owned());
+                    match is_looked_up_of_branch(&found, &slug, &target, &resolve_slug) {
+                        BranchMatch::Matches => {}
+                        BranchMatch::Different => return Err(PUSHED_ELSEWHERE.to_owned()),
+                        BranchMatch::Unresolved => return Err(UNVERIFIED_FORK.to_owned()),
                     }
                     let url = pr::checks::safe_http_url(&found.url)
                         .map(str::to_owned)
@@ -3647,7 +3787,10 @@ mod tests {
                 "isCrossRepository": is_cross_repository,
             });
             if let Some(repo) = repo {
-                raw["headRepository"] = serde_json::json!({ "name": repo });
+                raw["headRepository"] = serde_json::json!({
+                    "name": repo,
+                    "nameWithOwner": format!("{owner}/{repo}"),
+                });
             }
             pr::detail::transform(&raw, Default::default())
         };
@@ -3655,38 +3798,129 @@ mod tests {
             slugs: vec![slug.to_owned()],
             branch: Some(branch.to_owned()),
         };
-        let is_its = |found, slug: &str| is_of_branch(&found, "Acme/Demo", &to(slug, "topic"));
-        assert!(is_its(found(false, "Acme", Some("demo"), "topic"), "acme/demo"));
-        assert!(!is_its(found(false, "Acme", Some("demo"), "other"), "acme/demo"));
-        assert!(!is_its(found(false, "Acme", Some("demo"), "topic"), "me/demo"));
-        assert!(is_its(found(true, "Me", Some("demo"), "topic"), "me/demo"));
-        assert!(is_its(found(true, "Me", None, "topic"), "me/demo"));
-        assert!(
-            !is_its(found(true, "Me", Some("demo-fork"), "topic"), "me/unrelated"),
-            "same owner but different repository"
+        let is_its = |found, slug: &str| {
+            is_of_branch(&found, "Acme/Demo", &to(slug, "topic"), |slug| {
+                review::RepoSlugResolution::Canonical(slug.to_owned())
+            })
+        };
+        assert_eq!(
+            is_its(found(false, "Acme", Some("Demo"), "topic"), "acme/demo"),
+            BranchMatch::Matches
         );
-        assert!(!is_its(found(true, "Me", Some("demo"), "other"), "me/demo"));
-        assert!(!is_its(found(true, "Alice", Some("demo"), "topic"), "me/demo"));
-        assert!(
-            !is_its(found(true, "Alice", Some("demo"), "topic"), "acme/demo"),
+        assert_eq!(
+            is_its(found(false, "Acme", Some("Demo"), "other"), "acme/demo"),
+            BranchMatch::Different
+        );
+        assert_eq!(
+            is_its(found(false, "Acme", Some("Demo"), "topic"), "me/demo"),
+            BranchMatch::Different
+        );
+        assert_eq!(
+            is_its(found(true, "Me", Some("demo"), "topic"), "me/demo"),
+            BranchMatch::Matches
+        );
+        assert_eq!(
+            is_its(found(true, "Me", Some("my-fork"), "topic"), "me/my-fork"),
+            BranchMatch::Matches,
+            "fork with a different name than origin"
+        );
+        assert_eq!(
+            is_its(found(true, "Me", Some("other-repo"), "topic"), "me/demo"),
+            BranchMatch::Different,
+            "another repository of the same account"
+        );
+        assert_eq!(
+            is_its(found(true, "Me", Some("demo"), "other"), "me/demo"),
+            BranchMatch::Different
+        );
+        assert_eq!(
+            is_its(found(true, "Alice", Some("demo"), "topic"), "me/demo"),
+            BranchMatch::Different
+        );
+        assert_eq!(
+            is_its(found(true, "Alice", Some("demo"), "topic"), "acme/demo"),
+            BranchMatch::Different,
             "into it, not from it"
         );
-        assert!(
-            !is_of_branch(
-                &found(true, "Me", Some("demo"), "topic"),
-                "acme/demo",
-                &review::PushTarget::Unknown
-            ),
-            "not known"
+        assert_eq!(
+            is_its(found(true, "Acme", Some("demo-fork"), "topic"), "acme/demo"),
+            BranchMatch::Different,
+            "same-owner fork does not match origin"
         );
-        assert!(
+        // Deleted fork where GitHub omits `headRepository`: falls back to owner.
+        assert_eq!(is_its(found(true, "Me", None, "topic"), "me/demo"), BranchMatch::Matches);
+        assert_eq!(is_its(found(true, "Alice", None, "topic"), "me/demo"), BranchMatch::Different);
+        assert_eq!(
+            is_its(found(true, "", None, "topic"), "me/demo"),
+            BranchMatch::Different,
+            "unknown fork"
+        );
+        assert_eq!(
             is_of_branch(
                 &found(true, "Me", Some("demo"), "topic"),
                 "acme/demo",
-                &review::PushTarget::Unread
+                &review::PushTarget::Unknown,
+                |_| review::RepoSlugResolution::Unavailable,
             ),
+            BranchMatch::Different,
+            "not known"
+        );
+        assert_eq!(
+            is_of_branch(
+                &found(true, "Me", Some("demo"), "topic"),
+                "acme/demo",
+                &review::PushTarget::Unread,
+                |_| review::RepoSlugResolution::Unavailable,
+            ),
+            BranchMatch::Matches,
             "could not be read"
         );
+
+        // Fork renamed on GitHub while the local remote kept its old name.
+        let renamed = found(true, "Me", Some("demo-renamed"), "topic");
+        assert_eq!(
+            is_of_branch(&renamed, "Acme/Demo", &to("me/demo", "topic"), |slug| {
+                if slug == "me/demo" {
+                    review::RepoSlugResolution::Canonical("me/demo-renamed".into())
+                } else {
+                    review::RepoSlugResolution::Unavailable
+                }
+            }),
+            BranchMatch::Matches
+        );
+        assert_eq!(
+            is_of_branch(&renamed, "Acme/Demo", &to("me/other", "topic"), |slug| {
+                review::RepoSlugResolution::Canonical(slug.to_owned())
+            }),
+            BranchMatch::Different
+        );
+        // Transient lookup failure reports Unresolved rather than Different.
+        assert_eq!(
+            is_of_branch(&renamed, "Acme/Demo", &to("me/demo", "topic"), |_| {
+                review::RepoSlugResolution::Unavailable
+            }),
+            BranchMatch::Unresolved
+        );
+        // Invalid slug is not queried as a rename candidate.
+        let mut asked = false;
+        assert_eq!(
+            is_of_branch(&renamed, "Acme/Demo", &to("me/old/extra", "topic"), |_| {
+                asked = true;
+                review::RepoSlugResolution::Canonical("me/demo-renamed".into())
+            }),
+            BranchMatch::Different
+        );
+        assert!(!asked, "invalid slug must not be resolved as a renamed fork");
+        // Origin itself is never queried as a renamed fork.
+        let same_owner_fork = found(true, "Acme", Some("demo-fork"), "topic");
+        assert_eq!(
+            is_of_branch(&same_owner_fork, "Acme/Demo", &to("acme/demo", "topic"), |_| {
+                asked = true;
+                review::RepoSlugResolution::Canonical("acme/demo-fork".into())
+            }),
+            BranchMatch::Different
+        );
+        assert!(!asked, "origin must not be resolved as a renamed fork");
     }
 
     #[test]
@@ -3820,6 +4054,109 @@ mod tests {
         std::fs::write(&gh, &from_fork).unwrap();
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
+
+        // Another repository of the same account is rejected; a renamed fork is accepted.
+        forget(cx);
+        let same_account_other = r#"#!/bin/sh
+case "$*" in
+'pr view '*) echo '{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Other Repo", "headRefName": "topic", "headRepository": {"name": "other-demo", "nameWithOwner": "Me/other-demo"}, "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": true}' ;;
+'repo view me/demo '*) echo '{"nameWithOwner": "Me/demo"}' ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh, same_account_other).unwrap();
+        ask(cx);
+        assert_eq!(known(cx), None, "another repository of the same account is not a match");
+        core.update(cx, |core, _| core.notice.clear());
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "same-account other repo is rejected from menu", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+
+        let renamed_fork = r#"#!/bin/sh
+case "$*" in
+'pr view '*) echo '{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Renamed Fork", "headRefName": "topic", "headRepository": {"name": "demo-renamed", "nameWithOwner": "Me/demo-renamed"}, "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": true}' ;;
+'repo view me/demo '*) echo '{"nameWithOwner": "Me/demo-renamed"}' ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh, renamed_fork).unwrap();
+        ask(cx);
+        assert_eq!(
+            known(cx).as_deref(),
+            Some("https://github.com/acme/demo/pull/7"),
+            "a fork renamed on GitHub still matches"
+        );
+        forget(cx);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "renamed fork opens from menu", |cx| {
+            known(cx).as_deref() == Some("https://github.com/acme/demo/pull/7")
+        });
+
+        // A temporary rename lookup failure reports an unverified-fork error rather than
+        // claiming the branch is pushed elsewhere, and refresh updates a same-branch PR
+        // with its freshly fetched state while clearing a cached PR after a branch switch.
+        let lookup_failed_merged = r#"#!/bin/sh
+case "$*" in
+'pr view '*) echo '{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "MERGED", "title": "Renamed Fork", "headRefName": "topic", "headRepository": {"name": "demo-renamed", "nameWithOwner": "Me/demo-renamed"}, "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": true}' ;;
+'repo view '*) echo "HTTP 503: Service Unavailable" >&2; exit 1 ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh, lookup_failed_merged).unwrap();
+        let refresh_keeping_cached = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                if let Some((asked, _)) = core.pr_details.get_mut(&scratch.worktree) {
+                    *asked = std::time::Instant::now() - std::time::Duration::from_secs(120);
+                }
+            });
+            view.update(cx, |app, cx| app.refresh_pr_detail(cx));
+            let asked_before = core
+                .read_with(cx, |core, _| core.pr_details.get(&scratch.worktree).map(|(at, _)| *at));
+            eventually(cx, "refresh with lookup failure completes", |cx| {
+                core.read_with(cx, |core, _| {
+                    core.pr_details.get(&scratch.worktree).map(|(at, _)| *at) != asked_before
+                })
+            });
+        };
+        refresh_keeping_cached(cx);
+        core.read_with(cx, |core, _| {
+            let detail = core.pr_details.get(&scratch.worktree).and_then(|(_, d)| d.as_ref());
+            assert_eq!(
+                detail.map(|d| d.state),
+                Some(pr::detail::PrState::Merged),
+                "same-branch unresolved refresh keeps the PR with freshly fetched state"
+            );
+        });
+
+        // Switching to another branch whose rename lookup fails clears the old branch's PR.
+        git(&scratch.repo, &["checkout", "-q", "-b", "other-topic"]);
+        git(&scratch.repo, &["config", "branch.other-topic.pushRemote", "fork"]);
+        let other_branch_unresolved = r#"#!/bin/sh
+case "$*" in
+'pr view '*) echo '{"number": 8, "url": "https://github.com/acme/demo/pull/8", "state": "OPEN", "title": "Other Topic", "headRefName": "other-topic", "headRepository": {"name": "demo-renamed", "nameWithOwner": "Me/demo-renamed"}, "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": true}' ;;
+'repo view '*) echo "HTTP 503: Service Unavailable" >&2; exit 1 ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&gh, other_branch_unresolved).unwrap();
+        refresh_keeping_cached(cx);
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.pr_details.get(&scratch.worktree).and_then(|(_, d)| d.as_ref()).is_none(),
+                "unresolved refresh on a new branch must not retain the previous branch's PR"
+            );
+        });
+
+        git(&scratch.repo, &["checkout", "-q", "topic"]);
+        std::fs::write(&gh, lookup_failed_merged).unwrap();
+        forget(cx);
+        core.update(cx, |core, _| core.notice.clear());
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "lookup failure explains fork could not be verified", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(UNVERIFIED_FORK))
+        });
+        assert_eq!(known(cx), None);
 
         // A branch pushed under another name looks up that remote name, not the local one.
         let gh_renamed = scratch.config.join("gh-renamed");
@@ -5056,6 +5393,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
             head_owner: String::new(),
+            head_repo: None,
             additions: 12,
             deletions: 3,
             changed_files: 2,

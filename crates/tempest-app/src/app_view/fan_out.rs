@@ -2576,7 +2576,9 @@ impl AppView {
                                 _ if is_gone => {
                                     core.forget_host_issues(std::slice::from_ref(&loser.path), cx)
                                 }
-                                Some(folder) => core.host_folders.put_back(folder, &loser.there),
+                                Some(folder) => {
+                                    let _ = core.host_folders.put_back(folder, &loser.there);
+                                }
                                 None => {}
                             });
                         }

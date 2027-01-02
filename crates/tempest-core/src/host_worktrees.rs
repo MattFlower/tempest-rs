@@ -130,6 +130,22 @@ impl RunOutput {
 pub trait HostRunner {
     fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String>;
 
+    /// Like [`Self::run`], returning any secret values extracted while
+    /// redacting a transport error alongside the redacted error string.
+    ///
+    /// Runners that redact errors in [`Self::run`] should override this to
+    /// redact with [`without_secrets_in_output_collecting`] so callers that
+    /// collect secrets (such as [`run_prepare_script_collecting`]) do not lose
+    /// them to an earlier non-collecting redaction pass.
+    fn run_collecting(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        within: Duration,
+    ) -> Result<RunOutput, (String, CollectedSecrets)> {
+        self.run(argv, cwd, within).map_err(|error| without_secrets_in_output_collecting(&error))
+    }
+
     /// Like [`Self::run`], streaming raw bytes on stdin (so sensitive data never enters `argv`).
     fn run_with_stdin(
         &self,
@@ -5341,9 +5357,13 @@ pub fn run_prepare_script_collecting(
     // As one, in the order it was written: an address can be written partly to
     // each, and its sign-in is only found in the whole.
     let line = format!("exec 2>&1; {line}");
-    let out = runner
-        .run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)
-        .map_err(|error| without_secrets_in_output_collecting(&error))?;
+    let out = runner.run_collecting(&["/bin/sh", "-c", &line], Some(worktree), NETWORK).map_err(
+        |(error, mut secrets)| {
+            let (clean, extra) = without_secrets_in_output_collecting(&error);
+            secrets.merge_from(extra);
+            (clean, secrets)
+        },
+    )?;
     if out.succeeded() {
         return Ok(None);
     }
@@ -7286,6 +7306,7 @@ mod tests {
             machine: "box".into(),
             path: path.into(),
             name: "x".into(),
+            title: None,
             repo: repo.map(str::to_owned),
             branch: None,
         };
@@ -9982,6 +10003,65 @@ mod tests {
         assert_eq!(
             prepare_worktree(&runner, "make", "/tmp"),
             Some(format!("The prepare script could not be run: {err}"))
+        );
+    }
+
+    #[test]
+    fn a_prepare_script_runner_that_redacts_in_run_keeps_secrets_via_run_collecting() {
+        struct PreRedactingRunner(&'static str);
+        impl HostRunner for PreRedactingRunner {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Err(without_secrets(self.0))
+            }
+
+            fn run_collecting(
+                &self,
+                _: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, (String, CollectedSecrets)> {
+                Err(without_secrets_in_output_collecting(self.0))
+            }
+        }
+
+        let runner = PreRedactingRunner("box: NPM_TOKEN=sample-value-12345");
+        let (err, secrets) = run_prepare_script_collecting(&runner, "make", "/tmp").unwrap_err();
+        assert_eq!(err, "box: NPM_TOKEN=…");
+        assert_eq!(
+            crate::redact::without_secrets_in_output_with_extra(
+                "launch failed: sample-value-12345",
+                &secrets,
+            ),
+            "launch failed: …"
+        );
+
+        // Even if a custom `run_collecting` forgets to redact its error,
+        // `run_prepare_script_collecting` still redacts it and collects secrets.
+        struct UnredactedCollecting(&'static str);
+        impl HostRunner for UnredactedCollecting {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Err(self.0.to_owned())
+            }
+
+            fn run_collecting(
+                &self,
+                _: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, (String, CollectedSecrets)> {
+                Err((self.0.to_owned(), CollectedSecrets::default()))
+            }
+        }
+
+        let raw = UnredactedCollecting("box: NPM_TOKEN=raw-secret-67890");
+        let (err, secrets) = run_prepare_script_collecting(&raw, "make", "/tmp").unwrap_err();
+        assert_eq!(err, "box: NPM_TOKEN=…");
+        assert_eq!(
+            crate::redact::without_secrets_in_output_with_extra(
+                "launch failed: raw-secret-67890",
+                &secrets,
+            ),
+            "launch failed: …"
         );
     }
 

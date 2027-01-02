@@ -9058,14 +9058,21 @@ mod tests {
         eventually(cx, "its launch is over", |_| !launches.exists());
         assert!(is_saved(&paths, &path));
 
-        // 3. Deleting the worktree moves the ticket to Done, and its place
+        // 3. Archiving the worktree moves the ticket to Done, and its place
         //    goes to the next one.
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
-        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-        let branch = view.read_with(cx, |app, cx| {
-            app.core.read(cx).host_folders.find(&path).unwrap().branch.clone().unwrap()
+        eventually(cx, "the archive dialog is ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|state| &state.dialog),
+                    Some(super::super::dialogs::Dialog::ArchiveHost {
+                        probe: super::super::dialogs::HostArchiveProbe::Ready { .. },
+                        ..
+                    })
+                )
+            })
         });
-        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the ticket is done", |_| state(&fake, "TEM-1") == "Done");
         eventually(cx, "the next one is taken", |_| state(&fake, "TEM-2") == "In Progress");
         wait_for_poll(&view, &repo, cx);
@@ -9118,11 +9125,18 @@ mod tests {
             late
         });
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
-        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
-        let branch = core.read_with(cx, |core, _| {
-            core.host_folders.find(&path).unwrap().branch.clone().unwrap()
+        eventually(cx, "the archive dialog is ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    app.dialog.as_ref().map(|state| &state.dialog),
+                    Some(super::super::dialogs::Dialog::ArchiveHost {
+                        probe: super::super::dialogs::HostArchiveProbe::Ready { .. },
+                        ..
+                    })
+                )
+            })
         });
-        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the ticket is done", |_| state(&fake, "TEM-2") == "Done");
         cx.run_until_parked();
         core.update(cx, |core, _| {
@@ -13663,6 +13677,7 @@ mod tests {
                     machine: "box".into(),
                     path: "/home/me/wt-host-listed".into(),
                     name: "wt-host-listed".into(),
+                    title: None,
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/tem-7".into()),
                 });
@@ -13723,6 +13738,7 @@ mod tests {
                     machine: "box".into(),
                     path: "/server/share/task".into(),
                     name: "task-single".into(),
+                    title: None,
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/tem-10".into()),
                 });
@@ -13730,6 +13746,7 @@ mod tests {
                     machine: "box".into(),
                     path: "//server/share/task".into(),
                     name: "task-double".into(),
+                    title: None,
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/other".into()),
                 });

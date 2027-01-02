@@ -1380,6 +1380,7 @@ mod tests {
             head_ref_oid: "abcdef1234567890".into(),
             is_cross_repository: false,
             head_owner: String::new(),
+            head_repo: None,
             additions: 10,
             deletions: 2,
             changed_files: 1,

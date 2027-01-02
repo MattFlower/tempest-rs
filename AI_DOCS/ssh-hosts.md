@@ -397,9 +397,11 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     (`without_secrets_in_output`). `script_failure` does the same for the
     scripts run on this Mac. These filters are in `redact.rs`, which depends on
     nothing, as `worktree.rs` may not depend on `host_worktrees.rs`.
-- **Removing.** A worktree's × deletes it on the host
-  (`git worktree remove`, forced when there are uncommitted changes, which
-  the question says; the branch too if asked), after its tabs are closed.
+- **Removing.** Right-clicking a worktree and choosing **Archive…** opens
+  `Dialog::ArchiveHost` (matching local `Dialog::Archive`) and deletes it on
+  the host (`git worktree remove`, forced when there are uncommitted changes,
+  which the dialog warns about; the branch too if checked), after its tabs are
+  closed.
   A branch is deleted only if it still points to the commit it was seen at
   (`BranchAt`, `branch_target` read before checking changes and before asking,
   or the commit a new ticket worktree started at): `remove_worktree` runs a
@@ -424,8 +426,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   lists the submodules' repositories and the logs of their `HEAD`. What these
   mean is decided by the code for local worktrees (`vcs::has_own_commits`), and
   `tempest-core/tests/submodule_commits.rs` runs the same cases through both.
-  The main checkout's × takes the repository and its worktrees out of the
-  sidebar and touches nothing on the host. A plain folder's × is as before.
+  The main checkout's right-click **Remove Repository from Sidebar…** takes the
+  repository and its worktrees out of the sidebar and touches nothing on the
+  host. A plain folder's right-click **Remove from Sidebar** is as before. Host
+  folders and worktrees share the right-click context menu model with local
+  worktrees (Copy Branch Name, Hide/Show in Sidebar, Mute/Unmute Notifications,
+  Rename…, and Archive… / Remove).
 - **Placement.** Why reservations: a host's load average and its count
   of working agents both lag a placement by a minute or more, so without
   them every worktree made in a burst sees the same numbers and goes to
@@ -1447,8 +1453,8 @@ Of worktrees on hosts and placement, which are built: `list_worktrees` does
 not list host worktrees, the command line does not clone a repository onto
 a host, and From Issue, From PR and Scheduled Work make worktrees on this
 Mac only; `.worktreeinclude`
-and archive scripts are not run on a host; titles, hiding and the Worktree
-Manager do not cover host worktrees; `jj` itself (workspaces, bookmarks, the jj
+and archive scripts are not run on a host; the Worktree Manager does not
+cover host worktrees; `jj` itself (workspaces, bookmarks, the jj
 view) is not used on hosts, and Jujutsu repositories without a `.git` folder are
 not placed.
 Fan-out contestants on hosts cannot open a pull request from Agent Runs

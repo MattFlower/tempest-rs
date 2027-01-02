@@ -1083,6 +1083,23 @@ pub fn is_valid_ssh_destination(name: &str) -> bool {
         && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// The longest sidebar display title kept for a host folder, matching
+/// `worktree_titles::MAX_TITLE_CHARS`.
+const MAX_TITLE_CHARS: usize = 80;
+
+/// Normalize a host folder display title: one line, no control characters,
+/// runs of whitespace collapsed to one space, capped at [`MAX_TITLE_CHARS`].
+fn clean_title(title: &str) -> Option<String> {
+    let words: Vec<&str> = title
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let joined = words.join(" ");
+    let cut: String = joined.chars().take(MAX_TITLE_CHARS).collect();
+    let cut = cut.trim_end().to_owned();
+    (!cut.is_empty()).then_some(cut)
+}
+
 /// A folder on another machine that the user works in: a worktree whose
 /// terminals and agents run there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1092,8 +1109,11 @@ pub struct HostFolder {
     pub machine: String,
     /// Absolute path there.
     pub path: String,
-    /// What the sidebar calls it.
+    /// What the sidebar calls it by default (its folder name).
     pub name: String,
+    /// What the user calls it here, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The repository there that this is a working copy of: the path of
     /// its main checkout on that machine (this folder's own path when it
     /// is the main checkout). None for a plain folder.
@@ -1109,6 +1129,11 @@ impl HostFolder {
     /// Its worktree path. Stored folders always have one.
     pub fn worktree_path(&self) -> String {
         host_path(&self.machine, &self.path).unwrap_or_default()
+    }
+
+    /// What to call it in the sidebar.
+    pub fn label(&self) -> &str {
+        self.title.as_deref().map(str::trim).filter(|text| !text.is_empty()).unwrap_or(&self.name)
     }
 
     /// Whether this is the main checkout of its repository, which is
@@ -1505,6 +1530,7 @@ impl HostFolders {
         // A worktree whose repository is no longer kept is a plain folder.
         let repos = folders.repos.clone();
         for folder in &mut folders.folders {
+            folder.title = folder.title.as_deref().and_then(clean_title);
             let kept = folder.repo.as_ref().is_some_and(|path| {
                 repos.iter().any(|repo| repo.machine == folder.machine && repo.path == *path)
             });
@@ -1777,6 +1803,7 @@ impl HostFolders {
                 machine: machine.to_owned(),
                 path: trimmed.to_owned(),
                 name,
+                title: None,
                 repo: None,
                 branch: None,
             });
@@ -2328,6 +2355,7 @@ impl HostFolders {
                         machine: machine.to_owned(),
                         path: kept_path.clone(),
                         name,
+                        title: None,
                         repo: Some(repo_path.to_owned()),
                         branch: worktree.branch.clone(),
                     });
@@ -2430,13 +2458,13 @@ impl HostFolders {
 
     /// Keep a worktree again that was taken out to be deleted ([`Self::remove`])
     /// and is still there, by the path it was kept by and not git's, `by_git`:
-    /// its issue goes by that one.
-    pub fn put_back(&mut self, folder: HostFolder, by_git: &str) {
+    /// its issue goes by that one. Returns whether it was put back.
+    pub fn put_back(&mut self, folder: HostFolder, by_git: &str) -> bool {
         let repo = folder.repo.as_deref();
         let is_kept = repo.is_some_and(|repo| self.repo_at(&folder.machine, repo).is_some());
         let path = folder.worktree_path();
         if !is_kept || self.find(&path).is_some() {
-            return;
+            return false;
         }
         if folder.path != by_git
             && let Some(there) = host_path(&folder.machine, by_git)
@@ -2444,6 +2472,7 @@ impl HostFolders {
             self.linked.insert(path, there);
         }
         self.folders.push(folder);
+        true
     }
 
     /// Forget a machine's folders and per-host settings when the machine itself
@@ -2481,6 +2510,21 @@ impl HostFolders {
 
     pub fn find(&self, worktree_path: &str) -> Option<&HostFolder> {
         self.folders.iter().find(|folder| folder.worktree_path() == worktree_path)
+    }
+
+    pub fn find_mut(&mut self, worktree_path: &str) -> Option<&mut HostFolder> {
+        self.folders.iter_mut().find(|folder| folder.worktree_path() == worktree_path)
+    }
+
+    /// Set a host folder's display title using the same normalization and
+    /// length limit as local worktree titles. Returns whether the folder was
+    /// found.
+    pub fn set_title(&mut self, worktree_path: &str, title: &str) -> bool {
+        let Some(folder) = self.find_mut(worktree_path) else {
+            return false;
+        };
+        folder.title = clean_title(title);
+        true
     }
 }
 
@@ -6555,6 +6599,70 @@ mod tests {
         for printed in ["", "/home/me", "C:/Users/Me/", "//box/s/App/"] {
             assert_eq!(found_folder("/srv/app", printed), "/srv/app");
         }
+    }
+
+    #[test]
+    fn host_folder_title_persists_and_survives_worktree_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut folders = HostFolders::default();
+        folders.add_repo(HostRepo {
+            machine: "box".into(),
+            path: "/srv/app".into(),
+            name: "app".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        });
+        let now = Instant::now();
+        let listing = HostListing {
+            worktrees: vec![
+                ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
+                ListedHostWorktree { path: "/srv/wt/feat".into(), branch: Some("feat".into()) },
+            ],
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+            asked: now,
+            answered: now,
+        };
+        folders.add_listed("box", "/srv/app", &listing);
+        let wt_path = "ssh://box/srv/wt/feat";
+        assert_eq!(folders.find(wt_path).unwrap().label(), "feat");
+        assert!(folders.set_title(wt_path, "  \n\t  "));
+        assert_eq!(folders.find(wt_path).unwrap().label(), "feat");
+        let long = format!("  Billing\t\nrework  {}  ", "x".repeat(90));
+        assert!(folders.set_title(wt_path, &long));
+        let cleaned = folders.find(wt_path).unwrap().title.as_deref().unwrap();
+        assert_eq!(cleaned.chars().count(), MAX_TITLE_CHARS);
+        assert!(cleaned.starts_with("Billing rework "));
+        assert!(folders.set_title(wt_path, "  Billing\t\nrework  "));
+        assert_eq!(folders.find(wt_path).unwrap().label(), "Billing rework");
+        folders.save(&paths).unwrap();
+
+        let mut reloaded = HostFolders::load(&paths);
+        assert_eq!(reloaded.find(wt_path).unwrap().label(), "Billing rework");
+
+        // A later listing that updates the branch keeps the user's custom title.
+        let later = Instant::now();
+        let updated = HostListing {
+            worktrees: vec![
+                ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
+                ListedHostWorktree {
+                    path: "/srv/wt/feat".into(),
+                    branch: Some("feat-renamed".into()),
+                },
+            ],
+            unsure: Vec::new(),
+            moved: None,
+            linked: Vec::new(),
+            asked: later,
+            answered: later,
+        };
+        reloaded.sync_worktrees("box", "/srv/app", &updated, &[]);
+        let kept = reloaded.find(wt_path).unwrap();
+        assert_eq!(kept.branch.as_deref(), Some("feat-renamed"));
+        assert_eq!(kept.label(), "Billing rework");
     }
 
     #[test]

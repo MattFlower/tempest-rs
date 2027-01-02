@@ -1,3 +1,0 @@
-### Fixed
-
-- Shell tabs opened in a folder on an SSH host now put `~/.local/share/tempest/bin` first on `PATH` after the shell's start-up files run whenever matching Tempest helpers are installed on that host, so running `tempest` (such as `tempest review` or `tempest agent launch`) works by name without manually editing shell configuration. Previously, only agent tabs received the helper directory on `PATH`, while shell tabs started with no `PATH` change and reported `command not found`. Hosts with missing, outdated, or unsupported helpers continue to start the machine's plain shell unchanged.

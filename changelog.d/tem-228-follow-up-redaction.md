@@ -1,3 +1,0 @@
-### Fixed
-
-- Hardened remaining secret-redaction edge cases in Session panel Sources and SSH host errors: search queries in Sources now share extracted secrets across sibling rows and decode percent-encoded credentials before display and click; folded `Authorization=Basic` assignments, `AUTHORIZATION="Token …"` assignments with placeholder-like values, and YAML single-quoted `X-Api-Key` values with doubled apostrophes (`''`) are now redacted; and remote folder-add/connect/remove refusals, remote Find in Files stderr, remote formatter stderr, remote Git helper errors, remote prompt/image upload errors, and remote path fallback errors now go through secret redaction.

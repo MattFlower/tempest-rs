@@ -1,3 +1,0 @@
-### Fixed
-
-- SSH host and folder names in ticket messages, command errors, and failed prepare or archive script output now hide sign-ins, queries, fragments, and tokens in addresses written with JSON Unicode escapes (such as `\u002f`, `\u003a`, `\u0040`, `\u003f`, `\u0023`, and HTML-safe escapes like `\u0022`, `\u003c`, or `\u003e`). Previously, host and folder names did not decode JSON Unicode escapes in addresses (so a password before `\u0040` stayed visible), and script or Git output could stop redacting early when a JSON-escaped address contained `\u0022`, `\u003c`, or `\u003e` in its query.

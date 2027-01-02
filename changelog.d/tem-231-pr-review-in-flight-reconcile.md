@@ -1,3 +1,0 @@
-### Fixed
-
-- **PR Review now reconciles local checkout updates before showing a newly loaded pull request and avoids redundant watch polls.** If a worktree is added or removed while a pull request's initial GitHub load is in flight, PR Review now re-resolves the local checkout before showing the pull request so a removed checkout is never briefly shown; in-place local checkout refreshes no longer re-trigger GitHub watch polls, blast-radius scans reset when a full detail refresh resolves a different checkout, and non-UTF-8 Git push destination refspecs no longer lossily match UTF-8 pull request branches.

@@ -1727,15 +1727,17 @@ fn forget_claim_link(paths: &Paths, worktree_path: &str, claim: &PendingLinearCl
     });
 }
 
-/// Redact a stored claim's issue identifier against the tracker's saved key,
-/// matching [`PendingLinearLaunch::shown_label`] so an 8+ char alphanumeric
-/// prefix holding the key cannot appear in a recovery notice.
+/// Redact a stored claim's issue identifier against both the tracker's saved
+/// key (matching [`PendingLinearLaunch::shown_label`]) and general/non-tracker
+/// credentials (such as GitHub tokens, URL sign-ins, or `KEY=VALUE` pairs).
 fn shown_claim_label(trackers: &Providers, tracker: IssueTracker, issue_label: &str) -> String {
     let client = trackers[tracker].client();
     if !is_safe_legacy_identifier(issue_label) && client.is_secret_in_name(issue_label) {
         return "[REDACTED]".to_owned();
     }
-    one_line(&client.without_secret(issue_label))
+    let redacted = client.redact_kept_secret_folded(issue_label);
+    let redacted = tempest_core::host_worktrees::without_secrets_in_output(&redacted);
+    tempest_core::host_worktrees::shown_host_path(&redacted)
 }
 
 /// Redact the tracker key (including slugged pieces in the branch or worktree
@@ -1867,6 +1869,7 @@ fn settle_one_interrupted_claim(
     mcp_binary: Option<&PathBuf>,
 ) -> SettledClaimResult {
     let mut out = SettledClaimResult::default();
+    let shown_label = shown_claim_label(trackers, claim.tracker, &claim.issue_label);
     if let Some(wt) = &claim.worktree {
         match read_pending_launches(paths) {
             Ok(file) if file.launches.contains_key(&wt.path) => {
@@ -1876,9 +1879,8 @@ fn settle_one_interrupted_claim(
             Ok(file) if file.unreadable.contains_key(&wt.path) => {
                 out.still_pending = true;
                 out.error = Some(format!(
-                    "Could not read pending launch entry for {} issue {}",
+                    "Could not read pending launch entry for {} issue {shown_label}",
                     claim.tracker,
-                    one_line(&claim.issue_label)
                 ));
                 return out;
             }
@@ -1886,9 +1888,8 @@ fn settle_one_interrupted_claim(
             Err(err) => {
                 out.still_pending = true;
                 out.error = Some(format!(
-                    "Could not check pending launches for {} issue {}: {err}",
+                    "Could not check pending launches for {} issue {shown_label}: {err}",
                     claim.tracker,
-                    one_line(&claim.issue_label)
                 ));
                 return out;
             }
@@ -1931,8 +1932,8 @@ fn settle_one_interrupted_claim(
                             Some(&wt.branch),
                             &warning,
                         );
-                        let label = shown_claim_label(trackers, claim.tracker, &claim.issue_label);
-                        out.notices.push(format!("{} issue {label}: {warning}", claim.tracker));
+                        out.notices
+                            .push(format!("{} issue {shown_label}: {warning}", claim.tracker));
                     }
                     forget_claim_link(paths, &wt.path, &claim);
                     claim.worktree = None;
@@ -2047,30 +2048,27 @@ fn settle_one_interrupted_claim(
                     }
                     if restored {
                         out.released_ticket = true;
-                        let label = one_line(&claim.issue_label);
                         let where_to = restored_to
                             .as_deref()
                             .map(|status| format!(" to {}", one_line(status)))
                             .unwrap_or_default();
                         out.notices.push(format!(
-                            "Returned {} issue {label}{where_to} after Tempest ended before its worktree was ready.",
+                            "Returned {} issue {shown_label}{where_to} after Tempest ended before its worktree was ready.",
                             claim.tracker
                         ));
                     }
                     for warning in warnings {
                         out.notices.push(format!(
-                            "{} issue {}: {}",
+                            "{} issue {shown_label}: {}",
                             claim.tracker,
-                            one_line(&claim.issue_label),
                             one_line_error(&warning)
                         ));
                     }
                 }
                 Err(err) => {
                     out.error = Some(format!(
-                        "Could not return interrupted {} issue {}: {}",
+                        "Could not return interrupted {} issue {shown_label}: {}",
                         claim.tracker,
-                        one_line(&claim.issue_label),
                         one_line_error(&err)
                     ));
                 }
@@ -3283,6 +3281,7 @@ impl AppCore {
                         ) else {
                             continue;
                         };
+                        let claim_tracker = claim.tracker;
                         let issue_label = claim.issue_label.clone();
                         let res = settle_one_interrupted_claim(
                             claim,
@@ -3299,11 +3298,15 @@ impl AppCore {
                         local_worktrees_changed |= res.worktrees_changed;
                         has_remaining_pending |= res.still_pending;
                         if let Some(error) = res.error {
-                            failed_issues.push(FailedTicket::new(
+                            let mut ticket = FailedTicket::new(
                                 issue_label.to_ascii_uppercase(),
                                 error,
                                 false,
-                            ));
+                            );
+                            ticket.shown_id =
+                                shown_claim_label(&trackers, claim_tracker, &issue_label)
+                                    .to_ascii_uppercase();
+                            failed_issues.push(ticket);
                         }
                     }
 
@@ -13842,6 +13845,22 @@ mod tests {
             super::shown_claim_label(&short_trackers, IssueTracker::Linear, "TEM-98"),
             "TEM-98"
         );
+
+        // 5. A stored claim label holding a credential for another service
+        //    (e.g. a GitHub token, URL sign-in, or KEY=VALUE pair) is redacted
+        //    even when unrelated to the connected tracker's key.
+        let gh_token = "ghp_0123456789abcdef0123456789abcdef0123";
+        let shown_gh = super::shown_claim_label(&trackers, IssueTracker::Linear, gh_token);
+        assert!(!shown_gh.contains(gh_token), "{shown_gh:?}");
+        let shown_kv =
+            super::shown_claim_label(&trackers, IssueTracker::Linear, "me/PASSWORD=s3cretvalue");
+        assert!(!shown_kv.contains("s3cretvalue"), "{shown_kv:?}");
+        let shown_url = super::shown_claim_label(
+            &trackers,
+            IssueTracker::Linear,
+            "https://alice:s3cret@example.test/TEM-1",
+        );
+        assert!(!shown_url.contains("s3cret") && !shown_url.contains("alice"), "{shown_url:?}");
     }
 
     /// Blocking `linear-pending-claims.json` prevents claiming any ticket in

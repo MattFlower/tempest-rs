@@ -6187,7 +6187,7 @@ impl TakesPassword {
                     && !is_benign_value(password)
                     && !is_angle_placeholder(password)
                     // What is in several quotes is no longer looked at with those.
-                    && (value.quotes.len() > 1 || !is_shell_var_reference("-p", password))
+                    && (value.quotes_from(given) > 1 || !is_shell_var_reference("-p", password))
                     && !Self::is_option_of_another(password, before)
                 {
                     out.push(range);
@@ -6260,10 +6260,15 @@ impl TakesPassword {
         let after = after.trim_start_matches(['"', '\'', ' ', '\t']);
         let mut words = before.split_whitespace();
         let (first, last) = (words.next(), words.next_back());
+        let is_option = |word: &str| word.len() > 1 && word.starts_with('-') && word != "--";
         // A script can have that name too, unlike the other ones with what they are given.
         let is_update = is_in(&["update"], first)
             && last.is_none()
-            && after.split_whitespace().take(3).any(|word| is_in(&["set"], Some(word)));
+            && after
+                .split_whitespace()
+                .take(64)
+                .take_while(|word| !is_option(word))
+                .any(|word| is_in(&["set"], Some(word)));
         (is_update || (is_in(&QUERIES, first) && is_in(&NAMED, last))) && !after.starts_with('-')
     }
 }
@@ -6394,6 +6399,17 @@ impl ShellArg {
             && self.said.last().is_some_and(|(_, c)| c.is_alphanumeric())
             && self.said[0].1 != '-'
             && !self.said.iter().any(|(_, c)| *c == '=')
+    }
+
+    /// How many parts in quotes there are from a character on, also empty ones.
+    fn quotes_from(&self, given: usize) -> usize {
+        // Not the quotes of the option alone.
+        let is_before = |quote: &&Range<usize>| {
+            given > 0
+                && quote.start < self.said[0].0.start
+                && self.said.get(given).is_none_or(|(at, _)| quote.end <= at.start)
+        };
+        self.quotes.len() - self.quotes.iter().filter(is_before).count()
     }
 
     /// Where what it says from a character on is. Within its quotes if those are around
@@ -8193,6 +8209,8 @@ mod tests {
             "mysql -e 'SELECT * FROM mysql WHERE msg = \"-preview\"'",
             "psql -c 'SELECT * FROM mysql WHERE amount = -price\nAND active'",
             "psql -c 'UPDATE mysql SET balance = -price WHERE id = 1'",
+            "psql -c 'UPDATE mysql /* once - a month */ SET balance = -price WHERE id = 1'",
+            "mysql '-p'\"${DB_PASS}\" shop",
             "run `mysql -u me`, then `ssh -p2222 box`",
             "[\"mysql -p\", \"x\"]",
             "I don't use mysql -p, as it asks",

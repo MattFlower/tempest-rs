@@ -2822,15 +2822,16 @@ impl Control {
         };
 
         // What was said of each contestant that may be running although its launch failed.
+        let total_contestants = plan.contestants.len();
         let mut unsure: Vec<String> = Vec::new();
         let mut run_secrets = tempest_core::redact::CollectedSecrets::default();
         // Keep un-cross-redacted contestant errors in memory so re-redacting
         // after a later contestant reveals a longer overlapping secret always
         // runs against the original text instead of partially-masked text.
         let mut raw_contestant_errors: Vec<(Option<String>, Option<String>)> =
-            Vec::with_capacity(plan.contestants.len());
-        let mut contestant_may_be_running: Vec<bool> = Vec::with_capacity(plan.contestants.len());
-        for planned in plan.contestants {
+            Vec::with_capacity(total_contestants);
+        let mut contestant_may_be_running: Vec<bool> = Vec::with_capacity(total_contestants);
+        for (idx, planned) in plan.contestants.into_iter().enumerate() {
             reservation.touch();
             let created = match placer.create(
                 &planned.worktree_name,
@@ -2849,7 +2850,12 @@ impl Control {
             ) {
                 Ok(created) => created,
                 Err(error) => {
+                    let (_, create_secrets) = clean_message_with_secrets_collecting(&error, &[]);
+                    run_secrets.merge_from(create_secrets);
                     let note = if !run.contestants.is_empty() {
+                        run.redact_secrets_from_raw(&raw_contestant_errors, &run_secrets);
+                        unsure =
+                            run.uncertain_launch_warnings(&contestant_may_be_running, &run_secrets);
                         match FanOutStore::checkpoint_run(&self.paths, run.clone(), false) {
                             Ok(_) => format!(
                                 " (run {} saved with {} earlier contestant(s))",
@@ -2866,10 +2872,12 @@ impl Control {
                         String::new()
                     };
                     // As in `cut_short_message`, for the note that follows.
-                    let reason = tempest_core::redact::without_secrets_in_output_with_extra(
-                        &clean_message(&error),
-                        &run_secrets,
-                    );
+                    let reason =
+                        tempest_core::redact::without_secrets_in_plain_output_with_known_and_extra(
+                            &error,
+                            &[],
+                            &run_secrets,
+                        );
                     return Err(cut_short(
                         400,
                         "workspace_create_failed",
@@ -2931,13 +2939,12 @@ impl Control {
             let is_initial = run.contestants.is_empty();
             run.contestants.push(contestant);
             run.redact_secrets_from_raw(&raw_contestant_errors, &run_secrets);
-            unsure.clear();
-            for (saved, &may_be_running) in run.contestants.iter().zip(&contestant_may_be_running) {
-                if may_be_running && let Some(clean_err) = saved.launch_error.as_deref() {
-                    unsure.push(format!("{}: {clean_err}", saved.worktree_name));
-                }
-            }
-            if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
+            unsure = run.uncertain_launch_warnings(&contestant_may_be_running, &run_secrets);
+            let is_final = idx + 1 == total_contestants;
+            let to_checkpoint =
+                if is_final { run.clone() } else { run.without_contestant_errors() };
+            if let Err(save_err) =
+                FanOutStore::checkpoint_run(&self.paths, to_checkpoint, is_initial)
             {
                 return Err(cut_short(
                     500,

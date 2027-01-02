@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Paths;
 use crate::redact::{
     CollectedSecrets, without_secrets_in_output_fields,
-    without_secrets_in_output_fields_with_extra, without_secrets_in_plain_path,
+    without_secrets_in_output_fields_with_extra, without_secrets_in_output_with_extra,
+    without_secrets_in_plain_path,
 };
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
@@ -1291,6 +1292,41 @@ impl FanOutRun {
         }
         self.redact_secrets_with_extra(extra);
         *self != before
+    }
+
+    /// Clone of this run with contestant `prepare_error` and `launch_error`
+    /// withheld, for intermediate per-contestant checkpoints during a fan-out
+    /// run so an un-cross-redacted diagnostic is never written to disk before
+    /// later contestants have contributed their collected secrets.
+    pub fn without_contestant_errors(&self) -> Self {
+        let mut copy = self.clone();
+        for contestant in &mut copy.contestants {
+            contestant.prepare_error = None;
+            contestant.launch_error = None;
+        }
+        copy
+    }
+
+    /// Format uncertain-launch warnings for contestants whose launch may have
+    /// succeeded, applying `extra` across the entire formatted entry (including
+    /// `worktree_name`).
+    pub fn uncertain_launch_warnings(
+        &self,
+        may_be_running: &[bool],
+        extra: &CollectedSecrets,
+    ) -> Vec<String> {
+        self.contestants
+            .iter()
+            .zip(may_be_running)
+            .filter_map(|(saved, &uncertain)| {
+                if !uncertain {
+                    return None;
+                }
+                let clean_err = saved.launch_error.as_deref()?;
+                let entry = format!("{}: {clean_err}", saved.worktree_name);
+                Some(without_secrets_in_output_with_extra(&entry, extra))
+            })
+            .collect()
     }
 
     /// Short form of the base commit hash for display (UTF-8 char-boundary safe).
@@ -3402,5 +3438,15 @@ mod tests {
         assert!(overlap_run.redact_secrets_from_raw(&raw_errors, &shared_secrets));
         assert_eq!(overlap_run.contestants[0].launch_error.as_deref(), Some("rejected …"));
         assert!(!overlap_run.redact_secrets_from_raw(&raw_errors, &shared_secrets));
+
+        // Intermediate checkpoints omit contestant errors until all contestants
+        // have contributed secrets, and uncertain-launch warnings also mask
+        // collected secrets appearing in the worktree name.
+        let intermediate = overlap_run.without_contestant_errors();
+        assert!(intermediate.contestants.iter().all(|c| c.prepare_error.is_none()));
+        assert!(intermediate.contestants.iter().all(|c| c.launch_error.is_none()));
+        overlap_run.contestants[0].worktree_name = "shared123-private-claude".into();
+        let warnings = overlap_run.uncertain_launch_warnings(&[true, false], &shared_secrets);
+        assert_eq!(warnings, vec!["…-claude: rejected …"]);
     }
 }

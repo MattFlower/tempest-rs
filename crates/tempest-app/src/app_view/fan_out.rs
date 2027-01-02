@@ -1346,12 +1346,13 @@ impl AppView {
                     let mut latest_runs: Option<Vec<FanOutRun>> = None;
                     // What was said of each contestant that may be running
                     // although its launch failed.
+                    let total_contestants = plan.contestants.len();
                     let mut unsure: Vec<String> = Vec::new();
                     let mut run_secrets = tempest_core::redact::CollectedSecrets::default();
                     let mut raw_contestant_errors: Vec<(Option<String>, Option<String>)> =
-                        Vec::with_capacity(plan.contestants.len());
+                        Vec::with_capacity(total_contestants);
                     let mut contestant_may_be_running: Vec<bool> =
-                        Vec::with_capacity(plan.contestants.len());
+                        Vec::with_capacity(total_contestants);
 
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -1384,7 +1385,7 @@ impl AppView {
                         )
                     });
 
-                    for planned in plan.contestants {
+                    for (idx, planned) in plan.contestants.into_iter().enumerate() {
                         reservation.touch();
                         let make_here = || {
                             manager
@@ -1409,9 +1410,39 @@ impl AppView {
                         let created = match created {
                             Ok(created) => created,
                             Err(err) => {
-                                let err =
-                                    tempest_core::redact::without_secrets_in_output_with_extra(
+                                let (_, create_secrets) =
+                                    tempest_core::redact::without_secrets_in_output_collecting(
                                         &err,
+                                    );
+                                run_secrets.merge_from(create_secrets);
+                                let stripped =
+                                    tempest_core::browser::snapshot::strip_terminal_escapes(&err);
+                                if stripped != err {
+                                    let (_, stripped_secrets) =
+                                        tempest_core::redact::without_secrets_in_output_collecting(
+                                            &stripped,
+                                        );
+                                    run_secrets.merge_from(stripped_secrets);
+                                }
+                                if !run.contestants.is_empty() {
+                                    run.redact_secrets_from_raw(
+                                        &raw_contestant_errors,
+                                        &run_secrets,
+                                    );
+                                    unsure = run.uncertain_launch_warnings(
+                                        &contestant_may_be_running,
+                                        &run_secrets,
+                                    );
+                                    if let Ok(store) =
+                                        FanOutStore::checkpoint_run(&paths, run.clone(), false)
+                                    {
+                                        latest_runs = Some(store.runs);
+                                    }
+                                }
+                                let err =
+                                    tempest_core::redact::without_secrets_in_plain_output_with_known_and_extra(
+                                        &err,
+                                        &[],
                                         &run_secrets,
                                     );
                                 let worktrees = (!run.contestants.is_empty())
@@ -1533,20 +1564,18 @@ impl AppView {
                         let is_initial = run.contestants.is_empty();
                         run.contestants.push(contestant);
                         run.redact_secrets_from_raw(&raw_contestant_errors, &run_secrets);
-                        unsure.clear();
-                        for (saved, &may_be_running) in
-                            run.contestants.iter().zip(&contestant_may_be_running)
-                        {
-                            if may_be_running && let Some(clean_err) = saved.launch_error.as_deref()
-                            {
-                                let name = &saved.worktree_name;
-                                unsure.push(format!("{name}: {clean_err}"));
-                            }
-                        }
+                        unsure =
+                            run.uncertain_launch_warnings(&contestant_may_be_running, &run_secrets);
 
                         // Checkpoint after each contestant under lock, preserving
-                        // any concurrent Keep selection or removal.
-                        match FanOutStore::checkpoint_run(&paths, run.clone(), is_initial) {
+                        // any concurrent Keep selection or removal. Intermediate
+                        // checkpoints withhold contestant errors so a bare token
+                        // is never written before later contestants contribute
+                        // their secrets.
+                        let is_final = idx + 1 == total_contestants;
+                        let to_checkpoint =
+                            if is_final { run.clone() } else { run.without_contestant_errors() };
+                        match FanOutStore::checkpoint_run(&paths, to_checkpoint, is_initial) {
                             Ok(store) => latest_runs = Some(store.runs),
                             Err(err) => {
                                 let worktrees = Some(manager.lock().worktrees(&repo.id));

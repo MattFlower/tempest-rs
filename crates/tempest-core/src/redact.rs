@@ -107,18 +107,18 @@ pub(crate) fn without_secrets_with_surviving(said: &str) -> (String, Vec<bool>) 
     (tracked.text, surviving)
 }
 
-/// Collapse address sign-ins split across line breaks (such as
+/// Find address sign-ins split across line breaks (such as
 /// `https://build:pass\n@forge.test/app.git` or
-/// `https://build:line1\nline2@forge.test/app.git`) into a single redacted
-/// `scheme://…@host` span before per-line address redaction runs, while
-/// preserving unrelated multi-line URLs and `@scope/pkg` or email lines.
-fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
-    if !src.text.contains('\n') {
-        return src;
+/// `https://build:line1\nline2@forge.test/app.git`), returning sorted
+/// non-overlapping `(prefix_end, at_abs)` byte ranges covering each wrapped
+/// userinfo span from right after `scheme://` up to the `@` before the host.
+fn find_multiline_sign_ins(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('\n') {
+        return Vec::new();
     }
     let mut lines: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
-    for line in src.text.split_inclusive('\n') {
+    for line in text.split_inclusive('\n') {
         lines.push((pos, pos + line.len()));
         pos += line.len();
     }
@@ -138,12 +138,12 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
         last
     }
 
-    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut spans = Vec::new();
     let mut i = 0;
     let mut cur_start = lines[0].0;
     while i < lines.len() {
         let line_end = lines[i].1;
-        let line = &src.text[cur_start..line_end];
+        let line = &text[cur_start..line_end];
         let body = line.trim_end_matches(['\r', '\n']);
 
         let mut merged: Option<(usize, usize, usize)> = None;
@@ -180,7 +180,7 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
                 // every bare line between two URLs is visited at most once (O(N)).
                 for (j, &(next_start, next_end)) in lines[i + 1..].iter().enumerate() {
                     let j = i + 1 + j;
-                    let next_body = src.text[next_start..next_end].trim_end_matches(['\r', '\n']);
+                    let next_body = text[next_start..next_end].trim_end_matches(['\r', '\n']);
                     let leading_ws =
                         next_body.len() - next_body.trim_start_matches([' ', '\t']).len();
                     let ws_end = next_body[leading_ws..]
@@ -245,20 +245,39 @@ fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
         }
 
         if let Some((prefix_end, end_line_idx, at_abs)) = merged {
-            dst.push_slice(&src, cur_start..prefix_end);
-            dst.push_ellipsis();
+            spans.push((prefix_end, at_abs));
             // Resume scanning from `@` on `end_line_idx` so another wrapped URL
             // starting later on that continuation line is still checked.
             i = end_line_idx;
             cur_start = at_abs;
         } else {
-            dst.push_slice(&src, cur_start..line_end);
             i += 1;
             if i < lines.len() {
                 cur_start = lines[i].0;
             }
         }
     }
+    spans
+}
+
+/// Collapse address sign-ins split across line breaks (such as
+/// `https://build:pass\n@forge.test/app.git` or
+/// `https://build:line1\nline2@forge.test/app.git`) into a single redacted
+/// `scheme://…@host` span before per-line address redaction runs, while
+/// preserving unrelated multi-line URLs and `@scope/pkg` or email lines.
+fn collapse_multiline_sign_ins_tracked(src: Tracked) -> Tracked {
+    let spans = find_multiline_sign_ins(&src.text);
+    if spans.is_empty() {
+        return src;
+    }
+    let mut dst = Tracked::with_capacity(src.text.len());
+    let mut cursor = 0;
+    for (prefix_end, at_abs) in spans {
+        dst.push_slice(&src, cursor..prefix_end);
+        dst.push_ellipsis();
+        cursor = at_abs;
+    }
+    dst.push_slice(&src, cursor..src.text.len());
     dst
 }
 
@@ -1217,10 +1236,24 @@ impl CollectedSecrets {
     }
 }
 
+fn collect_userinfo_password(userinfo: &str, out: &mut CollectedSecrets) {
+    if let Some((_user, raw_pass)) = userinfo.split_once(':') {
+        if is_trackable_secret_value(raw_pass) {
+            out.push_ordinary(raw_pass);
+        }
+        let decoded = percent_decode(raw_pass);
+        if decoded != raw_pass && is_trackable_secret_value(&decoded) {
+            out.push_ordinary(&decoded);
+        }
+    } else if is_trackable_secret_value(userinfo) && looks_like_token(userinfo) {
+        out.push_ordinary(userinfo);
+    }
+}
+
 /// Collect trackable passwords from URL sign-ins (`scheme://user:pass@host`)
-/// in `text` (including slash-unescaped, multi-level JSON-decoded, and
-/// escape-stripped views) before address redaction strips them, so bare
-/// repeats in the same field or a sibling field are masked too.
+/// in `text` (including line-wrapped, slash-unescaped, multi-level
+/// JSON-decoded, and escape-stripped views) before address redaction strips
+/// them, so bare repeats in the same field or a sibling field are masked too.
 fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
     let mut scan_str = |s: &str| {
         for line in s.split('\n') {
@@ -1233,18 +1266,19 @@ fn collect_url_signin_passwords(text: &str, out: &mut CollectedSecrets) {
                 let Some((userinfo, _host)) = authority.rsplit_once('@') else {
                     continue;
                 };
-                if let Some((_user, raw_pass)) = userinfo.split_once(':') {
-                    if is_trackable_secret_value(raw_pass) {
-                        out.push_ordinary(raw_pass);
-                    }
-                    let decoded = percent_decode(raw_pass);
-                    if decoded != raw_pass && is_trackable_secret_value(&decoded) {
-                        out.push_ordinary(&decoded);
-                    }
-                } else if is_trackable_secret_value(userinfo) && looks_like_token(userinfo) {
-                    out.push_ordinary(userinfo);
-                }
+                collect_userinfo_password(userinfo, out);
             }
+        }
+        for (prefix_end, at_abs) in find_multiline_sign_ins(s) {
+            let unwrapped: String = s[prefix_end..at_abs]
+                .split('\n')
+                .enumerate()
+                .map(|(idx, part)| {
+                    let part = part.trim_end_matches('\r');
+                    if idx == 0 { part } else { part.trim_start_matches([' ', '\t']) }
+                })
+                .collect();
+            collect_userinfo_password(&unwrapped, out);
         }
     };
     scan_str(text);
@@ -8724,6 +8758,28 @@ mod tests {
         assert!(without_secrets_in_output_fields(&mut fields));
         assert!(!nested_err.contains("orchid-7391"), "{nested_err}");
         assert_eq!(nested_warn, "retrying …");
+
+        // Line-wrapped URL sign-in passwords are collected before collapsing so
+        // bare repeats in the same or sibling launch error are redacted too.
+        let (clean_wrapped, wrapped_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-value-12345\n@forge.test/app.git",
+        );
+        assert_eq!(clean_wrapped, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-12345",
+                &wrapped_secrets,
+            ),
+            "login failed: …"
+        );
+        let (clean_split, split_secrets) = without_secrets_in_output_collecting(
+            "fetch https://build:sample-part1\r\n  part2@forge.test/app.git",
+        );
+        assert_eq!(clean_split, "fetch https://…@forge.test/app.git");
+        assert_eq!(
+            without_secrets_in_output_with_extra("login failed: sample-part1part2", &split_secrets,),
+            "login failed: …"
+        );
 
         // F26 cross-field: curl -u password portion is shared with sibling field.
         let mut curl_prep = "+ curl '-ualice:orchid-7391' https://example.test".to_owned();

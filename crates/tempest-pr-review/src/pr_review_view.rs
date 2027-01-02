@@ -962,13 +962,14 @@ impl PrReviewView {
 
     /// The repositories and worktrees on this machine, as they are now.
     /// Where the chosen pull request is checked out is worked out again
-    /// when they change.
+    /// when they change (including while the initial detail fetch is still
+    /// in flight).
     pub fn set_repos(&mut self, repos: Vec<LocalRepo>, cx: &mut Context<Self>) {
         if self.repos == repos {
             return;
         }
         self.repos = repos;
-        if matches!(self.detail, Some(Ok(_))) {
+        if self.selected.is_some() && !matches!(self.detail, Some(Err(_))) {
             self.load_detail(cx);
         }
     }
@@ -12850,5 +12851,139 @@ diff --git a/src/calc.rs b/src/calc.rs
             cx.debug_bounds("review-diff-truncated-banner").is_some(),
             "truncation warning banner should appear when changedFiles > loaded diff files"
         );
+    }
+
+    #[gpui_kit::test]
+    fn set_repos_reloads_detail_when_in_flight_first_fetch_has_stale_repos(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                tempest_core::redact::without_secrets_in_output(&String::from_utf8_lossy(
+                    &out.stderr
+                ))
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run_git(&repo_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_dir.join("a.txt"), "hi\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-q", "-m", "init"]);
+        let head_oid = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git(&repo_dir, &["remote", "add", "origin", "https://github.com/o/r.git"]);
+        let review_wt = root.join("pr-7-fix");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", "-q", "-b", "tempest/pr-7", &review_wt.to_string_lossy()],
+        );
+
+        let detail = serde_json::json!({
+            "number": 7,
+            "title": "Fix race",
+            "body": "",
+            "url": "https://github.com/o/r/pull/7",
+            "state": "OPEN",
+            "isDraft": false,
+            "author": {"login": "ann"},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "headRefName": "fix",
+            "baseRefName": "main",
+            "headRefOid": head_oid,
+            "isCrossRepository": true,
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": null,
+            "reviewRequests": [],
+            "latestReviews": [],
+            "statusCheckRollup": [],
+            "comments": []
+        });
+        let detail_file = root.join("detail.json");
+        std::fs::write(&detail_file, detail.to_string()).unwrap();
+        let sh_quote =
+            |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+
+        let gh_path = root.join("gh");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+               \"pr view\") cat {detail}; exit 0 ;;\n\
+               \"pr diff\") printf ''; exit 0 ;;\n\
+             esac\n\
+             echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"nodes\":[]}}}}}}}}}}'\n",
+            detail = sh_quote(&detail_file),
+        );
+        std::fs::write(&gh_path, script).unwrap();
+        let mut perms = std::fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perms).unwrap();
+
+        let config = AppConfig {
+            gh_path: Some(gh_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &tempest_core::config::PathResolver::default());
+
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+        let review_wt_str = review_wt.to_string_lossy().into_owned();
+        let initial_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: repo_str.clone(),
+            vcs: tempest_core::types::VcsType::Git,
+            worktrees: vec![("default".into(), repo_str.clone(), Some("main".into()))],
+            pr_checkouts: Default::default(),
+        }];
+        let updated_repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: repo_str.clone(),
+            vcs: tempest_core::types::VcsType::Git,
+            worktrees: vec![
+                ("default".into(), repo_str, Some("main".into())),
+                ("pr-7-fix".into(), review_wt_str.clone(), Some("tempest/pr-7".into())),
+            ],
+            pr_checkouts: Default::default(),
+        }];
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, initial_repos, window, cx));
+        view.update(cx, |view, cx| view.open_pr(("o".into(), "r".into(), 7), cx));
+        assert!(
+            view.read_with(cx, |view, _| view.detail.is_none()),
+            "detail should still be loading immediately after open_pr"
+        );
+
+        // Updated repos arrive while the first fetch is still in flight.
+        view.update(cx, |view, cx| view.set_repos(updated_repos, cx));
+
+        eventually(cx, "restarted detail fetch resolves with updated worktree", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(
+                    &view.detail,
+                    Some(Ok(d)) if d.local.as_ref().and_then(|l| l.worktree_path.as_deref()) == Some(review_wt_str.as_str())
+                )
+            })
+        });
     }
 }

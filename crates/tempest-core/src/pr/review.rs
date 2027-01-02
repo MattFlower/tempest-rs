@@ -381,9 +381,11 @@ pub fn parse_pr_reference(text: &str) -> Option<(String, String, u64)> {
         let mut parts = path.split('/');
         let (owner, repo, pull, number) =
             (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+        let digits_len = number.bytes().take_while(u8::is_ascii_digit).count();
+        let (digits, tail) = number.split_at(digits_len);
+        let valid_tail = tail.is_empty() || tail.starts_with(['?', '#']);
         let whole = |name: &str| !name.is_empty() && name_end(name) == name.len();
-        return (pull == "pull" && whole(owner) && whole(repo))
+        return (pull == "pull" && whole(owner) && whole(repo) && valid_tail)
             .then(|| digits.parse().ok().map(|number| (owner.to_owned(), repo.to_owned(), number)))
             .flatten();
     }
@@ -1474,7 +1476,13 @@ type CommandRunnerFn<'a> = &'a dyn Fn(&[&str]) -> Option<String>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GitPushDestination {
     /// Push to `refs/heads/<branch>` on `<remote>`.
-    Branch { remote: String, branch: String, slugs: Vec<String>, on_another_server: bool },
+    Branch {
+        remote: String,
+        branch: String,
+        slugs: Vec<String>,
+        on_another_server: bool,
+        set_upstream: bool,
+    },
     /// Explicitly configured to push to a non-branch ref (e.g. `refs/for/main`).
     NonBranch,
     /// A push remote was selected, but the remote branch name is ambiguous or
@@ -1559,11 +1567,16 @@ fn read_git_push_destination(tools: &Tools, worktree: &Path, branch: &str) -> Gi
     match remote_branch {
         RemoteBranch::Name(name) if !name.is_empty() => {
             let (slugs, on_another_server) = remote_info(&chosen_remote);
+            let set_upstream = matches!(resolved.home, BranchHome::Unknown)
+                && resolved.upstream_remote.is_none()
+                && resolved.upstream_branch.is_none()
+                && name == branch;
             GitPushDestination::Branch {
                 remote: chosen_remote,
                 branch: name,
                 slugs,
                 on_another_server,
+                set_upstream,
             }
         }
         RemoteBranch::NonBranch => GitPushDestination::NonBranch,
@@ -4434,6 +4447,8 @@ mod tests {
         let named = |text: &str| parse_pr_reference(text);
         let expected = Some(("o-w".to_owned(), "r.js".to_owned(), 12));
         assert_eq!(named("https://github.com/o-w/r.js/pull/12"), expected);
+        assert_eq!(named("https://github.com/o-w/r.js/pull/12?w=1"), expected);
+        assert_eq!(named("https://github.com/o-w/r.js/pull/12#issuecomment-1"), expected);
         assert_eq!(named(" github.com/o-w/r.js/pull/12/files#diff "), expected);
         assert_eq!(named("http://www.GitHub.com/o-w/r.js/pull/12"), expected);
         assert_eq!(named("o-w/r.js#12"), expected);
@@ -4444,6 +4459,8 @@ mod tests {
             "o/r#x",
             "#12",
             "https://github.com/o/r/issues/12",
+            "https://github.com/o/r/pull/12oops",
+            "https://github.com/o/r/pull/12.3",
             "https://gitlab.com/o/r/pull/1",
             "o w/r#1",
         ] {

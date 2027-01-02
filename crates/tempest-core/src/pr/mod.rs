@@ -458,7 +458,12 @@ pub fn lookup_pr_matching_in(
         for item in items {
             let (head_owner, head_repo) = parse_head_repo(item);
             let candidate = LookedUpPr {
-                url: item["url"].as_str().unwrap_or_default().to_owned(),
+                url: item
+                    .get("url")
+                    .and_then(|url| url.as_str())
+                    .and_then(checks::safe_http_url)
+                    .unwrap_or_default()
+                    .to_owned(),
                 head_ref_name: item["headRefName"].as_str().unwrap_or_default().to_owned(),
                 is_cross_repository: item["isCrossRepository"].as_bool().unwrap_or(false),
                 head_owner,
@@ -805,6 +810,7 @@ pub fn update_pr(
                 branch: remote_branch,
                 slugs,
                 on_another_server,
+                set_upstream,
             } => {
                 if let Some(pr_url) = pr_url {
                     verify_linked_pr_destination(
@@ -825,7 +831,12 @@ pub fn update_pr(
                     }
                 }
                 let refspec = format!("refs/heads/{local}:refs/heads/{remote_branch}");
-                return run(&tools.git, &["push", "--", remote, &refspec], worktree).map(|_| ());
+                let args: Vec<&str> = if *set_upstream {
+                    vec!["push", "-u", "--", remote, &refspec]
+                } else {
+                    vec!["push", "--", remote, &refspec]
+                };
+                return run(&tools.git, &args, worktree).map(|_| ());
             }
             review::GitPushDestination::NonBranch => {
                 return Err(VcsError::new(
@@ -1112,7 +1123,8 @@ mod tests {
 
         // A tag with the same name as the checked-out branch (`refs/tags/topic`)
         // makes `rev-parse --abbrev-ref HEAD` print `heads/topic`, but `update_pr`
-        // still pushes `refs/heads/topic` cleanly.
+        // still pushes `refs/heads/topic` cleanly and sets upstream on an untracked
+        // single-remote branch.
         fixture.git(&work, &["tag", "topic"]);
         fixture.git(&work, &["remote", "remove", "fork"]);
         fixture.commit("e3.txt", "Branch sharing name with tag");
@@ -1121,6 +1133,15 @@ mod tests {
             pushed("refs/heads/topic"),
             fixture.git(&work, &["rev-parse", "HEAD"]),
             "update_pr must succeed when a tag shares the branch name"
+        );
+        assert_eq!(
+            fixture.git(&work, &["config", "--get", "branch.topic.remote"]),
+            "origin",
+            "update_pr should establish upstream tracking for an untracked single-remote branch"
+        );
+        assert_eq!(
+            fixture.git(&work, &["config", "--get", "branch.topic.merge"]),
+            "refs/heads/topic"
         );
         fixture.git(&work, &["tag", "-d", "topic"]);
         fixture.git(&work, &["checkout", "-q", "feature/login"]);
@@ -1378,5 +1399,34 @@ printf '{"headRefName":"topic","isCrossRepository":false}\n'"#,
         )
         .unwrap_err();
         assert!(err.0.contains("push destination changed"), "{err}");
+
+        // A stored URL with a partial PR number (`8oops`) must be rejected.
+        let err = update_pr(
+            &fixture.tools,
+            &work,
+            VcsType::Git,
+            None,
+            Some("https://github.com/owner/repo/pull/8oops"),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("Not a pull request's address"), "{err}");
+    }
+
+    #[test]
+    fn lookup_pr_matching_never_passes_credential_url_to_callback() {
+        let fixture = Fixture::new(
+            r#"printf '[{"url":"https://alice:secret-token@github.com/owner/repo/pull/8","headRefName":"123","isCrossRepository":false,"headRepositoryOwner":{"login":"owner"},"headRepository":{"name":"repo"}}]\n'"#,
+        );
+        let work = fixture.work();
+        let saw_secret = std::cell::Cell::new(false);
+        let err = lookup_pr_matching_in(&fixture.tools, "owner/repo", "123", &work, |candidate| {
+            if candidate.url.contains("secret-token") || candidate.url.contains("alice:") {
+                saw_secret.set(true);
+            }
+            candidate.head_ref_name == "123"
+        })
+        .unwrap_err();
+        assert!(!saw_secret.get(), "matching callback must never observe a credential-bearing URL");
+        assert!(err.contains("Could not read this branch's pull request"), "{err}");
     }
 }

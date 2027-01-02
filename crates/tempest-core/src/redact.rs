@@ -1189,12 +1189,13 @@ pub fn page_without_secrets(url: &str) -> String {
 }
 
 /// Secret values extracted while redacting one piece of text, keeping ordinary
-/// secret assignments/headers/flags in their own budget separate from deferred
-/// URL query parameters so many query tokens can never displace a password.
+/// secret assignments/headers/flags separate from deferred URL query
+/// parameters.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CollectedSecrets {
     ordinary: Vec<String>,
     deferred: Vec<String>,
+    seen: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for CollectedSecrets {
@@ -1212,8 +1213,14 @@ impl CollectedSecrets {
     }
 
     fn push_ordinary(&mut self, val: &str) {
-        if self.ordinary.len() < 64 && !self.ordinary.iter().any(|e| e == val) {
+        if self.seen.insert(val.to_owned()) {
             self.ordinary.push(val.to_owned());
+        }
+    }
+
+    fn push_deferred(&mut self, val: &str) {
+        if self.seen.insert(val.to_owned()) {
+            self.deferred.push(val.to_owned());
         }
     }
 
@@ -1222,12 +1229,7 @@ impl CollectedSecrets {
             self.push_ordinary(&val);
         }
         for val in other.deferred {
-            if self.deferred.len() < 64
-                && !self.ordinary.iter().any(|e| e == &val)
-                && !self.deferred.iter().any(|e| e == &val)
-            {
-                self.deferred.push(val);
-            }
+            self.push_deferred(&val);
         }
     }
 
@@ -1361,9 +1363,10 @@ pub fn without_secrets_in_output_with_extra(
     let extra_in = extra_secrets.as_extra_list();
     let (outside, mut collected) = redact_non_address_secrets_split(said, true, &extra_in);
     collect_url_signin_passwords(said, &mut collected);
+    let mut seen_pass2: std::collections::HashSet<String> = extra_in.iter().cloned().collect();
     let mut pass2_extra = extra_in;
     for val in collected.as_extra_list() {
-        if !pass2_extra.iter().any(|existing| existing == &val) {
+        if seen_pass2.insert(val.clone()) {
             pass2_extra.push(val);
         }
     }
@@ -2205,28 +2208,17 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
     let mut per_part_ranges: Vec<Vec<Range<usize>>> = vec![Vec::new(); parts.len()];
     let mut all_extracted: Vec<String> = Vec::new();
     let mut deferred_extracted: Vec<String> = Vec::new();
-    let mut exact_arg_secrets: Vec<String> = Vec::new();
-    let mut deferred_exact_secrets: Vec<String> = Vec::new();
-    let push_into = |exact_dst: &mut Vec<String>,
-                     other_exact: &[String],
-                     track_dst: &mut Vec<String>,
-                     other_track: &[String],
-                     val: &str| {
-        if exact_dst.len() < 64
-            && !val.is_empty()
+    let mut exact_arg_secrets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_extracted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_into = |track_dst: &mut Vec<String>, val: &str| {
+        if !val.is_empty()
             && !val.starts_with('-')
             && !is_benign_value(val)
             && !is_bare_address_prefix(val)
-            && !exact_dst.iter().any(|existing| existing == val)
-            && !other_exact.iter().any(|existing| existing == val)
         {
-            exact_dst.push(val.to_owned());
+            exact_arg_secrets.insert(val.to_owned());
         }
-        if track_dst.len() < 64
-            && is_trackable_secret_value(val)
-            && !track_dst.iter().any(|existing| existing == val)
-            && !other_track.iter().any(|existing| existing == val)
-        {
+        if is_trackable_secret_value(val) && seen_extracted.insert(val.to_owned()) {
             track_dst.push(val.to_owned());
         }
     };
@@ -2252,23 +2244,11 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
                 && !is_shell_var_reference("--user", attached)
             {
                 per_part_ranges[i].push("--user=".len()..arg.len());
-                push_into(
-                    &mut exact_arg_secrets,
-                    &deferred_exact_secrets,
-                    &mut all_extracted,
-                    &deferred_extracted,
-                    attached,
-                );
+                push_into(&mut all_extracted, attached);
                 if let Some((_user, pass)) = attached.split_once(':')
                     && !pass.is_empty()
                 {
-                    push_into(
-                        &mut exact_arg_secrets,
-                        &deferred_exact_secrets,
-                        &mut all_extracted,
-                        &deferred_extracted,
-                        pass,
-                    );
+                    push_into(&mut all_extracted, pass);
                 }
             }
             continue;
@@ -2283,23 +2263,11 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
                     && !is_shell_var_reference("-u", attached)
                 {
                     per_part_ranges[i].push(val_offset..arg.len());
-                    push_into(
-                        &mut exact_arg_secrets,
-                        &deferred_exact_secrets,
-                        &mut all_extracted,
-                        &deferred_extracted,
-                        attached,
-                    );
+                    push_into(&mut all_extracted, attached);
                     if let Some((_user, pass)) = attached.split_once(':')
                         && !pass.is_empty()
                     {
-                        push_into(
-                            &mut exact_arg_secrets,
-                            &deferred_exact_secrets,
-                            &mut all_extracted,
-                            &deferred_extracted,
-                            pass,
-                        );
+                        push_into(&mut all_extracted, pass);
                     }
                 }
                 continue;
@@ -2337,24 +2305,12 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
             && !is_cli_flag_prose_word(next)
         {
             per_part_ranges[i + 1].push(0..next.len());
-            push_into(
-                &mut exact_arg_secrets,
-                &deferred_exact_secrets,
-                &mut all_extracted,
-                &deferred_extracted,
-                next,
-            );
+            push_into(&mut all_extracted, next);
             if is_curl_user_flag
                 && let Some((_user, pass)) = next.split_once(':')
                 && !pass.is_empty()
             {
-                push_into(
-                    &mut exact_arg_secrets,
-                    &deferred_exact_secrets,
-                    &mut all_extracted,
-                    &deferred_extracted,
-                    pass,
-                );
+                push_into(&mut all_extracted, pass);
             }
         }
     }
@@ -2363,90 +2319,38 @@ pub fn without_secrets_in_command(binary: &str, args: &[&str]) -> String {
         let (ranges, values) = find_non_address_secret_ranges_with_values(part, true, &[]);
         per_part_ranges[idx].extend(ranges);
         for val in values.extracted.into_iter().chain(values.exact) {
-            push_into(
-                &mut exact_arg_secrets,
-                &deferred_exact_secrets,
-                &mut all_extracted,
-                &deferred_extracted,
-                &val,
-            );
+            push_into(&mut all_extracted, &val);
         }
         for val in values.deferred.into_iter().chain(values.deferred_exact) {
-            push_into(
-                &mut deferred_exact_secrets,
-                &exact_arg_secrets,
-                &mut deferred_extracted,
-                &all_extracted,
-                &val,
-            );
+            push_into(&mut deferred_extracted, &val);
         }
         let mut url_secrets = CollectedSecrets::default();
         collect_url_signin_passwords(part, &mut url_secrets);
         for val in url_secrets.as_extra_list() {
-            push_into(
-                &mut exact_arg_secrets,
-                &deferred_exact_secrets,
-                &mut all_extracted,
-                &deferred_extracted,
-                &val,
-            );
+            push_into(&mut all_extracted, &val);
         }
         if idx > 0 && part.contains('/') && part.contains([':', '=']) {
             let (_, slash_secrets) = redact_slash_separated_headers_collecting(part);
             for val in slash_secrets.as_extra_list() {
-                push_into(
-                    &mut deferred_exact_secrets,
-                    &exact_arg_secrets,
-                    &mut deferred_extracted,
-                    &all_extracted,
-                    &val,
-                );
+                push_into(&mut deferred_extracted, &val);
             }
         }
     }
-    exact_arg_secrets.extend(deferred_exact_secrets);
     all_extracted.extend(deferred_extracted);
 
+    let matcher = SecretMatcher::new(all_extracted.iter().map(String::as_str));
     let mut cleaned = String::with_capacity(parts.iter().map(|p| p.len() + 1).sum::<usize>());
     for (idx, part) in parts.iter().enumerate() {
         if idx > 0 {
             cleaned.push(' ');
         }
         let ranges = &mut per_part_ranges[idx];
-        if idx > 0 && exact_arg_secrets.iter().any(|secret| secret == part) {
+        if idx > 0 && exact_arg_secrets.contains(*part) {
             ranges.push(0..part.len());
         }
-        let part_views = build_views(part);
-        for secret in &all_extracted {
-            let short = secret.chars().count() < 8;
-            for view in &part_views {
-                let s = view.text();
-                for (hit_start, _) in s.match_indices(secret.as_str()) {
-                    let hit_end = hit_start + secret.len();
-                    if short {
-                        let prev_word = hit_start
-                            .checked_sub(1)
-                            .is_some_and(|i| s.as_bytes()[i].is_ascii_alphanumeric());
-                        let next_word =
-                            s.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
-                        if prev_word || next_word {
-                            continue;
-                        }
-                    }
-                    let orig = view.origin_for_secret(hit_start..hit_end, part);
-                    if orig.is_empty() {
-                        continue;
-                    }
-                    let guarded = in_unclosed_address(part, orig.start)
-                        || overlaps_address_prefix(part, orig.clone())
-                        || (!matches!(view, TextView::Raw(_))
-                            && (in_unclosed_address(s, hit_start)
-                                || overlaps_address_prefix(s, hit_start..hit_end)));
-                    if !guarded {
-                        ranges.push(orig);
-                    }
-                }
-            }
+        if !matcher.is_empty() {
+            let part_views = build_views(part);
+            matcher.push_matches(part, &part_views, true, ranges);
         }
         ranges.sort_by_key(|r| (r.start, r.end));
         let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
@@ -3202,6 +3106,81 @@ fn find_non_address_secret_ranges(
     (ranges, values.extracted)
 }
 
+/// Linear-time matcher for bare repeats of collected secret values across
+/// views, using Aho-Corasick overlapping search so matching stays `O(N)` even
+/// when hundreds of distinct credentials share a prefix.
+struct SecretMatcher<'a> {
+    secrets: Vec<&'a str>,
+    is_short: Vec<bool>,
+    ac: Option<aho_corasick::AhoCorasick>,
+}
+
+impl<'a> SecretMatcher<'a> {
+    fn new(secrets: impl IntoIterator<Item = &'a str>) -> Self {
+        let secrets: Vec<&'a str> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+        let is_short: Vec<bool> = secrets.iter().map(|s| s.chars().count() < 8).collect();
+        let ac =
+            if secrets.is_empty() { None } else { aho_corasick::AhoCorasick::new(&secrets).ok() };
+        Self { secrets, is_short, ac }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    fn push_matches(
+        &self,
+        text: &str,
+        views: &[TextView<'_>],
+        skip_unclosed_address: bool,
+        out: &mut Vec<Range<usize>>,
+    ) {
+        if self.secrets.is_empty() {
+            return;
+        }
+        for view in views {
+            let s = view.text();
+            let mut record = |idx: usize, hit_start: usize, hit_end: usize| {
+                if self.is_short[idx] {
+                    let prev_word = hit_start
+                        .checked_sub(1)
+                        .is_some_and(|i| s.as_bytes()[i].is_ascii_alphanumeric());
+                    let next_word =
+                        s.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
+                    if prev_word || next_word {
+                        return;
+                    }
+                }
+                let orig = view.origin_for_secret(hit_start..hit_end, text);
+                if orig.is_empty() {
+                    return;
+                }
+                if skip_unclosed_address
+                    && (in_unclosed_address(text, orig.start)
+                        || overlaps_address_prefix(text, orig.clone())
+                        || (!matches!(view, TextView::Raw(_))
+                            && (in_unclosed_address(s, hit_start)
+                                || overlaps_address_prefix(s, hit_start..hit_end))))
+                {
+                    return;
+                }
+                out.push(orig);
+            };
+            if let Some(ref ac) = self.ac {
+                for m in ac.find_overlapping_iter(s) {
+                    record(m.pattern().as_usize(), m.start(), m.end());
+                }
+            } else {
+                for (idx, &secret) in self.secrets.iter().enumerate() {
+                    for (hit_start, _) in s.match_indices(secret) {
+                        record(idx, hit_start, hit_start + secret.len());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn find_non_address_secret_ranges_with_values(
     text: &str,
     skip_unclosed_address: bool,
@@ -3217,6 +3196,8 @@ fn find_non_address_secret_ranges_with_values(
     let mut deferred_values: Vec<String> = Vec::new();
     let mut exact_values: Vec<String> = Vec::new();
     let mut deferred_exact: Vec<String> = Vec::new();
+    let mut seen_exact: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_values: std::collections::HashSet<String> = extra_values.iter().cloned().collect();
     for view in &views {
         local.clear();
         let s = view.text();
@@ -3232,17 +3213,13 @@ fn find_non_address_secret_ranges_with_values(
         let curl_end = local.len();
         find_known_tokens(s, &mut local);
         let mut register_candidate = |candidate: &str, deferred: bool| {
-            let exact_room =
-                if deferred { deferred_exact.len() < 64 } else { exact_values.len() < 64 };
-            if exact_room
-                && !candidate.is_empty()
+            if !candidate.is_empty()
                 && candidate.len() <= 4096
                 && !candidate.contains(['\n', '\r', '…'])
                 && !is_benign_value(candidate)
                 && !is_bare_address_prefix(candidate)
                 && !looks_like_plain_english_prose(candidate.trim())
-                && !exact_values.iter().any(|existing| existing == candidate)
-                && !deferred_exact.iter().any(|existing| existing == candidate)
+                && seen_exact.insert(candidate.to_owned())
             {
                 if deferred {
                     deferred_exact.push(candidate.to_owned());
@@ -3250,14 +3227,7 @@ fn find_non_address_secret_ranges_with_values(
                     exact_values.push(candidate.to_owned());
                 }
             }
-            let has_room =
-                if deferred { deferred_values.len() < 64 } else { extracted_values.len() < 64 };
-            if has_room
-                && is_trackable_secret_value(candidate)
-                && !extracted_values.iter().any(|existing| existing == candidate)
-                && !deferred_values.iter().any(|existing| existing == candidate)
-                && !extra_values.iter().any(|existing| existing == candidate)
-            {
+            if is_trackable_secret_value(candidate) && seen_values.insert(candidate.to_owned()) {
                 if deferred {
                     deferred_values.push(candidate.to_owned());
                 } else {
@@ -3345,39 +3315,10 @@ fn find_non_address_secret_ranges_with_values(
     // Redact later bare (or JSON/ANSI-escaped) occurrences of secrets already
     // identified in this text.
     if !extracted_values.is_empty() || !deferred_values.is_empty() || !extra_values.is_empty() {
-        for secret in extracted_values.iter().chain(&deferred_values).chain(extra_values) {
-            let short = secret.chars().count() < 8;
-            for view in &views {
-                let s = view.text();
-                for (hit_start, _) in s.match_indices(secret.as_str()) {
-                    let hit_end = hit_start + secret.len();
-                    if short {
-                        let prev_word = hit_start
-                            .checked_sub(1)
-                            .is_some_and(|i| s.as_bytes()[i].is_ascii_alphanumeric());
-                        let next_word =
-                            s.as_bytes().get(hit_end).is_some_and(u8::is_ascii_alphanumeric);
-                        if prev_word || next_word {
-                            continue;
-                        }
-                    }
-                    let orig = view.origin_for_secret(hit_start..hit_end, text);
-                    if orig.is_empty() {
-                        continue;
-                    }
-                    if skip_unclosed_address
-                        && (in_unclosed_address(text, orig.start)
-                            || overlaps_address_prefix(text, orig.clone())
-                            || (!matches!(view, TextView::Raw(_))
-                                && (in_unclosed_address(s, hit_start)
-                                    || overlaps_address_prefix(s, hit_start..hit_end))))
-                    {
-                        continue;
-                    }
-                    found.push(orig);
-                }
-            }
-        }
+        let matcher = SecretMatcher::new(
+            extracted_values.iter().chain(&deferred_values).chain(extra_values).map(String::as_str),
+        );
+        matcher.push_matches(text, &views, skip_unclosed_address, &mut found);
     }
     let values = ExtractedSecretValues {
         extracted: extracted_values,
@@ -3441,7 +3382,13 @@ fn redact_non_address_secrets_split(
 ) -> (String, CollectedSecrets) {
     let (merged, values) =
         find_non_address_secret_ranges_with_values(text, skip_unclosed_address, extra_values);
-    let collected = CollectedSecrets { ordinary: values.extracted, deferred: values.deferred };
+    let mut collected = CollectedSecrets::default();
+    for val in values.extracted {
+        collected.push_ordinary(&val);
+    }
+    for val in values.deferred {
+        collected.push_deferred(&val);
+    }
     if merged.is_empty() {
         return (text.to_owned(), collected);
     }
@@ -8779,6 +8726,21 @@ mod tests {
         assert_eq!(
             without_secrets_in_output_with_extra("login failed: sample-part1part2", &split_secrets,),
             "login failed: …"
+        );
+
+        // More than 64 distinct credentials in a single trace are all retained
+        // so the 65th+ credential is still redacted in a sibling launch error.
+        let many_assignments: String =
+            (1..=80).map(|i| format!("NPM_TOKEN=sample-value-{i:04}\n")).collect();
+        let (clean_many, many_secrets) = without_secrets_in_output_collecting(&many_assignments);
+        assert!(!clean_many.contains("sample-value-0065"), "{clean_many}");
+        assert!(!clean_many.contains("sample-value-0080"), "{clean_many}");
+        assert_eq!(
+            without_secrets_in_output_with_extra(
+                "login failed: sample-value-0065 and sample-value-0080",
+                &many_secrets,
+            ),
+            "login failed: … and …"
         );
 
         // F26 cross-field: curl -u password portion is shared with sibling field.

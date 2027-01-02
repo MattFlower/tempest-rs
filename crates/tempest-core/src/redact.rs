@@ -6324,8 +6324,10 @@ fn find_known_tokens(text: &str, out: &mut Vec<Range<usize>>) {
         let tok = m.as_str();
         // Enforce token boundaries so prefixes inside larger words or
         // identifiers (`my_ghp_...`, `npm_foo_bar`, `AKIA...extra`) are ignored.
+        // Hyphens are allowed before a token (as in `build-ghp_…` folder or
+        // branch names), matching the trailing boundary below.
         if let Some(prev) = m.start().checked_sub(1).map(|i| text.as_bytes()[i])
-            && (prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+            && (prev.is_ascii_alphanumeric() || prev == b'_')
         {
             continue;
         }
@@ -7115,7 +7117,7 @@ pub(crate) fn redact_path_preserving_breaks(path: &str) -> String {
 /// across escape sequences), without non-address secrets (even under long
 /// parent directories or after backslashes), and without scheme-less sign-in or
 /// query path parts.
-pub(crate) fn shown_host_path(path: &str) -> String {
+pub fn shown_host_path(path: &str) -> String {
     let hide = |text: &str| {
         let text = cut_at_sign_in_with_secret(text);
         redact_host_path_segments(&without_secrets_in_plain_path(&text), false)
@@ -8590,6 +8592,14 @@ mod tests {
             ("token glpat-Ab1234567890 rejected", "token … rejected"),
             ("token github_pat_11ABCDEF0123456789 rejected", "token … rejected"),
             ("token pypi-AgEIcHlwaS5vcmc1234567890 rejected", "token … rejected"),
+            (
+                "checked out at /tmp/build-ghp_0123456789abcdef0123456789abcdef0123",
+                "checked out at /tmp/build-…",
+            ),
+            (
+                "identifier my_ghp_0123456789abcdef0123456789abcdef0123 stays",
+                "identifier my_ghp_0123456789abcdef0123456789abcdef0123 stays",
+            ),
             // Interaction with URLs (address + non-address on the same line)
             ("https://user:token=foo@forge.test/app.git", "https://…@forge.test/app.git"),
             ("https://user:Bearer secret@forge.test/app.git", "https://…@forge.test/app.git"),

@@ -13,5 +13,5 @@
   terminals on one machine have the same ID, and cannot confirm a warning that another
   terminal was given.
 - Keeping one contestant of a run no longer closes the tabs of another on an SSH host
-  that cannot be deleted because it has other worktrees inside it. It is skipped, and
-  Tempest says why.
+  that cannot be deleted, because it has other worktrees inside it or got changes while
+  Tempest was asking. It is skipped, and Tempest says why.

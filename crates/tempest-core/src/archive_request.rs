@@ -98,25 +98,23 @@ pub struct BusyTab {
 }
 
 impl BusyTab {
-    /// One on its own, as another tab's agent is told of it ([`Self::without_secrets`]).
+    /// One on its own, as another tab's agent is told of it.
     pub fn new(label: &str, agent_id: Option<String>, doing: impl Into<String>) -> BusyTab {
         let tab = BusyTab { label: label.to_owned(), agent_id, doing: doing.into() };
-        tab.without(&SharedSecrets::told_in(&tab.texts().collect::<Vec<_>>()))
+        tab.without_secrets(&BusyTab::secrets_in(std::slice::from_ref(&tab), &[]))
     }
 
-    /// Busy tabs as another tab's agent is told of them: without secrets, also those
-    /// that only another of them gives away, or what is `beside` them.
-    pub fn without_secrets(tabs: Vec<BusyTab>, beside: &[&str]) -> Vec<BusyTab> {
-        let texts = tabs.iter().flat_map(BusyTab::texts).chain(beside.iter().copied());
-        let told = SharedSecrets::told_in(&texts.collect::<Vec<_>>());
-        tabs.iter().map(|tab| tab.without(&told)).collect()
+    /// The secrets that any of several busy tabs gives away, or what is told `beside`
+    /// them. Each can be in another one.
+    pub fn secrets_in(tabs: &[BusyTab], beside: &[&str]) -> SharedSecrets {
+        let texts = tabs.iter().flat_map(|tab| {
+            [tab.label.as_str(), &tab.doing].into_iter().chain(tab.agent_id.as_deref())
+        });
+        SharedSecrets::told_in(&texts.chain(beside.iter().copied()).collect::<Vec<_>>())
     }
 
-    fn texts(&self) -> impl Iterator<Item = &str> {
-        [self.label.as_str(), &self.doing].into_iter().chain(self.agent_id.as_deref())
-    }
-
-    fn without(&self, told: &SharedSecrets) -> BusyTab {
+    /// As another tab's agent is told of it, without those.
+    pub fn without_secrets(&self, told: &SharedSecrets) -> BusyTab {
         let shown = |text: &str| told.hide_in_name(text).chars().take(NAME_CHARS).collect();
         BusyTab {
             label: shown(&self.label),

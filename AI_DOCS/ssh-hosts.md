@@ -1169,15 +1169,17 @@ long), with these differences:
   all of them: `hosted()` has one for each ID, and the one here if a host has the same
   ID, so that a busy tab would not be told of. Two can have one ID on one machine too: a
   renamed worktree's terminal keeps its old path in its label while its tab starts
-  another. Of those, only the one a tab shows is taken at the tab's word; the other
-  counts where both the tab and its label put it (`terminals_in`). Ending it on its
-  label alone would end an agent of the renamed worktree.
-- **What is told of busy tabs is cleaned all at once** (`BusyTab::without_secrets`): a
-  password that one name tells to be one can be repeated in another, and the folders
-  above an unsaved file can tell that its name is one. The tool cleans it again, as the
-  app that answers can be older.
-- Keep's cleanup of a fan-out run asks about no contestant that holds a worktree, and
-  looks once more after the answer, before it closes any tab.
+  another. Only the one a tab shows (`is_hosted`) is taken at the tab's word. Another
+  that the tab and its label put in two places is told of in both, under its own name,
+  and ends with neither (`WorktreeTerminal::is_sure`): it may be in the other.
+- **What is told of busy tabs is cleaned all at once** (`BusyTab::secrets_in`, then
+  `without_secrets`): a password that one name tells to be one can be repeated in
+  another, and the folders above an unsaved file can tell that its name is one. The tool
+  cleans it again with what its own worktree's path tells, as the app that answers can
+  be older.
+- Keep's cleanup of a fan-out run asks about no contestant that holds a worktree. After
+  the answer it goes one by one: `check_removal` looks for all that `remove_worktree`
+  would keep it for before its tabs are closed, as those do not come back.
 
 ## Port forwarding into browser panes
 

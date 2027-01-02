@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use tempest_companion::auth::Limits;
 use tempest_companion::listen;
 use tempest_companion::net::{self, Network, Target};
-use tempest_core::companion::store::{Offer, Settings, check_digits, pair_message};
+use tempest_core::companion::store::{
+    Offer, Settings, base64_decode, check_digits, is_private, pair_message,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
@@ -97,6 +99,12 @@ async fn nothing_but_hello_without_a_session() {
             ("DELETE", "/v1/agents"),
             ("GET", "/v1/launch-options"),
             ("POST", "/v1/worktrees"),
+            ("GET", "/v1/notifications"),
+            ("POST", "/v1/notifications"),
+            ("GET", "/v1/notifications/key"),
+            ("POST", "/v1/notifications/key"),
+            ("GET", "/v1/notifications/key?x=/v1/hello"),
+            ("GET", "/v1/notifications/log"),
             ("GET", "/v2/hello"),
             ("GET", "/v1/hello/"),
             ("GET", "/v1//agents"),
@@ -667,6 +675,46 @@ async fn a_removed_phone_is_cut_off_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_notification_key_goes_to_paired_phones_and_nowhere_else() {
+    let daemon = Daemon::start(quick());
+    let phone = Phone::new("Paired");
+    let paired = daemon.pair(&phone).await;
+    let (_, challenge) = daemon.post("/v1/auth/challenge", &json!({})).await;
+    let request =
+        phone.session_request(&daemon.fingerprint, challenge["challenge"].as_str().unwrap());
+    let (_, session) = daemon.post("/v1/auth/session", &request).await;
+    let token = session["token"].as_str().unwrap();
+    let (status, reply) = daemon.get("/v1/notifications/key", Some(token)).await;
+    assert_eq!(status, 200, "{reply}");
+    let key = reply["key"].as_str().unwrap();
+    assert_eq!(base64_decode(key).unwrap().len(), 32);
+
+    // Not in anything else a phone is told, before or after pairing.
+    let mut told = vec![paired, session.clone(), challenge];
+    for path in ["/v1/hello", "/v1/notifications", "/v1/notifications/log", "/v1/nothing"] {
+        told.push(daemon.get(path, Some(token)).await.1);
+        told.push(daemon.get(path, None).await.1);
+    }
+    told.push(daemon.say("/v1/notifications", token, json!({ "on": true })).await.1);
+    told.push(daemon.get("/v1/notifications/key", None).await.1);
+    for reply in &told {
+        assert!(!reply.to_string().contains(key), "{reply}");
+    }
+    // Nor in a file but its own, which only its owner can read.
+    for entry in std::fs::read_dir(daemon.files.dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let holds = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(key);
+        assert_eq!(holds, path.ends_with("notify-key.json"), "{}", path.display());
+        if holds {
+            assert!(is_private(&path).unwrap());
+        }
+    }
+    // A phone that is removed gets no more of it.
+    daemon.files.remove_phone(&phone.id).unwrap();
+    assert_eq!(daemon.get("/v1/notifications/key", Some(token)).await.0, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hello_keeps_the_version_from_strangers() {
     // Loopback is told (the app's update check reads it there), and so is
     // a phone with a session. What a stranger elsewhere gets is the same
@@ -682,8 +730,7 @@ async fn hello_keeps_the_version_from_strangers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_fields_it_does_not_know_are_ignored() {
-    // Where the notification key will go (mobile plan, session 11): a
-    // newer phone may send it to this daemon, which must not mind.
+    // A newer phone may send more to this daemon, which must not mind.
     let daemon = Daemon::start(quick());
     let phone = Phone::new("Newer phone");
     let (_, code) = daemon.show_code();

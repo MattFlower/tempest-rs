@@ -24,6 +24,7 @@ pub const FEATURES: &[&str] = &[
     "terminal-input",
     "launch",
     "create-worktree",
+    "notifications",
 ];
 
 /// `GET /v1/hello`. Needs no session, so a phone can tell what a daemon
@@ -46,8 +47,9 @@ pub struct Hello {
     /// `keys` and `interrupt`), `seen`, `terminal-stream`
     /// (`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that
     /// stream), `launch` (`GET /v1/launch-options`, `POST /v1/agents`),
-    /// `create-worktree` (`POST /v1/worktrees`), and later others. Unknown
-    /// names are ignored.
+    /// `create-worktree` (`POST /v1/worktrees`), `notifications`
+    /// (`/v1/notifications` and what is under it), and later others.
+    /// Unknown names are ignored.
     pub features: Vec<String>,
     /// Whether the Mac's user has turned on "Allow typing into shells".
     /// While it is off, only agents take input. Given only to a caller
@@ -974,4 +976,186 @@ pub struct SessionReply {
     pub token: String,
     /// How many seconds the session lasts. It is not extended.
     pub expires_in: u64,
+}
+
+/// `GET /v1/notifications`, and the answer to changing them: what the user
+/// wants to be told about, on every phone alike, and whether it can work
+/// on this Mac.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Notifications {
+    /// Off until somebody turns them on from a phone.
+    pub on: bool,
+    /// When an agent waits at a prompt or a question.
+    pub needs_input: bool,
+    /// When an agent finished a turn.
+    pub finished: bool,
+    /// When an agent's program ended by itself.
+    pub exited: bool,
+    pub quiet_hours: QuietHours,
+    /// Why notifications cannot work on this Mac now; null when they can.
+    pub unavailable: Option<NotificationsUnavailable>,
+    /// The same for people, when there is more to say.
+    pub message: Option<String>,
+    /// Which key they are sealed with now. A phone that has another, or
+    /// none, fetches it (`GET /v1/notifications/key`). Null until a phone
+    /// first has.
+    pub key_id: Option<String>,
+    /// The name of a record zone in the Mac's own private iCloud database.
+    /// A phone that finds no zone of that name in its own is signed in to
+    /// another Apple ID. Null while it has not been made.
+    pub marker: Option<String>,
+}
+
+/// When nothing is sent. What is still true when they end is then sent as
+/// one notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QuietHours {
+    pub on: bool,
+    /// `HH:MM`, in `time_zone`.
+    pub start: String,
+    /// `HH:MM`. Earlier than `start` means the next morning.
+    pub end: String,
+    /// The phone's own time zone, such as `Europe/Amsterdam`. Without one,
+    /// the Mac's.
+    #[serde(default)]
+    pub time_zone: Option<String>,
+}
+
+/// Why notifications cannot work. More may be added; treat an unknown one
+/// as `unknown`, and show `message`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum NotificationsUnavailable {
+    /// This Tempest is not signed for iCloud, as a development build is not.
+    NotInThisBuild,
+    /// The Mac is not signed in to iCloud.
+    NoAccount,
+    /// It is, but iCloud wants something of its user first.
+    AccountNeedsAttention,
+    /// Parental controls or a work profile forbid it.
+    Restricted,
+    /// iCloud refused: its storage is full, say. See `message`.
+    Refused,
+    /// iCloud cannot be reached, or asks to wait. What waits is sent later.
+    Unreachable,
+    /// Not found out yet.
+    Unknown,
+}
+
+/// `POST /v1/notifications`: what to change. What is left out stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationsRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_input: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<QuietHours>,
+}
+
+/// `GET /v1/notifications/key`: what opens this Mac's notifications. A
+/// secret: for the Keychain, never for a log.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationKey {
+    /// Names the key in each sealed text.
+    pub key_id: String,
+    /// 32 bytes, in base64.
+    pub key: String,
+}
+
+impl std::fmt::Debug for NotificationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationKey").field("key_id", &self.key_id).finish_non_exhaustive()
+    }
+}
+
+/// `GET /v1/notifications/log`: the last notifications, newest first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationLog {
+    pub notices: Vec<LoggedNotice>,
+}
+
+/// What became of one notification, and when by the Mac's clock. Nothing
+/// says what it was about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoggedNotice {
+    /// The record's name, which the push names too.
+    pub id: String,
+    pub decided_at: u64,
+    pub written_at: Option<u64>,
+    pub withdrawn_at: Option<u64>,
+    /// How many times writing it was tried.
+    pub attempts: u32,
+    pub outcome: NoticeOutcome,
+}
+
+/// More may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeOutcome {
+    /// Not written yet.
+    Waiting,
+    /// In the database, as far as the daemon knows.
+    Written,
+    /// It was, and has been taken back.
+    Withdrawn,
+    /// Dealt with before it was written, or taken into a later one.
+    NotNeeded,
+    /// Given up, since it no longer mattered.
+    TooOld,
+    /// iCloud would not have it.
+    Refused,
+}
+
+/// What the sealed text of a notification opens to. It travels through
+/// iCloud, never through this API, and is here so that both sides agree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    /// The name of the record it was put in.
+    pub id: String,
+    /// When it was sealed, by the Mac's clock.
+    pub sent_at: u64,
+    pub title: String,
+    pub body: String,
+    /// The agents it is about, the most urgent first: at most eight.
+    pub agents: Vec<NoticeAgent>,
+    /// How many more there are.
+    pub more: u32,
+    /// Whether it takes the place of one sent a moment ago, and so need
+    /// make no sound.
+    pub update: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeAgent {
+    /// The agent's id, as in `GET /v1/agents`.
+    pub id: String,
+    pub kind: NoticeKind,
+    /// When it began to wait, or ended.
+    pub at: u64,
+    pub worktree_id: Option<String>,
+}
+
+/// What an agent is to be noticed for. More may be added; an unknown one is
+/// shown by the notification's own words.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeKind {
+    NeedsInput,
+    Finished,
+    Exited,
 }

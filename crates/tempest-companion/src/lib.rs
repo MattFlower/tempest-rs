@@ -15,6 +15,7 @@ pub mod hub;
 pub mod listen;
 pub mod model;
 pub mod net;
+pub mod notify;
 pub mod once;
 pub mod options;
 pub mod program;

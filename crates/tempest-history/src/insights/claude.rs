@@ -143,7 +143,8 @@ fn user(acc: &mut Accumulator, record: &Value) {
                 for _ in images.filter(|inner| inner["type"].as_str() == Some("image")) {
                     acc.add_chars(ContextKey::ToolResults, IMAGE_CHARS);
                 }
-                acc.tool_result(block["tool_use_id"].as_str(), &text);
+                let is_error = block["is_error"].as_bool() == Some(true);
+                acc.tool_result_with_error(block["tool_use_id"].as_str(), &text, is_error);
             }
             Some("text") => {
                 let Some(text) = block["text"].as_str() else {
@@ -218,4 +219,51 @@ fn assistant(acc: &mut Accumulator, record: &Value, timestamp: Option<&str>) {
 pub fn context_window(model: Option<&str>, used_tokens: Option<u64>) -> u64 {
     let long = model.is_some_and(|model| model.to_lowercase().contains("[1m]"));
     if long || used_tokens.unwrap_or(0) > 200_000 { 1_000_000 } else { 200_000 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn failed_claude_tool_result_does_not_credit_existing_pr() {
+        let mut acc = Accumulator::default();
+        ingest(
+            &mut acc,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "gh pr create --fill"}},
+                        {"type": "tool_use", "id": "c2", "name": "Bash", "input": {"command": "gh pr create --fill"}}
+                    ]
+                }
+            }),
+        );
+        ingest(
+            &mut acc,
+            &json!({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "c1",
+                            "is_error": true,
+                            "content": "a pull request already exists:\nhttps://github.com/o/r/pull/8\n"
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "c2",
+                            "is_error": false,
+                            "content": "https://github.com/o/r/pull/9\n"
+                        }
+                    ]
+                }
+            }),
+        );
+        let urls: Vec<&str> = acc.pull_requests.keys().map(String::as_str).collect();
+        assert_eq!(urls, ["https://github.com/o/r/pull/9"]);
+    }
 }

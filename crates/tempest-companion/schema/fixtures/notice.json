@@ -1,0 +1,16 @@
+{
+  "id": "9c1f4be27a6d4c0f8b35e1d2a7740c66",
+  "sentAt": 1798825814931,
+  "title": "fix-login · Claude",
+  "body": "Waiting for your input",
+  "agents": [
+    {
+      "id": "7f3a9c52-10de-4b6e-8a41-5c0b2f9d7e13",
+      "kind": "needsInput",
+      "at": 1798825814120,
+      "worktreeId": "b1946ac92492d234"
+    }
+  ],
+  "more": 0,
+  "update": false
+}

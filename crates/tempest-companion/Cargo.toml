@@ -18,6 +18,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.22.1"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "0.2.191"
 # The self-signed certificate, made once.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
@@ -35,6 +36,16 @@ tempest-hc = { path = "../tempest-hc" }
 tempest-term = { path = "../tempest-term" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+
+# Notifications through the user's iCloud, and whether anyone is at the Mac.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-cloud-kit = { version = "0.3", default-features = false, features = ["std", "block2", "CKContainer", "CKDatabase", "CKDatabaseOperation", "CKError", "CKModifyRecordZonesOperation", "CKModifyRecordsOperation", "CKOperation", "CKRecord", "CKRecordID", "CKRecordZone", "CKRecordZoneID"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEventSource", "CGEventTypes", "CGSession"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSObjCRuntime", "NSOperation", "NSString", "NSValue"] }
+objc2-security = { version = "0.3", default-features = false, features = ["std", "SecTask"] }
 
 [dev-dependencies]
 futures-util = "0.3.34"

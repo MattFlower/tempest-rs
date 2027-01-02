@@ -213,7 +213,8 @@ pub fn run(
     prompt: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    context.runner.run(&invocation(context, agent, stage, prompt)?, cwd, timeout)
+    let inv = invocation(context, agent, stage, prompt)?;
+    context.runner.run(&inv, cwd, timeout).map_err(|error| inv.without_keys(&error))
 }
 
 #[cfg(test)]

@@ -15,13 +15,13 @@ use tempest_core::config::{AppConfig, PathResolver, home_dir};
 use super::baseline::undo_edits;
 use super::{
     Accumulator, Artifact, ArtifactKind, ChangedFile, ContextKey, PlanFile, PullRequest, Source,
-    as_object, claude, codex, length,
+    antigravity, claude, codex, pi, vibe,
 };
 use crate::antigravity::transcript_paths_for;
 use crate::claude_cache::file_stamp;
 use crate::codex::{is_compressed_rollout, is_rollout_file, open_rollout};
 use crate::lru::Lru;
-use crate::provider::{Aggregator, SessionMessage};
+use crate::provider::Aggregator;
 use crate::stream::{self, Budget};
 
 const CHARS_PER_TOKEN: f64 = 4.0;
@@ -469,7 +469,7 @@ impl Service {
 
     /// Read a transcript, or what was added to it since it was last
     /// read. Returns the cache key to find the result under.
-    fn parse(&mut self, aggregator: &Aggregator, kind: AgentKind, path: &str) -> Option<String> {
+    fn parse(&mut self, _aggregator: &Aggregator, kind: AgentKind, path: &str) -> Option<String> {
         let (mtime, size) = if kind == AgentKind::Vibe {
             crate::vibe::transcript_stamp(Path::new(path))?
         } else {
@@ -483,11 +483,13 @@ impl Service {
             self.cache.insert(path.to_owned(), known?);
             return Some(path.to_owned());
         }
-        // Claude and Codex append to their files, so only the new lines
-        // need reading. A file smaller than when last looked at was
-        // rewritten.
-        let incremental =
-            matches!(kind, AgentKind::Claude | AgentKind::Codex) && !is_compressed_rollout(path);
+        // Claude, Codex, Pi and Antigravity append to their JSONL files, so
+        // only the new lines need reading. A file smaller than when last looked
+        // at was rewritten.
+        let incremental = matches!(
+            kind,
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity
+        ) && !is_compressed_rollout(path);
         let mut entry = known
             .filter(|entry| incremental && size >= entry.size && entry.size >= entry.offset)
             .unwrap_or_else(|| CachedParse {
@@ -499,22 +501,36 @@ impl Service {
                 skipping: false,
                 caught_up: false,
             });
-        let ingest = if kind == AgentKind::Claude { claude::ingest } else { codex::ingest };
+        let antigravity_encoded = antigravity::is_truncated_transcript(path);
         let take = |acc: &mut Accumulator, line: &str| {
             if let Ok(record) = serde_json::from_str::<Value>(line) {
-                ingest(acc, &record);
+                match kind {
+                    AgentKind::Claude => claude::ingest(acc, &record),
+                    AgentKind::Codex => codex::ingest(acc, &record),
+                    AgentKind::Pi => pi::ingest(acc, &record),
+                    AgentKind::Antigravity => {
+                        antigravity::ingest_with_encoded_args(acc, &record, antigravity_encoded)
+                    }
+                    AgentKind::Vibe => {}
+                }
             }
         };
         // Whether all there is was read; if not, the rest is read next time.
         let mut caught_up = true;
         if incremental {
-            let read = read_appended_lines(
+            let read = read_appended_lines_with_skips(
                 Path::new(path),
                 entry.offset,
                 size,
                 Budget::APPENDED,
                 entry.skipping,
-                |line| take(&mut entry.acc, line),
+                |event| match event {
+                    Some(line) => take(&mut entry.acc, line),
+                    None if kind == AgentKind::Antigravity => {
+                        entry.acc.clear_antigravity_pending();
+                    }
+                    None => {}
+                },
             )?;
             entry.offset = read.offset;
             entry.skipping = read.skipping;
@@ -529,7 +545,7 @@ impl Service {
             .ok()?;
             entry.offset = size;
         } else {
-            ingest_messages(&mut entry.acc, aggregator, path);
+            vibe::ingest_session_files(&mut entry.acc, Path::new(path), true);
             entry.offset = size;
         }
         entry.size = size;
@@ -538,33 +554,6 @@ impl Service {
         entry.mtime = if caught_up { mtime } else { 0 };
         self.cache.insert(path.to_owned(), entry);
         Some(path.to_owned())
-    }
-}
-
-/// For agents whose transcripts are only read as messages: count the
-/// turns and take in the tool calls.
-fn ingest_messages(acc: &mut Accumulator, aggregator: &Aggregator, path: &str) {
-    for message in aggregator.messages(path) {
-        ingest_message(acc, &message);
-    }
-}
-
-pub(crate) fn ingest_message(acc: &mut Accumulator, message: &SessionMessage) {
-    match message.kind.as_str() {
-        "user" => {
-            acc.turns += 1;
-            acc.add_chars(ContextKey::User, length(&message.text));
-        }
-        "assistant" => {
-            acc.add_chars(ContextKey::Assistant, length(&message.text));
-            acc.scan_pull_requests(&message.text);
-            for call in &message.tool_calls {
-                let raw = call.input.clone().map(Value::String).unwrap_or(Value::Null);
-                let input = as_object(&raw).map(Value::Object).unwrap_or(raw);
-                acc.tool_call(None, &call.tool, &input, message.timestamp.as_deref());
-            }
-        }
-        _ => {}
     }
 }
 
@@ -583,6 +572,7 @@ struct Appended {
 /// as `budget` goes. A line still being written waits for its end; one
 /// longer than the budget allows is passed over, across reads if need be
 /// (`skipping`: the read starts inside one).
+#[cfg(test)]
 fn read_appended_lines(
     path: &Path,
     offset: u64,
@@ -591,18 +581,38 @@ fn read_appended_lines(
     skipping: bool,
     mut on_line: impl FnMut(&str),
 ) -> Option<Appended> {
+    read_appended_lines_with_skips(path, offset, size, budget, skipping, |event| {
+        if let Some(line) = event {
+            on_line(line);
+        }
+    })
+}
+
+fn read_appended_lines_with_skips(
+    path: &Path,
+    offset: u64,
+    size: u64,
+    budget: Budget,
+    skipping: bool,
+    mut on_event: impl FnMut(Option<&str>),
+) -> Option<Appended> {
     if size <= offset {
         return Some(Appended { offset, complete: true, skipping });
     }
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let lines =
-        stream::for_each_line_from(file.take(size - offset), budget, false, skipping, |line| {
-            if !line.is_empty() {
-                on_line(line);
-            }
-        })
-        .ok()?;
+    let lines = stream::for_each_line_from_with_skips(
+        file.take(size - offset),
+        budget,
+        false,
+        skipping,
+        |event| match event {
+            Some(line) if !line.is_empty() => on_event(Some(line)),
+            Some(_) => {}
+            None => on_event(None),
+        },
+    )
+    .ok()?;
     Some(Appended {
         offset: offset + lines.consumed,
         complete: lines.complete,
@@ -1549,7 +1559,8 @@ mod tests {
             .insights(&aggregator, &request(AgentKind::Claude, Some("no-such-session"), "/ws"));
         assert_eq!((missing.turns, missing.transcript_path), (0, None));
 
-        // Pi is read as messages, through its store.
+        // Pi is read incrementally from its JSONL transcript: assistant text
+        // mentions are ignored while `gh pr create` tool results are recorded.
         let pi_dir = fixture.dir.path().join("pi/sessions/--ws--");
         std::fs::create_dir_all(&pi_dir).unwrap();
         let pi_file = pi_dir.join("s.jsonl");
@@ -1557,8 +1568,13 @@ mod tests {
             json!({"type": "session", "cwd": "/ws"}),
             json!({"type": "message", "message": {"role": "user", "content": "Edit it"}}),
             json!({"type": "message", "timestamp": "t", "message": {"role": "assistant", "content": [
-                {"type": "text", "text": "Opened https://github.com/o/r/pull/9"},
-                {"type": "toolCall", "name": "write", "arguments": {"path": "/ws/a.rs", "content": "a\nb\n"}}]}}),
+                {"type": "text", "text": "Mentioned https://github.com/o/r/pull/8"},
+                {"type": "toolCall", "id": "w1", "name": "write", "arguments": {"path": "/ws/a.rs", "content": "a\nb\n"}},
+                {"type": "toolCall", "id": "b1", "name": "bash", "arguments": {"command": "gh pr create --fill"}}]}}),
+            json!({"type": "message", "message": {
+                "role": "toolResult", "toolCallId": "b1", "toolName": "bash",
+                "content": [{"type": "text", "text": "https://github.com/o/r/pull/9\n"}],
+                "isError": false}}),
         ];
         std::fs::write(&pi_file, lines.iter().map(|l| format!("{l}\n")).collect::<String>())
             .unwrap();
@@ -1572,7 +1588,8 @@ mod tests {
             &aggregator,
             &request(AgentKind::Pi, Some(&pi_file.to_string_lossy()), "/ws"),
         );
-        assert_eq!((pi.turns, pi.tool_calls, pi.pull_requests.len()), (1, 1, 1));
+        assert_eq!((pi.turns, pi.tool_calls, pi.pull_requests.len()), (1, 2, 1));
+        assert_eq!(pi.pull_requests[0].url, "https://github.com/o/r/pull/9");
         assert_eq!((pi.files[0].path.as_str(), pi.files[0].added), ("/ws/a.rs", 2));
     }
 

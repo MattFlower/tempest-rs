@@ -555,15 +555,81 @@ fn checkpoint_seq_watermark(value: &Value) -> Option<u64> {
         .or_else(|| value.get("metadata").and_then(Value::as_object).and_then(pick))
 }
 
-fn read_latest_checkpoint_messages(session_dir: &Path) -> (Vec<ParsedMessage>, Option<u64>) {
+pub(crate) struct SessionRecords {
+    /// Earlier checkpoint generations (oldest first) before the newest readable
+    /// checkpoint, used to recover PR creations dropped by context shortening.
+    pub older_checkpoints: Vec<Vec<Map<String, Value>>>,
+    pub records: Vec<Map<String, Value>>,
+    pub journal_extras: Vec<ParsedMessage>,
+}
+
+/// Read raw chat message objects from a Vibe session (including `role: "tool"`
+/// results and `tool_calls` IDs) together with any uncheckpointed journal user
+/// prompts and earlier generations' checkpoints. Returns `None` when `all` is
+/// `false` and no checkpoint in `path` held a readable conversation yet.
+pub(crate) fn read_session_records(path: &Path, all: bool) -> Option<SessionRecords> {
+    let legacy = |file: &Path| {
+        let records = stream::collect_file(
+            file,
+            Budget::WHOLE,
+            |line| match serde_json::from_str::<Value>(line.trim()).ok()? {
+                Value::Object(obj) => Some(obj),
+                _ => None,
+            },
+        )
+        .unwrap_or_default();
+        Some(SessionRecords { older_checkpoints: Vec::new(), records, journal_extras: Vec::new() })
+    };
+    if path.is_file() {
+        return legacy(path);
+    }
+    if !path.is_dir() {
+        return Some(SessionRecords {
+            older_checkpoints: Vec::new(),
+            records: Vec::new(),
+            journal_extras: Vec::new(),
+        });
+    }
+    let file = path.join("messages.jsonl");
+    if file.is_file() {
+        return legacy(&file);
+    }
+    let (older_checkpoints, raw_messages, checkpoint_seq) = read_checkpoint_generations(path);
+    if raw_messages.is_empty() && !all {
+        return None;
+    }
+    let journal = read_journal_messages(path);
+    if raw_messages.is_empty() {
+        return Some(SessionRecords {
+            older_checkpoints,
+            records: Vec::new(),
+            journal_extras: journal.into_iter().map(|(_, msg)| msg).collect(),
+        });
+    }
+    let mut parsed: Vec<ParsedMessage> =
+        raw_messages.iter().filter_map(parse_message_object).collect();
+    let before = parsed.len();
+    append_uncheckpointed_journal_prompts(&mut parsed, checkpoint_seq, journal);
+    let journal_extras = parsed.split_off(before);
+    Some(SessionRecords { older_checkpoints, records: raw_messages, journal_extras })
+}
+
+type CheckpointGenerations = (Vec<Vec<Map<String, Value>>>, Vec<Map<String, Value>>, Option<u64>);
+
+/// Read the newest checkpoint generation that holds at least one readable user
+/// or assistant message, together with any older generations' raw message lists
+/// (oldest first).
+fn read_checkpoint_generations(session_dir: &Path) -> CheckpointGenerations {
     let generations_dir = session_dir.join("generations");
     let Ok(entries) = std::fs::read_dir(&generations_dir) else {
-        return (Vec::new(), None);
+        return (Vec::new(), Vec::new(), None);
     };
     let mut dirs: Vec<PathBuf> =
         entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     dirs.sort();
-    for dir in dirs.into_iter().rev() {
+    let mut latest = None;
+    let mut parsed_dirs: Vec<(usize, Vec<Map<String, Value>>)> = Vec::new();
+    for (idx, dir) in dirs.iter().enumerate() {
         let checkpoint = dir.join("checkpoint.json");
         let Ok(text) = std::fs::read_to_string(&checkpoint) else {
             continue;
@@ -576,15 +642,30 @@ fn read_latest_checkpoint_messages(session_dir: &Path) -> (Vec<ParsedMessage>, O
         else {
             continue;
         };
-        let parsed: Vec<ParsedMessage> = raw_messages
-            .iter()
-            .filter_map(|m| m.as_object().and_then(parse_message_object))
-            .collect();
-        if !parsed.is_empty() {
-            return (parsed, checkpoint_seq_watermark(&value));
+        let objects: Vec<Map<String, Value>> =
+            raw_messages.iter().filter_map(|m| m.as_object().cloned()).collect();
+        if !objects.iter().any(|m| parse_message_object(m).is_some()) {
+            continue;
         }
+        let watermark = checkpoint_seq_watermark(&value);
+        parsed_dirs.push((idx, objects.clone()));
+        latest = Some((idx, objects, watermark));
     }
-    (Vec::new(), None)
+    let Some((latest_idx, latest_objects, watermark)) = latest else {
+        return (Vec::new(), Vec::new(), None);
+    };
+    let older = parsed_dirs
+        .into_iter()
+        .filter(|(idx, _)| *idx < latest_idx)
+        .map(|(_, objs)| objs)
+        .collect();
+    (older, latest_objects, watermark)
+}
+
+fn read_latest_checkpoint_messages(session_dir: &Path) -> (Vec<ParsedMessage>, Option<u64>) {
+    let (_, raw, watermark) = read_checkpoint_generations(session_dir);
+    let parsed = raw.iter().filter_map(parse_message_object).collect();
+    (parsed, watermark)
 }
 
 fn read_journal_messages(session_dir: &Path) -> Vec<(Option<u64>, ParsedMessage)> {

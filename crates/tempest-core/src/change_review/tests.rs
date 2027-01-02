@@ -6088,3 +6088,350 @@ fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config
     assert_eq!(client_f5.endpoint(), "http://127.0.0.1:18322");
     assert_eq!(client_f5.redact("header key-b and key-c"), "header [REDACTED] and key-c");
 }
+
+#[test]
+fn successful_review_and_checker_replies_redact_keys() {
+    let repo = repository();
+
+    let claude_key = "sk-claude-secret-9001";
+    let quoted_key = r#"sk-"q\b"#;
+    let codex_key = "sk-codex-secret-7777";
+
+    let secrets = crate::pr::understanding::StaticSecretMap::new([
+        ("ANTHROPIC_API_KEY", claude_key),
+        ("QUOTED_KEY", quoted_key),
+        ("OPENAI_API_KEY", codex_key),
+    ]);
+
+    let mut agents = Agents::new();
+    agents.config.claude_env_var_names =
+        Some(vec!["ANTHROPIC_API_KEY".into(), "QUOTED_KEY".into()]);
+    agents.config.codex_env_var_names = Some(vec!["OPENAI_API_KEY".into()]);
+
+    // Reviewer 1 (Claude) succeeds while echoing exact, ANSI-colored, and JSON-escaped keys.
+    agents.install(
+        "claude",
+        &json!({
+            "summary": "Checked diff with sk-claude-\x1b[31msecret-9001 and {\"k\":\"sk-\\\"q\\\\b\"}",
+            "findings": [{
+                "title": format!("Leak of {claude_key}"),
+                "file": "src/lib.rs",
+                "line": 20,
+                "caused_by_file": "src/lib.rs",
+                "caused_by_line": 20,
+                "failure_scenario": format!("Prints {quoted_key} to stdout"),
+                "consequence": "wrong_result",
+                "trigger": "normal_use",
+                "origin": "introduced",
+                "evidence": format!("line twenty // {claude_key}"),
+                "rule": format!("never print {quoted_key}")
+            }]
+        }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    // Reviewer 2 (Codex) exits 0 with an error envelope naming its key.
+    agents.install(
+        "codex",
+        &json!({
+            "type": "result",
+            "is_error": true,
+            "result": "Auth rejected for sk-codex-\x1b[31msecret-7777"
+        }),
+        &json!({ "pairs": [] }),
+        0,
+    );
+    // Focused pass succeeds while echoing Codex's key.
+    agents.focused(
+        "codex",
+        &json!({
+            "findings": [{
+                "title": format!("Filter bypass {codex_key}"),
+                "file": "src/lib.rs",
+                "line": 20,
+                "input": format!("input {codex_key}"),
+                "trace": format!("reaches sink with {codex_key}"),
+                "consequence": format!("leaks {codex_key}")
+            }]
+        }),
+    );
+    // Checker stages succeed while echoing Claude's keys in check, reading, and harm replies.
+    agents.checks(
+        "claude",
+        &json!({
+            "findings": [
+                {
+                    "key": "F1",
+                    "holds": "yes",
+                    "cause": "change",
+                    "intent": "stated",
+                    "quote": format!("line twenty // {claude_key}"),
+                    "source": "src/lib.rs:20",
+                    "why": format!("Verified with {claude_key}")
+                },
+                {
+                    "key": "F2",
+                    "holds": "yes",
+                    "cause": "change",
+                    "intent": "none",
+                    "why": format!("Confirmed with {quoted_key}")
+                }
+            ]
+        }),
+    );
+    agents.readings(
+        "claude",
+        &json!({
+            "findings": [
+                {
+                    "key": "F1",
+                    "reading": "open",
+                    "quote": "Replace line 20 with words",
+                    "source": "request",
+                    "other_reading": format!("Under another reading of {quoted_key}")
+                },
+                {
+                    "key": "F2",
+                    "reading": "open",
+                    "quote": "Replace line 20 with words",
+                    "source": "request",
+                    "other_reading": format!("Under another reading of {quoted_key}")
+                }
+            ]
+        }),
+    );
+    agents.harms(
+        "claude",
+        &json!({
+            "findings": [
+                {
+                    "key": "F1",
+                    "harm": "serious",
+                    "because": format!("Could expose {claude_key}")
+                },
+                {
+                    "key": "F2",
+                    "harm": "serious",
+                    "because": format!("Could expose {claude_key}")
+                }
+            ]
+        }),
+    );
+
+    let data = Paths::new(agents.dir.path().join("data-redact"));
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: Some(&secrets),
+        runner: &agents,
+    };
+    let report = run_review(
+        &context,
+        &data,
+        repo.path(),
+        &ReviewRequest {
+            full: true,
+            request: Some("Replace line 20 with words"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let saved = std::fs::read_to_string(
+        data.root().join("change-reviews").join(format!("{}.json", report.id)),
+    )
+    .unwrap();
+    for secret in [claude_key, "secret-9001", quoted_key, r#"sk-\"q\\b"#, codex_key, "secret-7777"]
+    {
+        assert!(!saved.contains(secret), "saved report leaked {secret:?}:\n{saved}");
+    }
+    assert!(report.reviewers[0].summary.contains("[REDACTED]"));
+    assert_eq!(
+        report.reviewers[1].error.as_deref(),
+        Some("The agent reported an error: Auth rejected for [REDACTED]")
+    );
+    assert!(report.findings.iter().any(|f| f.title.contains("[REDACTED]")));
+    assert!(report.findings.iter().any(|f| f.failure_scenario.contains("[REDACTED]")));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| { f.check.as_ref().is_some_and(|c| c.why.contains("[REDACTED]")) })
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| { f.check.as_ref().is_some_and(|c| c.other_reading.contains("[REDACTED]")) })
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| { f.check.as_ref().is_some_and(|c| c.harm_why.contains("[REDACTED]")) })
+    );
+}
+
+#[test]
+fn ask_checker_and_shell_env_redact_exit_zero_errors_and_standings() {
+    struct StaticRunner(String);
+    impl CommandRunner for StaticRunner {
+        fn run(&self, _: &AgentInvocation, _: &Path, _: Duration) -> Result<String, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let agents = Agents::new();
+    agents.install("claude", &json!({ "findings": [] }), &json!({ "pairs": [] }), 0);
+
+    let store = crate::pr::understanding::StaticSecretStore::new(
+        "ANTHROPIC_API_KEY",
+        "sk-checker-secret-55",
+    );
+    let mut config = agents.config.clone();
+    config.claude_env_var_names = Some(vec!["ANTHROPIC_API_KEY".into()]);
+
+    // Checker exits 0 with an `is_error: true` envelope containing an ANSI-colored key.
+    let err_envelope = json!({
+        "type": "result",
+        "is_error": true,
+        "result": "Checker refused sk-checker-\x1b[31msecret-55"
+    })
+    .to_string();
+    let err_runner = StaticRunner(err_envelope);
+    let ctx = AgentContext {
+        config: &config,
+        resolver: &agents.resolver,
+        secrets: Some(&store),
+        runner: &err_runner,
+    };
+    let results = ask_checker(
+        &ctx,
+        ReviewAgentKind::Claude,
+        settings::Stage::Check,
+        agents.dir.path(),
+        &["prompt".to_owned()],
+        parse_checks,
+        &|| {},
+    );
+    let err = results[0].as_ref().unwrap_err();
+    assert!(!err.contains("sk-checker") && !err.contains("secret-55"), "{err}");
+    assert_eq!(err, "The agent reported an error: Checker refused [REDACTED]");
+
+    // Standing check reply with key in `why` and `quote`.
+    let standing_reply = json!({
+        "findings": [{
+            "key": "F1",
+            "standing": "still_present",
+            "quote": "sk-checker-secret-55",
+            "source": "src/a.rs:1",
+            "why": "Still leaks sk-checker-secret-55"
+        }]
+    })
+    .to_string();
+    let ok_runner = StaticRunner(standing_reply);
+    let ctx_ok = AgentContext {
+        config: &config,
+        resolver: &agents.resolver,
+        secrets: Some(&store),
+        runner: &ok_runner,
+    };
+    let standings = ask_checker(
+        &ctx_ok,
+        ReviewAgentKind::Claude,
+        settings::Stage::Check,
+        agents.dir.path(),
+        &["prompt".to_owned()],
+        rereview::parse_standings,
+        &|| {},
+    );
+    let answer = &standings[0].as_ref().unwrap()[0];
+    assert_eq!(answer.quote, "[REDACTED]");
+    assert_eq!(answer.why, "Still leaks [REDACTED]");
+
+    // Shell-inherited secret (in `invocation.env`, NOT in `given`) is cleaned from both
+    // successful `run_reviewer` replies and exit-0 error envelopes.
+    let mut env = BTreeMap::new();
+    env.insert("OPENAI_API_KEY".into(), "sk-shell-host-key-88".into());
+    let inv = AgentInvocation {
+        agent: ReviewAgentKind::Codex,
+        command: vec!["codex".into()],
+        env,
+        given: Vec::new(),
+        stdin: None,
+    };
+    let ok_shell_runner = StaticRunner(
+        json!({
+            "summary": "Saw sk-shell-host-key-88",
+            "findings": []
+        })
+        .to_string(),
+    );
+    let parsed = run_reviewer(&ok_shell_runner, &inv, agents.dir.path(), parse_review).unwrap();
+    assert_eq!(parsed.summary, "Saw [REDACTED]");
+
+    let err_shell_runner = StaticRunner(
+        json!({
+            "type": "result",
+            "is_error": true,
+            "result": "Bad key sk-shell-host-key-88"
+        })
+        .to_string(),
+    );
+    let err_shell =
+        run_reviewer(&err_shell_runner, &inv, agents.dir.path(), parse_review).unwrap_err();
+    assert_eq!(err_shell, "The agent reported an error: Bad key [REDACTED]");
+
+    // Regression F1: a configured Keychain value matching an enum word (`change`)
+    // must not alter a checker's decoded verdict, while prose is still cleaned.
+    let mut enum_env = BTreeMap::new();
+    enum_env.insert("CUSTOM_SETTING".into(), "change".into());
+    let enum_inv = AgentInvocation {
+        agent: ReviewAgentKind::Claude,
+        command: vec!["claude".into()],
+        env: enum_env,
+        given: vec!["CUSTOM_SETTING".into()],
+        stdin: None,
+    };
+    let checked = enum_inv
+        .parse_reply(
+            &json!({
+                "findings": [{
+                    "key": "F1",
+                    "holds": "yes",
+                    "cause": "change",
+                    "intent": "none",
+                    "why": "The change caused it."
+                }]
+            })
+            .to_string(),
+            parse_checks,
+        )
+        .unwrap();
+    assert_eq!(checked["F1"].cause, Cause::Change);
+    assert_eq!(checked["F1"].why, "The [REDACTED] caused it.");
+
+    // Regression F4: a numeric credential returned as a JSON number (or inside
+    // a JSON object member name) in a `lenient_text` field is still redacted
+    // after deserialization.
+    let mut num_env = BTreeMap::new();
+    num_env.insert("SERVICE_PIN_TOKEN".into(), "482731".into());
+    let num_inv = AgentInvocation {
+        agent: ReviewAgentKind::Codex,
+        command: vec!["codex".into()],
+        env: num_env,
+        given: Vec::new(),
+        stdin: None,
+    };
+    let num_summary_runner = StaticRunner(r#"{"summary": 482731, "findings": []}"#.to_owned());
+    let num_review =
+        run_reviewer(&num_summary_runner, &num_inv, agents.dir.path(), parse_review).unwrap();
+    assert_eq!(num_review.summary, "[REDACTED]");
+
+    let obj_summary_runner =
+        StaticRunner(r#"{"summary": {"482731": true}, "findings": []}"#.to_owned());
+    let obj_review =
+        run_reviewer(&obj_summary_runner, &num_inv, agents.dir.path(), parse_review).unwrap();
+    assert!(!obj_review.summary.contains("482731"), "{}", obj_review.summary);
+    assert!(obj_review.summary.contains("[REDACTED]"), "{}", obj_review.summary);
+}

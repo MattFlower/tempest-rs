@@ -1,0 +1,3 @@
+### Fixed
+
+- **PR Review no longer matches a worktree checked out for another repository's pull request with the same number.** Previously, PR Review matched any worktree folder named `pr-<number>-…` or branch named `tempest/pr-…-<number>` by number alone, so in a clone with both a fork and an upstream remote, checking out upstream's pull request could make PR Review treat that worktree as a checkout of the fork's pull request with the same number (and vice versa). PR Review now verifies which repository the checkout belongs to from its saved pull request checkout link or by resolving the remote named in the review branch, including for Jujutsu review checkouts.

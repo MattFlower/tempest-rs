@@ -2172,6 +2172,8 @@ struct PickedUpTicket {
     detail: IssueDetail,
     /// When the ticket was saved as its worktree's, unless that failed.
     linked_at: Option<Instant>,
+    /// When any stale PR checkout link at this path was cleared, unless that failed.
+    pr_checkout_cleared_at: Option<Instant>,
     tab: Option<PaneTab>,
     first_prompt: Option<String>,
     warning: Option<String>,
@@ -4490,6 +4492,10 @@ impl AppCore {
                                 TicketWorktree::Here(made) => made.linked_at,
                                 TicketWorktree::OnHost(made) => made.linked_at,
                             },
+                            pr_checkout_cleared_at: match &created {
+                                TicketWorktree::Here(made) => made.pr_checkout_at,
+                                TicketWorktree::OnHost(_) => None,
+                            },
                             on_host: match created {
                                 TicketWorktree::Here(_) => None,
                                 TicketWorktree::OnHost(made) => Some(made.kept),
@@ -4603,6 +4609,9 @@ impl AppCore {
                         this.issue_links.insert_as_of(path, issue, at);
                     } else if replaced_on_host {
                         this.forget_host_issues(std::slice::from_ref(&item.worktree_path), cx);
+                    }
+                    if let Some(at) = item.pr_checkout_cleared_at {
+                        this.pr_checkouts.remove_as_of(&item.worktree_path, at);
                     }
                     if let Some(tab) = item.tab {
                         this.reconcile_linear_tab(item.worktree_path, tab, item.first_prompt, cx);
@@ -4752,10 +4761,10 @@ mod tests {
     use super::LinearAutoToggleState;
     use crate::app_view::AppView;
     use crate::app_view::dialogs::{Dialog, DialogState};
-    use crate::app_view::issue_links::IssueLinksOnDisk;
     use crate::app_view::test_support::{
         app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
+    use crate::app_view::worktree_links::IssueLinksOnDisk;
     use tempest_core::hosts::HostRepo;
 
     use crate::app_view::ticket_hosts::{
@@ -9158,12 +9167,7 @@ mod tests {
         // Without a `.git` folder it waits.
         let set_colocated = |is_colocated: bool, cx: &mut gpui_kit::VisualTestContext| {
             let turn = if is_colocated { "enable" } else { "disable" };
-            let done = std::process::Command::new("jj")
-                .args(["--quiet", "git", "colocation", turn])
-                .current_dir(&scratch.repo)
-                .output()
-                .unwrap();
-            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            scratch.jj(&["--quiet", "git", "colocation", turn]);
             view.update(cx, |app, cx| app.refresh_worktrees(cx));
             eventually(cx, "it is seen without a restart", |cx| {
                 view.read_with(cx, |app, cx| {
@@ -12141,6 +12145,293 @@ mod tests {
         let issue = ticket("TEM-1", "me/task");
         let made = make_on_linux(&hosts, place, &issue).unwrap_or_else(|why| panic!("{why}"));
         assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_checkout_stops_when_the_host_identity_cannot_be_confirmed(cx: &mut TestAppContext) {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use parking_lot::Mutex;
+        use tempest_control::placement::HcRunner;
+        use tempest_hc::Spoilt;
+
+        use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("ci", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        let machine = host.client.machines().unwrap().remove(0);
+        let box_identity = (machine.target.clone(), machine.id.clone());
+        let replaced_id: &'static str = json!({
+            "machines": [{
+                "name": "box",
+                "target": machine.target,
+                "id": format!("{}-other", machine.id),
+                "state": "connected",
+            }]
+        })
+        .to_string()
+        .leak();
+        let replaced_target: &'static str = json!({
+            "machines": [{
+                "name": "box",
+                "target": "other@box",
+                "id": machine.id,
+                "state": "connected",
+            }]
+        })
+        .to_string()
+        .leak();
+        const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
+        const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
+        const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
+        const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"me@box"}]}"#);
+        const EMPTY_NAME: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":""}]}"#);
+        const BLANK_NAME: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":" ","target":"me@box","state":"connected"}]}"#,
+        );
+        let replaced_box = Spoilt::Replaced(replaced_id);
+        let replaced_box_target = Spoilt::Replaced(replaced_target);
+
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let issue = ticket("TEM-197", "me/confirm-host");
+        let nothing = |_: &[_]| None::<std::convert::Infallible>;
+
+        // During `place`, herdr-core answers normally (passing through). Right
+        // before `make`, the scripted `machine.list` answers are armed: the
+        // first answer is what `checkout_on` sees, and any subsequent call gets
+        // the last entry (simulating herdr-core answering again with the name
+        // now pointing at another machine).
+        for (checkout_answer, after_answer, expected_error) in [
+            (
+                Spoilt::Refused,
+                Some(replaced_box),
+                "box: could not confirm which machine that name leads to",
+            ),
+            (Spoilt::Lost, None, "box: could not confirm which machine that name leads to"),
+            (
+                Spoilt::Unreadable,
+                Some(replaced_box),
+                "box: could not confirm which machine that name leads to",
+            ),
+            (NULL, Some(replaced_box), "box: could not confirm which machine that name leads to"),
+            (
+                BOX_UNREAD,
+                Some(replaced_box),
+                "box: could not confirm which machine that name leads to",
+            ),
+            (
+                NAMELESS,
+                Some(replaced_box),
+                "box: could not confirm which machine that name leads to",
+            ),
+            (
+                EMPTY_NAME,
+                Some(replaced_box),
+                "box: could not confirm which machine that name leads to",
+            ),
+            (
+                BLANK_NAME,
+                Some(replaced_box),
+                "box: could not confirm which machine that name leads to",
+            ),
+            (NOBODY, Some(replaced_box), "box: that name leads to no machine any more"),
+            (replaced_box, Some(replaced_box), "box: that name now leads to another machine"),
+            (
+                replaced_box_target,
+                Some(replaced_box_target),
+                "box: that name now leads to another machine",
+            ),
+        ] {
+            let scripted: Arc<Mutex<VecDeque<Option<Spoilt>>>> =
+                Arc::new(Mutex::new(VecDeque::new()));
+            let scripted_for_socket = scripted.clone();
+            let socket = host.local_core.spoiling_answers(move |method| {
+                if method != "machine.list" {
+                    return None;
+                }
+                let mut queue = scripted_for_socket.lock();
+                match queue.len() {
+                    0 => None,
+                    1 => queue[0],
+                    _ => queue.pop_front().flatten(),
+                }
+            });
+            let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+            let runs_on = client.clone();
+            let forbid_box = Arc::new(AtomicBool::new(false));
+            let forbid_in_runner = forbid_box.clone();
+            let runner: RunnerOn = Box::new(move |name| {
+                assert!(
+                    !(name == "box" && forbid_in_runner.load(Ordering::Relaxed)),
+                    "checkout ran a command on box after {checkout_answer:?}"
+                );
+                Box::new(HcRunner { client: runs_on.clone(), machine: name.to_owned() })
+            });
+            let hosts = view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.set_takes_work("box", true);
+                    TicketHosts::new(TicketHostsParts {
+                        core: Some((client, runner)),
+                        manager: core.manager.clone().unwrap(),
+                        paths: core.paths.clone(),
+                        config: PlacementConfig {
+                            max_load_per_core: Some(64.0),
+                            ..Default::default()
+                        },
+                        folders: core.host_folders.clone(),
+                        allowed: Default::default(),
+                        repo: repo.clone(),
+                        agent: AgentKind::Claude,
+                        systems: [("box".to_owned(), (box_identity.clone(), HostOs::Linux))].into(),
+                        own: Vec::new(),
+                        made_clones: core.made_clones.clone(),
+                    })
+                })
+            });
+            let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+            {
+                let mut queue = scripted.lock();
+                queue.push_back(Some(checkout_answer));
+                if let Some(after) = after_answer {
+                    queue.push_back(Some(after));
+                }
+            }
+            forbid_box.store(true, Ordering::Relaxed);
+            let error = match hosts.make(place, &[HostOs::Linux], &issue, nothing) {
+                Err(NotMade::BeforeStart(error)) => error,
+                Ok(made) => panic!("checkout succeeded for {checkout_answer:?}: {}", made.path),
+                Err(NotMade::Failed(error)) => {
+                    panic!("expected BeforeStart for {checkout_answer:?}, got Failed: {error}")
+                }
+                Err(NotMade::CannotRecord(error)) => {
+                    panic!("unexpected CannotRecord for {checkout_answer:?}: {error}")
+                }
+                Err(NotMade::InTheWay { what, .. }) => match what {},
+            };
+            assert_eq!(error, expected_error, "for {checkout_answer:?}");
+            assert!(
+                !Path::new(&home).join("tempest/repos/app").exists(),
+                "nothing was cloned for {checkout_answer:?}"
+            );
+            let snapshot = tempest_core::placement::Snapshot {
+                hosts: vec![tempest_core::placement::Candidate {
+                    machine: "box".to_owned(),
+                    load: Some(Default::default()),
+                    limits: PlacementConfig::default().limits(),
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                tempest_core::placement::counted(&paths, &snapshot).hosts[0]
+                    .load
+                    .as_ref()
+                    .map(|load| load.starting),
+                Some(0),
+                "reservation on box was released for {checkout_answer:?}"
+            );
+        }
+
+        // When a second host is available, failing to confirm `box` skips it
+        // without touching `box` and checks out on `vps` instead.
+        let _vps = host.add_machine("vps");
+        let machines = host.client.machines().unwrap();
+        let vps_machine = machines.iter().find(|m| m.name == "vps").unwrap().clone();
+        let box_only: &'static str = json!({
+            "machines": [{
+                "name": "box",
+                "target": machine.target,
+                "id": machine.id,
+                "state": "connected",
+            }]
+        })
+        .to_string()
+        .leak();
+        let box_replaced_and_vps: &'static str = json!({
+            "machines": [
+                {
+                    "name": "box",
+                    "target": machine.target,
+                    "id": format!("{}-other", machine.id),
+                    "state": "connected",
+                },
+                {
+                    "name": "vps",
+                    "target": vps_machine.target,
+                    "id": vps_machine.id,
+                    "state": "connected",
+                },
+            ]
+        })
+        .to_string()
+        .leak();
+        let systems: std::collections::HashMap<_, _> = machines
+            .iter()
+            .map(|m| (m.name.clone(), ((m.target.clone(), m.id.clone()), HostOs::Linux)))
+            .collect();
+        for first_checkout_answer in [Spoilt::Refused, NOBODY, replaced_box] {
+            let scripted = Arc::new(Mutex::new(VecDeque::from([Some(Spoilt::Replaced(box_only))])));
+            let scripted_for_socket = scripted.clone();
+            let socket = host.local_core.spoiling_answers(move |method| {
+                if method != "machine.list" {
+                    return None;
+                }
+                let mut queue = scripted_for_socket.lock();
+                match queue.len() {
+                    0 => None,
+                    1 => queue[0],
+                    _ => queue.pop_front().flatten(),
+                }
+            });
+            let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+            let runs_on = client.clone();
+            let forbid_box = Arc::new(AtomicBool::new(false));
+            let forbid_in_runner = forbid_box.clone();
+            let runner: RunnerOn = Box::new(move |name| {
+                assert!(
+                    !(name == "box" && forbid_in_runner.load(Ordering::Relaxed)),
+                    "box was touched during fallback after {first_checkout_answer:?}"
+                );
+                Box::new(HcRunner { client: runs_on.clone(), machine: name.to_owned() })
+            });
+            let hosts = view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.set_takes_work("box", true);
+                    core.host_folders.set_takes_work("vps", true);
+                    TicketHosts::new(TicketHostsParts {
+                        core: Some((client, runner)),
+                        manager: core.manager.clone().unwrap(),
+                        paths: core.paths.clone(),
+                        config: PlacementConfig {
+                            max_load_per_core: Some(64.0),
+                            ..Default::default()
+                        },
+                        folders: core.host_folders.clone(),
+                        allowed: Default::default(),
+                        repo: repo.clone(),
+                        agent: AgentKind::Claude,
+                        systems: systems.clone(),
+                        own: Vec::new(),
+                        made_clones: core.made_clones.clone(),
+                    })
+                })
+            });
+            let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+            {
+                let mut queue = scripted.lock();
+                queue.clear();
+                queue.push_back(Some(first_checkout_answer));
+                queue.push_back(Some(Spoilt::Replaced(box_replaced_and_vps)));
+            }
+            forbid_box.store(true, Ordering::Relaxed);
+            let made = make_on_linux(&hosts, place, &issue).unwrap_or_else(|why| panic!("{why}"));
+            assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
+            tempest_core::placement::release_worktree(&paths, &made.path);
+        }
     }
 
     #[gpui_kit::test]

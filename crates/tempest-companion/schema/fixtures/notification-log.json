@@ -1,0 +1,20 @@
+{
+  "notices": [
+    {
+      "id": "2b7e151628aed2a6abf7158809cf4f3c",
+      "decidedAt": 1798825900000,
+      "writtenAt": null,
+      "withdrawnAt": null,
+      "attempts": 3,
+      "outcome": "waiting"
+    },
+    {
+      "id": "9c1f4be27a6d4c0f8b35e1d2a7740c66",
+      "decidedAt": 1798825814620,
+      "writtenAt": 1798825815377,
+      "withdrawnAt": 1798825862004,
+      "attempts": 1,
+      "outcome": "withdrawn"
+    }
+  ]
+}

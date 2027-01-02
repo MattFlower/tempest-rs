@@ -5,7 +5,9 @@
 # scripts/bundle.sh does locally. It needs the secrets tempest2's workflow
 # uses: APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD,
 # APPLE_DEVELOPER_ID, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID, and
-# HOMEBREW_TAP_TOKEN for the tap.
+# HOMEBREW_TAP_TOKEN for the tap. And one more: APPLE_COMPANION_PROFILE, the
+# phone daemon's Developer ID provisioning profile in base64
+# (docs/companion-api.md, "Signing"), without which there is no release.
 name: Release Build
 
 on:
@@ -340,9 +342,20 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "actions" "$KEYCHAIN_PATH"
           rm certificate.p12
 
+      - name: The phone daemon's provisioning profile
+        env:
+          PROFILE_BASE64: ${{ secrets.APPLE_COMPANION_PROFILE }}
+        run: |
+          if [ -z "$PROFILE_BASE64" ]; then
+            echo "ERROR: the secret APPLE_COMPANION_PROFILE is not set; the phone's notifications need it" >&2
+            exit 1
+          fi
+          echo "$PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/companion.provisionprofile"
+
       - name: Build and sign
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
+          COMPANION_PROFILE: ${{ runner.temp }}/companion.provisionprofile
           CHANNEL: stable
           CARGO_TARGET_DIR: target
           DMG: 1
